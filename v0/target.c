@@ -43,6 +43,14 @@ const TargetDesc *target_x86_64_linux(void);
 const TargetDesc *target_arm64_macos(void);
 const TargetDesc *target_x86_64_windows(void);
 int target_backend_ready(const TargetDesc *t);
+struct utsname {
+    char sysname[65];
+    char nodename[65];
+    char release[65];
+    char version[65];
+    char machine[65];
+};
+int uname(struct utsname *buf);
 static const TargetDesc TARGET_X86_64_LINUX = {
     TARGET_ARCH_X86_64,
     TOS_LINUX,
@@ -84,6 +92,28 @@ static const TargetDesc *host_default(void) {
             const TargetDesc *t = target_parse(env);
             if (t) return t;
         }
+    }
+    {
+        struct utsname u;
+        if (uname(&u) == 0) {
+            if (runtime.strcmp(u.sysname, "Darwin") == 0) {
+                if (runtime.strcmp(u.machine, "arm64") == 0 ||
+                    runtime.strcmp(u.machine, "aarch64") == 0)
+                    return &TARGET_ARM64_MACOS;
+                return &TARGET_X86_64_LINUX;
+            }
+            if (runtime.strcmp(u.sysname, "Linux") == 0)
+                return &TARGET_X86_64_LINUX;
+            if (runtime.strncmp(u.sysname, "MINGW", 5) == 0 ||
+                runtime.strncmp(u.sysname, "MSYS", 4) == 0 ||
+                runtime.strncmp(u.sysname, "CYGWIN", 6) == 0)
+                return &TARGET_X86_64_WINDOWS;
+        }
+    }
+    {
+        const char *os = runtime.getenv("OS");
+        if (os && runtime.strcmp(os, "Windows_NT") == 0)
+            return &TARGET_X86_64_WINDOWS;
     }
     return &TARGET_X86_64_LINUX;
 }

@@ -2,9 +2,15 @@
 
 #include <stdlib.h>
 #include <string.h>
+/* Runtime host probe (uname) keeps v0 snapshots host-neutral: translate.py's
+ * gcc -E must not collapse host_default() to a single #if branch, or a
+ * macOS bootstrap would emit ELF x86-64. MSVC lacks uname; it uses OS=. */
+#if !(defined(_MSC_VER) && !defined(__clang__))
+#include <sys/utsname.h>
+#endif
 
 /* This module is the one sanctioned place for host-platform detection:
- * the #ifdef below answers only "which target is the host default", it
+ * host_default() answers only "which target is the host default", it
  * never leaks into the neutral compiler layers. */
 
 static const TargetDesc TARGET_X86_64_LINUX = {
@@ -62,18 +68,34 @@ static const TargetDesc *host_default(void) {
             if (t) return t;
         }
     }
-#if defined(FAKECC_TRANSLATE_LINUX)
-    /* v0 snapshots are generated from a fixed Linux preprocessing target. */
-    return &TARGET_X86_64_LINUX;
-#elif defined(_WIN32)
-    return &TARGET_X86_64_WINDOWS;
-#elif defined(__APPLE__) && defined(__aarch64__)
-    return &TARGET_ARM64_MACOS;
-#else
-    /* Linux x86_64, Intel macOS, and unknown hosts keep the historical
-     * default (x86-64 ELF). */
-    return &TARGET_X86_64_LINUX;
+    /* Prefer runtime probes over host #ifdefs so v0/translate.py can
+     * preprocess on any CI machine without baking that host into v0/. */
+#if !(defined(_MSC_VER) && !defined(__clang__))
+    {
+        struct utsname u;
+        if (uname(&u) == 0) {
+            if (strcmp(u.sysname, "Darwin") == 0) {
+                if (strcmp(u.machine, "arm64") == 0 ||
+                    strcmp(u.machine, "aarch64") == 0)
+                    return &TARGET_ARM64_MACOS;
+                /* Intel macOS keeps the historical x86-64 ELF default. */
+                return &TARGET_X86_64_LINUX;
+            }
+            if (strcmp(u.sysname, "Linux") == 0)
+                return &TARGET_X86_64_LINUX;
+            if (strncmp(u.sysname, "MINGW", 5) == 0 ||
+                strncmp(u.sysname, "MSYS", 4) == 0 ||
+                strncmp(u.sysname, "CYGWIN", 6) == 0)
+                return &TARGET_X86_64_WINDOWS;
+        }
+    }
 #endif
+    {
+        const char *os = getenv("OS");
+        if (os && strcmp(os, "Windows_NT") == 0)
+            return &TARGET_X86_64_WINDOWS;
+    }
+    return &TARGET_X86_64_LINUX;
 #endif /* !FAKECC_BOOTSTRAP_LINUX */
 }
 

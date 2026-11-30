@@ -20,12 +20,20 @@ for name in files:
         strip_types=(name != "ir.c"))
 print(f"translated {len(files)} files", flush=True)
 PY
+# Normalize CRLF before compare: Windows checkouts / Python open() must not
+# report a full-file drift against LF-committed v0/*.c.
+norm() {
+    # strip CR; blank-only drift is still ignored by diff -B below
+    tr -d '\r' <"$1" >"$2"
+}
 fail=0
 for f in "$ROOT"/src/*.c; do
     name=$(basename "$f")
-    if ! diff -B -q "$WORK/$name" "$ROOT/v0/$name" >/dev/null; then
+    norm "$WORK/$name" "$WORK/$name.lf"
+    norm "$ROOT/v0/$name" "$WORK/$name.committed.lf"
+    if ! diff -B -q "$WORK/$name.lf" "$WORK/$name.committed.lf" >/dev/null; then
         echo "v0/$name is out of date with src/$name" >&2
-        diff -B -u "$ROOT/v0/$name" "$WORK/$name" | head -40 >&2
+        diff -B -u "$WORK/$name.committed.lf" "$WORK/$name.lf" | head -40 >&2
         fail=1
     fi
 done
