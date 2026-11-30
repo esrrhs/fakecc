@@ -52,6 +52,29 @@ file_size() {
     stat -f%z "$1" 2>/dev/null || stat -c%s "$1"
 }
 
+# Translated v0/target.c cannot see host #ifdefs (stripped by translate.py).
+# Export the host triple so both stage1 and stage2 default to this machine.
+if [ -z "${FAKECC_HOST_DEFAULT:-}" ]; then
+    _sys=$(uname -s 2>/dev/null || echo unknown)
+    _mach=$(uname -m 2>/dev/null || echo unknown)
+    FAKECC_HOST_DEFAULT=x86_64-linux
+    case "$_sys" in
+        Darwin)
+            if [ "$_mach" = "arm64" ] || [ "$_mach" = "aarch64" ]; then
+                FAKECC_HOST_DEFAULT=arm64-macos
+            fi
+            ;;
+        MINGW*|MSYS*|CYGWIN*)
+            FAKECC_HOST_DEFAULT=x86_64-windows
+            ;;
+    esac
+    if [ "${OS:-}" = "Windows_NT" ]; then
+        FAKECC_HOST_DEFAULT=x86_64-windows
+    fi
+    export FAKECC_HOST_DEFAULT
+fi
+echo "=== host default: $FAKECC_HOST_DEFAULT ==="
+
 echo "=== src/ matches committed v0/ ==="
 bash "$ROOT/v0/check_src_sync.sh" || exit 1
 
