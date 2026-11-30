@@ -52,6 +52,9 @@ file_size() {
     stat -f%z "$1" 2>/dev/null || stat -c%s "$1"
 }
 
+echo "=== src/ matches committed v0/ ==="
+bash "$ROOT/v0/check_src_sync.sh" || exit 1
+
 echo "=== translating src/*.c -> v0/*.c ==="
 python3 "$ROOT/v0/translate.py" >/dev/null || exit 1
 

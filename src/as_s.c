@@ -572,6 +572,7 @@ int assemble_s_file(const char *src, const char *filename, EmitModule *out) {
     char *rept_acc = NULL;
     size_t rlen = 0, rcap = 0;
     int in_rept = 0;
+    int in_c_comment = 0;
 
     while (*p) {
         const char *line_start = p;
@@ -583,15 +584,45 @@ int assemble_s_file(const char *src, const char *filename, EmitModule *out) {
         line[llen] = 0;
         if (*p == '\n') p++;
 
-        /* strip C block comments (no nest); also // and # and ; */
-        char *cut = strstr(line, "/*");
-        if (cut) *cut = 0;
+        /* Strip C block comments, including ones that span lines. They are
+         * not nested. '//' and '#' comments run to end of line. A line whose
+         * first token is ';' is a NASM comment; a later ';' is a gas
+         * statement separator (`.byte 15; ret`). */
+        {
+            char *s = line;
+            while (*s) {
+                if (in_c_comment) {
+                    char *end = strstr(s, "*/");
+                    if (!end) { *s = 0; break; }
+                    memmove(s, end + 2, strlen(end + 2) + 1);
+                    in_c_comment = 0;
+                    continue;
+                }
+                {
+                    char *start = strstr(s, "/*");
+                    char *end;
+                    if (!start) break;
+                    end = strstr(start + 2, "*/");
+                    if (!end) { *start = 0; in_c_comment = 1; break; }
+                    memmove(start, end + 2, strlen(end + 2) + 1);
+                }
+            }
+        }
         for (char *c = line; *c; c++) {
-            if (*c == '#' || (*c == '/' && c[1] == '/') || *c == ';') {
+            if (*c == '#' || (*c == '/' && c[1] == '/')) {
                 *c = 0; break;
             }
         }
         const char *lp = skip_ws(line);
+
+        /* A line whose first token is ';' is a NASM-style comment. A ';'
+         * after an instruction is a gas statement separator (`.byte 15; ret`)
+         * and stays in the line for iasm_assemble_body. */
+        if (lp[0] == ';') {
+            free(line);
+            lineno++;
+            continue;
+        }
 
         if (cur_macro) {
             if (starts(lp, ".endm") || starts(lp, ".endmacro")) {

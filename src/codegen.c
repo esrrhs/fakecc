@@ -8985,6 +8985,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         if (fn->needs_apply_args)
             emit_fill_apply_args(&out->text, apply_args_rsp_off);
 
+        /* Naked: the asm body owns every byte. Parameter homes are
+         * rbp-relative slots in the *caller* frame when this function has
+         * no prologue, so storing them corrupts the caller's locals. */
+        if (!naked) {
         /* Incoming scalar arg → pinned slot while SysV regs still hold
          * their original values.  Stores do not clobber other arg regs. */
         for (int p = 0; p < nparams; p++) {
@@ -9120,6 +9124,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
             }
         }
+        } /* !naked: no caller-frame param spills */
 
         /* Provisional: refined below to the first instruction that belongs to
          * the body rather than to the declaration line.  At -O0 the parameters
@@ -9222,6 +9227,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         /* ---- Instruction loop ---- */
         for (size_t j = 0; j < fn->insts.len; j++) {
             const IRInst *inst = &fn->insts.data[j];
+            /* Naked bodies are the asm the user wrote. A compiler-inserted
+             * zeroing or return would land in the caller's frame or after
+             * the asm ret. */
+            if (fn->is_naked && inst->op != IR_ASM)
+                continue;
             if (inst->op == IR_DBG_VALUE) {
                 /* Emits no code — it only records where a source variable
                  * lives from this point in the instruction stream on. */

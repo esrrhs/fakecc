@@ -545,6 +545,7 @@ static int emit_unary_no_op(Buffer *b, const char *mn) {
     if (strcmp(mn, "int3") == 0) { eb(b, 0xCC); return 1; }
     if (strcmp(mn, "rdmsr") == 0) { eb(b, 0x0F); eb(b, 0x32); return 1; }
     if (strcmp(mn, "wrmsr") == 0) { eb(b, 0x0F); eb(b, 0x30); return 1; }
+    if (strcmp(mn, "rdtsc") == 0) { eb(b, 0x0F); eb(b, 0x31); return 1; }
     return 0;
 }
 
@@ -661,6 +662,21 @@ static int emit_line(Buffer *b, EmitModule *out, const char *line,
     if (!mn) return 1; /* empty */
     /* lowercase mnemonic */
     for (char *q = mn; *q; q++) *q = (char)tolower((unsigned char)*q);
+
+    /* LOCK is a prefix, not an opcode. Encode the rest, then the prefix
+     * only survives when that instruction itself encoded. */
+    if (strcmp(mn, "lock") == 0) {
+        free(mn);
+        p = skip_ws(p);
+        if (!*p) return 0;
+        size_t mark = b->len;
+        eb(b, 0xF0);
+        if (!emit_line(b, out, p, labs, nlab, fixes, nfix)) {
+            b->len = mark;
+            return 0;
+        }
+        return 1;
+    }
 
     if (emit_unary_no_op(b, mn)) { free(mn); return 1; }
 
@@ -973,6 +989,32 @@ static int emit_line(Buffer *b, EmitModule *out, const char *line,
             else { eb(b, 0xE5); eb(b, (uint8_t)imm1); }
             handled = 1;
         }
+    } else if (strcmp(mn, "cmpxchg") == 0 || strcmp(mn, "cmpxchgb") == 0 ||
+               strcmp(mn, "cmpxchgl") == 0 || strcmp(mn, "cmpxchgq") == 0) {
+        /* AT&T: cmpxchg src, dst. 0F B0 (byte) / 0F B1 (word and up). */
+        int w = 4;
+        if (strcmp(mn, "cmpxchgb") == 0) w = 1;
+        else if (strcmp(mn, "cmpxchgq") == 0) w = 8;
+        else if (strcmp(mn, "cmpxchgl") == 0) w = 4;
+        else if (k1 == 0) w = w1;
+        uint8_t op = (w == 1) ? 0xB0 : 0xB1;
+        if (k1 == 0 && (k2 == 2 || k2 == 0)) {
+            int base = (k2 == 2) ? r2 : r2;
+            int mod = (k2 == 0) ? 3 : 0;
+            if (w == 2) eb(b, 0x66);
+            rex(b, w == 8, r1, 0, base);
+            eb(b, 0x0F); eb(b, op);
+            if (k2 == 0) {
+                modrm(b, 3, r1, r2);
+            } else if ((base & 7) == 4) {
+                modrm(b, 0, r1, 4); eb(b, 0x24);
+            } else if ((base & 7) == 5) {
+                modrm(b, 1, r1, 5); eb(b, 0);
+            } else {
+                modrm(b, mod, r1, base);
+            }
+            handled = 1;
+        }
     } else if (strcmp(mn, "xchg") == 0) {
         /* xchg src, dst */
         if (k1 == 0 && k2 == 2) {
@@ -1015,28 +1057,35 @@ static int emit_line(Buffer *b, EmitModule *out, const char *line,
             modrm(b, 3, r1, r2);
             handled = 1;
         }
-    } else if (strcmp(mn, "and") == 0 || strcmp(mn, "or") == 0 ||
-               strcmp(mn, "add") == 0 || strcmp(mn, "sub") == 0 ||
-               strcmp(mn, "cmp") == 0) {
+    } else if (strcmp(mn, "and") == 0 || strcmp(mn, "andl") == 0 || strcmp(mn, "andq") == 0 ||
+               strcmp(mn, "or") == 0 || strcmp(mn, "orl") == 0 || strcmp(mn, "orq") == 0 ||
+               strcmp(mn, "add") == 0 || strcmp(mn, "addl") == 0 || strcmp(mn, "addq") == 0 ||
+               strcmp(mn, "sub") == 0 || strcmp(mn, "subl") == 0 || strcmp(mn, "subq") == 0 ||
+               strcmp(mn, "cmp") == 0 || strcmp(mn, "cmpl") == 0 || strcmp(mn, "cmpq") == 0) {
+        /* Unsuffixed forms stay 64-bit, matching the previous encoder.
+         * `l` is 32-bit (`addl`); `q` is 64-bit. */
+        int w64 = (mn[strlen(mn) - 1] != 'l');
         uint8_t op = 0x01; /* add */
-        if (strcmp(mn, "or") == 0) op = 0x09;
-        else if (strcmp(mn, "and") == 0) op = 0x21;
-        else if (strcmp(mn, "sub") == 0) op = 0x29;
-        else if (strcmp(mn, "cmp") == 0) op = 0x39;
+        int ext = 0;
+        if (mn[0] == 'o') { op = 0x09; ext = 1; }
+        else if (mn[0] == 'a' && mn[1] == 'n') { op = 0x21; ext = 4; }
+        else if (mn[0] == 's') { op = 0x29; ext = 5; }
+        else if (mn[0] == 'c') { op = 0x39; ext = 7; }
         if (k1 == 0 && k2 == 0) {
-            rex(b, 1, r1, 0, r2); eb(b, op); modrm(b, 3, r1, r2);
+            rex(b, w64, r1, 0, r2); eb(b, op); modrm(b, 3, r1, r2);
             handled = 1;
-        } else if (k1 == 1 && k2 == 0) {
-            int ext = 0;
-            if (strcmp(mn, "or") == 0) ext = 1;
-            else if (strcmp(mn, "and") == 0) ext = 4;
-            else if (strcmp(mn, "sub") == 0) ext = 5;
-            else if (strcmp(mn, "cmp") == 0) ext = 7;
-            rex(b, 1, 0, 0, r2);
+        } else if (k1 == 1 && (k2 == 0 || k2 == 2)) {
+            rex(b, w64, 0, 0, r2);
             if (imm1 == (int64_t)(int8_t)imm1) {
-                eb(b, 0x83); modrm(b, 3, ext, r2); eb(b, (uint8_t)imm1);
+                eb(b, 0x83);
+                if (k2 == 0) modrm(b, 3, ext, r2);
+                else modrm_mem(b, ext, r2, imm2);
+                eb(b, (uint8_t)imm1);
             } else {
-                eb(b, 0x81); modrm(b, 3, ext, r2); e32(b, (int32_t)imm1);
+                eb(b, 0x81);
+                if (k2 == 0) modrm(b, 3, ext, r2);
+                else modrm_mem(b, ext, r2, imm2);
+                e32(b, (int32_t)imm1);
             }
             handled = 1;
         }
@@ -1109,9 +1158,10 @@ static int emit_line(Buffer *b, EmitModule *out, const char *line,
     }
 
     free(sym1); free(sym2); free(mn);
-    /* Unknown two-op mnemonic: silently skip (compile corpus). */
-    (void)handled;
-    return 1;
+    /* An instruction we parsed but did not encode must fail. Callers that
+     * still tolerate a missing opcode (inline asm in the torture corpus)
+     * drop the line themselves; .S assembly does not. */
+    return handled ? 1 : 0;
 }
 
 int iasm_emit_x86(Buffer *text, EmitModule *out,
@@ -1194,11 +1244,30 @@ int iasm_assemble_body(EmitModule *out, const char *body,
         while (*eol && *eol != '\n') eol++;
         char save = *eol;
         *eol = 0;
-        /* Allow ';' comments like gas */
-        char *sc = strchr(buf, '#');
-        if (sc) *sc = 0;
-        (void)emit_line(&out->text, out, buf, labs, &nlab, fixes, &nfix);
+        /* '#' comments run to end of line. ';' is a gas statement
+         * separator, so `.byte 15; .byte 49; ret` is three instructions. */
+        char *hash = strchr(buf, '#');
+        if (hash) *hash = 0;
+        char *stmt = buf;
+        int line_ok = 1;
+        while (stmt && *stmt) {
+            char *semi = strchr(stmt, ';');
+            if (semi) *semi = 0;
+            if (!emit_line(&out->text, out, stmt, labs, &nlab, fixes, &nfix)) {
+                line_ok = 0;
+                break;
+            }
+            if (!semi) break;
+            *semi = ';';
+            stmt = semi + 1;
+        }
         *eol = save;
+        if (!line_ok) {
+            for (int i = 0; i < nfix; i++) free(fixes[i].name);
+            for (int i = 0; i < nlab; i++) free(labs[i].name);
+            free(copy);
+            return -1;
+        }
         if (save == 0) break;
         buf = eol + 1;
     }

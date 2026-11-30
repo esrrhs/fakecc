@@ -609,6 +609,57 @@ static void test_byte_in_text_order(void) {
     emit_module_free(&em);
 }
 
+static void test_rdtsc_lock_and_semicolon(void) {
+    /* rdtsc and lock must be encoded. ';' separates statements in .S;
+     * only the first .byte of `.byte 15; .byte 49; ret` used to survive. */
+    static const char src[] =
+        "    .text\n"
+        "    .globl atomics\n"
+        "atomics:\n"
+        "    rdtsc\n"
+        "    ret\n"
+        "    lock cmpxchg %ecx, (%rdi)\n"
+        "    lock xchg %eax, (%rdi)\n"
+        "    .byte 15; .byte 49; ret\n";
+    EmitModule em;
+    emit_module_init(&em);
+    T_ASSERT_EQ_INT(assemble_s_file(src, "atomics.S", &em), 0);
+    static const unsigned char expect[] = {
+        0x0F, 0x31,             /* rdtsc */
+        0xC3,                   /* ret */
+        0xF0, 0x0F, 0xB1, 0x0F, /* lock cmpxchg %ecx, (%rdi) */
+        0xF0, 0x87, 0x07,       /* lock xchg %eax, (%rdi) */
+        0x0F, 0x31, 0xC3        /* .byte 15; .byte 49; ret */
+    };
+    T_ASSERT_EQ_INT((int)em.text.len, (int)sizeof(expect));
+    for (size_t i = 0; i < sizeof(expect); i++) {
+        T_ASSERT_EQ_INT((int)(unsigned char)em.text.data[i], (int)expect[i]);
+    }
+    emit_module_free(&em);
+}
+
+static void test_s_matches_inline(void) {
+    /* The same AT&T text must encode identically from a .S body and from
+     * a GNU inline-asm template. */
+    static const char body[] =
+        "rdtsc\n"
+        "lock cmpxchg %ecx, (%rdi)\n"
+        "ret\n";
+    EmitModule em;
+    emit_module_init(&em);
+    T_ASSERT_EQ_INT(assemble_s_file(body, "same.S", &em), 0);
+    Buffer inl;
+    buffer_init(&inl);
+    T_ASSERT_EQ_INT(iasm_emit_x86(&inl, NULL, body, NULL, 0, "same.c", 1, 1), 0);
+    T_ASSERT_EQ_INT((int)em.text.len, (int)inl.len);
+    for (size_t i = 0; i < em.text.len && i < inl.len; i++) {
+        T_ASSERT_EQ_INT((int)(unsigned char)em.text.data[i],
+                        (int)(unsigned char)inl.data[i]);
+    }
+    buffer_free(&inl);
+    emit_module_free(&em);
+}
+
 int main(void) {
     target_set_current(target_x86_64_linux());
     test_assemble_io_subset();
@@ -624,5 +675,7 @@ int main(void) {
     test_desc_isr_and_helpers();
     test_gs_fs_abs_mem();
     test_byte_in_text_order();
+    test_rdtsc_lock_and_semicolon();
+    test_s_matches_inline();
     return t_finalize();
 }
