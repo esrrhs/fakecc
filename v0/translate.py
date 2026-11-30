@@ -43,10 +43,11 @@ static void __fakecc_va_copy(void *dst, void *src){
 def preprocess(path):
     """Run gcc -E -P with fake system headers; return preprocessed text."""
     cc = os.environ.get("BENCH_GCC") or "gcc"
-    # Host-neutral: do not define FAKECC_TRANSLATE_LINUX (that baked
-    # TARGET_X86_64_LINUX into v0/target.c and broke macOS bootstrap).
-    # host_default() now probes at runtime via uname / OS=.
+    # Host-neutral: v0 is generated from the Linux canonical preprocessing
+    # environment on every runner.  Otherwise MinGW's predefined _WIN32
+    # removes the chmod paths from link.c and makes v0 drift on Windows.
     cmd = [cc, "-E", "-P", "-nostdinc", "-DFAKECC_SELFHOST",
+           "-U_WIN32", "-U__WIN32__", "-U__MINGW32__", "-U__MINGW64__",
            "-I", FAKE, "-I", INC, path]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
