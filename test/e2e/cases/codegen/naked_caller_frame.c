@@ -1,4 +1,6 @@
-// unsupported_on: darwin-arm64
+// The inline asm uses the SysV first-argument register (%edi), not the
+// Windows x64 ABI register (%ecx).
+// unsupported_on: darwin-arm64 windows-x86_64
 // expect: 0
 /* A naked function must not spill its argument through the caller's %rbp.
  * The spill used to overwrite `local` and this program returned 2. */

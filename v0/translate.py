@@ -43,7 +43,11 @@ static void __fakecc_va_copy(void *dst, void *src){
 def preprocess(path):
     """Run gcc -E -P with fake system headers; return preprocessed text."""
     cc = os.environ.get("BENCH_GCC") or "gcc"
+    # Keep generated v0 snapshots identical on every CI host.  In particular,
+    # host_default() would otherwise select ARM64 macOS when translation runs
+    # on an Apple Silicon runner.
     cmd = [cc, "-E", "-P", "-nostdinc", "-DFAKECC_SELFHOST",
+           "-DFAKECC_TRANSLATE_LINUX",
            "-I", FAKE, "-I", INC, path]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:

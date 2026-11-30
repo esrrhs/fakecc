@@ -62,7 +62,10 @@ static const TargetDesc *host_default(void) {
             if (t) return t;
         }
     }
-#if defined(_WIN32)
+#if defined(FAKECC_TRANSLATE_LINUX)
+    /* v0 snapshots are generated from a fixed Linux preprocessing target. */
+    return &TARGET_X86_64_LINUX;
+#elif defined(_WIN32)
     return &TARGET_X86_64_WINDOWS;
 #elif defined(__APPLE__) && defined(__aarch64__)
     return &TARGET_ARM64_MACOS;
