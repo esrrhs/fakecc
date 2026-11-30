@@ -546,6 +546,8 @@ static int emit_unary_no_op(Buffer *b, const char *mn) {
     if (strcmp(mn, "rdmsr") == 0) { eb(b, 0x0F); eb(b, 0x32); return 1; }
     if (strcmp(mn, "wrmsr") == 0) { eb(b, 0x0F); eb(b, 0x30); return 1; }
     if (strcmp(mn, "rdtsc") == 0) { eb(b, 0x0F); eb(b, 0x31); return 1; }
+    if (strcmp(mn, "fpatan") == 0) { eb(b, 0xD9); eb(b, 0xF3); return 1; }
+    if (strcmp(mn, "fsqrt") == 0) { eb(b, 0xD9); eb(b, 0xFA); return 1; }
     return 0;
 }
 

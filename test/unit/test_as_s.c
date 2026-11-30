@@ -617,6 +617,8 @@ static void test_rdtsc_lock_and_semi(void) {
         "    .globl rdtsc_fn, cas_fn, locked_add, plain_xchg, locked_xadd, byte_semi\n"
         "rdtsc_fn:\n"
         "    rdtsc\n"
+        "    fpatan\n"
+        "    fsqrt\n"
         "    ret\n"
         "cas_fn:\n"
         "    lock cmpxchg %ecx, (%rdi)\n"
@@ -633,7 +635,7 @@ static void test_rdtsc_lock_and_semi(void) {
         "byte_semi:\n"
         "    .byte 15; .byte 49; ret\n";
     static const unsigned char expect[] = {
-        0x0F, 0x31, 0xC3,             /* rdtsc; ret */
+        0x0F, 0x31, 0xD9, 0xF3, 0xD9, 0xFA, 0xC3, /* rdtsc; fpatan; fsqrt; ret */
         0xF0, 0x0F, 0xB1, 0x0F, 0xC3, /* lock cmpxchg %ecx, (%rdi); ret */
         0xF0, 0x83, 0x07, 0x01, 0xC3, /* lock addl $1, (%rdi); ret */
         0x87, 0x07, 0xC3,             /* xchg %eax, (%rdi); ret */
