@@ -1044,6 +1044,44 @@ static void test_a64_overalign_vector_field(void) {
     target_set_current(saved);
 }
 
+/* naked int raw(int) must be exactly the user's asm: incoming %edi stays
+ * in the register, and the implicit return 0 is not appended after ret. */
+static void test_o0_naked_param_not_spilled(void) {
+    fakecc_clear_error();
+    EmitModule em = compile_o0(
+        "package main;"
+        "__attribute__((naked)) int raw(int x) {"
+        "  __asm__ volatile(\"mov %edi, %eax; ret\");"
+        "}"
+        "int main(void) {"
+        "  int local = 0x11111111;"
+        "  int r = raw(7);"
+        "  if (local != 0x11111111) return 2;"
+        "  return r == 7 ? 0 : 1;"
+        "}");
+    const EmitSymbol *sym = find_sym(&em, "raw");
+    T_ASSERT(!fakecc_had_error());
+    T_ASSERT(sym != NULL);
+    if (sym) {
+        T_ASSERT_EQ_INT((int)sym->size, 3);
+        const unsigned char *p =
+            (const unsigned char *)em.text.data + sym->value;
+        T_ASSERT_EQ_INT(p[0], 0x89); /* mov %edi, %eax */
+        T_ASSERT_EQ_INT(p[1], 0xF8);
+        T_ASSERT_EQ_INT(p[2], 0xC3); /* ret */
+    }
+    emit_module_free(&em);
+
+    fakecc_clear_error();
+    EmitModule bad = compile_o0(
+        "package main;"
+        "void t(void) { __asm__ volatile(\"not_a_real_op\"); }"
+        "int main(void) { return 0; }");
+    T_ASSERT(fakecc_had_error());
+    fakecc_clear_error();
+    emit_module_free(&bad);
+}
+
 /* ---- main ---- */
 
 
@@ -1084,5 +1122,6 @@ int main(void) {
     test_o0_struct_ret_named_local();
     test_o0_struct_ret_switch_no_spill();
     test_a64_overalign_vector_field();
+    test_o0_naked_param_not_spilled();
     return t_finalize();
 }

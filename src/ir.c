@@ -13775,7 +13775,9 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
                 || last_op == IR_BR_TABLE || last_op == IR_JMP_PTR)
                 needs_ret = 0;
         }
-        if (needs_ret) {
+        /* Naked asm owns the exit.  A default `return 0` becomes a
+         * `mov $0, %reg` after the user's `ret`. */
+        if (needs_ret && !fd->is_naked) {
             if (g_instrument_functions && !fd->no_instrument) {
                 emit_profile_call(&irfn, "__cyg_profile_func_exit", fd, fd->loc);
             }

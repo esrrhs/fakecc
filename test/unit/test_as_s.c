@@ -609,6 +609,55 @@ static void test_byte_in_text_order(void) {
     emit_module_free(&em);
 }
 
+/* rdtsc, lock cmpxchg/xchg/addl/xadd, and ';' as a statement separator.
+ * An unknown mnemonic must fail instead of disappearing from the object. */
+static void test_rdtsc_lock_and_semi(void) {
+    static const char src[] =
+        "    .text\n"
+        "    .globl rdtsc_fn, cas_fn, locked_add, plain_xchg, locked_xadd, byte_semi\n"
+        "rdtsc_fn:\n"
+        "    rdtsc\n"
+        "    ret\n"
+        "cas_fn:\n"
+        "    lock cmpxchg %ecx, (%rdi)\n"
+        "    ret\n"
+        "locked_add:\n"
+        "    lock addl $1, (%rdi)\n"
+        "    ret\n"
+        "plain_xchg:\n"
+        "    xchg %eax, (%rdi)\n"
+        "    ret\n"
+        "locked_xadd:\n"
+        "    lock xadd %eax, (%rdi)\n"
+        "    ret\n"
+        "byte_semi:\n"
+        "    .byte 15; .byte 49; ret\n";
+    static const unsigned char expect[] = {
+        0x0F, 0x31, 0xC3,             /* rdtsc; ret */
+        0xF0, 0x0F, 0xB1, 0x0F, 0xC3, /* lock cmpxchg %ecx, (%rdi); ret */
+        0xF0, 0x83, 0x07, 0x01, 0xC3, /* lock addl $1, (%rdi); ret */
+        0x87, 0x07, 0xC3,             /* xchg %eax, (%rdi); ret */
+        0xF0, 0x0F, 0xC1, 0x07, 0xC3, /* lock xadd %eax, (%rdi); ret */
+        0x0F, 0x31, 0xC3              /* .byte 15; .byte 49; ret */
+    };
+    EmitModule em;
+    emit_module_init(&em);
+    T_ASSERT_EQ_INT(assemble_s_file(src, "lock.S", &em), 0);
+    T_ASSERT_EQ_INT((int)em.text.len, (int)sizeof(expect));
+    for (size_t i = 0; i < sizeof(expect); i++)
+        T_ASSERT_EQ_INT((int)(unsigned char)em.text.data[i], (int)expect[i]);
+    emit_module_free(&em);
+
+    static const char bad[] =
+        "    .text\n"
+        "bad:\n"
+        "    not_a_real_op\n"
+        "    ret\n";
+    emit_module_init(&em);
+    T_ASSERT(assemble_s_file(bad, "bad.S", &em) != 0);
+    emit_module_free(&em);
+}
+
 int main(void) {
     target_set_current(target_x86_64_linux());
     test_assemble_io_subset();
@@ -624,5 +673,6 @@ int main(void) {
     test_desc_isr_and_helpers();
     test_gs_fs_abs_mem();
     test_byte_in_text_order();
+    test_rdtsc_lock_and_semi();
     return t_finalize();
 }
