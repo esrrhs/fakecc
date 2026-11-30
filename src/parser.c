@@ -542,8 +542,16 @@ static int decimal_float_width(const char *text) {
     return 0;
 }
 
-/* Recognize a type at position `pos` (keywords, typedefs, pkg.Type). */
+/* Recognize a type at position `pos` (keywords, typedefs, pkg.Type).
+ * Reads the token array directly, unlike peek/advance, which freeze on the
+ * synthetic EOF after die_at().  A predicate that still returns true then
+ * makes `while (is_type_start(p, p->pos)) advance(p)` spin: advance refuses
+ * to move, and the K&R scan in is_function_definition_lookahead never
+ * reaches the next token.  fuzz_compile hit that on
+ * `__attribute__((vector_size(87 * sizeDf(long.))))` and the weekly macOS
+ * job sat in this function until the step timeout. */
 static int is_type_start(const Parser *p, size_t pos) {
+    if (fakecc_had_error() || pos >= p->tokens->len) return 0;
     TokenKind k = p->tokens->data[pos].kind;
     if (k == TK_LBRACKET && pos + 1 < p->tokens->len && p->tokens->data[pos + 1].kind == TK_LBRACKET) {
         /* Do not shadow TokenKind `k`: fakecc assigns both to one stack
@@ -3913,7 +3921,7 @@ static int is_function_definition_lookahead(Parser *p) {
         }
         while (skip_attribute(p)) {}
         /* Handle K&R parameter declarations before '{' */
-        while (is_type_start(p, p->pos)) {
+        while (!fakecc_had_error() && is_type_start(p, p->pos)) {
             advance(p);
             while (!fakecc_had_error() && peek(p)->kind != TK_SEMICOLON && peek(p)->kind != TK_EOF) advance(p);
             if (peek(p)->kind == TK_SEMICOLON) advance(p);
