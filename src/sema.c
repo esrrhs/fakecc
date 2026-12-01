@@ -878,9 +878,11 @@ static SymTable *g_check_st;
 
 /* Expression type-checking recursion depth (guards against stack overflow). */
 static int g_check_expr_depth = 0;
-/* check_expr_inner has a large frame; on the smallest ASan stack, recursion
- * can overflow before the diagnostic guard at 512 is reached. */
-#define CHECK_EXPR_MAX_DEPTH 128
+#define CHECK_EXPR_MAX_DEPTH 512
+/* Prefix spines and binary trees are handled with bounded heap walks.  Other
+ * expression kinds recurse through check_expr_inner and need a lower limit
+ * before the smallest ASan stack overflows. */
+#define CHECK_EXPR_RECURSIVE_MAX_DEPTH 128
 #define RETURN_TYPE(typ) do { g_check_expr_depth--; return (typ); } while(0)
 
 /* Tiny accessors — do not take or return FunTable* from huge functions. */
@@ -1482,10 +1484,11 @@ static Type check_expr_inner(Expr *e) {
     /* Guard real expression nesting. Prefix spines (unary, &, *, ++/--)
      * are flattened below and do not consume a frame or a depth slot per
      * operator — a leaked counter used to trip this on ordinary code. */
-    if (++g_check_expr_depth > CHECK_EXPR_MAX_DEPTH) {
+    if (++g_check_expr_depth > CHECK_EXPR_RECURSIVE_MAX_DEPTH) {
         g_check_expr_depth--;
         die_at(e->loc.file, e->loc.line, e->loc.col,
-               "expression nesting too deep (limit %d)", CHECK_EXPR_MAX_DEPTH);
+               "expression nesting too deep (limit %d)",
+               CHECK_EXPR_RECURSIVE_MAX_DEPTH);
         return type_make_void();
     }
     
