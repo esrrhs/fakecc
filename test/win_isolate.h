@@ -77,6 +77,20 @@ static int win_fork_sp;
 static int win_fork_status;
 static int win_fork_saved_err[8];
 
+/* mingw-w64's setjmp() macro passes the current RSP
+ * (__builtin_stack_address).  That is the SEH establisher only when the
+ * function has no frame pointer and no dynamic allocation.  GCC -O0 always
+ * emits .seh_setframe %rbp, and Clang ASan's stack malloc drops RSP below
+ * the establisher; longjmp then dies in RtlUnwindEx with STATUS_BAD_STACK
+ * (0xC0000028).  The establisher is the frame address.  Expand this in the
+ * caller: the setjmp frame has to stay live while the "child" runs on the
+ * same stack. */
+#if defined(__x86_64__) && !defined(__arm64ec__)
+#define win_setjmp(buf) _setjmp((buf), __builtin_frame_address(0))
+#else
+#define win_setjmp(buf) setjmp(buf)
+#endif
+
 static void win_child_leave(int code) __attribute__((noreturn));
 static void win_child_leave(int code) {
     int sp = --win_fork_sp;
@@ -91,7 +105,7 @@ static void win_child_leave(int code) {
 
 #define fork()                                                                 \
     (win_fork_saved_err[win_fork_sp] = _dup(2),                                \
-     setjmp(win_fork_jb[win_fork_sp++]) == 0 ? 0 : 1)
+     win_setjmp(win_fork_jb[win_fork_sp++]) == 0 ? 0 : 1)
 #define _exit(code) win_child_leave((int)(code))
 #define waitpid(pid, stp, fl)                                                  \
     do {                                                                       \
