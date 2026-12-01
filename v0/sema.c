@@ -1899,10 +1899,10 @@ static Type check_binop_tree(Expr *root) {
         Frame *fr = &st[sp - 1];
         if (fr->phase == 0 && fr->e && fr->e->kind == EX_BINOP) {
             Expr *left;
-            if (sp >= 512) {
+            if (sp >= 128) {
                 die_at(fr->e->loc.file, fr->e->loc.line, fr->e->loc.col,
                        "expression nesting too deep (limit %d)",
-                       512);
+                       128);
                 goto fail;
             }
             fr->phase = 1;
@@ -1985,10 +1985,10 @@ static Type check_expr_inner(Expr *e) {
     if (!e) return type_default_int();
     if (e->kind == EX_BINOP)
         return check_binop_tree(e);
-    if (++g_check_expr_depth > 512) {
+    if (++g_check_expr_depth > 128) {
         g_check_expr_depth--;
         die_at(e->loc.file, e->loc.line, e->loc.col,
-               "expression nesting too deep (limit %d)", 512);
+               "expression nesting too deep (limit %d)", 128);
         return type_make_void();
     }
     const SymTable *st = g_check_st;
@@ -2000,9 +2000,9 @@ static Type check_expr_inner(Expr *e) {
         while (cur && prefix_spine_kind(cur->kind)) {
             Expr *opnd;
             int lval;
-            if (n >= 512) {
+            if (n >= 128) {
                 die_at(cur->loc.file, cur->loc.line, cur->loc.col,
-                       "expression nesting too deep (limit %d)", 512);
+                       "expression nesting too deep (limit %d)", 128);
                 if (node_heap) runtime.free(nodes);
                 do { g_check_expr_depth--; return (type_make_void()); } while(0);
             }

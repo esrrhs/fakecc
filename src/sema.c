@@ -878,7 +878,9 @@ static SymTable *g_check_st;
 
 /* Expression type-checking recursion depth (guards against stack overflow). */
 static int g_check_expr_depth = 0;
-#define CHECK_EXPR_MAX_DEPTH 512
+/* check_expr_inner has a large frame; on the smallest ASan stack, recursion
+ * can overflow before the diagnostic guard at 512 is reached. */
+#define CHECK_EXPR_MAX_DEPTH 128
 #define RETURN_TYPE(typ) do { g_check_expr_depth--; return (typ); } while(0)
 
 /* Tiny accessors — do not take or return FunTable* from huge functions. */

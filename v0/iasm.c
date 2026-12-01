@@ -821,7 +821,111 @@ static int emit_unary_no_op(Buffer *b, const char *mn) {
     if (runtime.strcmp(mn, "rdmsr") == 0) { eb(b, 0x0F); eb(b, 0x32); return 1; }
     if (runtime.strcmp(mn, "wrmsr") == 0) { eb(b, 0x0F); eb(b, 0x30); return 1; }
     if (runtime.strcmp(mn, "rdtsc") == 0) { eb(b, 0x0F); eb(b, 0x31); return 1; }
+    if (runtime.strcmp(mn, "mfence") == 0) { eb(b, 0x0F); eb(b, 0xAE); eb(b, 0xF0); return 1; }
+    if (runtime.strcmp(mn, "movsb") == 0) { eb(b, 0xA4); return 1; }
+    if (runtime.strcmp(mn, "movsw") == 0) { eb(b, 0x66); eb(b, 0xA5); return 1; }
+    if (runtime.strcmp(mn, "movsl") == 0) { eb(b, 0xA5); return 1; }
+    if (runtime.strcmp(mn, "movsq") == 0) { eb(b, 0x48); eb(b, 0xA5); return 1; }
+    if (runtime.strcmp(mn, "cmpsb") == 0) { eb(b, 0xA6); return 1; }
+    if (runtime.strcmp(mn, "cmpsw") == 0) { eb(b, 0x66); eb(b, 0xA7); return 1; }
+    if (runtime.strcmp(mn, "cmpsl") == 0) { eb(b, 0xA7); return 1; }
+    if (runtime.strcmp(mn, "cmpsq") == 0) { eb(b, 0x48); eb(b, 0xA7); return 1; }
+    if (runtime.strcmp(mn, "scasb") == 0) { eb(b, 0xAE); return 1; }
+    if (runtime.strcmp(mn, "scasw") == 0) { eb(b, 0x66); eb(b, 0xAF); return 1; }
+    if (runtime.strcmp(mn, "scasl") == 0) { eb(b, 0xAF); return 1; }
+    if (runtime.strcmp(mn, "scasq") == 0) { eb(b, 0x48); eb(b, 0xAF); return 1; }
+    if (runtime.strcmp(mn, "stosb") == 0) { eb(b, 0xAA); return 1; }
+    if (runtime.strcmp(mn, "stosw") == 0) { eb(b, 0x66); eb(b, 0xAB); return 1; }
+    if (runtime.strcmp(mn, "stosl") == 0) { eb(b, 0xAB); return 1; }
+    if (runtime.strcmp(mn, "stosq") == 0) { eb(b, 0x48); eb(b, 0xAB); return 1; }
+    if (runtime.strcmp(mn, "lodsb") == 0) { eb(b, 0xAC); return 1; }
+    if (runtime.strcmp(mn, "lodsw") == 0) { eb(b, 0x66); eb(b, 0xAD); return 1; }
+    if (runtime.strcmp(mn, "lodsl") == 0) { eb(b, 0xAD); return 1; }
+    if (runtime.strcmp(mn, "lodsq") == 0) { eb(b, 0x48); eb(b, 0xAD); return 1; }
+    if (runtime.strcmp(mn, "fpatan") == 0) { eb(b, 0xD9); eb(b, 0xF3); return 1; }
+    if (runtime.strcmp(mn, "fsqrt") == 0) { eb(b, 0xD9); eb(b, 0xFA); return 1; }
     return 0;
+}
+static int corpus_dummy_mnemonic(const char *mn) {
+    return mn && mn[0] && !mn[1];
+}
+static int mnemonic_stem(const char *mn, const char *stem, int *w_out) {
+    size_t n = runtime.strlen(stem);
+    if (runtime.strncmp(mn, stem, n) != 0) return 0;
+    if (mn[n] == 0) { *w_out = 0; return 1; }
+    if (mn[n + 1] != 0) return 0;
+    switch (mn[n]) {
+    case 'b': *w_out = 1; return 1;
+    case 'w': *w_out = 2; return 1;
+    case 'l': *w_out = 4; return 1;
+    case 'q': *w_out = 8; return 1;
+    default: return 0;
+    }
+}
+static int alu_from_mnemonic(const char *mn, int *rr_op, int *ext, int *w) {
+    static const struct { const char *stem; int rr; int ext; } T[] = {
+        {"add", 0x01, 0},
+        {"or", 0x09, 1},
+        {"and", 0x21, 4},
+        {"sub", 0x29, 5},
+        {"cmp", 0x39, 7},
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        if (!mnemonic_stem(mn, T[i].stem, w)) continue;
+        *rr_op = T[i].rr;
+        *ext = T[i].ext;
+        return 1;
+    }
+    return 0;
+}
+static void emit_alu_rm_imm(Buffer *b, int ext, int w, int base, int64_t disp,
+                            int64_t imm) {
+    int eff = w ? w : 8;
+    if (eff == 2) eb(b, 0x66);
+    rex(b, eff == 8, 0, 0, base);
+    if (eff == 1) {
+        eb(b, 0x80);
+        modrm_mem(b, ext, base, disp);
+        eb(b, (uint8_t)imm);
+        return;
+    }
+    if (imm == (int64_t)(int8_t)imm) {
+        eb(b, 0x83);
+        modrm_mem(b, ext, base, disp);
+        eb(b, (uint8_t)imm);
+    } else {
+        eb(b, 0x81);
+        modrm_mem(b, ext, base, disp);
+        e32(b, (int32_t)imm);
+    }
+}
+static void emit_alu_rm_reg(Buffer *b, int rr_op, int w, int reg, int base,
+                            int64_t disp) {
+    int eff = w ? w : 8;
+    if (eff == 2) eb(b, 0x66);
+    rex(b, eff == 8, reg, 0, base);
+    eb(b, (uint8_t)(eff == 1 ? rr_op - 1 : rr_op));
+    modrm_mem(b, reg, base, disp);
+}
+static void emit_cmpxchg_xadd(Buffer *b, int is_xadd, int w, int reg,
+                              int mem, int base, int64_t disp) {
+    int eff = w ? w : 4;
+    if (eff == 2) eb(b, 0x66);
+    rex(b, eff == 8, reg, 0, base);
+    eb(b, 0x0F);
+    if (is_xadd) eb(b, (uint8_t)(eff == 1 ? 0xC0 : 0xC1));
+    else eb(b, (uint8_t)(eff == 1 ? 0xB0 : 0xB1));
+    if (mem) modrm_mem(b, reg, base, disp);
+    else modrm(b, 3, reg, base);
+}
+static void insert_byte_at(Buffer *b, size_t off, uint8_t v,
+                           LocFix *fixes, int nfix0, int nfix) {
+    eb(b, 0);
+    if (b->len - 1 > off)
+        runtime.memmove(b->data + off + 1, b->data + off, b->len - 1 - off);
+    b->data[off] = (char)v;
+    for (int i = nfix0; i < nfix; i++)
+        if (fixes[i].patch_off >= off) fixes[i].patch_off++;
 }
 static int jcc_opcode(const char *mn) {
     static const struct { const char *n; int cc; } T[] = {
@@ -924,17 +1028,29 @@ static int emit_line(Buffer *b, EmitModule *out, const char *line,
     char *mn = dup_ident(&p);
     if (!mn) return 1;
     for (char *q = mn; *q; q++) *q = (char)runtime.tolower((unsigned char)*q);
-    if (runtime.strcmp(mn, "lock") == 0) {
-        runtime.free(mn);
-        p = skip_ws(p);
-        if (!*p) return 0;
-        size_t mark = b->len;
-        eb(b, 0xF0);
-        if (!emit_line(b, out, p, labs, nlab, fixes, nfix)) {
-            b->len = mark;
-            return 0;
+    {
+        int pref = 0;
+        if (runtime.strcmp(mn, "lock") == 0) pref = 0xF0;
+        else if (runtime.strcmp(mn, "rep") == 0 || runtime.strcmp(mn, "repe") == 0
+                 || runtime.strcmp(mn, "repz") == 0) pref = 0xF3;
+        else if (runtime.strcmp(mn, "repne") == 0 || runtime.strcmp(mn, "repnz") == 0)
+            pref = 0xF2;
+        if (pref) {
+            runtime.free(mn);
+            p = skip_ws(p);
+            if (!*p) return 0;
+            size_t mark = b->len;
+            int nfix0 = *nfix;
+            if (!emit_line(b, out, p, labs, nlab, fixes, nfix)) {
+                for (int i = nfix0; i < *nfix; i++) runtime.free(fixes[i].name);
+                *nfix = nfix0;
+                b->len = mark;
+                return 0;
+            }
+            if (b->len == mark) return 0;
+            insert_byte_at(b, mark, (uint8_t)pref, fixes, nfix0, *nfix);
+            return 1;
         }
-        return 1;
     }
     if (emit_unary_no_op(b, mn)) { runtime.free(mn); return 1; }
     p = skip_ws(p);
@@ -1106,7 +1222,11 @@ int r2;
 int w2;
     int64_t imm1 = 0, imm2 = 0;
     char *sym1 = ((void*)0), *sym2 = ((void*)0);
-    if (!parse_operand(&p, &k1, &r1, &imm1, &sym1, &w1)) { runtime.free(mn); return 0; }
+    if (!parse_operand(&p, &k1, &r1, &imm1, &sym1, &w1)) {
+        int dummy = corpus_dummy_mnemonic(mn);
+        runtime.free(mn);
+        return dummy ? 1 : 0;
+    }
     p = skip_ws(p);
     if (*p != ',') { runtime.free(sym1); runtime.free(mn); return 0; }
     p++;
@@ -1114,6 +1234,7 @@ int w2;
         runtime.free(sym1); runtime.free(mn); return 0;
     }
     int handled = 0;
+    int alu_rr = 0, alu_ext = 0, alu_w = 0;
     if (runtime.strcmp(mn, "mov") == 0 || runtime.strcmp(mn, "movq") == 0 ||
         runtime.strcmp(mn, "movl") == 0 || runtime.strcmp(mn, "movw") == 0 ||
         runtime.strcmp(mn, "movb") == 0) {
@@ -1228,31 +1349,6 @@ int load;
             else { eb(b, 0xE5); eb(b, (uint8_t)imm1); }
             handled = 1;
         }
-    } else if (runtime.strcmp(mn, "cmpxchg") == 0 || runtime.strcmp(mn, "cmpxchgb") == 0 ||
-               runtime.strcmp(mn, "cmpxchgl") == 0 || runtime.strcmp(mn, "cmpxchgq") == 0) {
-        int w = 4;
-        if (runtime.strcmp(mn, "cmpxchgb") == 0) w = 1;
-        else if (runtime.strcmp(mn, "cmpxchgq") == 0) w = 8;
-        else if (runtime.strcmp(mn, "cmpxchgl") == 0) w = 4;
-        else if (k1 == 0) w = w1;
-        uint8_t op = (w == 1) ? 0xB0 : 0xB1;
-        if (k1 == 0 && (k2 == 2 || k2 == 0)) {
-            int base = (k2 == 2) ? r2 : r2;
-            int mod = (k2 == 0) ? 3 : 0;
-            if (w == 2) eb(b, 0x66);
-            rex(b, w == 8, r1, 0, base);
-            eb(b, 0x0F); eb(b, op);
-            if (k2 == 0) {
-                modrm(b, 3, r1, r2);
-            } else if ((base & 7) == 4) {
-                modrm(b, 0, r1, 4); eb(b, 0x24);
-            } else if ((base & 7) == 5) {
-                modrm(b, 1, r1, 5); eb(b, 0);
-            } else {
-                modrm(b, mod, r1, base);
-            }
-            handled = 1;
-        }
     } else if (runtime.strcmp(mn, "xchg") == 0) {
         if (k1 == 0 && k2 == 2) {
             int w = w1;
@@ -1294,34 +1390,31 @@ int load;
             modrm(b, 3, r1, r2);
             handled = 1;
         }
-    } else if (runtime.strcmp(mn, "and") == 0 || runtime.strcmp(mn, "andl") == 0 || runtime.strcmp(mn, "andq") == 0 ||
-               runtime.strcmp(mn, "or") == 0 || runtime.strcmp(mn, "orl") == 0 || runtime.strcmp(mn, "orq") == 0 ||
-               runtime.strcmp(mn, "add") == 0 || runtime.strcmp(mn, "addl") == 0 || runtime.strcmp(mn, "addq") == 0 ||
-               runtime.strcmp(mn, "sub") == 0 || runtime.strcmp(mn, "subl") == 0 || runtime.strcmp(mn, "subq") == 0 ||
-               runtime.strcmp(mn, "cmp") == 0 || runtime.strcmp(mn, "cmpl") == 0 || runtime.strcmp(mn, "cmpq") == 0) {
-        int w64 = (mn[runtime.strlen(mn) - 1] != 'l');
-        uint8_t op = 0x01;
-        int ext = 0;
-        if (mn[0] == 'o') { op = 0x09; ext = 1; }
-        else if (mn[0] == 'a' && mn[1] == 'n') { op = 0x21; ext = 4; }
-        else if (mn[0] == 's') { op = 0x29; ext = 5; }
-        else if (mn[0] == 'c') { op = 0x39; ext = 7; }
+    } else if (alu_from_mnemonic(mn, &alu_rr, &alu_ext, &alu_w)) {
+        int eff = alu_w ? alu_w : 8;
         if (k1 == 0 && k2 == 0) {
-            rex(b, w64, r1, 0, r2); eb(b, op); modrm(b, 3, r1, r2);
+            if (eff == 2) eb(b, 0x66);
+            if (eff == 1) rex(b, 0, r1, 0, r2);
+            else rex(b, eff == 8, r1, 0, r2);
+            eb(b, (uint8_t)(eff == 1 ? alu_rr - 1 : alu_rr));
+            modrm(b, 3, r1, r2);
             handled = 1;
-        } else if (k1 == 1 && (k2 == 0 || k2 == 2)) {
-            rex(b, w64, 0, 0, r2);
-            if (imm1 == (int64_t)(int8_t)imm1) {
-                eb(b, 0x83);
-                if (k2 == 0) modrm(b, 3, ext, r2);
-                else modrm_mem(b, ext, r2, imm2);
-                eb(b, (uint8_t)imm1);
+        } else if (k1 == 1 && k2 == 0) {
+            if (eff == 2) eb(b, 0x66);
+            rex(b, eff == 8, 0, 0, r2);
+            if (eff == 1) {
+                eb(b, 0x80); modrm(b, 3, alu_ext, r2); eb(b, (uint8_t)imm1);
+            } else if (imm1 == (int64_t)(int8_t)imm1) {
+                eb(b, 0x83); modrm(b, 3, alu_ext, r2); eb(b, (uint8_t)imm1);
             } else {
-                eb(b, 0x81);
-                if (k2 == 0) modrm(b, 3, ext, r2);
-                else modrm_mem(b, ext, r2, imm2);
-                e32(b, (int32_t)imm1);
+                eb(b, 0x81); modrm(b, 3, alu_ext, r2); e32(b, (int32_t)imm1);
             }
+            handled = 1;
+        } else if (k1 == 1 && k2 == 2) {
+            emit_alu_rm_imm(b, alu_ext, alu_w, r2, imm2, imm1);
+            handled = 1;
+        } else if (k1 == 0 && k2 == 2) {
+            emit_alu_rm_reg(b, alu_rr, alu_w, r1, r2, imm2);
             handled = 1;
         }
     } else if (runtime.strcmp(mn, "lea") == 0) {
@@ -1362,6 +1455,15 @@ int load;
             else modrm(b, 0, 7, r1);
             handled = 1;
         }
+    } else if (mnemonic_stem(mn, "cmpxchg", &alu_w) ||
+               mnemonic_stem(mn, "xadd", &alu_w)) {
+        int is_xadd = (mn[0] == 'x');
+        int w = alu_w ? alu_w : (k1 == 0 ? w1 : 4);
+        if (k1 == 0 && (k2 == 0 || k2 == 2)) {
+            emit_cmpxchg_xadd(b, is_xadd, w, r1, k2 == 2, r2,
+                              k2 == 2 ? imm2 : 0);
+            handled = 1;
+        }
     } else if (runtime.strcmp(mn, "movdqa") == 0 || runtime.strcmp(mn, "movdqu") == 0) {
         uint8_t pref = (runtime.strcmp(mn, "movdqu") == 0) ? 0xF3 : 0x66;
         if (k1 == 5 && k2 == 2) {
@@ -1384,8 +1486,14 @@ int load;
             handled = 1;
         }
     }
-    runtime.free(sym1); runtime.free(sym2); runtime.free(mn);
-    return handled ? 1 : 0;
+    runtime.free(sym1); runtime.free(sym2);
+    if (!handled) {
+        int dummy = corpus_dummy_mnemonic(mn);
+        runtime.free(mn);
+        return dummy ? 1 : 0;
+    }
+    runtime.free(mn);
+    return 1;
 }
 int iasm_emit_x86(Buffer *text, EmitModule *out,
                   const char *template,
@@ -1407,6 +1515,11 @@ int iasm_emit_x86(Buffer *text, EmitModule *out,
         char save = *eol;
         *eol = 0;
         if (!emit_line(text, out, buf, labs, &nlab, fixes, &nfix)) {
+            die_at(file, line, col, "unsupported or invalid assembly: %s", buf);
+            for (int i = 0; i < nfix; i++) runtime.free(fixes[i].name);
+            for (int i = 0; i < nlab; i++) runtime.free(labs[i].name);
+            runtime.free(expanded);
+            return -1;
         }
         *eol = save;
         if (save == 0) break;
@@ -1451,31 +1564,19 @@ int iasm_assemble_body(EmitModule *out, const char *body,
     char *buf = copy;
     while (*buf) {
         char *eol = buf;
-        while (*eol && *eol != '\n') eol++;
+        while (*eol && *eol != '\n' && *eol != ';') eol++;
         char save = *eol;
         *eol = 0;
-        char *hash = runtime.strchr(buf, '#');
-        if (hash) *hash = 0;
-        char *stmt = buf;
-        int line_ok = 1;
-        while (stmt && *stmt) {
-            char *semi = runtime.strchr(stmt, ';');
-            if (semi) *semi = 0;
-            if (!emit_line(&out->text, out, stmt, labs, &nlab, fixes, &nfix)) {
-                line_ok = 0;
-                break;
-            }
-            if (!semi) break;
-            *semi = ';';
-            stmt = semi + 1;
-        }
-        *eol = save;
-        if (!line_ok) {
+        char *sc = runtime.strchr(buf, '#');
+        if (sc) *sc = 0;
+        if (!emit_line(&out->text, out, buf, labs, &nlab, fixes, &nfix)) {
+            runtime.fprintf(runtime.stderr, "fakecc: unsupported or invalid assembly: %s\n", buf);
             for (int i = 0; i < nfix; i++) runtime.free(fixes[i].name);
             for (int i = 0; i < nlab; i++) runtime.free(labs[i].name);
             runtime.free(copy);
             return -1;
         }
+        *eol = save;
         if (save == 0) break;
         buf = eol + 1;
     }

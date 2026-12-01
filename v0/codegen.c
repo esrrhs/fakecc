@@ -6931,8 +6931,12 @@ static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
         if (out_addr[i] >= 0)
             emit_push_r(text, out_addr[i]);
     }
-    iasm_emit_x86(text, out, inst->call_name ? inst->call_name : "",
-                  ops, nops, inst->loc.file, inst->loc.line, inst->loc.col);
+    if (iasm_emit_x86(text, out, inst->call_name ? inst->call_name : "",
+                      ops, nops, inst->loc.file, inst->loc.line, inst->loc.col) != 0) {
+        runtime.free(ops);
+        runtime.free(out_addr);
+        return;
+    }
     for (i = n_out - 1; i >= 0; i--) {
         if (out_addr[i] >= 0)
             emit_pop_r(text, out_addr[i]);
@@ -8384,6 +8388,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int fb = ssa_const_imm_chain(fn, ssa_def, al->b, &ib);
             if (fa == fb) continue;
             if ((al->op == IR_SHR || al->op == IR_SHL) && !fb) continue;
+            {
+                int64_t immv = fb ? ib : ia;
+                int imm_ok = (al->op == IR_SHR || al->op == IR_SHL)
+                    ? (immv >= 0 && immv < 64)
+                    : (imm_fits_i32(immv) || imm_fits_bitwise_u32(immv));
+                if (!imm_ok) continue;
+            }
             IRValue sv = fb ? al->a : al->b;
             int chain[8], nchain = 0, li = -1;
             IRValue cur = sv;
@@ -8778,7 +8789,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         if (fn->needs_apply_args)
             emit_fill_apply_args(&out->text, apply_args_rsp_off);
         if (!naked) {
-        for (int p = 0; p < nparams; p++) {
+        for (int p = 0; !naked && p < nparams; p++) {
             if (!param_home_off || param_home_off[p] == 0) continue;
             const IRInst *pi = &fn->insts.data[p];
             int w = pi->width ? pi->width : 4;
@@ -8817,7 +8828,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                 param_home_off[p], w);
             }
         }
-        for (int p = nparams - 1; p >= 0; p--) {
+        for (int p = nparams - 1; !naked && p >= 0; p--) {
             if (param_home_off && param_home_off[p] != 0) continue;
             if (arrive_reg[p] < 0) continue;
             if (arrive_is_xmm[p]) {
@@ -8830,7 +8841,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 emit_push_r(&out->text, arrive_reg[p]);
             }
         }
-        for (int p = 0; p < nparams; p++) {
+        for (int p = 0; !naked && p < nparams; p++) {
             if (param_home_off && param_home_off[p] != 0) continue;
             const IRInst *pi = &fn->insts.data[p];
             int is_ld = (pi->dst >= 0 && pi->dst < fn->next_value_id &&
@@ -8985,6 +8996,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 continue;
             }
+            if (fn->is_naked && inst->op != IR_ASM)
+                continue;
             if (skip_body[j] || fused_skip[j]) continue;
             {
                 int fold_off = 0;
