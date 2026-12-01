@@ -1,3 +1,4 @@
+// unsupported_on: darwin-arm64 windows-x86_64
 // expect: 0
 // naked must not spill the argument through the caller's %rbp, and must
 // not append instructions after the user's ret.
