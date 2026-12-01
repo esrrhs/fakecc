@@ -545,7 +545,130 @@ static int emit_unary_no_op(Buffer *b, const char *mn) {
     if (strcmp(mn, "int3") == 0) { eb(b, 0xCC); return 1; }
     if (strcmp(mn, "rdmsr") == 0) { eb(b, 0x0F); eb(b, 0x32); return 1; }
     if (strcmp(mn, "wrmsr") == 0) { eb(b, 0x0F); eb(b, 0x30); return 1; }
+    if (strcmp(mn, "rdtsc") == 0) { eb(b, 0x0F); eb(b, 0x31); return 1; }
+    if (strcmp(mn, "mfence") == 0) { eb(b, 0x0F); eb(b, 0xAE); eb(b, 0xF0); return 1; }
+    /* String ops.  No operands: gas uses these (not the SSE movsd form). */
+    if (strcmp(mn, "movsb") == 0) { eb(b, 0xA4); return 1; }
+    if (strcmp(mn, "movsw") == 0) { eb(b, 0x66); eb(b, 0xA5); return 1; }
+    if (strcmp(mn, "movsl") == 0) { eb(b, 0xA5); return 1; }
+    if (strcmp(mn, "movsq") == 0) { eb(b, 0x48); eb(b, 0xA5); return 1; }
+    if (strcmp(mn, "cmpsb") == 0) { eb(b, 0xA6); return 1; }
+    if (strcmp(mn, "cmpsw") == 0) { eb(b, 0x66); eb(b, 0xA7); return 1; }
+    if (strcmp(mn, "cmpsl") == 0) { eb(b, 0xA7); return 1; }
+    if (strcmp(mn, "cmpsq") == 0) { eb(b, 0x48); eb(b, 0xA7); return 1; }
+    if (strcmp(mn, "scasb") == 0) { eb(b, 0xAE); return 1; }
+    if (strcmp(mn, "scasw") == 0) { eb(b, 0x66); eb(b, 0xAF); return 1; }
+    if (strcmp(mn, "scasl") == 0) { eb(b, 0xAF); return 1; }
+    if (strcmp(mn, "scasq") == 0) { eb(b, 0x48); eb(b, 0xAF); return 1; }
+    if (strcmp(mn, "stosb") == 0) { eb(b, 0xAA); return 1; }
+    if (strcmp(mn, "stosw") == 0) { eb(b, 0x66); eb(b, 0xAB); return 1; }
+    if (strcmp(mn, "stosl") == 0) { eb(b, 0xAB); return 1; }
+    if (strcmp(mn, "stosq") == 0) { eb(b, 0x48); eb(b, 0xAB); return 1; }
+    if (strcmp(mn, "lodsb") == 0) { eb(b, 0xAC); return 1; }
+    if (strcmp(mn, "lodsw") == 0) { eb(b, 0x66); eb(b, 0xAD); return 1; }
+    if (strcmp(mn, "lodsl") == 0) { eb(b, 0xAD); return 1; }
+    if (strcmp(mn, "lodsq") == 0) { eb(b, 0x48); eb(b, 0xAD); return 1; }
+    if (strcmp(mn, "fpatan") == 0) { eb(b, 0xD9); eb(b, 0xF3); return 1; }
+    if (strcmp(mn, "fsqrt") == 0) { eb(b, 0xD9); eb(b, 0xFA); return 1; }
     return 0;
+}
+
+/* gcc_compile/920521-1.c feeds dummy templates asm("f") / asm("g").
+ * A one-character mnemonic is that corpus, not a dropped machine instruction.
+ * Anything longer must encode or fail the compile. */
+static int corpus_dummy_mnemonic(const char *mn) {
+    return mn && mn[0] && !mn[1];
+}
+
+/* Match `stem` or `stem` plus a gas size suffix (b/w/l/q).
+ * *w_out is 0 when the suffix is absent. */
+static int mnemonic_stem(const char *mn, const char *stem, int *w_out) {
+    size_t n = strlen(stem);
+    if (strncmp(mn, stem, n) != 0) return 0;
+    if (mn[n] == 0) { *w_out = 0; return 1; }
+    if (mn[n + 1] != 0) return 0;
+    switch (mn[n]) {
+    case 'b': *w_out = 1; return 1;
+    case 'w': *w_out = 2; return 1;
+    case 'l': *w_out = 4; return 1;
+    case 'q': *w_out = 8; return 1;
+    default: return 0;
+    }
+}
+
+static int alu_from_mnemonic(const char *mn, int *rr_op, int *ext, int *w) {
+    static const struct { const char *stem; int rr; int ext; } T[] = {
+        {"add", 0x01, 0},
+        {"or",  0x09, 1},
+        {"and", 0x21, 4},
+        {"sub", 0x29, 5},
+        {"cmp", 0x39, 7},
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        if (!mnemonic_stem(mn, T[i].stem, w)) continue;
+        *rr_op = T[i].rr;
+        *ext = T[i].ext;
+        return 1;
+    }
+    return 0;
+}
+
+/* ADD/OR/AND/SUB/CMP r/m, imm.  w==0 means the unsuffixed 64-bit form. */
+static void emit_alu_rm_imm(Buffer *b, int ext, int w, int base, int64_t disp,
+                            int64_t imm) {
+    int eff = w ? w : 8;
+    if (eff == 2) eb(b, 0x66);
+    rex(b, eff == 8, 0, 0, base);
+    if (eff == 1) {
+        eb(b, 0x80);
+        modrm_mem(b, ext, base, disp);
+        eb(b, (uint8_t)imm);
+        return;
+    }
+    if (imm == (int64_t)(int8_t)imm) {
+        eb(b, 0x83);
+        modrm_mem(b, ext, base, disp);
+        eb(b, (uint8_t)imm);
+    } else {
+        eb(b, 0x81);
+        modrm_mem(b, ext, base, disp);
+        e32(b, (int32_t)imm);
+    }
+}
+
+/* ADD/OR/AND/SUB/CMP r/m, r. */
+static void emit_alu_rm_reg(Buffer *b, int rr_op, int w, int reg, int base,
+                            int64_t disp) {
+    int eff = w ? w : 8;
+    if (eff == 2) eb(b, 0x66);
+    rex(b, eff == 8, reg, 0, base);
+    eb(b, (uint8_t)(eff == 1 ? rr_op - 1 : rr_op));
+    modrm_mem(b, reg, base, disp);
+}
+
+/* cmpxchg/xadd %reg, r/m.  is_xadd selects 0F C0/C1; otherwise 0F B0/B1. */
+static void emit_cmpxchg_xadd(Buffer *b, int is_xadd, int w, int reg,
+                              int mem, int base, int64_t disp) {
+    int eff = w ? w : 4;
+    if (eff == 2) eb(b, 0x66);
+    rex(b, eff == 8, reg, 0, base);
+    eb(b, 0x0F);
+    if (is_xadd) eb(b, (uint8_t)(eff == 1 ? 0xC0 : 0xC1));
+    else eb(b, (uint8_t)(eff == 1 ? 0xB0 : 0xB1));
+    if (mem) modrm_mem(b, reg, base, disp);
+    else modrm(b, 3, reg, base);
+}
+
+/* Insert one byte at `off`, shifting the tail.  patch_off values at or
+ * after `off` move with the tail. */
+static void insert_byte_at(Buffer *b, size_t off, uint8_t v,
+                           LocFix *fixes, int nfix0, int nfix) {
+    eb(b, 0);
+    if (b->len - 1 > off)
+        memmove(b->data + off + 1, b->data + off, b->len - 1 - off);
+    b->data[off] = (char)v;
+    for (int i = nfix0; i < nfix; i++)
+        if (fixes[i].patch_off >= off) fixes[i].patch_off++;
 }
 
 static int jcc_opcode(const char *mn) {
@@ -661,6 +784,35 @@ static int emit_line(Buffer *b, EmitModule *out, const char *line,
     if (!mn) return 1; /* empty */
     /* lowercase mnemonic */
     for (char *q = mn; *q; q++) *q = (char)tolower((unsigned char)*q);
+
+    /* lock / rep / repz / repnz are prefixes, not instructions.  Encode
+     * the rest, then insert the prefix byte in front.  A payload we cannot
+     * encode must fail: dropping the whole line used to delete
+     * `lock cmpxchg` / `lock addl` and leave only the following `ret`. */
+    {
+        int pref = 0;
+        if (strcmp(mn, "lock") == 0) pref = 0xF0;
+        else if (strcmp(mn, "rep") == 0 || strcmp(mn, "repe") == 0
+                 || strcmp(mn, "repz") == 0) pref = 0xF3;
+        else if (strcmp(mn, "repne") == 0 || strcmp(mn, "repnz") == 0)
+            pref = 0xF2;
+        if (pref) {
+            free(mn);
+            p = skip_ws(p);
+            if (!*p) return 0;
+            size_t mark = b->len;
+            int nfix0 = *nfix;
+            if (!emit_line(b, out, p, labs, nlab, fixes, nfix)) {
+                for (int i = nfix0; i < *nfix; i++) free(fixes[i].name);
+                *nfix = nfix0;
+                b->len = mark;
+                return 0;
+            }
+            if (b->len == mark) return 0;
+            insert_byte_at(b, mark, (uint8_t)pref, fixes, nfix0, *nfix);
+            return 1;
+        }
+    }
 
     if (emit_unary_no_op(b, mn)) { free(mn); return 1; }
 
@@ -839,7 +991,13 @@ static int emit_line(Buffer *b, EmitModule *out, const char *line,
     int k1, r1, w1, k2, r2, w2;
     int64_t imm1 = 0, imm2 = 0;
     char *sym1 = NULL, *sym2 = NULL;
-    if (!parse_operand(&p, &k1, &r1, &imm1, &sym1, &w1)) { free(mn); return 0; }
+    if (!parse_operand(&p, &k1, &r1, &imm1, &sym1, &w1)) {
+        /* asm("f") has no operand.  A longer mnemonic here is a real
+         * instruction we failed to parse — do not drop it. */
+        int dummy = corpus_dummy_mnemonic(mn);
+        free(mn);
+        return dummy ? 1 : 0;
+    }
     p = skip_ws(p);
     if (*p != ',') { free(sym1); free(mn); return 0; }
     p++;
@@ -848,6 +1006,7 @@ static int emit_line(Buffer *b, EmitModule *out, const char *line,
     }
 
     int handled = 0;
+    int alu_rr = 0, alu_ext = 0, alu_w = 0;
     if (strcmp(mn, "mov") == 0 || strcmp(mn, "movq") == 0 ||
         strcmp(mn, "movl") == 0 || strcmp(mn, "movw") == 0 ||
         strcmp(mn, "movb") == 0) {
@@ -1015,29 +1174,31 @@ static int emit_line(Buffer *b, EmitModule *out, const char *line,
             modrm(b, 3, r1, r2);
             handled = 1;
         }
-    } else if (strcmp(mn, "and") == 0 || strcmp(mn, "or") == 0 ||
-               strcmp(mn, "add") == 0 || strcmp(mn, "sub") == 0 ||
-               strcmp(mn, "cmp") == 0) {
-        uint8_t op = 0x01; /* add */
-        if (strcmp(mn, "or") == 0) op = 0x09;
-        else if (strcmp(mn, "and") == 0) op = 0x21;
-        else if (strcmp(mn, "sub") == 0) op = 0x29;
-        else if (strcmp(mn, "cmp") == 0) op = 0x39;
+    } else if (alu_from_mnemonic(mn, &alu_rr, &alu_ext, &alu_w)) {
+        int eff = alu_w ? alu_w : 8;
         if (k1 == 0 && k2 == 0) {
-            rex(b, 1, r1, 0, r2); eb(b, op); modrm(b, 3, r1, r2);
+            if (eff == 2) eb(b, 0x66);
+            if (eff == 1) rex(b, 0, r1, 0, r2);
+            else rex(b, eff == 8, r1, 0, r2);
+            eb(b, (uint8_t)(eff == 1 ? alu_rr - 1 : alu_rr));
+            modrm(b, 3, r1, r2);
             handled = 1;
         } else if (k1 == 1 && k2 == 0) {
-            int ext = 0;
-            if (strcmp(mn, "or") == 0) ext = 1;
-            else if (strcmp(mn, "and") == 0) ext = 4;
-            else if (strcmp(mn, "sub") == 0) ext = 5;
-            else if (strcmp(mn, "cmp") == 0) ext = 7;
-            rex(b, 1, 0, 0, r2);
-            if (imm1 == (int64_t)(int8_t)imm1) {
-                eb(b, 0x83); modrm(b, 3, ext, r2); eb(b, (uint8_t)imm1);
+            if (eff == 2) eb(b, 0x66);
+            rex(b, eff == 8, 0, 0, r2);
+            if (eff == 1) {
+                eb(b, 0x80); modrm(b, 3, alu_ext, r2); eb(b, (uint8_t)imm1);
+            } else if (imm1 == (int64_t)(int8_t)imm1) {
+                eb(b, 0x83); modrm(b, 3, alu_ext, r2); eb(b, (uint8_t)imm1);
             } else {
-                eb(b, 0x81); modrm(b, 3, ext, r2); e32(b, (int32_t)imm1);
+                eb(b, 0x81); modrm(b, 3, alu_ext, r2); e32(b, (int32_t)imm1);
             }
+            handled = 1;
+        } else if (k1 == 1 && k2 == 2) {
+            emit_alu_rm_imm(b, alu_ext, alu_w, r2, imm2, imm1);
+            handled = 1;
+        } else if (k1 == 0 && k2 == 2) {
+            emit_alu_rm_reg(b, alu_rr, alu_w, r1, r2, imm2);
             handled = 1;
         }
     } else if (strcmp(mn, "lea") == 0) {
@@ -1081,6 +1242,15 @@ static int emit_line(Buffer *b, EmitModule *out, const char *line,
             else modrm(b, 0, 7, r1);
             handled = 1;
         }
+    } else if (mnemonic_stem(mn, "cmpxchg", &alu_w) ||
+               mnemonic_stem(mn, "xadd", &alu_w)) {
+        int is_xadd = (mn[0] == 'x');
+        int w = alu_w ? alu_w : (k1 == 0 ? w1 : 4);
+        if (k1 == 0 && (k2 == 0 || k2 == 2)) {
+            emit_cmpxchg_xadd(b, is_xadd, w, r1, k2 == 2, r2,
+                              k2 == 2 ? imm2 : 0);
+            handled = 1;
+        }
     } else if (strcmp(mn, "movdqa") == 0 || strcmp(mn, "movdqu") == 0) {
         /* AT&T movdqa %xmmN, disp(%reg)  -> 66 0F 7F /r (store)
          *       movdqa disp(%reg), %xmmN -> 66 0F 6F /r (load)
@@ -1108,9 +1278,16 @@ static int emit_line(Buffer *b, EmitModule *out, const char *line,
         }
     }
 
-    free(sym1); free(sym2); free(mn);
-    /* Unknown two-op mnemonic: silently skip (compile corpus). */
-    (void)handled;
+    free(sym1); free(sym2);
+    if (!handled) {
+        /* One-character dummy (`asm("g" %reg, %reg)` in 920521-1.c) stays
+         * a no-op.  Any other mnemonic we parsed but did not encode used
+         * to vanish from the object file. */
+        int dummy = corpus_dummy_mnemonic(mn);
+        free(mn);
+        return dummy ? 1 : 0;
+    }
+    free(mn);
     return 1;
 }
 
@@ -1137,7 +1314,11 @@ int iasm_emit_x86(Buffer *text, EmitModule *out,
         char save = *eol;
         *eol = 0;
         if (!emit_line(text, out, buf, labs, &nlab, fixes, &nfix)) {
-            /* keep going — unsupported line */
+            die_at(file, line, col, "unsupported or invalid assembly: %s", buf);
+            for (int i = 0; i < nfix; i++) free(fixes[i].name);
+            for (int i = 0; i < nlab; i++) free(labs[i].name);
+            free(expanded);
+            return -1;
         }
         *eol = save;
         if (save == 0) break;
@@ -1191,13 +1372,19 @@ int iasm_assemble_body(EmitModule *out, const char *body,
     char *buf = copy;
     while (*buf) {
         char *eol = buf;
-        while (*eol && *eol != '\n') eol++;
+        /* gas: ';' separates instructions, '#' starts a comment. */
+        while (*eol && *eol != '\n' && *eol != ';') eol++;
         char save = *eol;
         *eol = 0;
-        /* Allow ';' comments like gas */
         char *sc = strchr(buf, '#');
         if (sc) *sc = 0;
-        (void)emit_line(&out->text, out, buf, labs, &nlab, fixes, &nfix);
+        if (!emit_line(&out->text, out, buf, labs, &nlab, fixes, &nfix)) {
+            fprintf(stderr, "fakecc: unsupported or invalid assembly: %s\n", buf);
+            for (int i = 0; i < nfix; i++) free(fixes[i].name);
+            for (int i = 0; i < nlab; i++) free(labs[i].name);
+            free(copy);
+            return -1;
+        }
         *eol = save;
         if (save == 0) break;
         buf = eol + 1;

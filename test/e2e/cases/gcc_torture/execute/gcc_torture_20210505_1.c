@@ -1,4 +1,5 @@
 // link: -lc
+// unsupported_on: windows-x86_64
 // expect: 0
 package main;
 

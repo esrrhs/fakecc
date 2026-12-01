@@ -583,11 +583,12 @@ int assemble_s_file(const char *src, const char *filename, EmitModule *out) {
         line[llen] = 0;
         if (*p == '\n') p++;
 
-        /* strip C block comments (no nest); also // and # and ; */
+        /* strip C block comments (no nest) and // / # comments.
+         * ';' is the next instruction, same as gas — not a comment. */
         char *cut = strstr(line, "/*");
         if (cut) *cut = 0;
         for (char *c = line; *c; c++) {
-            if (*c == '#' || (*c == '/' && c[1] == '/') || *c == ';') {
+            if (*c == '#' || (*c == '/' && c[1] == '/')) {
                 *c = 0; break;
             }
         }
