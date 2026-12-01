@@ -6840,8 +6840,12 @@ static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
             emit_push_r(text, out_addr[i]);
     }
 
-    iasm_emit_x86(text, out, inst->call_name ? inst->call_name : "",
-                  ops, nops, inst->loc.file, inst->loc.line, inst->loc.col);
+    if (iasm_emit_x86(text, out, inst->call_name ? inst->call_name : "",
+                      ops, nops, inst->loc.file, inst->loc.line, inst->loc.col) != 0) {
+        free(ops);
+        free(out_addr);
+        return;
+    }
 
     for (i = n_out - 1; i >= 0; i--) {
         if (out_addr[i] >= 0)
@@ -8535,6 +8539,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             /* Shift count in b must be the imm for remat-of-a path; if the
              * load is the count (1<<load), isel uses %cl not remat. */
             if ((al->op == IR_SHR || al->op == IR_SHL) && !fb) continue;
+            /* Only skip the load when isel will rematerialize it.  An imm64
+             * (`const ^ k`, k a loop induction) does not fit the ALU imm
+             * encoding, so the register form reads the operand's home.  The
+             * compare that materializes the loop bound reuses that home;
+             * a skipped load then xors the bound (0x40 / 0x1000) instead of k. */
+            {
+                int64_t immv = fb ? ib : ia;
+                int imm_ok = (al->op == IR_SHR || al->op == IR_SHL)
+                    ? (immv >= 0 && immv < 64)
+                    : (imm_fits_i32(immv) || imm_fits_bitwise_u32(immv));
+                if (!imm_ok) continue;
+            }
             IRValue sv = fb ? al->a : al->b;
             /* Peel sole-use TRUNC/COPY to the frame load (`op & 15`). */
             int chain[8], nchain = 0, li = -1;
@@ -8990,8 +9006,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
          * no prologue, so storing them corrupts the caller's locals. */
         if (!naked) {
         /* Incoming scalar arg → pinned slot while SysV regs still hold
-         * their original values.  Stores do not clobber other arg regs. */
-        for (int p = 0; p < nparams; p++) {
+         * their original values.  Stores do not clobber other arg regs.
+         * Naked has no frame of its own: a store through %rbp would write
+         * the caller's locals.  The asm body uses the incoming registers. */
+        for (int p = 0; !naked && p < nparams; p++) {
             if (!param_home_off || param_home_off[p] == 0) continue;
             const IRInst *pi = &fn->insts.data[p];
             int w = pi->width ? pi->width : 4;
@@ -9033,7 +9051,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
 
         /* Push every used arg register in REVERSE param order. */
-        for (int p = nparams - 1; p >= 0; p--) {
+        for (int p = nparams - 1; !naked && p >= 0; p--) {
             if (param_home_off && param_home_off[p] != 0) continue;
             if (arrive_reg[p] < 0) continue;
             if (arrive_is_xmm[p]) {
@@ -9047,7 +9065,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
         }
         /* Pop into each param's allocated home (or spill slot) in order. */
-        for (int p = 0; p < nparams; p++) {
+        for (int p = 0; !naked && p < nparams; p++) {
             if (param_home_off && param_home_off[p] != 0) continue;
             const IRInst *pi = &fn->insts.data[p];
             int is_ld = (pi->dst >= 0 && pi->dst < fn->next_value_id &&
@@ -9248,6 +9266,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 continue;
             }
+            /* Naked emits only the user's asm.  An implicit `return 0`
+             * (IR_CONST of 0) and the param spill would otherwise land
+             * after `ret` or in the caller's frame. */
+            if (fn->is_naked && inst->op != IR_ASM)
+                continue;
             if (skip_body[j] || fused_skip[j]) continue;
             {
                 int fold_off = 0;

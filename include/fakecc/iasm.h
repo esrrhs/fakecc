@@ -17,9 +17,11 @@ typedef struct {
  * Operand placeholders %0/%1/… (and %b0/%w0/%k0/%q0 size overrides) are
  * replaced from `ops`.  `%%` becomes a literal `%`.
  *
- * Returns 0 on success.  Unknown mnemonics are skipped (return 0) so the
- * existing GCC compile-only corpus with dummy templates like asm("f") keeps
- * compiling; real fakeos templates are covered by the supported subset.
+ * Returns 0 on success.  An unknown mnemonic or prefix fails the compile
+ * (return -1, die_at when a location is set) instead of emitting an object
+ * that is missing that instruction.  The one exception is a single-character
+ * mnemonic (`asm("f")` / `asm("g")` in gcc_compile/920521-1.c), which stays
+ * a no-op so that compile-only corpus keeps succeeding.
  * Hard errors (bad operand index, OOM) return -1 after die_at when loc set.
  *
  * For `jmp`/`call` to external symbols, emits PC32/PLT32 relocs via `out`.

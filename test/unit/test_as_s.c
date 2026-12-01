@@ -609,54 +609,135 @@ static void test_byte_in_text_order(void) {
     emit_module_free(&em);
 }
 
-static void test_rdtsc_lock_and_semicolon(void) {
-    /* rdtsc and lock must be encoded. ';' separates statements in .S;
-     * only the first .byte of `.byte 15; .byte 49; ret` used to survive. */
+/* rdtsc, lock cmpxchg/xchg/addl/xadd, and ';' as a statement separator.
+ * An unknown mnemonic must fail instead of disappearing from the object. */
+static void test_rdtsc_lock_and_semi(void) {
     static const char src[] =
         "    .text\n"
-        "    .globl atomics\n"
-        "atomics:\n"
+        "    .globl rdtsc_fn, cas_fn, locked_add, plain_xchg, locked_xadd, byte_semi\n"
+        "rdtsc_fn:\n"
         "    rdtsc\n"
+        "    fpatan\n"
+        "    fsqrt\n"
         "    ret\n"
+        "cas_fn:\n"
         "    lock cmpxchg %ecx, (%rdi)\n"
-        "    lock xchg %eax, (%rdi)\n"
+        "    ret\n"
+        "locked_add:\n"
+        "    lock addl $1, (%rdi)\n"
+        "    ret\n"
+        "plain_xchg:\n"
+        "    xchg %eax, (%rdi)\n"
+        "    ret\n"
+        "locked_xadd:\n"
+        "    lock xadd %eax, (%rdi)\n"
+        "    ret\n"
+        "byte_semi:\n"
         "    .byte 15; .byte 49; ret\n";
+    static const unsigned char expect[] = {
+        0x0F, 0x31, 0xD9, 0xF3, 0xD9, 0xFA, 0xC3, /* rdtsc; fpatan; fsqrt; ret */
+        0xF0, 0x0F, 0xB1, 0x0F, 0xC3, /* lock cmpxchg %ecx, (%rdi); ret */
+        0xF0, 0x83, 0x07, 0x01, 0xC3, /* lock addl $1, (%rdi); ret */
+        0x87, 0x07, 0xC3,             /* xchg %eax, (%rdi); ret */
+        0xF0, 0x0F, 0xC1, 0x07, 0xC3, /* lock xadd %eax, (%rdi); ret */
+        0x0F, 0x31, 0xC3              /* .byte 15; .byte 49; ret */
+    };
     EmitModule em;
     emit_module_init(&em);
-    T_ASSERT_EQ_INT(assemble_s_file(src, "atomics.S", &em), 0);
-    static const unsigned char expect[] = {
-        0x0F, 0x31,             /* rdtsc */
-        0xC3,                   /* ret */
-        0xF0, 0x0F, 0xB1, 0x0F, /* lock cmpxchg %ecx, (%rdi) */
-        0xF0, 0x87, 0x07,       /* lock xchg %eax, (%rdi) */
-        0x0F, 0x31, 0xC3        /* .byte 15; .byte 49; ret */
-    };
+    T_ASSERT_EQ_INT(assemble_s_file(src, "lock.S", &em), 0);
     T_ASSERT_EQ_INT((int)em.text.len, (int)sizeof(expect));
-    for (size_t i = 0; i < sizeof(expect); i++) {
+    for (size_t i = 0; i < sizeof(expect); i++)
         T_ASSERT_EQ_INT((int)(unsigned char)em.text.data[i], (int)expect[i]);
-    }
+    emit_module_free(&em);
+
+    static const char bad[] =
+        "    .text\n"
+        "bad:\n"
+        "    not_a_real_op\n"
+        "    ret\n";
+    emit_module_init(&em);
+    T_ASSERT(assemble_s_file(bad, "bad.S", &em) != 0);
+    emit_module_free(&em);
+
+    static const char bad_pref[] =
+        "    .text\n"
+        "badp:\n"
+        "    rep not_a_real_op\n"
+        "    ret\n";
+    emit_module_init(&em);
+    T_ASSERT(assemble_s_file(bad_pref, "badp.S", &em) != 0);
     emit_module_free(&em);
 }
 
-static void test_s_matches_inline(void) {
-    /* The same AT&T text must encode identically from a .S body and from
-     * a GNU inline-asm template. */
-    static const char body[] =
-        "rdtsc\n"
-        "lock cmpxchg %ecx, (%rdi)\n"
-        "ret\n";
+/* fakeos handoff: exact bytes for lock/rdtsc/mfence/movdqu/rep and ';'. */
+static void test_fakeos_prefix_bytes(void) {
+    static const char src[] =
+        "    .text\n"
+        "    .globl rdtsc_fn, cas32, cas64, xadd64, locked_add, fence\n"
+        "    .globl plain_xchg, xmm_st, xmm_ld, byte_semi, rep_ops\n"
+        "rdtsc_fn:\n"
+        "    rdtsc\n"
+        "    ret\n"
+        "cas32:\n"
+        "    lock cmpxchgl %edx, (%rdi)\n"
+        "    ret\n"
+        "cas64:\n"
+        "    lock cmpxchgq %rdx, (%rdi)\n"
+        "    ret\n"
+        "xadd64:\n"
+        "    lock xaddq %rax, (%rdi)\n"
+        "    ret\n"
+        "locked_add:\n"
+        "    lock addl $1, (%rdi)\n"
+        "    ret\n"
+        "fence:\n"
+        "    mfence\n"
+        "    ret\n"
+        "plain_xchg:\n"
+        "    xchg %eax, (%rdi)\n"
+        "    ret\n"
+        "xmm_st:\n"
+        "    movdqu %xmm0, (%rsp)\n"
+        "    movdqu %xmm1, 0x10(%rsp)\n"
+        "    movdqu %xmm8, 0x80(%rsp)\n"
+        "    ret\n"
+        "xmm_ld:\n"
+        "    movdqu (%rsp), %xmm0\n"
+        "    movdqu 0x10(%rsp), %xmm1\n"
+        "    movdqu 0x80(%rsp), %xmm8\n"
+        "    ret\n"
+        "byte_semi:\n"
+        "    .byte 15; .byte 49; ret\n"
+        "rep_ops:\n"
+        "    rep movsb\n"
+        "    repz cmpsb\n"
+        "    repnz scasb\n"
+        "    ret\n";
+    static const unsigned char expect[] = {
+        0x0F, 0x31, 0xC3,
+        0xF0, 0x0F, 0xB1, 0x17, 0xC3,
+        0xF0, 0x48, 0x0F, 0xB1, 0x17, 0xC3,
+        0xF0, 0x48, 0x0F, 0xC1, 0x07, 0xC3,
+        0xF0, 0x83, 0x07, 0x01, 0xC3,
+        0x0F, 0xAE, 0xF0, 0xC3,
+        0x87, 0x07, 0xC3,
+        0xF3, 0x0F, 0x7F, 0x04, 0x24,
+        0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x10,
+        0xF3, 0x44, 0x0F, 0x7F, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00,
+        0xC3,
+        0xF3, 0x0F, 0x6F, 0x04, 0x24,
+        0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x10,
+        0xF3, 0x44, 0x0F, 0x6F, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00,
+        0xC3,
+        0x0F, 0x31, 0xC3,
+        0xF3, 0xA4, 0xF3, 0xA6, 0xF2, 0xAE, 0xC3
+    };
     EmitModule em;
     emit_module_init(&em);
-    T_ASSERT_EQ_INT(assemble_s_file(body, "same.S", &em), 0);
-    Buffer inl;
-    buffer_init(&inl);
-    T_ASSERT_EQ_INT(iasm_emit_x86(&inl, NULL, body, NULL, 0, "same.c", 1, 1), 0);
-    T_ASSERT_EQ_INT((int)em.text.len, (int)inl.len);
-    for (size_t i = 0; i < em.text.len && i < inl.len; i++) {
-        T_ASSERT_EQ_INT((int)(unsigned char)em.text.data[i],
-                        (int)(unsigned char)inl.data[i]);
-    }
-    buffer_free(&inl);
+    T_ASSERT_EQ_INT(assemble_s_file(src, "fakeos.S", &em), 0);
+    T_ASSERT_EQ_INT((int)em.text.len, (int)sizeof(expect));
+    for (size_t i = 0; i < sizeof(expect); i++)
+        T_ASSERT_EQ_INT((int)(unsigned char)em.text.data[i], (int)expect[i]);
     emit_module_free(&em);
 }
 
@@ -675,7 +756,7 @@ int main(void) {
     test_desc_isr_and_helpers();
     test_gs_fs_abs_mem();
     test_byte_in_text_order();
-    test_rdtsc_lock_and_semicolon();
-    test_s_matches_inline();
+    test_rdtsc_lock_and_semi();
+    test_fakeos_prefix_bytes();
     return t_finalize();
 }

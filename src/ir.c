@@ -9088,6 +9088,12 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
         if (e->u.call.callee && e->u.call.callee->kind == EX_VAR)
             callee_name = e->u.call.callee->u.var.name;
         int call_fake_variadic = prototype_less_builtin(callee_name);
+        /* `return neg(id(s))` sets the forward flag for the outer call only.
+         * Nested argument calls must still spill their INTEGER eightbytes
+         * into a slot; leaving the flag set made `id`'s RAX:RDX disappear
+         * and the next call reload a garbage pointer. */
+        int saved_ret_forward = g_call_ret_forward;
+        g_call_ret_forward = 0;
         for (int i = 0; i < (int)e->u.call.args.len; i++) {
             Expr *arg = e->u.call.args.data[i];
             IRValue av = lower_expr(fn, st, arg);
@@ -9318,6 +9324,7 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
             }
             nargs++;
         }
+        g_call_ret_forward = saved_ret_forward;
         /* Void call: no result value (width 0).  Still emit the call for its
          * side effects; dst=-1 marks "no result". */
         int is_void = is_void_pre;
@@ -13775,7 +13782,9 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
                 || last_op == IR_BR_TABLE || last_op == IR_JMP_PTR)
                 needs_ret = 0;
         }
-        if (needs_ret) {
+        /* Naked asm owns the exit.  A default `return 0` becomes a
+         * `mov $0, %reg` after the user's `ret`. */
+        if (needs_ret && !fd->is_naked) {
             if (g_instrument_functions && !fd->no_instrument) {
                 emit_profile_call(&irfn, "__cyg_profile_func_exit", fd, fd->loc);
             }
