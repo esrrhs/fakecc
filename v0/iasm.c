@@ -820,6 +820,7 @@ static int emit_unary_no_op(Buffer *b, const char *mn) {
     if (runtime.strcmp(mn, "int3") == 0) { eb(b, 0xCC); return 1; }
     if (runtime.strcmp(mn, "rdmsr") == 0) { eb(b, 0x0F); eb(b, 0x32); return 1; }
     if (runtime.strcmp(mn, "wrmsr") == 0) { eb(b, 0x0F); eb(b, 0x30); return 1; }
+    if (runtime.strcmp(mn, "rdtsc") == 0) { eb(b, 0x0F); eb(b, 0x31); return 1; }
     return 0;
 }
 static int jcc_opcode(const char *mn) {
@@ -923,6 +924,18 @@ static int emit_line(Buffer *b, EmitModule *out, const char *line,
     char *mn = dup_ident(&p);
     if (!mn) return 1;
     for (char *q = mn; *q; q++) *q = (char)runtime.tolower((unsigned char)*q);
+    if (runtime.strcmp(mn, "lock") == 0) {
+        runtime.free(mn);
+        p = skip_ws(p);
+        if (!*p) return 0;
+        size_t mark = b->len;
+        eb(b, 0xF0);
+        if (!emit_line(b, out, p, labs, nlab, fixes, nfix)) {
+            b->len = mark;
+            return 0;
+        }
+        return 1;
+    }
     if (emit_unary_no_op(b, mn)) { runtime.free(mn); return 1; }
     p = skip_ws(p);
     if (runtime.strcmp(mn, "push") == 0 || runtime.strcmp(mn, "pushq") == 0) {
@@ -1215,6 +1228,31 @@ int load;
             else { eb(b, 0xE5); eb(b, (uint8_t)imm1); }
             handled = 1;
         }
+    } else if (runtime.strcmp(mn, "cmpxchg") == 0 || runtime.strcmp(mn, "cmpxchgb") == 0 ||
+               runtime.strcmp(mn, "cmpxchgl") == 0 || runtime.strcmp(mn, "cmpxchgq") == 0) {
+        int w = 4;
+        if (runtime.strcmp(mn, "cmpxchgb") == 0) w = 1;
+        else if (runtime.strcmp(mn, "cmpxchgq") == 0) w = 8;
+        else if (runtime.strcmp(mn, "cmpxchgl") == 0) w = 4;
+        else if (k1 == 0) w = w1;
+        uint8_t op = (w == 1) ? 0xB0 : 0xB1;
+        if (k1 == 0 && (k2 == 2 || k2 == 0)) {
+            int base = (k2 == 2) ? r2 : r2;
+            int mod = (k2 == 0) ? 3 : 0;
+            if (w == 2) eb(b, 0x66);
+            rex(b, w == 8, r1, 0, base);
+            eb(b, 0x0F); eb(b, op);
+            if (k2 == 0) {
+                modrm(b, 3, r1, r2);
+            } else if ((base & 7) == 4) {
+                modrm(b, 0, r1, 4); eb(b, 0x24);
+            } else if ((base & 7) == 5) {
+                modrm(b, 1, r1, 5); eb(b, 0);
+            } else {
+                modrm(b, mod, r1, base);
+            }
+            handled = 1;
+        }
     } else if (runtime.strcmp(mn, "xchg") == 0) {
         if (k1 == 0 && k2 == 2) {
             int w = w1;
@@ -1256,28 +1294,33 @@ int load;
             modrm(b, 3, r1, r2);
             handled = 1;
         }
-    } else if (runtime.strcmp(mn, "and") == 0 || runtime.strcmp(mn, "or") == 0 ||
-               runtime.strcmp(mn, "add") == 0 || runtime.strcmp(mn, "sub") == 0 ||
-               runtime.strcmp(mn, "cmp") == 0) {
+    } else if (runtime.strcmp(mn, "and") == 0 || runtime.strcmp(mn, "andl") == 0 || runtime.strcmp(mn, "andq") == 0 ||
+               runtime.strcmp(mn, "or") == 0 || runtime.strcmp(mn, "orl") == 0 || runtime.strcmp(mn, "orq") == 0 ||
+               runtime.strcmp(mn, "add") == 0 || runtime.strcmp(mn, "addl") == 0 || runtime.strcmp(mn, "addq") == 0 ||
+               runtime.strcmp(mn, "sub") == 0 || runtime.strcmp(mn, "subl") == 0 || runtime.strcmp(mn, "subq") == 0 ||
+               runtime.strcmp(mn, "cmp") == 0 || runtime.strcmp(mn, "cmpl") == 0 || runtime.strcmp(mn, "cmpq") == 0) {
+        int w64 = (mn[runtime.strlen(mn) - 1] != 'l');
         uint8_t op = 0x01;
-        if (runtime.strcmp(mn, "or") == 0) op = 0x09;
-        else if (runtime.strcmp(mn, "and") == 0) op = 0x21;
-        else if (runtime.strcmp(mn, "sub") == 0) op = 0x29;
-        else if (runtime.strcmp(mn, "cmp") == 0) op = 0x39;
+        int ext = 0;
+        if (mn[0] == 'o') { op = 0x09; ext = 1; }
+        else if (mn[0] == 'a' && mn[1] == 'n') { op = 0x21; ext = 4; }
+        else if (mn[0] == 's') { op = 0x29; ext = 5; }
+        else if (mn[0] == 'c') { op = 0x39; ext = 7; }
         if (k1 == 0 && k2 == 0) {
-            rex(b, 1, r1, 0, r2); eb(b, op); modrm(b, 3, r1, r2);
+            rex(b, w64, r1, 0, r2); eb(b, op); modrm(b, 3, r1, r2);
             handled = 1;
-        } else if (k1 == 1 && k2 == 0) {
-            int ext = 0;
-            if (runtime.strcmp(mn, "or") == 0) ext = 1;
-            else if (runtime.strcmp(mn, "and") == 0) ext = 4;
-            else if (runtime.strcmp(mn, "sub") == 0) ext = 5;
-            else if (runtime.strcmp(mn, "cmp") == 0) ext = 7;
-            rex(b, 1, 0, 0, r2);
+        } else if (k1 == 1 && (k2 == 0 || k2 == 2)) {
+            rex(b, w64, 0, 0, r2);
             if (imm1 == (int64_t)(int8_t)imm1) {
-                eb(b, 0x83); modrm(b, 3, ext, r2); eb(b, (uint8_t)imm1);
+                eb(b, 0x83);
+                if (k2 == 0) modrm(b, 3, ext, r2);
+                else modrm_mem(b, ext, r2, imm2);
+                eb(b, (uint8_t)imm1);
             } else {
-                eb(b, 0x81); modrm(b, 3, ext, r2); e32(b, (int32_t)imm1);
+                eb(b, 0x81);
+                if (k2 == 0) modrm(b, 3, ext, r2);
+                else modrm_mem(b, ext, r2, imm2);
+                e32(b, (int32_t)imm1);
             }
             handled = 1;
         }
@@ -1342,8 +1385,7 @@ int load;
         }
     }
     runtime.free(sym1); runtime.free(sym2); runtime.free(mn);
-    (void)handled;
-    return 1;
+    return handled ? 1 : 0;
 }
 int iasm_emit_x86(Buffer *text, EmitModule *out,
                   const char *template,
@@ -1412,10 +1454,28 @@ int iasm_assemble_body(EmitModule *out, const char *body,
         while (*eol && *eol != '\n') eol++;
         char save = *eol;
         *eol = 0;
-        char *sc = runtime.strchr(buf, '#');
-        if (sc) *sc = 0;
-        (void)emit_line(&out->text, out, buf, labs, &nlab, fixes, &nfix);
+        char *hash = runtime.strchr(buf, '#');
+        if (hash) *hash = 0;
+        char *stmt = buf;
+        int line_ok = 1;
+        while (stmt && *stmt) {
+            char *semi = runtime.strchr(stmt, ';');
+            if (semi) *semi = 0;
+            if (!emit_line(&out->text, out, stmt, labs, &nlab, fixes, &nfix)) {
+                line_ok = 0;
+                break;
+            }
+            if (!semi) break;
+            *semi = ';';
+            stmt = semi + 1;
+        }
         *eol = save;
+        if (!line_ok) {
+            for (int i = 0; i < nfix; i++) runtime.free(fixes[i].name);
+            for (int i = 0; i < nlab; i++) runtime.free(labs[i].name);
+            runtime.free(copy);
+            return -1;
+        }
         if (save == 0) break;
         buf = eol + 1;
     }

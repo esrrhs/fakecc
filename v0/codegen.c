@@ -8777,6 +8777,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
         if (fn->needs_apply_args)
             emit_fill_apply_args(&out->text, apply_args_rsp_off);
+        if (!naked) {
         for (int p = 0; p < nparams; p++) {
             if (!param_home_off || param_home_off[p] == 0) continue;
             const IRInst *pi = &fn->insts.data[p];
@@ -8902,6 +8903,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
             }
         }
+        }
         prologue_end_pc = out->text.len;
         int prologue_end_found = 0;
         int nlabels = fn->next_label_id;
@@ -8967,6 +8969,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
         for (size_t j = 0; j < fn->insts.len; j++) {
             const IRInst *inst = &fn->insts.data[j];
+            if (fn->is_naked && inst->op != IR_ASM)
+                continue;
             if (inst->op == IR_DBG_VALUE) {
                 if (want_debug && inst->imm >= 0 &&
                     (size_t)inst->imm < fn->num_dbg_vars) {

@@ -1202,6 +1202,7 @@ static int decimal_float_width(const char *text) {
     return 0;
 }
 static int is_type_start(const Parser *p, size_t pos) {
+    if (fakecc_had_error() || pos >= p->tokens->len) return 0;
     TokenKind k = p->tokens->data[pos].kind;
     if (k == TK_LBRACKET && pos + 1 < p->tokens->len && p->tokens->data[pos + 1].kind == TK_LBRACKET) {
         size_t attr_pos = pos + 2;
@@ -4157,7 +4158,7 @@ static int is_function_definition_lookahead(Parser *p) {
             advance(p);
         }
         while (skip_attribute(p)) {}
-        while (is_type_start(p, p->pos)) {
+        while (!fakecc_had_error() && is_type_start(p, p->pos)) {
             advance(p);
             while (!fakecc_had_error() && peek(p)->kind != TK_SEMICOLON && peek(p)->kind != TK_EOF) advance(p);
             if (peek(p)->kind == TK_SEMICOLON) advance(p);

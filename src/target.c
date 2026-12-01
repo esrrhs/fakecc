@@ -4,7 +4,7 @@
 #include <string.h>
 
 /* This module is the one sanctioned place for host-platform detection:
- * the #ifdef below answers only "which target is the host default", it
+ * host_default() answers only "which target is the host default", it
  * never leaks into the neutral compiler layers. */
 
 static const TargetDesc TARGET_X86_64_LINUX = {
@@ -62,13 +62,26 @@ static const TargetDesc *host_default(void) {
             if (t) return t;
         }
     }
+    /* FAKECC_SELFHOST is defined while translate.py preprocesses the v0
+     * sources, so the host #ifdefs below are stripped from the committed
+     * snapshot and the self-host branch remains identical on every CI
+     * machine. Native cmake builds of src/ do not define FAKECC_SELFHOST, so
+     * they keep the #ifdefs. Bootstrap scripts export FAKECC_HOST_DEFAULT for
+     * the self-host path. */
+#if !defined(FAKECC_SELFHOST)
 #if defined(_WIN32)
     return &TARGET_X86_64_WINDOWS;
 #elif defined(__APPLE__) && defined(__aarch64__)
     return &TARGET_ARM64_MACOS;
 #else
-    /* Linux x86_64, Intel macOS, and unknown hosts keep the historical
-     * default (x86-64 ELF). */
+    return &TARGET_X86_64_LINUX;
+#endif
+#else
+    {
+        const char *os = getenv("OS");
+        if (os && strcmp(os, "Windows_NT") == 0)
+            return &TARGET_X86_64_WINDOWS;
+    }
     return &TARGET_X86_64_LINUX;
 #endif
 #endif /* !FAKECC_BOOTSTRAP_LINUX */

@@ -85,6 +85,11 @@ static const TargetDesc *host_default(void) {
             if (t) return t;
         }
     }
+    {
+        const char *os = runtime.getenv("OS");
+        if (os && runtime.strcmp(os, "Windows_NT") == 0)
+            return &TARGET_X86_64_WINDOWS;
+    }
     return &TARGET_X86_64_LINUX;
 }
 static const TargetDesc *g_current = NULL;

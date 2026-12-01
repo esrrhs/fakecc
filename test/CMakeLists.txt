@@ -130,6 +130,12 @@ add_test(NAME test_ldscript COMMAND test_ldscript)
 add_executable(test_as_s unit/test_as_s.c)
 target_link_libraries(test_as_s PRIVATE fakecc_core test_framework)
 add_test(NAME test_as_s COMMAND test_as_s)
+find_program(VALGRIND valgrind)
+if(VALGRIND)
+    add_test(NAME valgrind_as_s
+        COMMAND ${VALGRIND} --error-exitcode=99 --leak-check=full --quiet
+                $<TARGET_FILE:test_as_s>)
+endif()
 
 add_executable(test_as_nasm unit/test_as_nasm.c)
 target_link_libraries(test_as_nasm PRIVATE fakecc_core test_framework)

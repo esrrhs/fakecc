@@ -705,6 +705,11 @@ jobs:
     # Two full self-compiles of the compiler.  The Linux leg allows 30 min;
     # macOS runners are slower, so leave more room.
     timeout-minutes: 60
+    # Translated v0/target.c has the host #ifdefs stripped.  Without this the
+    # self-hosted compiler defaults to x86_64-linux, and the binary it links
+    # is an ELF the kernel refuses to execute.
+    env:
+      FAKECC_HOST_DEFAULT: arm64-macos
     steps:
       - uses: actions/checkout@v4
 
@@ -858,6 +863,10 @@ jobs:
     # Linux needs 75 min for the slowest leg; the macOS runner is slower still,
     # so leave headroom rather than race the cancellation.
     timeout-minutes: 90
+    # Same reason as bootstrap-macos: the self-hosted compiler reads this
+    # instead of a host #ifdef.
+    env:
+      FAKECC_HOST_DEFAULT: arm64-macos
     strategy:
       fail-fast: false
       matrix:

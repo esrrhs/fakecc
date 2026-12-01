@@ -845,6 +845,7 @@ int assemble_s_file(const char *src, const char *filename, EmitModule *out) {
     char *rept_acc = ((void*)0);
     size_t rlen = 0, rcap = 0;
     int in_rept = 0;
+    int in_c_comment = 0;
     while (*p) {
         const char *line_start = p;
         while (*p && *p != '\n') p++;
@@ -854,14 +855,37 @@ int assemble_s_file(const char *src, const char *filename, EmitModule *out) {
         runtime.memcpy(line, line_start, llen);
         line[llen] = 0;
         if (*p == '\n') p++;
-        char *cut = runtime.strstr(line, "/*");
-        if (cut) *cut = 0;
+        {
+            char *s = line;
+            while (*s) {
+                if (in_c_comment) {
+                    char *end = runtime.strstr(s, "*/");
+                    if (!end) { *s = 0; break; }
+                    runtime.memmove(s, end + 2, runtime.strlen(end + 2) + 1);
+                    in_c_comment = 0;
+                    continue;
+                }
+                {
+                    char *start = runtime.strstr(s, "/*");
+                    char *end;
+                    if (!start) break;
+                    end = runtime.strstr(start + 2, "*/");
+                    if (!end) { *start = 0; in_c_comment = 1; break; }
+                    runtime.memmove(start, end + 2, runtime.strlen(end + 2) + 1);
+                }
+            }
+        }
         for (char *c = line; *c; c++) {
-            if (*c == '#' || (*c == '/' && c[1] == '/') || *c == ';') {
+            if (*c == '#' || (*c == '/' && c[1] == '/')) {
                 *c = 0; break;
             }
         }
         const char *lp = skip_ws(line);
+        if (lp[0] == ';') {
+            runtime.free(line);
+            lineno++;
+            continue;
+        }
         if (cur_macro) {
             if (starts(lp, ".endm") || starts(lp, ".endmacro")) {
                 cur_macro->body = macro_acc ? macro_acc : xdup("");
