@@ -8539,6 +8539,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             /* Shift count in b must be the imm for remat-of-a path; if the
              * load is the count (1<<load), isel uses %cl not remat. */
             if ((al->op == IR_SHR || al->op == IR_SHL) && !fb) continue;
+            /* Only skip the load when isel will rematerialize it.  An imm64
+             * (`const ^ k`, k a loop induction) does not fit the ALU imm
+             * encoding, so the register form reads the operand's home.  The
+             * compare that materializes the loop bound reuses that home;
+             * a skipped load then xors the bound (0x40 / 0x1000) instead of k. */
+            {
+                int64_t immv = fb ? ib : ia;
+                int imm_ok = (al->op == IR_SHR || al->op == IR_SHL)
+                    ? (immv >= 0 && immv < 64)
+                    : (imm_fits_i32(immv) || imm_fits_bitwise_u32(immv));
+                if (!imm_ok) continue;
+            }
             IRValue sv = fb ? al->a : al->b;
             /* Peel sole-use TRUNC/COPY to the frame load (`op & 15`). */
             int chain[8], nchain = 0, li = -1;

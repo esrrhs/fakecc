@@ -546,6 +546,28 @@ static int emit_unary_no_op(Buffer *b, const char *mn) {
     if (strcmp(mn, "rdmsr") == 0) { eb(b, 0x0F); eb(b, 0x32); return 1; }
     if (strcmp(mn, "wrmsr") == 0) { eb(b, 0x0F); eb(b, 0x30); return 1; }
     if (strcmp(mn, "rdtsc") == 0) { eb(b, 0x0F); eb(b, 0x31); return 1; }
+    if (strcmp(mn, "mfence") == 0) { eb(b, 0x0F); eb(b, 0xAE); eb(b, 0xF0); return 1; }
+    /* String ops.  No operands: gas uses these (not the SSE movsd form). */
+    if (strcmp(mn, "movsb") == 0) { eb(b, 0xA4); return 1; }
+    if (strcmp(mn, "movsw") == 0) { eb(b, 0x66); eb(b, 0xA5); return 1; }
+    if (strcmp(mn, "movsl") == 0) { eb(b, 0xA5); return 1; }
+    if (strcmp(mn, "movsq") == 0) { eb(b, 0x48); eb(b, 0xA5); return 1; }
+    if (strcmp(mn, "cmpsb") == 0) { eb(b, 0xA6); return 1; }
+    if (strcmp(mn, "cmpsw") == 0) { eb(b, 0x66); eb(b, 0xA7); return 1; }
+    if (strcmp(mn, "cmpsl") == 0) { eb(b, 0xA7); return 1; }
+    if (strcmp(mn, "cmpsq") == 0) { eb(b, 0x48); eb(b, 0xA7); return 1; }
+    if (strcmp(mn, "scasb") == 0) { eb(b, 0xAE); return 1; }
+    if (strcmp(mn, "scasw") == 0) { eb(b, 0x66); eb(b, 0xAF); return 1; }
+    if (strcmp(mn, "scasl") == 0) { eb(b, 0xAF); return 1; }
+    if (strcmp(mn, "scasq") == 0) { eb(b, 0x48); eb(b, 0xAF); return 1; }
+    if (strcmp(mn, "stosb") == 0) { eb(b, 0xAA); return 1; }
+    if (strcmp(mn, "stosw") == 0) { eb(b, 0x66); eb(b, 0xAB); return 1; }
+    if (strcmp(mn, "stosl") == 0) { eb(b, 0xAB); return 1; }
+    if (strcmp(mn, "stosq") == 0) { eb(b, 0x48); eb(b, 0xAB); return 1; }
+    if (strcmp(mn, "lodsb") == 0) { eb(b, 0xAC); return 1; }
+    if (strcmp(mn, "lodsw") == 0) { eb(b, 0x66); eb(b, 0xAD); return 1; }
+    if (strcmp(mn, "lodsl") == 0) { eb(b, 0xAD); return 1; }
+    if (strcmp(mn, "lodsq") == 0) { eb(b, 0x48); eb(b, 0xAD); return 1; }
     if (strcmp(mn, "fpatan") == 0) { eb(b, 0xD9); eb(b, 0xF3); return 1; }
     if (strcmp(mn, "fsqrt") == 0) { eb(b, 0xD9); eb(b, 0xFA); return 1; }
     return 0;
@@ -763,25 +785,33 @@ static int emit_line(Buffer *b, EmitModule *out, const char *line,
     /* lowercase mnemonic */
     for (char *q = mn; *q; q++) *q = (char)tolower((unsigned char)*q);
 
-    /* lock is a prefix, not an instruction.  Encode the rest, then insert
-     * F0 in front.  A payload we cannot encode must fail: dropping the
-     * whole line used to delete `lock cmpxchg` / `lock addl` and leave
-     * only the following `ret`. */
-    if (strcmp(mn, "lock") == 0) {
-        free(mn);
-        p = skip_ws(p);
-        if (!*p) return 0;
-        size_t mark = b->len;
-        int nfix0 = *nfix;
-        if (!emit_line(b, out, p, labs, nlab, fixes, nfix)) {
-            for (int i = nfix0; i < *nfix; i++) free(fixes[i].name);
-            *nfix = nfix0;
-            b->len = mark;
-            return 0;
+    /* lock / rep / repz / repnz are prefixes, not instructions.  Encode
+     * the rest, then insert the prefix byte in front.  A payload we cannot
+     * encode must fail: dropping the whole line used to delete
+     * `lock cmpxchg` / `lock addl` and leave only the following `ret`. */
+    {
+        int pref = 0;
+        if (strcmp(mn, "lock") == 0) pref = 0xF0;
+        else if (strcmp(mn, "rep") == 0 || strcmp(mn, "repe") == 0
+                 || strcmp(mn, "repz") == 0) pref = 0xF3;
+        else if (strcmp(mn, "repne") == 0 || strcmp(mn, "repnz") == 0)
+            pref = 0xF2;
+        if (pref) {
+            free(mn);
+            p = skip_ws(p);
+            if (!*p) return 0;
+            size_t mark = b->len;
+            int nfix0 = *nfix;
+            if (!emit_line(b, out, p, labs, nlab, fixes, nfix)) {
+                for (int i = nfix0; i < *nfix; i++) free(fixes[i].name);
+                *nfix = nfix0;
+                b->len = mark;
+                return 0;
+            }
+            if (b->len == mark) return 0;
+            insert_byte_at(b, mark, (uint8_t)pref, fixes, nfix0, *nfix);
+            return 1;
         }
-        if (b->len == mark) return 0;
-        insert_byte_at(b, mark, 0xF0, fixes, nfix0, *nfix);
-        return 1;
     }
 
     if (emit_unary_no_op(b, mn)) { free(mn); return 1; }
