@@ -1164,7 +1164,9 @@ static int sysv_field_class(Type t) {
         return SV_MEM;
     }
 }
-static int sysv_paint(Type t, int offset, int eight[8]) {
+static int g_sysv_paint_depth;
+static int sysv_paint(Type t, int offset, int eight[8]);
+static int sysv_paint_impl(Type t, int offset, int eight[8]) {
     if (t.is_vector) {
         int end = offset + (int)t.width;
         for (int eb = 0; eb < 8; eb++) {
@@ -1260,6 +1262,15 @@ static int sysv_paint(Type t, int offset, int eight[8]) {
         if (eight[eb] == SV_MEM) return 1;
     }
     return 0;
+}
+static int sysv_paint(Type t, int offset, int eight[8]) {
+    if (++g_sysv_paint_depth > 64) {
+        g_sysv_paint_depth--;
+        return 1;
+    }
+    int result = sysv_paint_impl(t, offset, eight);
+    g_sysv_paint_depth--;
+    return result;
 }
 int sysv_classify_agg(Type t, SysVRegClass cls[2]) {
     cls[0] = SYSV_CLS_INTEGER;

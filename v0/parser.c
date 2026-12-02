@@ -1639,6 +1639,62 @@ static Type finish_specifiers(Type t, int is_const, int is_volatile, int is_rest
     t = wrap_vector(t, vec_size);
     return t;
 }
+static int parse_qualified_agg(Parser *p, int want_union, Type *out) {
+    if (peek(p)->kind != TK_IDENT) return 0;
+    if (p->pos + 2 >= p->tokens->len) return 0;
+    if (p->tokens->data[p->pos + 1].kind != TK_DOT) return 0;
+    if (p->tokens->data[p->pos + 2].kind != TK_IDENT) return 0;
+    const char *pkg_name = peek(p)->text;
+    if (!pkg_name || !tu_has_import(p->tu, pkg_name) || !p->pkg_ctx) return 0;
+    const char *tag = p->tokens->data[p->pos + 2].text;
+    SourceLoc loc = peek(p)->loc;
+    Package *pkg = pkg_find(p->pkg_ctx, pkg_name);
+    const StructDef *sd = ((void*)0);
+    if (pkg) {
+        sd = pkg_find_struct(pkg, tag);
+        if (!sd) {
+            for (size_t f = 0; f < pkg->nfiles && !sd; f++)
+                sd = struct_registry_find_c(&pkg->files[f].structs, tag);
+        }
+    }
+    advance(p);
+    advance(p);
+    advance(p);
+    if (!sd || sd->is_union != want_union) {
+        die_at(loc.file, loc.line, loc.col,
+               "package '%s' has no %s '%s'",
+               pkg_name, want_union ? "union" : "struct", tag);
+        *out = type_make_void();
+        return 1;
+    }
+    pkg_clone_struct_into(&p->tu->structs, sd);
+    {
+        StructDef *local = struct_registry_find(&p->tu->structs, tag);
+        *out = type_make_struct(tag, local ? local->size : sd->size);
+    }
+    return 1;
+}
+static int peek_qualified_type(Parser *p) {
+    if (peek(p)->kind != TK_IDENT) return 0;
+    if (p->pos + 2 >= p->tokens->len) return 0;
+    if (p->tokens->data[p->pos + 1].kind != TK_DOT) return 0;
+    if (p->tokens->data[p->pos + 2].kind != TK_IDENT) return 0;
+    const char *pkg_name = peek(p)->text;
+    if (!pkg_name || !tu_has_import(p->tu, pkg_name) || !p->pkg_ctx) return 0;
+    Package *pkg = pkg_find(p->pkg_ctx, pkg_name);
+    if (!pkg) return 0;
+    const char *tn = p->tokens->data[p->pos + 2].text;
+    if (pkg_find_typedef(pkg, tn) || pkg_find_struct(pkg, tn)
+        || pkg_find_enum(pkg, tn))
+        return 1;
+    for (size_t f = 0; f < pkg->nfiles; f++) {
+        if (typedef_registry_find(&pkg->files[f].typedefs, tn)
+            || struct_registry_find(&pkg->files[f].structs, tn)
+            || enum_registry_find(&pkg->files[f].enums, tn))
+            return 1;
+    }
+    return 0;
+}
 static Type parse_specifiers_full(Parser *p, int *storage_class) {
     if (fakecc_had_error()) return type_make_void();
     int is_const = 0, is_volatile = 0, is_restrict = 0, is_complex = 0, attr_vec = 0;
@@ -1683,6 +1739,14 @@ static Type parse_specifiers_full(Parser *p, int *storage_class) {
             parse_trailing_qualifiers(p, &is_const, &is_volatile, &is_restrict, &is_complex, storage_class, &attr_vec);
             Type t = type_make_struct(tag, sd ? sd->size : 0);
             return finish_specifiers(t, is_const, is_volatile, is_restrict, is_complex, attr_vec, p);
+        }
+        {
+            Type qt;
+            if (parse_qualified_agg(p, 0, &qt)) {
+                if (fakecc_had_error()) return type_make_void();
+                parse_trailing_qualifiers(p, &is_const, &is_volatile, &is_restrict, &is_complex, storage_class, &attr_vec);
+                return finish_specifiers(qt, is_const, is_volatile, is_restrict, is_complex, attr_vec, p);
+            }
         }
         const Token *tag = peek(p);
         if (tag->kind != TK_IDENT) {
@@ -1733,6 +1797,14 @@ static Type parse_specifiers_full(Parser *p, int *storage_class) {
             parse_trailing_qualifiers(p, &is_const, &is_volatile, &is_restrict, &is_complex, storage_class, &attr_vec);
             Type t = type_make_struct(tag, sd ? sd->size : 0);
             return finish_specifiers(t, is_const, is_volatile, is_restrict, is_complex, attr_vec, p);
+        }
+        {
+            Type qt;
+            if (parse_qualified_agg(p, 1, &qt)) {
+                if (fakecc_had_error()) return type_make_void();
+                parse_trailing_qualifiers(p, &is_const, &is_volatile, &is_restrict, &is_complex, storage_class, &attr_vec);
+                return finish_specifiers(qt, is_const, is_volatile, is_restrict, is_complex, attr_vec, p);
+            }
         }
         const Token *tag = peek(p);
         if (tag->kind != TK_IDENT) {
@@ -3986,6 +4058,12 @@ static int is_function_declaration_lookahead(Parser *p) {
         } else if (tk == TK_KW_STRUCT || tk == TK_KW_UNION || tk == TK_KW_ENUM) {
             advance(p);
             if (peek(p)->kind == TK_IDENT) advance(p);
+            if (peek(p)->kind == TK_DOT
+                && p->pos + 1 < p->tokens->len
+                && p->tokens->data[p->pos + 1].kind == TK_IDENT) {
+                advance(p);
+                advance(p);
+            }
             if (peek(p)->kind == TK_LBRACE) {
                 int depth = 0;
                 do {
@@ -4001,6 +4079,8 @@ static int is_function_declaration_lookahead(Parser *p) {
                        || runtime.strcmp(peek(p)->text, "_Thread_local") == 0
                        || runtime.strcmp(peek(p)->text, "thread_local") == 0)) {
             advance(p);
+        } else if (peek_qualified_type(p)) {
+            advance(p); advance(p); advance(p);
         } else if (tk == TK_IDENT
                    && find_typedef_with_fallback(p, peek(p)->text)) {
             advance(p);
@@ -4096,6 +4176,12 @@ static int is_function_definition_lookahead(Parser *p) {
         } else if (tk == TK_KW_STRUCT || tk == TK_KW_UNION || tk == TK_KW_ENUM) {
             advance(p);
             if (peek(p)->kind == TK_IDENT) advance(p);
+            if (peek(p)->kind == TK_DOT
+                && p->pos + 1 < p->tokens->len
+                && p->tokens->data[p->pos + 1].kind == TK_IDENT) {
+                advance(p);
+                advance(p);
+            }
             if (peek(p)->kind == TK_LBRACE) {
                 int depth = 0;
                 do {
@@ -4108,6 +4194,8 @@ static int is_function_definition_lookahead(Parser *p) {
                    && (runtime.strcmp(peek(p)->text, "register") == 0
                        || runtime.strcmp(peek(p)->text, "auto") == 0)) {
             advance(p);
+        } else if (peek_qualified_type(p)) {
+            advance(p); advance(p); advance(p);
         } else if (tk == TK_IDENT
                    && find_typedef_with_fallback(p, peek(p)->text)) {
             advance(p);

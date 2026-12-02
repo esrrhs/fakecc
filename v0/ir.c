@@ -9159,6 +9159,8 @@ IRValue hi;
         if (e->u.call.callee && e->u.call.callee->kind == EX_VAR)
             callee_name = e->u.call.callee->u.var.name;
         int call_fake_variadic = prototype_less_builtin(callee_name);
+        int saved_ret_forward = g_call_ret_forward;
+        g_call_ret_forward = 0;
         for (int i = 0; i < (int)e->u.call.args.len; i++) {
             Expr *arg = e->u.call.args.data[i];
             IRValue av = lower_expr(fn, st, arg);
@@ -9357,6 +9359,7 @@ IRValue hi;
             }
             nargs++;
         }
+        g_call_ret_forward = saved_ret_forward;
         int is_void = is_void_pre;
         int is_ret_struct = is_ret_struct_pre;
         SysVRegClass ret_cls[4];
@@ -13294,7 +13297,7 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
                 || last_op == IR_BR_TABLE || last_op == IR_JMP_PTR)
                 needs_ret = 0;
         }
-        if (needs_ret) {
+        if (needs_ret && !fd->is_naked) {
             if (g_instrument_functions && !fd->no_instrument) {
                 emit_profile_call(&irfn, "__cyg_profile_func_exit", fd, fd->loc);
             }

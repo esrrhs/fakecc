@@ -560,7 +560,10 @@ static int sysv_field_class(Type t) {
  * (SysV AMD64) so a `{double; long}` inner struct stays SSE+INTEGER rather
  * than collapsing to INTEGER,INTEGER.  Returns 1 if the whole object must
  * use the MEMORY class. */
-static int sysv_paint(Type t, int offset, int eight[8]) {
+static int g_sysv_paint_depth;
+static int sysv_paint(Type t, int offset, int eight[8]);
+
+static int sysv_paint_impl(Type t, int offset, int eight[8]) {
     if (t.is_vector) {
         /* SysV: 8-byte vectors are SSE; 16-byte are SSE+SSEUP (one XMM);
          * 32-byte are SSE+SSEUP×3 (one YMM).  Integer vector_size(8) is
@@ -674,6 +677,19 @@ static int sysv_paint(Type t, int offset, int eight[8]) {
         if (eight[eb] == SV_MEM) return 1;
     }
     return 0;
+}
+
+static int sysv_paint(Type t, int offset, int eight[8]) {
+    /* Malformed input can contain a by-value self-nested struct.  ABI
+     * classification must reject excessive nesting before the small ASan
+     * stack overflows. */
+    if (++g_sysv_paint_depth > 64) {
+        g_sysv_paint_depth--;
+        return 1;
+    }
+    int result = sysv_paint_impl(t, offset, eight);
+    g_sysv_paint_depth--;
+    return result;
 }
 
 int sysv_classify_agg(Type t, SysVRegClass cls[2]) {
