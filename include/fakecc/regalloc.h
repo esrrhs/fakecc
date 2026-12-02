@@ -159,11 +159,15 @@ RAResult *reg_alloc_xmm(const IRFunction *fn);
 void ra_result_free(RAResult *ra);
 
 /* When non-zero, x86-64 GP allocation reserves R11 as a pure codegen
- * scratch (matching RAX/RCX/RDX): it is never an SSA home.  opt() turns
- * this on for -O1 so pointers promoted by mem2reg and live across an
- * inline va_arg sequence cannot be parked in the register emit_va_arg
- * clobbers.  -O0 leaves it off so the allocated set (and thus -O0 code)
- * stays unchanged. */
+ * scratch (matching RAX/RCX/RDX): it is never an SSA home.  Set per
+ * function when it calls va_arg so pointers promoted by mem2reg and live
+ * across an inline va_arg sequence cannot be parked in R11. */
 void ra_set_reserve_va_scratch(int on);
+
+/* When non-zero (-O1), enable the wider x86-64 GP register file (adding
+ * callee-saved R14/R15) and -O1 allocator heuristics (precise COPY liveness,
+ * copy/param biased coloring).  -O0 leaves it off so the historical -O0
+ * register set and codegen stream stay unchanged. */
+void ra_set_o1_mode(int on);
 
 #endif /* FAKECC_REGALLOC_H */

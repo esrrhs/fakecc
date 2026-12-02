@@ -69,6 +69,8 @@ typedef enum {
     IR_LOAD_PTR,    /* dst = *a    — a is a pointer-valued SSA; not mem2reg-promoted */
     IR_STORE_PTR,   /* *a = b      — a is a pointer-valued SSA */
     IR_COPY,        /* dst = a    — simple move (mem2reg / φ resolution product) */
+    IR_SELECT,      /* dst = c ? a : b — conditional select (cmov / csel) */
+    IR_BITCAST,     /* dst = bitcast(a) — GP <-> XMM/FP raw bit transfer (4/8 bytes) */
     IR_LABEL,       /* imm = label_id — basic-block marker */
     IR_BR,          /* imm = target_label — unconditional branch */
     IR_CBR,         /* a = cond, imm = true_label, b = false_label — conditional branch */
@@ -253,9 +255,10 @@ typedef struct {
  * opt() can put it back at the exact same spot after regalloc.  `value` is
  * already remapped to compacted ids by scalar_cleanup's scalar_renumber. */
 typedef struct {
-    int var;     /* dbg_var index */
-    int value;   /* SSA value ref (post-renumbering) */
-    int pos;     /* number of real instructions before this marker */
+    int var;       /* dbg_var index */
+    int value;     /* SSA value ref (post-renumbering) */
+    int addr_slot; /* alloca id when dead IR_ADDR was collapsed, else -1 */
+    int pos;       /* number of real instructions before this marker */
 } ExtractedMarker;
 
 typedef struct {

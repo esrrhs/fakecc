@@ -194,13 +194,10 @@ void free(void *p) {
 
 void *calloc(size_t n, size_t m) {
     size_t total;
-    void *p;
     if (m != 0 && n > ((size_t)-1) / m) return 0;
     total = n * m;
-    p = malloc(total);
-    if (p == 0) return 0;
-    memset(p, 0, total);
-    return p;
+    /* malloc() already zeroes the returned region. */
+    return malloc(total);
 }
 
 void *realloc(void *p, size_t n) {

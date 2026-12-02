@@ -100,6 +100,8 @@ enum IROpcode {
     IR_LOAD_PTR,
     IR_STORE_PTR,
     IR_COPY,
+    IR_SELECT,
+    IR_BITCAST,
     IR_LABEL,
     IR_BR,
     IR_CBR,
@@ -190,6 +192,7 @@ struct IRDebugVar {
 struct ExtractedMarker {
     int var;
     int value;
+    int addr_slot;
     int pos;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {
@@ -930,13 +933,20 @@ struct CFGBlock {
     size_t end;
     int *preds;
     size_t num_preds;
+    size_t cap_preds;
     int *succs;
     size_t num_succs;
+    size_t cap_succs;
+    int preds_buf[2];
+    int succs_buf[2];
 };typedef struct CFGBlock CFGBlock;
 struct CFG {
     CFGBlock *blocks;
     size_t num;
+    size_t cap;
     int entry;
+    int *label_map;
+    int label_map_cap;
 };typedef struct CFG CFG;
 void cfg_build(CFG *g, const IRInstArray *insts);
 void cfg_free(CFG *g);
@@ -946,32 +956,70 @@ int *cfg_rpo(const CFG *g);
 static void cfg_init(CFG *g) {
     g->blocks = ((void*)0);
     g->num = 0;
+    g->cap = 0;
     g->entry = 0;
+    g->label_map = ((void*)0);
+    g->label_map_cap = 0;
 }
 static CFGBlock *cfg_new_block(CFG *g, size_t start) {
-    g->blocks = xrealloc(g->blocks, (g->num + 1) * sizeof(CFGBlock));
+    if (g->num >= g->cap) {
+        size_t old_cap = g->cap;
+        g->cap = g->cap ? g->cap * 2 : 16;
+        CFGBlock *old_blocks = g->blocks;
+        g->blocks = xrealloc(g->blocks, g->cap * sizeof(CFGBlock));
+        if (g->blocks != old_blocks && old_cap > 0) {
+            for (size_t i = 0; i < g->num; i++) {
+                if (g->blocks[i].cap_preds == 2 && g->blocks[i].preds != ((void*)0))
+                    g->blocks[i].preds = g->blocks[i].preds_buf;
+                if (g->blocks[i].cap_succs == 2 && g->blocks[i].succs != ((void*)0))
+                    g->blocks[i].succs = g->blocks[i].succs_buf;
+            }
+        }
+    }
     CFGBlock *b = &g->blocks[g->num];
     b->id = (int)g->num;
     b->label = -1;
     b->start = start;
     b->end = start;
-    b->preds = ((void*)0);
+    b->preds = b->preds_buf;
     b->num_preds = 0;
-    b->succs = ((void*)0);
+    b->cap_preds = 2;
+    b->succs = b->succs_buf;
     b->num_succs = 0;
+    b->cap_succs = 2;
     g->num++;
     return b;
 }
 static void block_add_pred(CFGBlock *b, int pred) {
     for (size_t i = 0; i < b->num_preds; i++)
         if (b->preds[i] == pred) return;
-    b->preds = xrealloc(b->preds, (b->num_preds + 1) * sizeof(int));
+    if (b->num_preds >= b->cap_preds) {
+        size_t ncap = b->cap_preds * 2;
+        if (b->preds == b->preds_buf) {
+            int *p = xmalloc(ncap * sizeof(int));
+            runtime.memcpy(p, b->preds_buf, b->num_preds * sizeof(int));
+            b->preds = p;
+        } else {
+            b->preds = xrealloc(b->preds, ncap * sizeof(int));
+        }
+        b->cap_preds = ncap;
+    }
     b->preds[b->num_preds++] = pred;
 }
 static void block_add_succ(CFGBlock *b, int succ) {
     for (size_t i = 0; i < b->num_succs; i++)
         if (b->succs[i] == succ) return;
-    b->succs = xrealloc(b->succs, (b->num_succs + 1) * sizeof(int));
+    if (b->num_succs >= b->cap_succs) {
+        size_t ncap = b->cap_succs * 2;
+        if (b->succs == b->succs_buf) {
+            int *p = xmalloc(ncap * sizeof(int));
+            runtime.memcpy(p, b->succs_buf, b->num_succs * sizeof(int));
+            b->succs = p;
+        } else {
+            b->succs = xrealloc(b->succs, ncap * sizeof(int));
+        }
+        b->cap_succs = ncap;
+    }
     b->succs[b->num_succs++] = succ;
 }
 void cfg_link(CFG *g, int from, int to) {
@@ -980,14 +1028,25 @@ void cfg_link(CFG *g, int from, int to) {
 }
 void cfg_free(CFG *g) {
     for (size_t i = 0; i < g->num; i++) {
-        runtime.free(g->blocks[i].preds);
-        runtime.free(g->blocks[i].succs);
+        if (g->blocks[i].preds != g->blocks[i].preds_buf)
+            runtime.free(g->blocks[i].preds);
+        if (g->blocks[i].succs != g->blocks[i].succs_buf)
+            runtime.free(g->blocks[i].succs);
     }
     runtime.free(g->blocks);
+    runtime.free(g->label_map);
     g->blocks = ((void*)0);
     g->num = 0;
+    g->cap = 0;
+    g->label_map = ((void*)0);
+    g->label_map_cap = 0;
 }
 int cfg_find_label(const CFG *g, int label) {
+    if (g->label_map) {
+        if (label >= 0 && label < g->label_map_cap)
+            return g->label_map[label];
+        return -1;
+    }
     for (size_t i = 0; i < g->num; i++)
         if (g->blocks[i].label == label)
             return (int)i;
@@ -999,6 +1058,15 @@ void cfg_build(CFG *g, const IRInstArray *insts) {
         cfg_new_block(g, 0);
         return;
     }
+    size_t est = 2;
+    for (size_t i = 0; i < insts->len; i++) {
+        IROpcode op = insts->data[i].op;
+        if (op == IR_LABEL || op == IR_BR || op == IR_CBR
+            || op == IR_BR_TABLE || op == IR_JMP_PTR || op == IR_RETURN)
+            est++;
+    }
+    g->cap = est;
+    g->blocks = xmalloc(g->cap * sizeof(CFGBlock));
     CFGBlock *cur = cfg_new_block(g, 0);
     for (size_t i = 0; i < insts->len; i++) {
         IRInst *inst = &insts->data[i];
@@ -1016,6 +1084,20 @@ void cfg_build(CFG *g, const IRInstArray *insts) {
             if (i + 1 < insts->len) {
                 cur = cfg_new_block(g, i + 1);
             }
+        }
+    }
+    int max_lbl = -1;
+    for (size_t bi = 0; bi < g->num; bi++) {
+        if (g->blocks[bi].label > max_lbl) max_lbl = g->blocks[bi].label;
+    }
+    if (max_lbl >= 0 && max_lbl < 1000000) {
+        g->label_map_cap = max_lbl + 1;
+        g->label_map = xmalloc((size_t)g->label_map_cap * sizeof(int));
+        for (int l = 0; l < g->label_map_cap; l++) g->label_map[l] = -1;
+        for (size_t bi = 0; bi < g->num; bi++) {
+            int l = g->blocks[bi].label;
+            if (l >= 0 && l < g->label_map_cap && g->label_map[l] < 0)
+                g->label_map[l] = (int)bi;
         }
     }
     for (size_t bi = 0; bi < g->num; bi++) {
@@ -1048,8 +1130,14 @@ void cfg_build(CFG *g, const IRInstArray *insts) {
             }
             break;
         }
-        case IR_JMP_PTR:
+        case IR_JMP_PTR: {
+            for (size_t k = 0; k < insts->len; k++) {
+                if (insts->data[k].op != IR_LADDR) continue;
+                int t = cfg_find_label(g, insts->data[k].imm);
+                if (t >= 0) cfg_link(g, (int)bi, t);
+            }
             break;
+        }
         case IR_RETURN:
             break;
         default:

@@ -367,6 +367,8 @@ enum IROpcode {
     IR_LOAD_PTR,
     IR_STORE_PTR,
     IR_COPY,
+    IR_SELECT,
+    IR_BITCAST,
     IR_LABEL,
     IR_BR,
     IR_CBR,
@@ -457,6 +459,7 @@ struct IRDebugVar {
 struct ExtractedMarker {
     int var;
     int value;
+    int addr_slot;
     int pos;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {
@@ -1193,6 +1196,7 @@ static inline int ir_op_with_overflow(IROpcode op) {
 void codegen(const IRModule *ir, EmitModule *out, int want_debug);
 void codegen_set_code_model(int kernel);
 int codegen_code_model_is_kernel(void);
+void codegen_set_o1_mode(int on);
 struct IAsmOperand {
     int kind;
     int reg;
@@ -1397,9 +1401,6 @@ const TargetDesc *target_x86_64_windows(void);
 int target_backend_ready(const TargetDesc *t);
 typedef struct FILE FILE;
 typedef long fpos_t;
-const char *__asan_default_options(void) {
-    return "detect_leaks=0";
-}
 static char *read_file(const char *path) {
     FILE *f = runtime.fopen(path, "rb");
     if (!f) {

@@ -100,6 +100,8 @@ enum IROpcode {
     IR_LOAD_PTR,
     IR_STORE_PTR,
     IR_COPY,
+    IR_SELECT,
+    IR_BITCAST,
     IR_LABEL,
     IR_BR,
     IR_CBR,
@@ -190,6 +192,7 @@ struct IRDebugVar {
 struct ExtractedMarker {
     int var;
     int value;
+    int addr_slot;
     int pos;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {

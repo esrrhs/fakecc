@@ -13,5 +13,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug);
  * (negative 2GiB / higher-half). */
 void codegen_set_code_model(int kernel);
 int  codegen_code_model_is_kernel(void);
+void codegen_set_o1_mode(int on);
 
 #endif /* FAKECC_CODEGEN_H */

@@ -126,6 +126,7 @@ void a64_lsrv(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_asrv(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_rorv(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_cset(A64Asm *a, int rd, int cond, int is64);
+void a64_csel(A64Asm *a, int rd, int rn, int rm, int cond, int is64);
 void a64_mvn(A64Asm *a, int rd, int rm, int is64);
 void a64_sxt(A64Asm *a, int rd, int rn, unsigned from_bytes, int is64);
 void a64_uxt(A64Asm *a, int rd, int rn, unsigned from_bytes, int is64);
@@ -529,6 +530,11 @@ void a64_rorv(A64Asm *a, int rd, int rn, int rm, int is64) {
 void a64_cset(A64Asm *a, int rd, int cond, int is64) {
     uint32_t w = (is64 ? 0x9A9F07E0u : 0x1A9F07E0u)
                | (((unsigned)cond ^ 1u) << 12) | ((rd) & 31);
+    a64_word(a, w);
+}
+void a64_csel(A64Asm *a, int rd, int rn, int rm, int cond, int is64) {
+    uint32_t w = (is64 ? 0x9A800000u : 0x1A800000u)
+               | (((rm) & 31) << 16) | ((unsigned)cond << 12) | (((rn) & 31) << 5) | ((rd) & 31);
     a64_word(a, w);
 }
 void a64_mvn(A64Asm *a, int rd, int rm, int is64) {

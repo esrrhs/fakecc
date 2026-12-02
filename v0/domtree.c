@@ -100,6 +100,8 @@ enum IROpcode {
     IR_LOAD_PTR,
     IR_STORE_PTR,
     IR_COPY,
+    IR_SELECT,
+    IR_BITCAST,
     IR_LABEL,
     IR_BR,
     IR_CBR,
@@ -190,6 +192,7 @@ struct IRDebugVar {
 struct ExtractedMarker {
     int var;
     int value;
+    int addr_slot;
     int pos;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {
@@ -930,13 +933,20 @@ struct CFGBlock {
     size_t end;
     int *preds;
     size_t num_preds;
+    size_t cap_preds;
     int *succs;
     size_t num_succs;
+    size_t cap_succs;
+    int preds_buf[2];
+    int succs_buf[2];
 };typedef struct CFGBlock CFGBlock;
 struct CFG {
     CFGBlock *blocks;
     size_t num;
+    size_t cap;
     int entry;
+    int *label_map;
+    int label_map_cap;
 };typedef struct CFG CFG;
 void cfg_build(CFG *g, const IRInstArray *insts);
 void cfg_free(CFG *g);
@@ -950,26 +960,38 @@ struct DomTree {
     size_t n;
 };typedef struct DomTree DomTree;
 void domtree_build(DomTree *dt, const CFG *cfg);
+void domtree_build_idom(DomTree *dt, const CFG *cfg);
 int domtree_dominates(const DomTree *dt, int a, int b);
 void domtree_free(DomTree *dt);
-void domtree_build(DomTree *dt, const CFG *cfg) {
+void domtree_build_idom(DomTree *dt, const CFG *cfg) {
     size_t n = cfg->num;
     dt->n = n;
-    dt->idom = xmalloc(n * sizeof(int));
+    dt->idom = xmalloc((n ? n : 1) * sizeof(int));
+    dt->df = ((void*)0);
+    dt->df_len = ((void*)0);
     for (size_t i = 0; i < n; i++) dt->idom[i] = -1;
+    if (n == 0) return;
     dt->idom[cfg->entry] = (int)cfg->entry;
     int *rpo = cfg_rpo(cfg);
     if (!rpo) {
         rpo = xmalloc(n * sizeof(int));
         for (size_t i = 0; i < n; i++) rpo[i] = (int)i;
     }
+    int *order = xmalloc(n * sizeof(int));
+    size_t num_reach = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (rpo[i] >= 0 && (size_t)rpo[i] < n) {
+            order[rpo[i]] = (int)i;
+            num_reach++;
+        }
+    }
     int changed = 1;
     while (changed) {
         changed = 0;
-        for (size_t bi = 0; bi < n; bi++) {
-            int b = (int)bi;
+        for (size_t idx = 0; idx < num_reach; idx++) {
+            int b = order[idx];
             if (b == cfg->entry) continue;
-            CFGBlock *blk = &cfg->blocks[bi];
+            CFGBlock *blk = &cfg->blocks[b];
             int new_idom = -1;
             for (size_t i = 0; i < blk->num_preds; i++) {
                 int p = blk->preds[i];
@@ -996,13 +1018,21 @@ void domtree_build(DomTree *dt, const CFG *cfg) {
             }
         }
     }
+    runtime.free(order);
     runtime.free(rpo);
     dt->idom[cfg->entry] = -1;
+}
+void domtree_build(DomTree *dt, const CFG *cfg) {
+    domtree_build_idom(dt, cfg);
+    size_t n = cfg->num;
+    if (n == 0) return;
     dt->df = xmalloc(n * sizeof(int *));
     dt->df_len = xmalloc(n * sizeof(size_t));
+    size_t *df_cap = xmalloc(n * sizeof(size_t));
     for (size_t i = 0; i < n; i++) {
         dt->df[i] = ((void*)0);
         dt->df_len[i] = 0;
+        df_cap[i] = 0;
     }
     for (size_t bi = 0; bi < n; bi++) {
         CFGBlock *b = &cfg->blocks[bi];
@@ -1014,15 +1044,17 @@ void domtree_build(DomTree *dt, const CFG *cfg) {
                 for (size_t k = 0; k < dt->df_len[runner]; k++)
                     if (dt->df[runner][k] == (int)bi) { found = 1; break; }
                 if (!found) {
-                    size_t cap = (dt->df_len[runner] + 4) & ~(size_t)3;
-                    if (cap <= dt->df_len[runner]) cap = dt->df_len[runner] + 4;
-                    dt->df[runner] = xrealloc(dt->df[runner], cap * sizeof(int));
+                    if (dt->df_len[runner] >= df_cap[runner]) {
+                        df_cap[runner] = df_cap[runner] ? df_cap[runner] * 2 : 4;
+                        dt->df[runner] = xrealloc(dt->df[runner], df_cap[runner] * sizeof(int));
+                    }
                     dt->df[runner][dt->df_len[runner]++] = (int)bi;
                 }
                 runner = dt->idom[runner];
             }
         }
     }
+    runtime.free(df_cap);
 }
 int domtree_dominates(const DomTree *dt, int a, int b) {
     int runner = b;
@@ -1034,8 +1066,10 @@ int domtree_dominates(const DomTree *dt, int a, int b) {
     return 0;
 }
 void domtree_free(DomTree *dt) {
-    for (size_t i = 0; i < dt->n; i++) runtime.free(dt->df[i]);
-    runtime.free(dt->df);
+    if (dt->df) {
+        for (size_t i = 0; i < dt->n; i++) runtime.free(dt->df[i]);
+        runtime.free(dt->df);
+    }
     runtime.free(dt->df_len);
     runtime.free(dt->idom);
     dt->idom = ((void*)0);

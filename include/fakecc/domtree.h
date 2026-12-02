@@ -20,6 +20,10 @@ typedef struct {
  * for the intersect step. */
 void domtree_build(DomTree *dt, const CFG *cfg);
 
+/* Build only the dominator tree (`dt->idom`); leaves `dt->df` NULL.
+ * Much faster for passes that only query dominance (GVN, LICM, regalloc). */
+void domtree_build_idom(DomTree *dt, const CFG *cfg);
+
 /* Does block 'a' dominate block 'b'? O(depth) walk up the idom chain. */
 int domtree_dominates(const DomTree *dt, int a, int b);
 

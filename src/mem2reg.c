@@ -223,7 +223,9 @@ void mem2reg_writeback(
          * φ(B3: v0 = merge(v1 from B1, v2 from B2)) becomes:
          *   in B1: v0 = COPY v1
          *   in B2: v0 = COPY v2
-         * COPYs are placed before the terminator. */
+         * COPYs are placed before the terminator.  Deduplicate identical
+         * copies when multiple IR_JMP_PTR targets share a single phi dst. */
+        size_t copy_start = out.len;
         for (size_t si = 0; si < blk->num_succs; si++) {
             int s = blk->succs[si];
             for (size_t phi_i = 0; phi_i < block_phi_info[s].num_phis; phi_i++) {
@@ -231,6 +233,12 @@ void mem2reg_writeback(
                 /* Find the argument coming from this predecessor block. */
                 for (size_t ai = 0; ai < phi->num_args; ai++) {
                     if (phi->args[ai].pred == (int)bi) {
+                        /* Skip duplicate copy to the same shared phi dst. */
+                        int dup = 0;
+                        for (size_t ci = copy_start; ci < out.len; ci++) {
+                            if (out.data[ci].dst == phi->dst) { dup = 1; break; }
+                        }
+                        if (dup) break;
                         /* Zero the whole instruction: leftover is_volatile /
                          * align16 / x87_pair from the stack would leak into
                          * DCE and codegen, and stage0 vs stage1 have different
@@ -596,6 +604,41 @@ int opt_mem2reg(IRFunction *fn, int want_debug)
     BlockPhiInfo *bp = mem2reg_place_phis(
         &cfg, &dt, alloca_slots, num_alloca,
         (const char **)block_stores, &fn->next_value_id);
+
+    /* Unify φ destinations across all IR_JMP_PTR targets for the same alloca
+     * slot so computed-goto dispatch emits 1 copy per live variable instead
+     * of N_targets simultaneous interfering copies. */
+    {
+        char *is_jmp_tgt = calloc(cfg.num ? cfg.num : 1, 1);
+        int any_jmp_ptr = 0;
+        for (size_t bi = 0; bi < cfg.num; bi++) {
+            const CFGBlock *b = &cfg.blocks[bi];
+            if (b->end > b->start
+                && fn->insts.data[b->end - 1].op == IR_JMP_PTR) {
+                any_jmp_ptr = 1;
+                for (size_t si = 0; si < b->num_succs; si++) {
+                    int s = b->succs[si];
+                    if (s >= 0 && (size_t)s < cfg.num) is_jmp_tgt[s] = 1;
+                }
+            }
+        }
+        if (any_jmp_ptr) {
+            for (size_t ai = 0; ai < num_alloca; ai++) {
+                int slot = alloca_slots[ai];
+                IRValue shared = -1;
+                for (size_t bi = 0; bi < cfg.num; bi++) {
+                    if (!is_jmp_tgt[bi]) continue;
+                    for (size_t pi = 0; pi < bp[bi].num_phis; pi++) {
+                        if (bp[bi].phis[pi].alloca_slot == slot) {
+                            if (shared < 0) shared = bp[bi].phis[pi].dst;
+                            else bp[bi].phis[pi].dst = shared;
+                        }
+                    }
+                }
+            }
+        }
+        free(is_jmp_tgt);
+    }
 
     /* Free block_stores (no longer needed). */
     for (size_t bi = 0; bi < cfg.num; bi++) free(block_stores[bi]);

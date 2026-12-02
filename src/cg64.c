@@ -5442,6 +5442,33 @@ static void emit_function(C64 *c, int fi) {
             commit(c, s->dst, d);
             break;
         }
+        case IR_SELECT: {
+            int is64 = (s->width == 8);
+            int rc = load_op(c, s->c, SCR0);
+            a64_cmp_imm12(a, rc, 0, 0, vw(c, s->c) == 8);
+            int ra = load_op(c, s->a, SCR0);
+            int rb = load_op(c, s->b, SCR1);
+            int d = dst_reg(c, s->dst);
+            a64_csel(a, d, ra, rb, A64_NE, is64);
+            commit(c, s->dst, d);
+            break;
+        }
+        case IR_BITCAST: {
+            int is64 = (s->width == 8);
+            if (scalar_fp_val(c, s->dst)) {
+                int ra = load_op(c, s->a, SCR0);
+                int h = fp_home(c, s->dst);
+                int fd = h >= 0 ? h : FSCR;
+                a64_fmov_gp(a, fd, ra, 1, is64);
+                if (h < 0) commit_fp(c, s->dst, fd);
+            } else {
+                int fa = load_fp(c, s->a, -1);
+                int d = dst_reg(c, s->dst);
+                a64_fmov_gp(a, d, fa, 0, is64);
+                commit(c, s->dst, d);
+            }
+            break;
+        }
         case IR_TRUNC: {
             if (vec16_val(c, s->dst) || vec16_val(c, s->a)) {
                 int r = load_q(c, s->a, -1);

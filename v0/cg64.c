@@ -367,6 +367,8 @@ enum IROpcode {
     IR_LOAD_PTR,
     IR_STORE_PTR,
     IR_COPY,
+    IR_SELECT,
+    IR_BITCAST,
     IR_LABEL,
     IR_BR,
     IR_CBR,
@@ -457,6 +459,7 @@ struct IRDebugVar {
 struct ExtractedMarker {
     int var;
     int value;
+    int addr_slot;
     int pos;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {
@@ -1266,6 +1269,7 @@ void a64_lsrv(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_asrv(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_rorv(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_cset(A64Asm *a, int rd, int cond, int is64);
+void a64_csel(A64Asm *a, int rd, int rn, int rm, int cond, int is64);
 void a64_mvn(A64Asm *a, int rd, int rm, int is64);
 void a64_sxt(A64Asm *a, int rd, int rn, unsigned from_bytes, int is64);
 void a64_uxt(A64Asm *a, int rd, int rn, unsigned from_bytes, int is64);
@@ -1445,6 +1449,7 @@ RAResult *reg_alloc(const IRFunction *fn);
 RAResult *reg_alloc_xmm(const IRFunction *fn);
 void ra_result_free(RAResult *ra);
 void ra_set_reserve_va_scratch(int on);
+void ra_set_o1_mode(int on);
 enum A64GpReg {
     A64_X0 = 0, A64_X1 = 1, A64_X2 = 2, A64_X3 = 3,
     A64_X4 = 4, A64_X5 = 5, A64_X6 = 6, A64_X7 = 7,
@@ -6007,6 +6012,33 @@ static void emit_function(C64 *c, int fi) {
             int d = dst_reg(c, s->dst);
             if (d != ra) a64_mov_reg(a, d, ra, s->width == 8);
             commit(c, s->dst, d);
+            break;
+        }
+        case IR_SELECT: {
+            int is64 = (s->width == 8);
+            int rc = load_op(c, s->c, A64_X16);
+            a64_cmp_imm12(a, rc, 0, 0, vw(c, s->c) == 8);
+            int ra = load_op(c, s->a, A64_X16);
+            int rb = load_op(c, s->b, A64_X17);
+            int d = dst_reg(c, s->dst);
+            a64_csel(a, d, ra, rb, A64_NE, is64);
+            commit(c, s->dst, d);
+            break;
+        }
+        case IR_BITCAST: {
+            int is64 = (s->width == 8);
+            if (scalar_fp_val(c, s->dst)) {
+                int ra = load_op(c, s->a, A64_X16);
+                int h = fp_home(c, s->dst);
+                int fd = h >= 0 ? h : A64_V31;
+                a64_fmov_gp(a, fd, ra, 1, is64);
+                if (h < 0) commit_fp(c, s->dst, fd);
+            } else {
+                int fa = load_fp(c, s->a, -1);
+                int d = dst_reg(c, s->dst);
+                a64_fmov_gp(a, d, fa, 0, is64);
+                commit(c, s->dst, d);
+            }
             break;
         }
         case IR_TRUNC: {
