@@ -600,7 +600,9 @@ static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
             if (!only_c) adj_to_const = 0;
         }
         /* Keep every intermediate peeled base live: fold_gep may stop at any
-         * non-adjacent ADD(base, const) layer and emit [base + disp]. */
+         * non-adjacent ADD(base, const) layer and emit [base + disp].
+         * A GADDR is omitted here; PE adds it once below.  ELF folds a local
+         * GADDR+const to a 32-bit absolute and does not need the register. */
         if (ptr >= 0 && ptr < fn->next_value_id
             && !ra_is_stack_base(fn, def, ptr, 0) && !ra_is_gaddr(fn, def, ptr)) {
             if (n < cap) extra[n++] = ptr;
@@ -608,7 +610,16 @@ static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
     }
     if (ptr < 0 || ptr >= fn->next_value_id || def[ptr] < 0) return n;
     const IRInst *d = &fn->insts.data[def[ptr]];
-    if (d->op != IR_ADD) return n;
+    if (d->op != IR_ADD) {
+        /* PE ImageBase is above 4GB, so isel cannot use R_X86_64_32S for a
+         * local GADDR+const.  It emits [gaddr_reg + disp] instead.  The
+         * address has to stay live at that dereference or a later value
+         * reuses the register and the load reads the wrong base. */
+        if (target_current()->objfmt == TARGET_OBJFMT_PE
+            && ra_is_gaddr(fn, def, ptr) && n < cap)
+            extra[n++] = ptr;
+        return n;
+    }
     int a_const = def_op_is(fn, def, d->a, IR_CONST);
     int b_const = def_op_is(fn, def, d->b, IR_CONST);
     int a_stack = ra_is_stack_base(fn, def, d->a, 0);
@@ -791,7 +802,14 @@ static LiveInfo *compute_liveness(const IRFunction *fn) {
         } else {
             liv[v].live_start = liv[v].def_point >= 0 ? liv[v].def_point
                                 : liv[v].use_points[0];
-            liv[v].live_end   = liv[v].use_points[liv[v].num_uses - 1];
+            /* Fold extras are appended after the forward scan, so the last
+             * slot is not always the latest use. */
+            int last_use = liv[v].use_points[0];
+            for (size_t u = 1; u < liv[v].num_uses; u++) {
+                if (liv[v].use_points[u] > last_use)
+                    last_use = liv[v].use_points[u];
+            }
+            liv[v].live_end = last_use;
         }
     }
 

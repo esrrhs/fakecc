@@ -1586,7 +1586,12 @@ static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
     }
     if (ptr < 0 || ptr >= fn->next_value_id || def[ptr] < 0) return n;
     const IRInst *d = &fn->insts.data[def[ptr]];
-    if (d->op != IR_ADD) return n;
+    if (d->op != IR_ADD) {
+        if (target_current()->objfmt == TARGET_OBJFMT_PE
+            && ra_is_gaddr(fn, def, ptr) && n < cap)
+            extra[n++] = ptr;
+        return n;
+    }
     int a_const = def_op_is(fn, def, d->a, IR_CONST);
     int b_const = def_op_is(fn, def, d->b, IR_CONST);
     int a_stack = ra_is_stack_base(fn, def, d->a, 0);
@@ -1729,7 +1734,12 @@ static LiveInfo *compute_liveness(const IRFunction *fn) {
         } else {
             liv[v].live_start = liv[v].def_point >= 0 ? liv[v].def_point
                                 : liv[v].use_points[0];
-            liv[v].live_end = liv[v].use_points[liv[v].num_uses - 1];
+            int last_use = liv[v].use_points[0];
+            for (size_t u = 1; u < liv[v].num_uses; u++) {
+                if (liv[v].use_points[u] > last_use)
+                    last_use = liv[v].use_points[u];
+            }
+            liv[v].live_end = last_use;
         }
     }
     return liv;
