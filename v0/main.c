@@ -2358,7 +2358,10 @@ int main(int argc, char **argv) {
             }
             char *fake = path_join(pp->dir, "_.c");
             if (is_rt) emit_set_object_mode(1);
-            if (lower_tu(&pp->files[f], fake, &mods[mi], opt_level, want_debug, &pkg) != FAKECC_OK)
+            int file_opt = opt_level;
+            if (runtime.strcmp(pp->name, rt_pkg_name()) == 0 && file_opt < 1)
+                file_opt = 1;
+            if (lower_tu(&pp->files[f], fake, &mods[mi], file_opt, want_debug, &pkg) != FAKECC_OK)
                 runtime.exit(1);
             if (is_rt) {
                 emit_set_object_mode(0);

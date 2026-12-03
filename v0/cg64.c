@@ -1750,6 +1750,7 @@ static int fp_spill(const C64 *c, IRValue v) {
 struct C64DbgObs {
     int var;
     int value;
+    int addr_slot;
     size_t pc;
     int is_const;
     int64_t const_imm;
@@ -4378,13 +4379,13 @@ static void emit_call(C64 *c, const IRInst *s) {
     }
     if (s->call_name && runtime.strcmp(s->call_name, "__fakecc_setjmp_regs") == 0
         && s->call_nargs >= 1) {
-        int buf = load_ptrv(c, s->call_args[0], -1);
-        if (buf != A64_X16) {
-            a64_mov_reg(a, A64_X16, buf, 1);
-            buf = A64_X16;
+        int slot = load_ptrv(c, s->call_args[0], -1);
+        if (slot != A64_X16) {
+            a64_mov_reg(a, A64_X16, slot, 1);
+            slot = A64_X16;
         }
         for (int i = 0; i < 10; i++)
-            a64_str64(a, A64_X19 + i, buf, 24 + 8 * i);
+            a64_str64(a, A64_X19 + i, slot, 8 * i);
         return;
     }
     if (s->call_name && emit_pac_builtin(c, s)) {
@@ -6021,6 +6022,7 @@ static void emit_function(C64 *c, int fi) {
                 }
                 dbg_obs[num_dbg_obs].var = s->imm;
                 dbg_obs[num_dbg_obs].value = (s->d == 2) ? -1 : s->a;
+                dbg_obs[num_dbg_obs].addr_slot = (s->d == 1) ? s->b : -1;
                 dbg_obs[num_dbg_obs].pc = a->code.len;
                 dbg_obs[num_dbg_obs].is_const = (s->d == 2);
                 dbg_obs[num_dbg_obs].const_imm = (s->d == 2) ? s->float_imm : 0;
@@ -6432,8 +6434,9 @@ static void emit_function(C64 *c, int fi) {
                 a64_mov_reg(a, A64_X16, buf, 1);
                 buf = A64_X16;
             }
+            a64_ldr64(a, A64_X17, buf, 24);
             for (int i = 0; i < 10; i++)
-                a64_ldr64(a, A64_X19 + i, buf, 24 + 8 * i);
+                a64_ldr64(a, A64_X19 + i, A64_X17, 8 * i);
             a64_ldr64(a, A64_X0, buf, 8);
             a64_ldr64(a, A64_X1, buf, 16);
             a64_ldr64(a, A64_FP, buf, 0);
@@ -6807,6 +6810,12 @@ int dreg;
                     off = 0;
                     dreg = -1;
                     cimm = dbg_obs[k].const_imm;
+                } else if (dbg_obs[k].addr_slot >= 0
+                           && dbg_obs[k].addr_slot < nv
+                           && c->alloca_off[dbg_obs[k].addr_slot] != 0) {
+                    lk = DBG_LOC_FBREG_VALUE;
+                    off = c->alloca_off[dbg_obs[k].addr_slot];
+                    dreg = -1;
                 } else {
                     value_home64(c, dbg_obs[k].value, &lk, &off, &dreg);
                 }

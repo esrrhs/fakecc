@@ -364,6 +364,7 @@ static int fp_spill(const C64 *c, IRValue v) {
 typedef struct {
     int   var;    /* index into fn->dbg_vars       */
     int   value;  /* SSA value holding it from here */
+    int   addr_slot; /* d==1: pinned alloca, value is gone */
     size_t pc;    /* code offset of the marker      */
     int   is_const;
     int64_t const_imm;
@@ -3407,18 +3408,19 @@ static void emit_call(C64 *c, const IRInst *s) {
         emit_syscall(c, s);
         return;
     }
-    /* Snapshot x19..x28 at buf+24.  Done before the ordinary argument
-     * shuffle so a callee-saved home of the buffer pointer is still the
-     * value setjmp's caller needs restored. */
+    /* Snapshot x19..x28 into the frame slot passed as the argument.
+     * The user's jmp_buf is only five words; it holds this slot's
+     * address at buf[3].  Park the address in x16 before the stores so
+     * a callee-saved home of it is still the value longjmp restores. */
     if (s->call_name && strcmp(s->call_name, "__fakecc_setjmp_regs") == 0
         && s->call_nargs >= 1) {
-        int buf = load_ptrv(c, s->call_args[0], -1);
-        if (buf != A64_X16) {
-            a64_mov_reg(a, A64_X16, buf, 1);
-            buf = A64_X16;
+        int slot = load_ptrv(c, s->call_args[0], -1);
+        if (slot != A64_X16) {
+            a64_mov_reg(a, A64_X16, slot, 1);
+            slot = A64_X16;
         }
         for (int i = 0; i < 10; i++)
-            a64_str64(a, A64_X19 + i, buf, 24 + 8 * i);
+            a64_str64(a, A64_X19 + i, slot, 8 * i);
         return;
     }
     if (s->call_name && emit_pac_builtin(c, s)) {
@@ -5447,6 +5449,7 @@ static void emit_function(C64 *c, int fi) {
                 }
                 dbg_obs[num_dbg_obs].var = s->imm;
                 dbg_obs[num_dbg_obs].value = (s->d == 2) ? -1 : s->a;
+                dbg_obs[num_dbg_obs].addr_slot = (s->d == 1) ? s->b : -1;
                 dbg_obs[num_dbg_obs].pc = a->code.len;
                 dbg_obs[num_dbg_obs].is_const = (s->d == 2);
                 dbg_obs[num_dbg_obs].const_imm = (s->d == 2) ? s->float_imm : 0;
@@ -5890,17 +5893,19 @@ static void emit_function(C64 *c, int fi) {
             break;
         }
         case IR_LONGJMP: {
-            /* buf[0] = fp, buf[1] = resume pc, buf[2] = sp, then the
-             * x19..x28 snapshot taken by __fakecc_setjmp_regs.  Read
-             * every field before writing fp or sp.  The pointer is parked
-             * in x16 so the restored callee-saved registers cannot be it. */
+            /* buf[0] = fp, buf[1] = resume pc, buf[2] = sp, buf[3] =
+             * pointer to the x19..x28 snapshot.  Read every field
+             * before writing fp or sp.  x16 holds the jmp_buf so the
+             * restored callee-saved registers cannot be it; x17 holds
+             * the snapshot. */
             int buf = load_ptrv(c, s->a, -1);
             if (buf != A64_X16) {
                 a64_mov_reg(a, A64_X16, buf, 1);
                 buf = A64_X16;
             }
+            a64_ldr64(a, A64_X17, buf, 24);
             for (int i = 0; i < 10; i++)
-                a64_ldr64(a, A64_X19 + i, buf, 24 + 8 * i);
+                a64_ldr64(a, A64_X19 + i, A64_X17, 8 * i);
             a64_ldr64(a, A64_X0, buf, 8);
             a64_ldr64(a, A64_X1, buf, 16);
             a64_ldr64(a, A64_FP, buf, 0);
@@ -6326,6 +6331,14 @@ static void emit_function(C64 *c, int fi) {
                     off = 0;
                     dreg = -1;
                     cimm = dbg_obs[k].const_imm;
+                } else if (dbg_obs[k].addr_slot >= 0
+                           && dbg_obs[k].addr_slot < nv
+                           && c->alloca_off[dbg_obs[k].addr_slot] != 0) {
+                    /* DCE dropped the IR_ADDR and left the alloca id in
+                     * the marker.  The pointer's value is that slot. */
+                    lk = DBG_LOC_FBREG_VALUE;
+                    off = c->alloca_off[dbg_obs[k].addr_slot];
+                    dreg = -1;
                 } else {
                     value_home64(c, dbg_obs[k].value, &lk, &off, &dreg);
                 }

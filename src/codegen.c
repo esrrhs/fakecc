@@ -7970,6 +7970,23 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
          * branch (optionally through one ==0 / !=0 wrapper, i.e. `!(a<b)`),
          * skip both value-materializing instructions and branch on flags. */
         size_t ninst_f = fn->insts.len ? fn->insts.len : 1;
+        /* Latest instruction that uses each SSA value as a GEP base
+         * (LOAD/STORE address or an 8-byte ADD input).  The memory-ALU
+         * fusion below asks this once per adjacent pair; scanning the
+         * rest of the function there is quadratic on large -O1 bodies
+         * such as the compiler's own passes. */
+        int *gep_last = xmalloc((size_t)nvals_f * sizeof(int));
+        for (int gi = 0; gi < nvals_f; gi++) gep_last[gi] = -1;
+        for (size_t wk = 0; wk < fn->insts.len; wk++) {
+            const IRInst *w = &fn->insts.data[wk];
+            if ((w->op == IR_LOAD_PTR || w->op == IR_STORE_PTR)
+                && w->a >= 0 && w->a < nvals_f)
+                gep_last[w->a] = (int)wk;
+            if (w->op == IR_ADD && w->width == 8) {
+                if (w->a >= 0 && w->a < nvals_f) gep_last[w->a] = (int)wk;
+                if (w->b >= 0 && w->b < nvals_f) gep_last[w->b] = (int)wk;
+            }
+        }
         char *fused_skip = xmalloc(ninst_f);
         char *mask_nop = xmalloc(ninst_f);
         int *fused_cmp_at = xmalloc(ninst_f * sizeof(int));
@@ -9655,24 +9672,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 int64_t dummy_c = 0;
                 if (ssa_const_imm_chain(fn, ssa_def, other, &dummy_c)) continue;
                 /* Never fuse LOAD_PTR into an 8-byte ADD that may be peeled
-                 * by fold_gep (fold_gep would read the skipped load's reg). */
-                if (al->op == IR_ADD && al->width == 8) {
-                    int used_in_gep = 0;
-                    for (size_t wk = uj + 2; wk < fn->insts.len; wk++) {
-                        const IRInst *w = &fn->insts.data[wk];
-                        if ((w->op == IR_LOAD_PTR || w->op == IR_STORE_PTR)
-                            && w->a == al->dst) {
-                            used_in_gep = 1;
-                            break;
-                        }
-                        if (w->op == IR_ADD && w->width == 8
-                            && (w->a == al->dst || w->b == al->dst)) {
-                            used_in_gep = 1;
-                            break;
-                        }
-                    }
-                    if (used_in_gep) continue;
-                }
+                 * by fold_gep (fold_gep would read the skipped load's reg).
+                 * gep_last is the latest such use; the ADD's own dest is
+                 * not an input of itself, so a later use is >= uj+2. */
+                if (al->op == IR_ADD && al->width == 8
+                    && gep_last[al->dst] >= (int)uj + 2)
+                    continue;
             }
             /* Exclude bare RIP/TLS addresses here; handle local_abs_af,
              * AF_SIB, AF_RBP_IDX, folded [rbp+off], and plain (%ptr). */
@@ -14863,6 +14868,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         sib_remat_def = NULL;
         sib_remat_alloca = NULL;
         sib_remat_skip = NULL;
+        free(gep_last);
         free(fused_skip);
         free(carry_hi_at);
         free(carry_is_sub);

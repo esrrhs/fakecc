@@ -1263,7 +1263,14 @@ int main(int argc, char **argv) {
              * own relocations, and this is exactly what a `-c` input looks
              * like to the rest of the link. */
             if (is_rt) emit_set_object_mode(1);
-            if (lower_tu(&pp->files[f], fake, &mods[mi], opt_level, want_debug, &pkg) != FAKECC_OK)
+            /* User -O0 stays -O0.  The builtin runtime is the same code a
+             * default -O1 link already compiles; an -O0 memcpy/malloc/strcmp
+             * is what makes a fakecc -O0 compiler lose the self-host gate
+             * to the gcc -O0 compiler, which links libc. */
+            int file_opt = opt_level;
+            if (strcmp(pp->name, rt_pkg_name()) == 0 && file_opt < 1)
+                file_opt = 1;
+            if (lower_tu(&pp->files[f], fake, &mods[mi], file_opt, want_debug, &pkg) != FAKECC_OK)
                 exit(1);
             if (is_rt) {
                 emit_set_object_mode(0);

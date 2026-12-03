@@ -7901,6 +7901,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         codegen_mark_needed_and_uses(ir, fn, ssa_def, alloca_off, skip_body,
                                     needed, ssa_uses_f, raw_uses, uses_left);
         size_t ninst_f = fn->insts.len ? fn->insts.len : 1;
+        int *gep_last = xmalloc((size_t)nvals_f * sizeof(int));
+        for (int gi = 0; gi < nvals_f; gi++) gep_last[gi] = -1;
+        for (size_t wk = 0; wk < fn->insts.len; wk++) {
+            const IRInst *w = &fn->insts.data[wk];
+            if ((w->op == IR_LOAD_PTR || w->op == IR_STORE_PTR)
+                && w->a >= 0 && w->a < nvals_f)
+                gep_last[w->a] = (int)wk;
+            if (w->op == IR_ADD && w->width == 8) {
+                if (w->a >= 0 && w->a < nvals_f) gep_last[w->a] = (int)wk;
+                if (w->b >= 0 && w->b < nvals_f) gep_last[w->b] = (int)wk;
+            }
+        }
         char *fused_skip = xmalloc(ninst_f);
         char *mask_nop = xmalloc(ninst_f);
         int *fused_cmp_at = xmalloc(ninst_f * sizeof(int));
@@ -9411,23 +9423,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 IRValue other = (al->a == ld->dst) ? al->b : al->a;
                 int64_t dummy_c = 0;
                 if (ssa_const_imm_chain(fn, ssa_def, other, &dummy_c)) continue;
-                if (al->op == IR_ADD && al->width == 8) {
-                    int used_in_gep = 0;
-                    for (size_t wk = uj + 2; wk < fn->insts.len; wk++) {
-                        const IRInst *w = &fn->insts.data[wk];
-                        if ((w->op == IR_LOAD_PTR || w->op == IR_STORE_PTR)
-                            && w->a == al->dst) {
-                            used_in_gep = 1;
-                            break;
-                        }
-                        if (w->op == IR_ADD && w->width == 8
-                            && (w->a == al->dst || w->b == al->dst)) {
-                            used_in_gep = 1;
-                            break;
-                        }
-                    }
-                    if (used_in_gep) continue;
-                }
+                if (al->op == IR_ADD && al->width == 8
+                    && gep_last[al->dst] >= (int)uj + 2)
+                    continue;
             }
             const char *gn = peel_gaddr_name_unique(fn, ssa_def, ld->a);
             if (gn && gaddr_is_local_abs(ir, gn)) continue;
@@ -13985,6 +13983,7 @@ int dreg;
         sib_remat_def = ((void*)0);
         sib_remat_alloca = ((void*)0);
         sib_remat_skip = ((void*)0);
+        runtime.free(gep_last);
         runtime.free(fused_skip);
         runtime.free(carry_hi_at);
         runtime.free(carry_is_sub);
