@@ -5751,8 +5751,12 @@ static void emit_function(C64 *c, int fi) {
             break;
         }
         case IR_BR_TABLE: {
-            /* Linear compare fallback (x86 emits a real jump table). */
-            int idx = load_op(c, s->a, -1);
+            /* Linear compare fallback (x86 emits a real jump table).
+             * The case immediate is materialized in x16.  A spilled index
+             * reloads through the same scratch, so asking load_op to avoid
+             * x16 puts that reload in x17.  Otherwise the compare is
+             * cmp x16, x16 and every value takes the first case. */
+            int idx = load_op(c, s->a, A64_X16);
             int n = s->call_nargs;
             for (int k = 0; k < n; k++) {
                 emit_mov_imm_w(a, A64_X16, k, 1);

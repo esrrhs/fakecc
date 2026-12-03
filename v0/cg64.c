@@ -6306,7 +6306,7 @@ static void emit_function(C64 *c, int fi) {
             break;
         }
         case IR_BR_TABLE: {
-            int idx = load_op(c, s->a, -1);
+            int idx = load_op(c, s->a, A64_X16);
             int n = s->call_nargs;
             for (int k = 0; k < n; k++) {
                 emit_mov_imm_w(a, A64_X16, k, 1);
