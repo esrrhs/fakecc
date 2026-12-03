@@ -4628,6 +4628,13 @@ static int param_is_used(const IRFunction *fn, IRValue v) {
         const IRInst *s = &fn->insts.data[i];
         if (s->op == IR_PARAM) continue;
         if (s->a == v || s->b == v || s->call_callee == v) return 1;
+        /* Liveness counts these.  A parameter used only as a select
+         * condition, or only as an extra return eightbyte, still has to
+         * be copied out of its arrival register: the allocator may home
+         * it elsewhere, and skipping the copy makes the use read whatever
+         * the caller left behind. */
+        if (s->op == IR_SELECT && s->c == v) return 1;
+        if (s->op == IR_RETURN && (s->c == v || s->d == v)) return 1;
         if (s->op == IR_CALL && s->call_args) {
             for (int k = 0; k < s->call_nargs; k++)
                 if (s->call_args[k] == v) return 1;
