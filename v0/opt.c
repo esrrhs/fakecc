@@ -2534,11 +2534,13 @@ static void opt_build_def_counts(const IRFunction *fn, int *def_cnt,
                                  int *unique_def_idx, char *is_const,
                                  int64_t *cval) {
     int nv = fn->next_value_id;
-    runtime.memset(def_cnt, 0, (size_t)nv * sizeof(int));
+    if (nv <= 0) return;
+    size_t nvs = (size_t)nv;
+    runtime.memset(def_cnt, 0, nvs * sizeof(int));
     if (unique_def_idx) {
         for (int v = 0; v < nv; v++) unique_def_idx[v] = -1;
     }
-    if (is_const) runtime.memset(is_const, 0, (size_t)nv);
+    if (is_const) runtime.memset(is_const, 0, nvs);
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *in = &fn->insts.data[i];
         if (in->dst >= 0 && in->dst < nv && !opt_op_vec_store(in->op)) {
@@ -3909,7 +3911,7 @@ static int opt_loop_scalar_promote(const IRModule *ir, IRFunction *fn) {
         int loop_bad = 0;
         const char *cand_name = ((void*)0);
         int cand_w = 0, cand_u = 0, cand_f = 0;
-        int cand_stores = 0, cand_loads = 0;
+        int cand_stores = 0;
         int has_unknown_mem = 0;
         for (size_t bi = 0; bi < nb && !loop_bad; bi++) {
             if (!in_loop[bi]) continue;
@@ -3943,7 +3945,6 @@ static int opt_loop_scalar_promote(const IRModule *ir, IRFunction *fn) {
                                 break;
                             }
                             if (in->op == IR_STORE_PTR) cand_stores++;
-                            else cand_loads++;
                         }
                     } else if (k.obj_kind != 1 && k.obj_kind != 2) {
                         has_unknown_mem = 1;
@@ -5714,8 +5715,12 @@ static int opt_if_convert(IRFunction *fn, int allow_diamond) {
                         if (seen_pv && seen_oth) break;
                     }
                 }
-                if (sel_skip[k] || tv == fv) {
+                if (sel_skip[k] || (tv == fv && tv == pv)) {
                     sel_skip[k] = 1;
+                    continue;
+                }
+                if (tv == fv) {
+                    sel_v[k] = tv;
                     continue;
                 }
                 sel_v[k] = fn->next_value_id++;

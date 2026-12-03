@@ -548,6 +548,61 @@ static void test_opt_o1_select_fold(void) {
     ir_module_free(&mod);
 }
 
+/* ================================================================ */
+/* Test: -O1 diamond if-convert where both arms assign same value   */
+/* Regression test for fuzz seed267: tv == fv != pv must still emit */
+/* COPY(pv, tv) instead of dropping pv's definition.                */
+/* ================================================================ */
+
+static void test_opt_o1_if_convert_diamond_same_val(void) {
+    IRModule mod;
+    ir_module_init(&mod);
+    IRFunction *fn = module_add_fn(&mod, 5);
+    fn->name = xstrdup("ifconv_diamond_same");
+    fn->value_meta_cap = 8;
+    fn->value_width = xmalloc(8 * sizeof(int));
+    fn->value_is_unsigned = xmalloc(8 * sizeof(int));
+    fn->value_is_float = xmalloc(8 * sizeof(int));
+    for (int i = 0; i < 8; i++) {
+        fn->value_width[i] = 8;
+        fn->value_is_unsigned[i] = 0;
+        fn->value_is_float[i] = 0;
+    }
+
+    /* t is multi-def, so trivial-phi copyprop cannot forward pv -> t.
+     * Both diamond arms assign that same t. if-convert must keep a def of
+     * the join value (COPY pv, t); dropping it leaves RETURN's operand dead. */
+    PUSH(IR_PARAM,  0, -1, -1, 0); /* cond */
+    PUSH(IR_PARAM,  1, -1, -1, 1);
+    PUSH(IR_COPY,   3,  1, -1, 0); /* t = p1 */
+    PUSH(IR_PARAM,  2, -1, -1, 2);
+    PUSH(IR_COPY,   3,  2, -1, 0); /* t = p2 (second def) */
+    PUSH(IR_CBR,   -1,  0,  2, 1);
+    PUSH(IR_LABEL, -1, -1, -1, 1);
+    PUSH(IR_COPY,   4,  3, -1, 0); /* pv = t */
+    PUSH(IR_BR,    -1, -1, -1, 3);
+    PUSH(IR_LABEL, -1, -1, -1, 2);
+    PUSH(IR_COPY,   4,  3, -1, 0); /* pv = t */
+    PUSH(IR_BR,    -1, -1, -1, 3);
+    PUSH(IR_LABEL, -1, -1, -1, 3);
+    PUSH(IR_RETURN,-1,  4, -1, 0);
+
+    opt(&mod, 1, 0);
+
+    IRValue ret_v = -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        if (fn->insts.data[i].op == IR_RETURN) ret_v = fn->insts.data[i].a;
+    }
+    T_ASSERT(ret_v >= 0);
+    int ret_defined = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        if (fn->insts.data[i].dst == ret_v) ret_defined = 1;
+    }
+    T_ASSERT(ret_defined);
+
+    ir_module_free(&mod);
+}
+
 /* ---- main ---- */
 
 int main(void) {
@@ -563,5 +618,6 @@ int main(void) {
     test_opt_o1_sroa_bitcast();
     test_opt_o1_inline_static();
     test_opt_o1_select_fold();
+    test_opt_o1_if_convert_diamond_same_val();
     return t_finalize();
 }
