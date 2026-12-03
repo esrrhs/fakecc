@@ -188,6 +188,25 @@ void mem2reg_writeback(
     for (size_t bi = 0; bi < cfg->num; bi++) {
         const CFGBlock *blk = &cfg->blocks[bi];
 
+        /* Identify the terminator (last instruction if BR/CBR/RETURN). */
+        size_t term_idx = blk->end;
+        if (blk->end > blk->start) {
+            IROpcode last_op = fn->insts.data[blk->end - 1].op;
+            if (last_op == IR_BR || last_op == IR_CBR || last_op == IR_BR_TABLE
+                || last_op == IR_JMP_PTR || last_op == IR_RETURN)
+                term_idx = blk->end - 1;
+        }
+
+        /* Emit the block label before any debug marker.  A marker before
+         * the label lands after the previous terminator, and cfg_build
+         * then opens a fall-through block that exists only under -g. */
+        size_t body_i = blk->start;
+        if (body_i < term_idx && !dead[body_i]
+            && fn->insts.data[body_i].op == IR_LABEL) {
+            inst_array_push(&out, fn->insts.data[body_i]);
+            body_i++;
+        }
+
         /* A φ merges several definitions of one source variable, so on entry
          * to this block the variable lives in the φ result.  Record that. */
         if (want_debug) {
@@ -204,17 +223,8 @@ void mem2reg_writeback(
             }
         }
 
-        /* Identify the terminator (last instruction if BR/CBR/RETURN). */
-        size_t term_idx = blk->end;
-        if (blk->end > blk->start) {
-            IROpcode last_op = fn->insts.data[blk->end - 1].op;
-            if (last_op == IR_BR || last_op == IR_CBR || last_op == IR_BR_TABLE
-                || last_op == IR_JMP_PTR || last_op == IR_RETURN)
-                term_idx = blk->end - 1;
-        }
-
         /* Emit non-dead body instructions (everything before the terminator). */
-        for (size_t i = blk->start; i < term_idx; i++) {
+        for (size_t i = body_i; i < term_idx; i++) {
             if (!dead[i])
                 inst_array_push(&out, fn->insts.data[i]);
         }

@@ -620,12 +620,14 @@ static int opt_sroa(IRFunction *fn) {
     }
 
     int fn_has_cf_or_call = 0;
+    size_t fn_nreal = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IROpcode op = fn->insts.data[i].op;
+        if (op == IR_DBG_VALUE) continue;
+        fn_nreal++;
         if (op == IR_BR || op == IR_CBR || op == IR_BR_TABLE
             || op == IR_JMP_PTR || op == IR_CALL) {
             fn_has_cf_or_call = 1;
-            break;
         }
     }
 
@@ -639,7 +641,7 @@ static int opt_sroa(IRFunction *fn) {
         /* Straight-line, call-free, non-static tiny functions with non-union
          * structs are already folded by opt_local_mem while keeping their stack
          * slot for pointer debug info. */
-        if (!fn->is_static && !fn_has_cf_or_call && fn->insts.len <= 25) {
+        if (!fn->is_static && !fn_has_cf_or_call && fn_nreal <= 25) {
             int has_pun = 0;
             for (int f = 0; f < cands[ci].n_fields; f++) {
                 if (cands[ci].fields[f].has_fp_pun) {
@@ -1080,9 +1082,13 @@ static void inline_one_callsite(IRFunction *caller, const IRFunction *callee,
         }
 
         /* Handle bare forwarded call+return inside callee (e.g. call_closure, op_add). */
+        size_t ret_at = i + 1;
+        while (ret_at < callee->insts.len
+               && callee->insts.data[ret_at].op == IR_DBG_VALUE)
+            ret_at++;
         if (in.op == IR_CALL && in.dst < 0 && in.a < 0 && in.imm == 0 && !in.x87_pair
-            && i + 1 < callee->insts.len && callee->insts.data[i + 1].op == IR_RETURN
-            && callee->insts.data[i + 1].a < 0 && callee->ret_is_struct && callee->ret_reg_n > 0) {
+            && ret_at < callee->insts.len && callee->insts.data[ret_at].op == IR_RETURN
+            && callee->insts.data[ret_at].a < 0 && callee->ret_is_struct && callee->ret_reg_n > 0) {
             /* Clone the call, forwarding caller's return destination! */
             in.call_name = in.call_name ? xstrdup(in.call_name) : NULL;
             if (in.call_nargs > 0 && in.call_args) {
@@ -1126,7 +1132,7 @@ static void inline_one_callsite(IRFunction *caller, const IRFunction *callee,
             } else {
                 opt_push_inst(&body, opt_make_inst(IR_BR, -1, -1, -1, ret_label, 0, 0, 0, call.loc));
             }
-            i++; /* consumed the paired IR_RETURN */
+            i = ret_at; /* consumed the paired IR_RETURN */
             continue;
         }
 
@@ -1272,6 +1278,13 @@ static void inline_one_callsite(IRFunction *caller, const IRFunction *callee,
     free(lmap);
 }
 
+static size_t fn_real_insts(const IRFunction *fn) {
+    size_t n = 0;
+    for (size_t i = 0; i < fn->insts.len; i++)
+        if (fn->insts.data[i].op != IR_DBG_VALUE) n++;
+    return n;
+}
+
 static void opt_inline_module(IRModule *ir) {
     size_t nf = ir->functions.len;
     if (nf < 2) return;
@@ -1305,10 +1318,10 @@ static void opt_inline_module(IRModule *ir) {
         int any_inlined = 0;
         for (size_t fi = 0; fi < nf; fi++) {
             IRFunction *caller = &ir->functions.data[fi];
-            if (caller->insts.len > 1500) continue;
+            if (fn_real_insts(caller) > 1500) continue;
             int caller_changed = 0;
             for (size_t ii = 0; ii < caller->insts.len; ii++) {
-                if (caller->insts.len > 2000) break;
+                if (fn_real_insts(caller) > 2000) break;
                 const IRInst *in = &caller->insts.data[ii];
                 if (in->op != IR_CALL || in->call_callee >= 0 || !in->call_name)
                     continue;
@@ -3490,7 +3503,14 @@ static int opt_loop_rotate(IRFunction *fn) {
             int hdr_lbl = (int)fn->insts.data[hb->start].imm;
             const IRInst *cbr = &fn->insts.data[hb->end - 1];
             if (cbr->op != IR_CBR) continue;
-            if (hb->end - hb->start > 10) continue;
+            /* Debug markers sit in the header under -g and must not push a
+             * loop over the size limit that the same loop clears without -g. */
+            {
+                size_t nreal = 0;
+                for (size_t ii = hb->start; ii < hb->end; ii++)
+                    if (fn->insts.data[ii].op != IR_DBG_VALUE) nreal++;
+                if (nreal > 10) continue;
+            }
 
             int t_blk = cfg_find_label(&cfg, (int)cbr->imm);
             int f_blk = cfg_find_label(&cfg, cbr->b);
@@ -3665,7 +3685,9 @@ static int opt_loop_unroll2(IRFunction *fn) {
         int pass_changed = 0;
         for (size_t bi = 0; bi < nb && !pass_changed; bi++) {
             const CFGBlock *blk = &cfg.blocks[bi];
-            size_t blen = blk->end - blk->start;
+            size_t blen = 0;
+            for (size_t ii = blk->start; ii < blk->end; ii++)
+                if (fn->insts.data[ii].op != IR_DBG_VALUE) blen++;
             if (blen < 4 || blen > 52) continue;
             if (fn->insts.data[blk->start].op != IR_LABEL) continue;
             int body_lbl = (int)fn->insts.data[blk->start].imm;
@@ -5370,10 +5392,19 @@ static int opt_jump_thread(IRFunction *fn) {
                 break;
             }
 
-            /* Remaining cases require a bare `LABEL; CBR` block. */
-            if (cb->label < 0 || cb->end - cb->start != 2
+            /* Remaining cases require a bare `LABEL; CBR` block.
+             * IR_DBG_VALUE markers sit between them under -g; counting
+             * them would skip threading and make -g change .text. */
+            if (cb->label < 0 || cb->end <= cb->start
                 || fn->insts.data[cb->start].op != IR_LABEL)
                 continue;
+            {
+                size_t bi = cb->start + 1;
+                while (bi < cb->end && fn->insts.data[bi].op == IR_DBG_VALUE)
+                    bi++;
+                if (bi + 1 != cb->end || fn->insts.data[bi].op != IR_CBR)
+                    continue;
+            }
 
             /* Try Case A (direct thread) then Case B (2-pred split clone) on preds of ci. */
             for (size_t pi = 0; pi < cb->num_preds && !did_one; pi++) {
@@ -5438,7 +5469,10 @@ static int opt_jump_thread(IRFunction *fn) {
                 if (m_start < mblk->end && fn->insts.data[m_start].op == IR_LABEL)
                     m_start++;
                 size_t m_end = ends_br ? (mblk->end - 1) : mblk->end;
-                if (m_end - m_start > 18) continue;
+                size_t nreal = 0;
+                for (size_t ii = m_start; ii < m_end; ii++)
+                    if (fn->insts.data[ii].op != IR_DBG_VALUE) nreal++;
+                if (nreal > 18) continue;
 
                 /* Verify every inst in mblk is clonable and no single-def temp
                  * escapes outside mblk. */
@@ -5452,10 +5486,11 @@ static int opt_jump_thread(IRFunction *fn) {
                         || in->op == IR_BR || in->op == IR_CBR
                         || in->op == IR_BR_TABLE || in->op == IR_JMP_PTR
                         || in->op == IR_RETURN || in->op == IR_LADDR
-                        || in->op == IR_LONGJMP || in->op == IR_DBG_VALUE
+                        || in->op == IR_LONGJMP
                         || opt_op_vec_store(in->op) || in->is_volatile) {
                         clonable = 0; break;
                     }
+                    if (in->op == IR_DBG_VALUE) continue;
                     if (in->dst >= 0 && in->dst < nv) {
                         if (in->dst == cond_v) { clonable = 0; break; }
                         if (def_cnt[in->dst] == 1) m_def[in->dst] = 1;
@@ -5538,6 +5573,7 @@ static int opt_jump_thread(IRFunction *fn) {
                                                   0, 0, 0, cbr->loc));
                 for (size_t ii = m_start; ii < m_end; ii++) {
                     IRInst cl = fn->insts.data[ii];
+                    if (cl.op == IR_DBG_VALUE) continue;
                     if (cl.op != IR_ADDR && cl.a >= 0 && cl.a < nv) cl.a = vmap[cl.a];
                     if (cl.op != IR_CBR && cl.b >= 0 && cl.b < nv) cl.b = vmap[cl.b];
                     if (cl.op == IR_SELECT && cl.c >= 0 && cl.c < nv) cl.c = vmap[cl.c];

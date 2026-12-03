@@ -1283,8 +1283,11 @@ int scalar_cfg_simplify(IRFunction *fn) {
             if (!f && in->a >= 0) {
                 /* Also check same-block def of multi-def boolean phis (from
                  * short-circuit &&/|| after Step 4b drops the join label). */
-                for (size_t k = i; k > 0 && i - k < 8; k--) {
+                int steps = 0;
+                for (size_t k = i; k > 0 && steps < 8; k--) {
                     const IRInst *p = &fn->insts.data[k - 1];
+                    if (p->op == IR_DBG_VALUE) continue;
+                    steps++;
                     if (p->op == IR_LABEL || p->op == IR_BR || p->op == IR_CBR
                         || p->op == IR_BR_TABLE || p->op == IR_JMP_PTR
                         || p->op == IR_RETURN)
@@ -1317,11 +1320,15 @@ int scalar_cfg_simplify(IRFunction *fn) {
         size_t w = 0;
         for (size_t i = 0; i < fn->insts.len; i++) {
             IRInst *in = &fn->insts.data[i];
-            if (in->op == IR_BR && i + 1 < fn->insts.len
-                && fn->insts.data[i + 1].op == IR_LABEL
-                && fn->insts.data[i + 1].imm == in->imm) {
-                changed = 1;
-                continue;
+            if (in->op == IR_BR) {
+                size_t j = i + 1;
+                while (j < fn->insts.len && fn->insts.data[j].op == IR_DBG_VALUE)
+                    j++;
+                if (j < fn->insts.len && fn->insts.data[j].op == IR_LABEL
+                    && fn->insts.data[j].imm == in->imm) {
+                    changed = 1;
+                    continue;
+                }
             }
             if (w != i) fn->insts.data[w] = *in;
             w++;
@@ -1416,11 +1423,14 @@ int scalar_cfg_simplify(IRFunction *fn) {
         if (max_lbl > 0) {
             int *fwd = xmalloc((size_t)max_lbl * sizeof(int));
             for (int l = 0; l < max_lbl; l++) fwd[l] = -1;
-            for (size_t i = 0; i + 1 < fn->insts.len; i++) {
-                if (fn->insts.data[i].op == IR_LABEL
-                    && fn->insts.data[i + 1].op == IR_BR) {
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                if (fn->insts.data[i].op != IR_LABEL) continue;
+                size_t j = i + 1;
+                while (j < fn->insts.len && fn->insts.data[j].op == IR_DBG_VALUE)
+                    j++;
+                if (j < fn->insts.len && fn->insts.data[j].op == IR_BR) {
                     int l1 = (int)fn->insts.data[i].imm;
-                    int l2 = (int)fn->insts.data[i + 1].imm;
+                    int l2 = (int)fn->insts.data[j].imm;
                     if (l1 >= 0 && l1 < max_lbl && l2 >= 0 && l2 < max_lbl && l1 != l2)
                         fwd[l1] = l2;
                 }
@@ -1471,11 +1481,14 @@ int scalar_cfg_simplify(IRFunction *fn) {
                     cbr_v[l] = -1; cbr_t[l] = -1; cbr_f[l] = -1;
                 }
                 int any_cbr = 0;
-                for (size_t i = 0; i + 1 < fn->insts.len; i++) {
-                    if (fn->insts.data[i].op == IR_LABEL
-                        && fn->insts.data[i + 1].op == IR_CBR) {
+                for (size_t i = 0; i < fn->insts.len; i++) {
+                    if (fn->insts.data[i].op != IR_LABEL) continue;
+                    size_t j = i + 1;
+                    while (j < fn->insts.len && fn->insts.data[j].op == IR_DBG_VALUE)
+                        j++;
+                    if (j < fn->insts.len && fn->insts.data[j].op == IR_CBR) {
                         int l = (int)fn->insts.data[i].imm;
-                        const IRInst *cb = &fn->insts.data[i + 1];
+                        const IRInst *cb = &fn->insts.data[j];
                         if (l >= 0 && l < max_lbl && cb->a >= 0
                             && cb->imm >= 0 && cb->imm < max_lbl
                             && cb->b >= 0 && cb->b < max_lbl
@@ -1499,8 +1512,11 @@ int scalar_cfg_simplify(IRFunction *fn) {
                         /* Scan back in the same block for the latest def of cv. */
                         int found = 0;
                         int64_t kval = 0;
-                        for (size_t k = i; k > 0 && i - k < 8; k--) {
+                        int steps = 0;
+                        for (size_t k = i; k > 0 && steps < 8; k--) {
                             const IRInst *p = &fn->insts.data[k - 1];
+                            if (p->op == IR_DBG_VALUE) continue;
+                            steps++;
                             if (p->op == IR_LABEL || p->op == IR_BR
                                 || p->op == IR_CBR || p->op == IR_BR_TABLE
                                 || p->op == IR_JMP_PTR || p->op == IR_RETURN)

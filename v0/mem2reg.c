@@ -1126,6 +1126,19 @@ void mem2reg_writeback(
     inst_array_init(&out);
     for (size_t bi = 0; bi < cfg->num; bi++) {
         const CFGBlock *blk = &cfg->blocks[bi];
+        size_t term_idx = blk->end;
+        if (blk->end > blk->start) {
+            IROpcode last_op = fn->insts.data[blk->end - 1].op;
+            if (last_op == IR_BR || last_op == IR_CBR || last_op == IR_BR_TABLE
+                || last_op == IR_JMP_PTR || last_op == IR_RETURN)
+                term_idx = blk->end - 1;
+        }
+        size_t body_i = blk->start;
+        if (body_i < term_idx && !dead[body_i]
+            && fn->insts.data[body_i].op == IR_LABEL) {
+            inst_array_push(&out, fn->insts.data[body_i]);
+            body_i++;
+        }
         if (want_debug) {
             for (size_t phi_i = 0; phi_i < block_phi_info[bi].num_phis; phi_i++) {
                 IRPhi *phi = &block_phi_info[bi].phis[phi_i];
@@ -1139,14 +1152,7 @@ void mem2reg_writeback(
                 inst_array_push(&out, marker);
             }
         }
-        size_t term_idx = blk->end;
-        if (blk->end > blk->start) {
-            IROpcode last_op = fn->insts.data[blk->end - 1].op;
-            if (last_op == IR_BR || last_op == IR_CBR || last_op == IR_BR_TABLE
-                || last_op == IR_JMP_PTR || last_op == IR_RETURN)
-                term_idx = blk->end - 1;
-        }
-        for (size_t i = blk->start; i < term_idx; i++) {
+        for (size_t i = body_i; i < term_idx; i++) {
             if (!dead[i])
                 inst_array_push(&out, fn->insts.data[i]);
         }

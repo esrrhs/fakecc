@@ -5493,7 +5493,8 @@ static int gep_const_only_gap(const IRFunction *fn, int lo, int hi) {
     int k;
     if (lo < 0 || hi < 0 || lo >= hi) return lo == hi;
     for (k = lo + 1; k < hi; k++) {
-        if (fn->insts.data[k].op != IR_CONST)
+        IROpcode op = fn->insts.data[k].op;
+        if (op != IR_CONST && op != IR_DBG_VALUE)
             return 0;
     }
     return 1;
@@ -6451,6 +6452,13 @@ static int can_remat_sib_index(const IRFunction *fn, const int *def,
                                IRValue v) {
     return remat_sib_index(((void*)0), fn, def, ra, alloca_off, v, REG_RCX, 0);
 }
+static int cg_real_delta(const IRFunction *fn, int earlier, size_t later) {
+    if (!fn || earlier < 0 || (size_t)earlier >= later) return -1;
+    int n = 0;
+    for (size_t k = (size_t)earlier + 1; k < later; k++)
+        if (fn->insts.data[k].op != IR_DBG_VALUE) n++;
+    return n;
+}
 static IRValue memop_folded_sib_idx(const IRModule *ir, const IRFunction *fn,
                                     const int *def, const int *alloca_off,
                                     const int *raw_uses, const IRInst *inst,
@@ -6486,7 +6494,7 @@ static IRValue memop_folded_sib_idx(const IRModule *ir, const IRFunction *fn,
         int af_sole = ptr < 0 || !raw_uses || raw_uses[ptr] <= 1;
         int af_adj = ptr >= 0 && ptr < fn->next_value_id
                      && def[ptr] >= 0
-                     && (size_t)def[ptr] + 1 == ii
+                     && cg_real_delta(fn, def[ptr], ii) == 0
                      && af_sole;
         if (local_abs_af(ir, fn, def, alloca_off, ptr,
                          &af_base, &af_idx, &af_sc, &af_disp))
@@ -6845,7 +6853,7 @@ static int deref_folds_addr(const IRModule *ir, const IRFunction *fn,
     if (kind == AF_NONE) return 0;
     if (af_disp_only_ok(fn, def, v, base, idx)) return 1;
     if (raw_uses && raw_uses[v] > 1) return 0;
-    return (size_t)def[v] + 1 == ii;
+    return cg_real_delta(fn, def[v], ii) == 0;
 }
 static void codegen_mark_inst_roots(char *needed, int *uses,
                                     const int *raw_uses, const int *uses_left,
@@ -6876,7 +6884,8 @@ static void codegen_mark_inst_roots(char *needed, int *uses,
                     return;
             }
             int adjacent = inst->a >= 0 && inst->a < fn->next_value_id
-                           && def[inst->a] >= 0 && (size_t)def[inst->a] + 1 == ii;
+                           && def[inst->a] >= 0
+                           && cg_real_delta(fn, def[inst->a], ii) == 0;
             int sole_use = inst->a < 0 || raw_uses[inst->a] <= 1;
             int af_ok = 0;
             int fp_scalar = value_is_float_class(fn, inst->dst)
@@ -6946,7 +6955,8 @@ static void codegen_mark_inst_roots(char *needed, int *uses,
                 }
             }
             int adjacent = inst->a >= 0 && inst->a < fn->next_value_id
-                           && def[inst->a] >= 0 && (size_t)def[inst->a] + 1 == ii;
+                           && def[inst->a] >= 0
+                           && cg_real_delta(fn, def[inst->a], ii) == 0;
             int sole_use = inst->a < 0 || raw_uses[inst->a] <= 1;
             int af_ok = 0;
             int fp_scalar = value_is_float_class(fn, inst->b)
@@ -7933,10 +7943,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int is_int_cmp = (w->op == IR_EQ || w->op == IR_NE || w->op == IR_LT
                               || w->op == IR_LE || w->op == IR_GT || w->op == IR_GE);
             int ci = -1, invert = 0;
-            if (is_int_cmp && (size_t)wi + 1 == uj && ssa_uses_f[w->dst] == 1) {
+            if (is_int_cmp && cg_real_delta(fn, wi, uj) == 0 && ssa_uses_f[w->dst] == 1) {
                 ci = wi;
             } else if ((w->op == IR_EQ || w->op == IR_NE)
-                       && (size_t)wi + 1 == uj && ssa_uses_f[w->dst] == 1
+                       && cg_real_delta(fn, wi, uj) == 0 && ssa_uses_f[w->dst] == 1
                        && w->a >= 0 && w->a < fn->next_value_id
                        && ssa_def[w->a] >= 0) {
                 int64_t wz;
@@ -8055,7 +8065,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (cb->a >= 0 && cb->a < nvals_f && raw_uses[cb->a] == 1
                     && value_unique_def(fn, cb->a) && ssa_def[cb->a] >= 0) {
                     int cand_ai = ssa_def[cb->a];
-                    if (cand_ai < (int)uj && (int)uj - cand_ai <= 5) {
+                    int real_gap = 0;
+                    for (int gk = cand_ai + 1; gk < (int)uj; gk++)
+                        if (fn->insts.data[gk].op != IR_DBG_VALUE) real_gap++;
+                    if (cand_ai < (int)uj && real_gap <= 4) {
                         const IRInst *b0 = &fn->insts.data[cand_ai];
                         int gap_ok = (b0->op == IR_BAND && !b0->is_float);
                         if (gap_ok && cand_ai + 1 < (int)uj) {
@@ -8092,7 +8105,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     && ssa_const_imm(fn, ssa_def, cmp->b, &cz) && cz == 0
                     && cmp->a >= 0 && cmp->a < nvals_f && raw_uses[cmp->a] == 1
                     && value_unique_def(fn, cmp->a) && ssa_def[cmp->a] >= 0
-                    && ssa_def[cmp->a] + 1 == ci) {
+                    && cg_real_delta(fn, ssa_def[cmp->a], (size_t)ci) == 0) {
                     ai = ssa_def[cmp->a];
                     inv = ((cmp->op == IR_EQ) ? 1 : 0) ^ (fused_inv_at[uj] ? 1 : 0);
                 }
@@ -9336,7 +9349,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 IRValue ab = -1, ai = -1; int asc = 0, adisp = 0;
                 int k = classify_ptr_addr(fn, ssa_def, alloca_off, st->a,
                                           &ab, &ai, &asc, &adisp);
-                int ok_skip = ((size_t)ssa_def[st->a] + 1 == uj
+                int ok_skip = (cg_real_delta(fn, ssa_def[st->a], uj) == 0
                                && (k == AF_SIB || k == AF_RBP_IDX))
                               || (k == AF_SIB
                                   && af_disp_only_ok(fn, ssa_def, st->a, ab, ai));
@@ -10054,7 +10067,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         int af_sole = ld->a < 0 || raw_uses[ld->a] <= 1;
                         int af_adj = ld->a >= 0 && ld->a < fn->next_value_id
                                      && ssa_def[ld->a] >= 0
-                                     && (size_t)ssa_def[ld->a] + 1 == ldi
+                                     && cg_real_delta(fn, ssa_def[ld->a], ldi) == 0
                                      && af_sole;
                         if (local_abs_af(ir, fn, ssa_def, alloca_off, ld->a,
                                          &af_base, &af_idx, &af_sc, &af_disp)) {
@@ -11057,7 +11070,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 int af_sole = inst->a < 0 || raw_uses[inst->a] <= 1;
                 int af_adj = inst->a >= 0 && inst->a < fn->next_value_id
                              && ssa_def[inst->a] >= 0
-                             && (size_t)ssa_def[inst->a] + 1 == j
+                             && cg_real_delta(fn, ssa_def[inst->a], j) == 0
                              && af_sole;
                 {
                     int fp_scalar = value_is_float_class(fn, inst->dst)
@@ -11266,12 +11279,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 int af_sole = inst->a < 0 || raw_uses[inst->a] <= 1;
                 int af_adj = inst->a >= 0 && inst->a < fn->next_value_id
                              && ssa_def[inst->a] >= 0
-                             && (size_t)ssa_def[inst->a] + 1 == j
+                             && cg_real_delta(fn, ssa_def[inst->a], j) == 0
                              && af_sole;
                 if (!af_adj && ptr_rmw_op[j] != 0 && inst->a >= 0
                     && inst->a < fn->next_value_id && raw_uses[inst->a] == 2
                     && ssa_def[inst->a] >= 0 && j >= 3
-                    && (size_t)ssa_def[inst->a] + 1 == j - 2) {
+                    && cg_real_delta(fn, ssa_def[inst->a], j) == 2) {
                     af_adj = 1;
                 }
                 {
@@ -13315,7 +13328,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         int af_sole = ld->a < 0 || raw_uses[ld->a] <= 1;
                         int af_adj = ld->a >= 0 && ld->a < fn->next_value_id
                                      && ssa_def[ld->a] >= 0
-                                     && (size_t)ssa_def[ld->a] + 1 == ldi
+                                     && cg_real_delta(fn, ssa_def[ld->a], ldi) == 0
                                      && af_sole;
                         if (local_abs_af(ir, fn, ssa_def, alloca_off, ld->a,
                                          &af_base, &af_idx, &af_sc, &af_disp)) {
@@ -13839,6 +13852,24 @@ int dreg;
                         lk = DBG_LOC_FBREG_VALUE;
                         off = alloca_off[dbg_obs[k].addr_slot];
                         dreg = -1;
+                    } else if (dbg_obs[k].value >= 0 && dbg_obs[k].value < nvals_f
+                               && ret_only[dbg_obs[k].value]
+                               && ssa_def[dbg_obs[k].value] >= 0) {
+                        IROpcode dop = fn->insts.data[ssa_def[dbg_obs[k].value]].op;
+                        if (dop == IR_ADD || dop == IR_SUB || dop == IR_BAND
+                            || dop == IR_BOR || dop == IR_BXOR || dop == IR_MUL
+                            || dop == IR_NEG || dop == IR_BNOT
+                            || dop == IR_SHL || dop == IR_SHR || dop == IR_ROL
+                            || dop == IR_EQ || dop == IR_NE
+                            || dop == IR_LT || dop == IR_LE
+                            || dop == IR_GT || dop == IR_GE) {
+                            lk = DBG_LOC_REG;
+                            off = 0;
+                            dreg = reg_to_dwarf(REG_RAX);
+                        } else {
+                            value_home(fn, dbg_obs[k].value, gp_spill_area,
+                                       ssa_def, alloca_off, &lk, &off, &dreg);
+                        }
                     } else {
                         value_home(fn, dbg_obs[k].value, gp_spill_area,
                                    ssa_def, alloca_off, &lk, &off, &dreg);
