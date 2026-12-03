@@ -1245,6 +1245,41 @@ static void dce_keep_line_anchors(IRFunction *fn, char *live_inst, size_t ni) {
     }
     runtime.free(covered);
 }
+static void mark_int_const_use(IRFunction *fn, const int *defi, int nv, IRValue v) {
+    if (v < 0 || v >= nv) return;
+    int di = defi[v];
+    if (di >= 0) fn->insts.data[di].alloca_bytes = 1;
+}
+static void mark_used_int_consts(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0) return;
+    int *defi = xmalloc((size_t)nv * sizeof(int));
+    for (int i = 0; i < nv; i++) defi[i] = -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_CONST && !in->is_float && in->dst >= 0 && in->dst < nv)
+            defi[in->dst] = (int)i;
+    }
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_DBG_VALUE || in->op == IR_LABEL || in->op == IR_BR)
+            continue;
+        mark_int_const_use(fn, defi, nv, in->a);
+        if (in->op != IR_CBR && in->op != IR_CALL)
+            mark_int_const_use(fn, defi, nv, in->b);
+        if (in->op == IR_RETURN || in->op == IR_SELECT)
+            mark_int_const_use(fn, defi, nv, in->c);
+        if (in->op == IR_RETURN)
+            mark_int_const_use(fn, defi, nv, in->d);
+        if (in->op == IR_CALL)
+            mark_int_const_use(fn, defi, nv, in->call_callee);
+        if ((in->op == IR_CALL || in->op == IR_ASM) && in->call_args) {
+            for (int k = 0; k < in->call_nargs; k++)
+                mark_int_const_use(fn, defi, nv, in->call_args[k]);
+        }
+    }
+    runtime.free(defi);
+}
 static int scalar_dce_o1(IRFunction *fn) {
     int nv = fn->next_value_id;
     size_t ni = fn->insts.len;
@@ -1377,11 +1412,17 @@ static int scalar_dce_o1(IRFunction *fn) {
             int idx = def_inst[di];
             IRInst *def = &fn->insts.data[idx];
             if (def->op == IR_CONST && !def->is_float) {
-                dv->float_imm = def->imm;
-                dv->is_unsigned = def->is_unsigned;
-                dv->a = -1;
-                dv->b = -1;
-                dv->d = 2;
+                if (live_inst[idx] || def->alloca_bytes) {
+                    dv->float_imm = def->imm;
+                    dv->is_unsigned = def->is_unsigned;
+                    dv->a = -1;
+                    dv->b = -1;
+                    dv->d = 2;
+                } else {
+                    dv->a = -1;
+                    dv->b = -1;
+                    dv->d = 0;
+                }
             } else if (!live_inst[idx] && def->op == IR_ADDR) {
                 dv->b = def->a;
                 dv->a = -1;
@@ -2583,6 +2624,7 @@ void scalar_opt_o1(IRFunction *fn) {
     peephole_o1_mode = 1;
     for (int iter = 0; iter < 16; iter++) {
         int changed = 0;
+        mark_used_int_consts(fn);
         changed |= scalar_copyprop(fn);
         changed |= scalar_constfold(fn);
         changed |= scalar_peephole(fn);
