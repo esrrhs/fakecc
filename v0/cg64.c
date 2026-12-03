@@ -4376,6 +4376,17 @@ static void emit_call(C64 *c, const IRInst *s) {
         emit_syscall(c, s);
         return;
     }
+    if (s->call_name && runtime.strcmp(s->call_name, "__fakecc_setjmp_regs") == 0
+        && s->call_nargs >= 1) {
+        int buf = load_ptrv(c, s->call_args[0], -1);
+        if (buf != A64_X16) {
+            a64_mov_reg(a, A64_X16, buf, 1);
+            buf = A64_X16;
+        }
+        for (int i = 0; i < 10; i++)
+            a64_str64(a, A64_X19 + i, buf, 24 + 8 * i);
+        return;
+    }
     if (s->call_name && emit_pac_builtin(c, s)) {
         return;
     }
@@ -6417,15 +6428,17 @@ static void emit_function(C64 *c, int fi) {
         }
         case IR_LONGJMP: {
             int buf = load_ptrv(c, s->a, -1);
-            int pc = A64_X0;
-            int spv = A64_X1;
-            if (buf == pc) pc = A64_X16;
-            if (buf == spv) spv = A64_X17;
-            a64_ldr64(a, pc, buf, 8);
-            a64_ldr64(a, spv, buf, 16);
+            if (buf != A64_X16) {
+                a64_mov_reg(a, A64_X16, buf, 1);
+                buf = A64_X16;
+            }
+            for (int i = 0; i < 10; i++)
+                a64_ldr64(a, A64_X19 + i, buf, 24 + 8 * i);
+            a64_ldr64(a, A64_X0, buf, 8);
+            a64_ldr64(a, A64_X1, buf, 16);
             a64_ldr64(a, A64_FP, buf, 0);
-            mov_sp_like(a, A64_SP, spv);
-            a64_br_reg(a, pc);
+            mov_sp_like(a, A64_SP, A64_X1);
+            a64_br_reg(a, A64_X0);
             break;
         }
         case IR_DYN_ALLOCA: {

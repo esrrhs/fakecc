@@ -8205,6 +8205,29 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
             IRValue buf_off16 = emit_bin_w(fn, IR_ADD, buf_ptr, c16, 8, 1, e->loc);
             emit_inst_w(fn, IR_STORE_PTR, -1, buf_off16, sp_val, 0, 8, 1, e->loc);
 
+            /* arm64 longjmp restores fp/sp and jumps to the resume label
+             * without the epilogues of the frames it unwound, so x19..x28
+             * would still hold the failing callee's values.  Snapshot them
+             * here.  x86 keeps the previous lowering: its setjmp tests
+             * already pass, and baking the snapshot into every linked
+             * runtime would change unrelated .text. */
+            if (target_current()->arch == TARGET_ARCH_ARM64) {
+                IRInst inst;
+                memset(&inst, 0, sizeof(inst));
+                inst.c = -1;
+                inst.d = -1;
+                inst.op = IR_CALL;
+                inst.dst = -1;
+                inst.a = -1;
+                inst.b = -1;
+                inst.loc = e->loc;
+                inst.call_name = xstrdup("__fakecc_setjmp_regs");
+                inst.call_callee = -1;
+                ir_call_reserve_args(&inst, 1);
+                inst.call_args[0] = buf_ptr;
+                ir_inst_array_push(&fn->insts, inst);
+            }
+
             emit_br(fn, L_cont, e->loc);
             emit_label(fn, L_resume, e->loc);
             IRValue addr_ret2 = emit_bin_w(fn, IR_ADDR, ret_slot, -1, 8, 1, e->loc);
