@@ -1242,6 +1242,22 @@ static size_t emit_plt_entry(Buffer *code, size_t idx, size_t plt0_off,
     runtime.memcpy(code->data + pjmp, &rel, 4);
     return start;
 }
+static void append_prio_array(Buffer *dst, const Buffer *src, int **concat_prio,
+                              const int *src_prio) {
+    size_t before = dst->len;
+    buffer_append(dst, src->data, src->len);
+    size_t nnew = dst->len / 8;
+    size_t nold = before / 8;
+    if (nnew == 0) return;
+    *concat_prio = runtime.realloc(*concat_prio, nnew * sizeof(int));
+    if (!*concat_prio) { runtime.fprintf(runtime.stderr, "fakecc: OOM\n"); runtime.exit(1); }
+    for (size_t s = nold; s < nnew; s++)
+        (*concat_prio)[s] = 65535;
+    if (src_prio && src->len > 0) {
+        size_t ms = src->len / 8;
+        runtime.memcpy(*concat_prio + nold, src_prio, ms * sizeof(int));
+    }
+}
 struct ArrSlotOrd { int prio; size_t idx; };typedef struct ArrSlotOrd ArrSlotOrd;
 static void sort_array_slots(Buffer *arr, int *prio, size_t **remap) {
     size_t nslots = arr->len / 8;
@@ -1394,40 +1410,10 @@ Buffer finiarr;
         tbss_size += m->tbss_size;
         pad_buf_to(&initarr, m->init_array_align ? m->init_array_align : 8);
         mod_init_off[i] = initarr.len;
-        {
-            size_t before = initarr.len;
-            buffer_append(&initarr, m->init_array.data, m->init_array.len);
-            size_t nnew = initarr.len / 8;
-            size_t nold = before / 8;
-            if (nnew > 0) {
-                concat_init_prio = runtime.realloc(concat_init_prio, nnew * sizeof(int));
-                if (!concat_init_prio) { runtime.fprintf(runtime.stderr, "fakecc: OOM\n"); runtime.exit(1); }
-                for (size_t s = nold; s < nnew; s++)
-                    concat_init_prio[s] = 65535;
-                if (m->init_prio) {
-                    size_t ms = m->init_array.len / 8;
-                    runtime.memcpy(concat_init_prio + nold, m->init_prio, ms * sizeof(int));
-                }
-            }
-        }
+        append_prio_array(&initarr, &m->init_array, &concat_init_prio, m->init_prio);
         pad_buf_to(&finiarr, m->fini_array_align ? m->fini_array_align : 8);
         mod_fini_off[i] = finiarr.len;
-        {
-            size_t before = finiarr.len;
-            buffer_append(&finiarr, m->fini_array.data, m->fini_array.len);
-            size_t nnew = finiarr.len / 8;
-            size_t nold = before / 8;
-            if (nnew > 0) {
-                concat_fini_prio = runtime.realloc(concat_fini_prio, nnew * sizeof(int));
-                if (!concat_fini_prio) { runtime.fprintf(runtime.stderr, "fakecc: OOM\n"); runtime.exit(1); }
-                for (size_t s = nold; s < nnew; s++)
-                    concat_fini_prio[s] = 65535;
-                if (m->fini_prio) {
-                    size_t ms = m->fini_array.len / 8;
-                    runtime.memcpy(concat_fini_prio + nold, m->fini_prio, ms * sizeof(int));
-                }
-            }
-        }
+        append_prio_array(&finiarr, &m->fini_array, &concat_fini_prio, m->fini_prio);
     }
     size_t *init_remap = ((void*)0), *fini_remap = ((void*)0);
     sort_array_slots(&initarr, concat_init_prio, &init_remap);

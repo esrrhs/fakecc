@@ -1003,6 +1003,27 @@ static size_t emit_plt_entry(Buffer *code, size_t idx, size_t plt0_off,
 /* emit_link                                                           */
 /* ================================================================== */
 
+/* Snapshot the destination length inside this function.  In the big
+ * linker, a copy of that length taken before buffer_append was read back
+ * as the post-append length, so new constructor slots kept priority 0
+ * and ran in source order. */
+static void append_prio_array(Buffer *dst, const Buffer *src, int **concat_prio,
+                              const int *src_prio) {
+    size_t before = dst->len;
+    buffer_append(dst, src->data, src->len);
+    size_t nnew = dst->len / 8;
+    size_t nold = before / 8;
+    if (nnew == 0) return;
+    *concat_prio = realloc(*concat_prio, nnew * sizeof(int));
+    if (!*concat_prio) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
+    for (size_t s = nold; s < nnew; s++)
+        (*concat_prio)[s] = INIT_PRIO_DEFAULT;
+    if (src_prio && src->len > 0) {
+        size_t ms = src->len / 8;
+        memcpy(*concat_prio + nold, src_prio, ms * sizeof(int));
+    }
+}
+
 typedef struct { int prio; size_t idx; } ArrSlotOrd;
 
 /* Stable sort of 8-byte constructor/destructor slots by priority (smaller first).
@@ -1177,40 +1198,10 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
         tbss_size += m->tbss_size;
         pad_buf_to(&initarr, m->init_array_align ? m->init_array_align : 8);
         mod_init_off[i] = initarr.len;
-        {
-            size_t before = initarr.len;
-            buffer_append(&initarr, m->init_array.data, m->init_array.len);
-            size_t nnew = initarr.len / 8;
-            size_t nold = before / 8;
-            if (nnew > 0) {
-                concat_init_prio = realloc(concat_init_prio, nnew * sizeof(int));
-                if (!concat_init_prio) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
-                for (size_t s = nold; s < nnew; s++)
-                    concat_init_prio[s] = INIT_PRIO_DEFAULT;
-                if (m->init_prio) {
-                    size_t ms = m->init_array.len / 8;
-                    memcpy(concat_init_prio + nold, m->init_prio, ms * sizeof(int));
-                }
-            }
-        }
+        append_prio_array(&initarr, &m->init_array, &concat_init_prio, m->init_prio);
         pad_buf_to(&finiarr, m->fini_array_align ? m->fini_array_align : 8);
         mod_fini_off[i] = finiarr.len;
-        {
-            size_t before = finiarr.len;
-            buffer_append(&finiarr, m->fini_array.data, m->fini_array.len);
-            size_t nnew = finiarr.len / 8;
-            size_t nold = before / 8;
-            if (nnew > 0) {
-                concat_fini_prio = realloc(concat_fini_prio, nnew * sizeof(int));
-                if (!concat_fini_prio) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
-                for (size_t s = nold; s < nnew; s++)
-                    concat_fini_prio[s] = INIT_PRIO_DEFAULT;
-                if (m->fini_prio) {
-                    size_t ms = m->fini_array.len / 8;
-                    memcpy(concat_fini_prio + nold, m->fini_prio, ms * sizeof(int));
-                }
-            }
-        }
+        append_prio_array(&finiarr, &m->fini_array, &concat_fini_prio, m->fini_prio);
     }
     size_t *init_remap = NULL, *fini_remap = NULL;
     sort_array_slots(&initarr, concat_init_prio, &init_remap);
