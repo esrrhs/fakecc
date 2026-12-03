@@ -188,12 +188,16 @@ struct IRDebugVar {
     int num_members;
     int alloca_ssa;
     int param_idx;
+    unsigned char *const_bytes;
+    int const_len;
 };typedef struct IRDebugVar IRDebugVar;
 struct ExtractedMarker {
     int var;
     int value;
     int addr_slot;
     int pos;
+    int is_const;
+    int64_t const_imm;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {
     char *name;
@@ -1116,6 +1120,7 @@ void ir_module_free(IRModule *m) {
         for (size_t d = 0; d < m->functions.data[i].num_dbg_vars; d++) {
             IRDebugVar *dv = &m->functions.data[i].dbg_vars[d];
             runtime.free(dv->name);
+            runtime.free(dv->const_bytes);
             runtime.free(dv->struct_tag);
             for (int mi = 0; mi < dv->num_members; mi++)
                 runtime.free(dv->members[mi].name);

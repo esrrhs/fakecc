@@ -135,7 +135,13 @@ typedef enum {
      * (DW_OP_fbreg <off> DW_OP_stack_value).  Used for a pointer local
      * that uniquely holds &pinned_alloca, whose ADDR SSA may never be
      * materialized into a register because memory ops fold to [rbp+off]. */
-    DBG_LOC_FBREG_VALUE = 5
+    DBG_LOC_FBREG_VALUE = 5,
+    /* DW_OP_consts <const_imm> DW_OP_stack_value.  The SSA value was an
+     * integer constant that codegen never put in a register. */
+    DBG_LOC_CONST = 6,
+    /* DW_OP_implicit_value.  The object's bytes are `implicit` (a constant
+     * array or struct that SROA removed from the frame). */
+    DBG_LOC_IMPLICIT = 7
 } DebugLocKind;
 
 /* One entry of a DWARF location list: over [pc_start, pc_end) within the
@@ -148,6 +154,7 @@ typedef struct {
     DebugLocKind loc_kind;
     int rbp_offset;
     int dwarf_reg;
+    int64_t const_imm;  /* DBG_LOC_CONST */
 } DebugLocRange;
 
 /* One field of a DBG_TY_STRUCT, used to emit DW_TAG_member.  Nested structs
@@ -184,6 +191,10 @@ typedef struct {
     DebugLocKind loc_kind;
     int rbp_offset;     /* DBG_LOC_FBREG / DBG_LOC_FBREG_VALUE */
     int dwarf_reg;      /* DBG_LOC_REG (x86-64 DWARF numbering) */
+    int64_t const_imm;  /* DBG_LOC_CONST */
+    unsigned char *implicit; /* DBG_LOC_IMPLICIT, not owned by a copied var
+                              * until debug_var_copy duplicates it */
+    int implicit_len;
     char *sym_name;     /* DBG_LOC_ADDR: ELF symbol name */
     /* DBG_LOC_ADDR's other spelling: the section the object lives in and its
      * offset there.  The ELF linker rebases m->syms[].value onto the linked

@@ -106,7 +106,10 @@ typedef enum {
      * treat it as invisible — it is NOT a use for DCE/liveness and takes no
      * part in value renumbering — so that -g cannot change generated code.
      * If `a`'s definition is optimized away, renumber sets `a` to -1 and the
-     * variable is reported as unavailable over that range. */
+     * variable is reported as unavailable over that range.
+     * `d == 2` is the exception scalar DCE records before it deletes an
+     * IR_CONST: `a` is -1 and `float_imm` holds the constant bits, so a
+     * debugger can still print the value (DW_OP_consts). */
     IR_DBG_VALUE,
     IR_ASM,         /* GNU inline asm: call_name=template; call_args =
                      *   [0..imm) output addresses, [imm..nargs) input values;
@@ -247,6 +250,12 @@ typedef struct {
     int num_members;
     int alloca_ssa;       /* IR_ALLOCA dst for locals/pinned params; -1 else */
     int param_idx;        /* SysV param index for IR_DBG_PARAM; -1 else */
+    /* Constant object image captured when SROA deletes an alloca whose
+     * stores were all compile-time constants.  Debug info only: it does
+     * not keep the stores, so -g and non-g emit the same .text.  NULL when
+     * the home is still a frame slot or the image is not a constant. */
+    unsigned char *const_bytes;
+    int const_len;
 } IRDebugVar;
 
 /* Debug marker held outside fn->insts during register allocation.  Says "from
@@ -259,6 +268,8 @@ typedef struct {
     int value;     /* SSA value ref (post-renumbering) */
     int addr_slot; /* alloca id when dead IR_ADDR was collapsed, else -1 */
     int pos;       /* number of real instructions before this marker */
+    int is_const;  /* d==2: value was folded to a constant */
+    int64_t const_imm;
 } ExtractedMarker;
 
 typedef struct {

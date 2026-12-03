@@ -188,12 +188,16 @@ struct IRDebugVar {
     int num_members;
     int alloca_ssa;
     int param_idx;
+    unsigned char *const_bytes;
+    int const_len;
 };typedef struct IRDebugVar IRDebugVar;
 struct ExtractedMarker {
     int var;
     int value;
     int addr_slot;
     int pos;
+    int is_const;
+    int64_t const_imm;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {
     char *name;
@@ -1186,6 +1190,61 @@ int64_t rv;
     const_cache_free(&cc);
     return changed;
 }
+static int fn_has_backedge(const IRFunction *fn) {
+    int max_lbl = -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL && in->imm > max_lbl) max_lbl = (int)in->imm;
+        else if (in->op == IR_BR_TABLE || in->op == IR_JMP_PTR) return 1;
+    }
+    if (max_lbl < 0) return 0;
+    if (max_lbl > 100000) return 1;
+    char *seen = xmalloc((size_t)max_lbl + 1);
+    runtime.memset(seen, 0, (size_t)max_lbl + 1);
+    int back = 0;
+    for (size_t i = 0; i < fn->insts.len && !back; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL && in->imm >= 0 && in->imm <= max_lbl)
+            seen[in->imm] = 1;
+        else if (in->op == IR_BR) {
+            if (in->imm >= 0 && in->imm <= max_lbl && seen[in->imm]) back = 1;
+        } else if (in->op == IR_CBR) {
+            if ((in->imm >= 0 && in->imm <= max_lbl && seen[in->imm])
+                || (in->b >= 0 && in->b <= max_lbl && seen[in->b]))
+                back = 1;
+        }
+    }
+    runtime.free(seen);
+    return back;
+}
+static void dce_keep_line_anchors(IRFunction *fn, char *live_inst, size_t ni) {
+    if (fn_has_backedge(fn)) return;
+    int max_line = 0;
+    for (size_t i = 0; i < ni; i++) {
+        int line = fn->insts.data[i].loc.line;
+        if (line > max_line) max_line = line;
+    }
+    if (max_line <= 0 || max_line > 1000000) return;
+    char *covered = xmalloc((size_t)max_line + 1);
+    runtime.memset(covered, 0, (size_t)max_line + 1);
+    for (size_t i = 0; i < ni; i++) {
+        if (!live_inst[i]) continue;
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_DBG_VALUE) continue;
+        if (in->loc.line > 0 && in->loc.line <= max_line)
+            covered[in->loc.line] = 1;
+    }
+    for (size_t i = 0; i < ni; i++) {
+        if (live_inst[i]) continue;
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_CONST || in->is_float) continue;
+        int line = in->loc.line;
+        if (line <= 0 || line > max_line || covered[line]) continue;
+        live_inst[i] = 1;
+        covered[line] = 1;
+    }
+    runtime.free(covered);
+}
 static int scalar_dce_o1(IRFunction *fn) {
     int nv = fn->next_value_id;
     size_t ni = fn->insts.len;
@@ -1311,17 +1370,26 @@ static int scalar_dce_o1(IRFunction *fn) {
     }
     for (size_t i = 0; i < ni; i++) {
         IRInst *dv = &fn->insts.data[i];
-        if (dv->op != IR_DBG_VALUE || dv->a < 0 || dv->a >= nv) continue;
+        if (dv->op != IR_DBG_VALUE || dv->d == 2) continue;
+        if (dv->a < 0 || dv->a >= nv) continue;
         int di = def_head[dv->a];
         if (di >= 0 && def_next[di] < 0) {
             int idx = def_inst[di];
-            if (!live_inst[idx] && fn->insts.data[idx].op == IR_ADDR) {
-                dv->b = fn->insts.data[idx].a;
+            IRInst *def = &fn->insts.data[idx];
+            if (def->op == IR_CONST && !def->is_float) {
+                dv->float_imm = def->imm;
+                dv->is_unsigned = def->is_unsigned;
+                dv->a = -1;
+                dv->b = -1;
+                dv->d = 2;
+            } else if (!live_inst[idx] && def->op == IR_ADDR) {
+                dv->b = def->a;
                 dv->a = -1;
                 dv->d = 1;
             }
         }
     }
+    dce_keep_line_anchors(fn, live_inst, ni);
     int changed = 0;
     size_t w = 0;
     for (size_t i = 0; i < ni; i++) {
@@ -2429,6 +2497,7 @@ void scalar_renumber(IRFunction *fn) {
         IRInst *inst = &fn->insts.data[i];
         if (inst->op == IR_LABEL || inst->op == IR_BR) continue;
         if (inst->op == IR_DBG_VALUE) {
+            if (inst->d == 2) continue;
             if (inst->a >= 0 && inst->a < max_vid) inst->a = map[inst->a];
             if (inst->d == 1 && inst->b >= 0 && inst->b < max_vid)
                 inst->b = map[inst->b];

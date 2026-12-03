@@ -188,12 +188,16 @@ struct IRDebugVar {
     int num_members;
     int alloca_ssa;
     int param_idx;
+    unsigned char *const_bytes;
+    int const_len;
 };typedef struct IRDebugVar IRDebugVar;
 struct ExtractedMarker {
     int var;
     int value;
     int addr_slot;
     int pos;
+    int is_const;
+    int64_t const_imm;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {
     char *name;
@@ -993,7 +997,9 @@ enum DebugLocKind {
     DBG_LOC_REG = 2,
     DBG_LOC_ADDR = 3,
     DBG_LOC_ENTRY_VALUE = 4,
-    DBG_LOC_FBREG_VALUE = 5
+    DBG_LOC_FBREG_VALUE = 5,
+    DBG_LOC_CONST = 6,
+    DBG_LOC_IMPLICIT = 7
 };typedef enum DebugLocKind DebugLocKind;
 struct DebugLocRange {
     size_t pc_start;
@@ -1001,6 +1007,7 @@ struct DebugLocRange {
     DebugLocKind loc_kind;
     int rbp_offset;
     int dwarf_reg;
+    int64_t const_imm;
 };typedef struct DebugLocRange DebugLocRange;
 struct DebugMember {
     char *name;
@@ -1027,6 +1034,9 @@ struct DebugVar {
     DebugLocKind loc_kind;
     int rbp_offset;
     int dwarf_reg;
+    int64_t const_imm;
+    unsigned char *implicit;
+    int implicit_len;
     char *sym_name;
     int addr_sect;
     size_t addr_off;
@@ -1366,6 +1376,8 @@ static void extract_markers(IRFunction *fn, ExtractedMarker **out, int *nout) {
         (*out)[*nout].value = in->a;
         (*out)[*nout].addr_slot = (in->d == 1) ? in->b : -1;
         (*out)[*nout].pos = pos;
+        (*out)[*nout].is_const = (in->d == 2);
+        (*out)[*nout].const_imm = (in->d == 2) ? in->float_imm : 0;
         (*nout)++;
     }
     fn->insts.len = w;
@@ -1384,9 +1396,11 @@ static void reinsert_markers(IRFunction *fn, ExtractedMarker *markers, int nmark
             marker.op = IR_DBG_VALUE;
             marker.dst = -1;
             marker.imm = markers[mi].var;
-            marker.a = markers[mi].value;
+            marker.a = markers[mi].is_const ? -1 : markers[mi].value;
             marker.b = markers[mi].addr_slot;
-            marker.d = (markers[mi].addr_slot >= 0) ? 1 : -1;
+            marker.d = markers[mi].is_const ? 2
+                     : (markers[mi].addr_slot >= 0) ? 1 : -1;
+            marker.float_imm = markers[mi].is_const ? markers[mi].const_imm : 0;
             if (out.len >= out.cap) { out.cap *= 2; out.data = xrealloc(out.data, out.cap * sizeof(IRInst)); }
             out.data[out.len++] = marker;
             mi++;
@@ -1401,9 +1415,11 @@ static void reinsert_markers(IRFunction *fn, ExtractedMarker *markers, int nmark
         marker.op = IR_DBG_VALUE;
         marker.dst = -1;
         marker.imm = markers[mi].var;
-        marker.a = markers[mi].value;
+        marker.a = markers[mi].is_const ? -1 : markers[mi].value;
         marker.b = markers[mi].addr_slot;
-        marker.d = (markers[mi].addr_slot >= 0) ? 1 : -1;
+        marker.d = markers[mi].is_const ? 2
+                 : (markers[mi].addr_slot >= 0) ? 1 : -1;
+        marker.float_imm = markers[mi].is_const ? markers[mi].const_imm : 0;
         if (out.len >= out.cap) { out.cap *= 2; out.data = xrealloc(out.data, out.cap * sizeof(IRInst)); }
         out.data[out.len++] = marker;
         mi++;
@@ -1901,6 +1917,58 @@ static int opt_sroa(IRFunction *fn) {
         runtime.free(def_cnt); runtime.free(is_const); runtime.free(cval);
         runtime.free(alloca_idx); runtime.free(cands);
         return 0;
+    }
+    if (fn->num_dbg_vars > 0) {
+        for (int ci = 0; ci < ncands; ci++) {
+            SroaInfo *si = &cands[ci];
+            if (!si->eligible) continue;
+            int vi = -1;
+            for (size_t dv = 0; dv < fn->num_dbg_vars; dv++) {
+                if (fn->dbg_vars[dv].alloca_ssa == si->alloca_v) {
+                    vi = (int)dv;
+                    break;
+                }
+            }
+            if (vi < 0) continue;
+            IRDebugVar *dv = &fn->dbg_vars[vi];
+            int nbytes = dv->width > 0 ? dv->width : si->bytes;
+            if (nbytes <= 0 || nbytes > 256 || nbytes != si->bytes) continue;
+            unsigned char *img = xmalloc((size_t)nbytes);
+            char *filled = xmalloc((size_t)nbytes);
+            runtime.memset(img, 0, (size_t)nbytes);
+            runtime.memset(filled, 0, (size_t)nbytes);
+            int ok = 1;
+            for (size_t i = 0; i < fn->insts.len && ok; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_STORE_PTR || in->a < 0 || in->a >= nv) continue;
+                if (ptr_ci[in->a] != ci) continue;
+                int off = ptr_off[in->a];
+                int w = in->width;
+                if (in->b < 0 || in->b >= nv || !is_const[in->b]
+                    || in->is_float || w < 1 || off < 0 || off + w > nbytes) {
+                    ok = 0;
+                    break;
+                }
+                uint64_t bits = (uint64_t)cval[in->b];
+                for (int b = 0; b < w; b++) {
+                    img[off + b] = (unsigned char)(bits >> (8 * b));
+                    filled[off + b] = 1;
+                }
+            }
+            if (ok) {
+                for (int b = 0; b < nbytes; b++) {
+                    if (!filled[b]) { ok = 0; break; }
+                }
+            }
+            if (ok) {
+                runtime.free(dv->const_bytes);
+                dv->const_bytes = img;
+                dv->const_len = nbytes;
+            } else {
+                runtime.free(img);
+            }
+            runtime.free(filled);
+        }
     }
     IRInstArray out;
     out.data = ((void*)0); out.len = 0; out.cap = 0;
@@ -4677,11 +4745,11 @@ static int opt_loop_unroll2(IRFunction *fn) {
             int limit_is_const = is_const[limit];
             if (limit_is_const) {
                 if (cmp_uns) {
-                    if ((uint64_t)(uint32_t)cval[limit] < (uint64_t)(2 * step)) {
+                    if ((uint64_t)(uint32_t)cval[limit] < (uint64_t)(8 * step)) {
                         runtime.free(def_in_blk); continue;
                     }
                 } else {
-                    if (cval[limit] < 2 * step) {
+                    if (cval[limit] < 8 * step) {
                         runtime.free(def_in_blk); continue;
                     }
                 }

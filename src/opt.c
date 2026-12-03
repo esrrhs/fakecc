@@ -58,6 +58,8 @@ static void extract_markers(IRFunction *fn, ExtractedMarker **out, int *nout) {
         (*out)[*nout].value = in->a;
         (*out)[*nout].addr_slot = (in->d == 1) ? in->b : -1;
         (*out)[*nout].pos = pos;
+        (*out)[*nout].is_const = (in->d == 2);
+        (*out)[*nout].const_imm = (in->d == 2) ? in->float_imm : 0;
         (*nout)++;
     }
     fn->insts.len = w;
@@ -84,9 +86,11 @@ static void reinsert_markers(IRFunction *fn, ExtractedMarker *markers, int nmark
             marker.op = IR_DBG_VALUE;
             marker.dst = -1;
             marker.imm = markers[mi].var;
-            marker.a = markers[mi].value;
+            marker.a = markers[mi].is_const ? -1 : markers[mi].value;
             marker.b = markers[mi].addr_slot;
-            marker.d = (markers[mi].addr_slot >= 0) ? 1 : -1;
+            marker.d = markers[mi].is_const ? 2
+                     : (markers[mi].addr_slot >= 0) ? 1 : -1;
+            marker.float_imm = markers[mi].is_const ? markers[mi].const_imm : 0;
             if (out.len >= out.cap) { out.cap *= 2; out.data = xrealloc(out.data, out.cap * sizeof(IRInst)); }
             out.data[out.len++] = marker;
             mi++;
@@ -102,9 +106,11 @@ static void reinsert_markers(IRFunction *fn, ExtractedMarker *markers, int nmark
         marker.op = IR_DBG_VALUE;
         marker.dst = -1;
         marker.imm = markers[mi].var;
-        marker.a = markers[mi].value;
+        marker.a = markers[mi].is_const ? -1 : markers[mi].value;
         marker.b = markers[mi].addr_slot;
-        marker.d = (markers[mi].addr_slot >= 0) ? 1 : -1;
+        marker.d = markers[mi].is_const ? 2
+                 : (markers[mi].addr_slot >= 0) ? 1 : -1;
+        marker.float_imm = markers[mi].is_const ? markers[mi].const_imm : 0;
         if (out.len >= out.cap) { out.cap *= 2; out.data = xrealloc(out.data, out.cap * sizeof(IRInst)); }
         out.data[out.len++] = marker;
         mi++;
@@ -669,6 +675,63 @@ static int opt_sroa(IRFunction *fn) {
         free(def_cnt); free(is_const); free(cval);
         free(alloca_idx); free(cands);
         return 0;
+    }
+
+    /* An array (or other aggregate) whose every byte is a constant store
+     * is about to lose its frame slot.  Keep the image on the debug
+     * variable so DWARF can describe it with DW_OP_implicit_value.  This
+     * does not change which instructions are rewritten. */
+    if (fn->num_dbg_vars > 0) {
+        for (int ci = 0; ci < ncands; ci++) {
+            SroaInfo *si = &cands[ci];
+            if (!si->eligible) continue;
+            int vi = -1;
+            for (size_t dv = 0; dv < fn->num_dbg_vars; dv++) {
+                if (fn->dbg_vars[dv].alloca_ssa == si->alloca_v) {
+                    vi = (int)dv;
+                    break;
+                }
+            }
+            if (vi < 0) continue;
+            IRDebugVar *dv = &fn->dbg_vars[vi];
+            int nbytes = dv->width > 0 ? dv->width : si->bytes;
+            if (nbytes <= 0 || nbytes > 256 || nbytes != si->bytes) continue;
+            unsigned char *img = xmalloc((size_t)nbytes);
+            char *filled = xmalloc((size_t)nbytes);
+            memset(img, 0, (size_t)nbytes);
+            memset(filled, 0, (size_t)nbytes);
+            int ok = 1;
+            for (size_t i = 0; i < fn->insts.len && ok; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_STORE_PTR || in->a < 0 || in->a >= nv) continue;
+                if (ptr_ci[in->a] != ci) continue;
+                int off = ptr_off[in->a];
+                int w = in->width;
+                if (in->b < 0 || in->b >= nv || !is_const[in->b]
+                    || in->is_float || w < 1 || off < 0 || off + w > nbytes) {
+                    ok = 0;
+                    break;
+                }
+                uint64_t bits = (uint64_t)cval[in->b];
+                for (int b = 0; b < w; b++) {
+                    img[off + b] = (unsigned char)(bits >> (8 * b));
+                    filled[off + b] = 1;
+                }
+            }
+            if (ok) {
+                for (int b = 0; b < nbytes; b++) {
+                    if (!filled[b]) { ok = 0; break; }
+                }
+            }
+            if (ok) {
+                free(dv->const_bytes);
+                dv->const_bytes = img;
+                dv->const_len = nbytes;
+            } else {
+                free(img);
+            }
+            free(filled);
+        }
     }
 
     /* Rebuild instruction array: replace SROA'd allocas at their declaration
@@ -3806,15 +3869,19 @@ static int opt_loop_unroll2(IRFunction *fn) {
                 free(def_in_blk);
                 continue;
             }
-            /* Require constant positive limit >= 2*step OR safe runtime guard. */
+            /* Require a constant trip of at least 8 steps.  A 4x unroll of a
+             * 7-iteration loop puts the body's source line on several PCs;
+             * a debugger breaks only the first, so `continue` never lands on
+             * the later iterations.  Longer counted loops, and every loop
+             * whose limit is not a constant, still unroll. */
             int limit_is_const = is_const[limit];
             if (limit_is_const) {
                 if (cmp_uns) {
-                    if ((uint64_t)(uint32_t)cval[limit] < (uint64_t)(2 * step)) {
+                    if ((uint64_t)(uint32_t)cval[limit] < (uint64_t)(8 * step)) {
                         free(def_in_blk); continue;
                     }
                 } else {
-                    if (cval[limit] < 2 * step) {
+                    if (cval[limit] < 8 * step) {
                         free(def_in_blk); continue;
                     }
                 }

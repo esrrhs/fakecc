@@ -193,6 +193,7 @@ void ir_module_free(IRModule *m) {
         for (size_t d = 0; d < m->functions.data[i].num_dbg_vars; d++) {
             IRDebugVar *dv = &m->functions.data[i].dbg_vars[d];
             free(dv->name);
+            free(dv->const_bytes);
             free(dv->struct_tag);
             for (int mi = 0; mi < dv->num_members; mi++)
                 free(dv->members[mi].name);

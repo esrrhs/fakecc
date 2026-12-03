@@ -117,7 +117,9 @@ enum DebugLocKind {
     DBG_LOC_REG = 2,
     DBG_LOC_ADDR = 3,
     DBG_LOC_ENTRY_VALUE = 4,
-    DBG_LOC_FBREG_VALUE = 5
+    DBG_LOC_FBREG_VALUE = 5,
+    DBG_LOC_CONST = 6,
+    DBG_LOC_IMPLICIT = 7
 };typedef enum DebugLocKind DebugLocKind;
 struct DebugLocRange {
     size_t pc_start;
@@ -125,6 +127,7 @@ struct DebugLocRange {
     DebugLocKind loc_kind;
     int rbp_offset;
     int dwarf_reg;
+    int64_t const_imm;
 };typedef struct DebugLocRange DebugLocRange;
 struct DebugMember {
     char *name;
@@ -151,6 +154,9 @@ struct DebugVar {
     DebugLocKind loc_kind;
     int rbp_offset;
     int dwarf_reg;
+    int64_t const_imm;
+    unsigned char *implicit;
+    int implicit_len;
     char *sym_name;
     int addr_sect;
     size_t addr_off;
@@ -455,12 +461,16 @@ struct IRDebugVar {
     int num_members;
     int alloca_ssa;
     int param_idx;
+    unsigned char *const_bytes;
+    int const_len;
 };typedef struct IRDebugVar IRDebugVar;
 struct ExtractedMarker {
     int var;
     int value;
     int addr_slot;
     int pos;
+    int is_const;
+    int64_t const_imm;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {
     char *name;
@@ -4051,6 +4061,8 @@ struct DbgObs {
     int value;
     int addr_slot;
     size_t pc;
+    int is_const;
+    int64_t const_imm;
 };typedef struct DbgObs DbgObs;
 static void collect_callee_saved(const RAResult *ra, const IRFunction *fn,
                                  int used[7],
@@ -4725,7 +4737,8 @@ static void value_home(const IRFunction *fn, int v, int gp_spill_area,
     }
 }
 static void dbg_var_add_range(DebugVar *dv, size_t pc_start, size_t pc_end,
-                              DebugLocKind kind, int rbp_offset, int dwarf_reg) {
+                              DebugLocKind kind, int rbp_offset, int dwarf_reg,
+                              int64_t const_imm) {
     if (kind == DBG_LOC_NONE || pc_end <= pc_start) return;
     if (dv->num_ranges >= dv->cap_ranges) {
         dv->cap_ranges = dv->cap_ranges ? dv->cap_ranges * 2 : 4;
@@ -4738,6 +4751,7 @@ static void dbg_var_add_range(DebugVar *dv, size_t pc_start, size_t pc_end,
     r->loc_kind = kind;
     r->rbp_offset = rbp_offset;
     r->dwarf_reg = dwarf_reg;
+    r->const_imm = const_imm;
 }
 static void cv_u8(Buffer *b, uint8_t v) { buffer_append(b, (const char *)&v, 1); }
 static void cv_uleb(Buffer *b, uint64_t v) {
@@ -9872,9 +9886,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         dbg_obs = xrealloc(dbg_obs, cap_dbg_obs * sizeof(DbgObs));
                     }
                     dbg_obs[num_dbg_obs].var = inst->imm;
-                    dbg_obs[num_dbg_obs].value = inst->a;
+                    dbg_obs[num_dbg_obs].value = (inst->d == 2) ? -1 : inst->a;
                     dbg_obs[num_dbg_obs].addr_slot = (inst->d == 1) ? inst->b : -1;
                     dbg_obs[num_dbg_obs].pc = out->text.len;
+                    dbg_obs[num_dbg_obs].is_const = (inst->d == 2);
+                    dbg_obs[num_dbg_obs].const_imm = (inst->d == 2) ? inst->float_imm : 0;
                     num_dbg_obs++;
                 }
                 continue;
@@ -9906,8 +9922,24 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         continue;
                     if (is_foldable_addr_copy(fn, ssa_def, inst))
                         continue;
-                    if (inst->op == IR_CONST && !inst->is_float && !value_is_ld(fn, inst->dst))
+                    if (inst->op == IR_CONST && !inst->is_float && !value_is_ld(fn, inst->dst)) {
+                        if (inst->dst >= 0 && inst->dst < nvals_f
+                            && raw_uses[inst->dst] == 0 && inst->loc.line > 0) {
+                            if (want_debug && inst->loc.file) {
+                                if (!prologue_end_found
+                                    && inst->loc.line != fn->loc.line) {
+                                    prologue_end_pc = out->text.len;
+                                    prologue_end_found = 1;
+                                }
+                                emit_module_add_dbg_line(out, inst->loc.file,
+                                                         inst->loc.line,
+                                                         inst->loc.col,
+                                                         out->text.len);
+                            }
+                            emit_byte(&out->text, 0x90);
+                        }
                         continue;
+                    }
                     if (inst->op == IR_GADDR) {
                         const char *gn = inst->call_name;
                         if (gn && gaddr_is_local_abs(ir, gn))
@@ -13803,14 +13835,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         int dreg = arrive_is_xmm[p] ? (17 + arrive_reg[p])
                                                      : reg_to_dwarf(arrive_reg[p]);
                         dbg_var_add_range(&dv, start_offset, prologue_end_pc,
-                                          DBG_LOC_REG, 0, dreg);
+                                          DBG_LOC_REG, 0, dreg, 0);
                         dbg_var_add_range(&dv, prologue_end_pc, fn_end_pc,
                                           DBG_LOC_FBREG,
-                                          alloca_off[idv->alloca_ssa], -1);
+                                          alloca_off[idv->alloca_ssa], -1, 0);
                     } else {
                         dv.loc_kind = DBG_LOC_FBREG;
                         dv.rbp_offset = alloca_off[idv->alloca_ssa];
                     }
+                } else if (idv->const_len > 0 && idv->const_bytes) {
+                    dv.loc_kind = DBG_LOC_IMPLICIT;
+                    dv.implicit = idv->const_bytes;
+                    dv.implicit_len = idv->const_len;
                 } else if (idv->kind == IR_DBG_PARAM && idv->param_idx >= 0
                            && idv->param_idx < nparams) {
                     int p = idv->param_idx;
@@ -13835,7 +13871,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                     if (first > start_offset && num_dbg_obs > 0)
                         dbg_var_add_range(&dv, start_offset, first, dv.loc_kind,
-                                          dv.rbp_offset, dv.dwarf_reg);
+                                          dv.rbp_offset, dv.dwarf_reg, 0);
                 }
                 for (size_t k = 0; k < num_dbg_obs; k++) {
                     if (dbg_obs[k].var != (int)di) continue;
@@ -13846,7 +13882,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     DebugLocKind lk;
 int off;
 int dreg;
-                    if (dbg_obs[k].addr_slot >= 0
+                    int64_t cimm = 0;
+                    if (dbg_obs[k].is_const) {
+                        lk = DBG_LOC_CONST;
+                        off = 0;
+                        dreg = -1;
+                        cimm = dbg_obs[k].const_imm;
+                    } else if (dbg_obs[k].addr_slot >= 0
                         && dbg_obs[k].addr_slot < fn->next_value_id
                         && alloca_off[dbg_obs[k].addr_slot] != 0) {
                         lk = DBG_LOC_FBREG_VALUE;
@@ -13874,7 +13916,7 @@ int dreg;
                         value_home(fn, dbg_obs[k].value, gp_spill_area,
                                    ssa_def, alloca_off, &lk, &off, &dreg);
                     }
-                    dbg_var_add_range(&dv, dbg_obs[k].pc, end, lk, off, dreg);
+                    dbg_var_add_range(&dv, dbg_obs[k].pc, end, lk, off, dreg, cimm);
                 }
                 emit_module_add_dbg_var(out, dbg_func_idx, &dv);
                 runtime.free(dv.ranges);

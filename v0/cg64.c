@@ -117,7 +117,9 @@ enum DebugLocKind {
     DBG_LOC_REG = 2,
     DBG_LOC_ADDR = 3,
     DBG_LOC_ENTRY_VALUE = 4,
-    DBG_LOC_FBREG_VALUE = 5
+    DBG_LOC_FBREG_VALUE = 5,
+    DBG_LOC_CONST = 6,
+    DBG_LOC_IMPLICIT = 7
 };typedef enum DebugLocKind DebugLocKind;
 struct DebugLocRange {
     size_t pc_start;
@@ -125,6 +127,7 @@ struct DebugLocRange {
     DebugLocKind loc_kind;
     int rbp_offset;
     int dwarf_reg;
+    int64_t const_imm;
 };typedef struct DebugLocRange DebugLocRange;
 struct DebugMember {
     char *name;
@@ -151,6 +154,9 @@ struct DebugVar {
     DebugLocKind loc_kind;
     int rbp_offset;
     int dwarf_reg;
+    int64_t const_imm;
+    unsigned char *implicit;
+    int implicit_len;
     char *sym_name;
     int addr_sect;
     size_t addr_off;
@@ -455,12 +461,16 @@ struct IRDebugVar {
     int num_members;
     int alloca_ssa;
     int param_idx;
+    unsigned char *const_bytes;
+    int const_len;
 };typedef struct IRDebugVar IRDebugVar;
 struct ExtractedMarker {
     int var;
     int value;
     int addr_slot;
     int pos;
+    int is_const;
+    int64_t const_imm;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {
     char *name;
@@ -1741,6 +1751,8 @@ struct C64DbgObs {
     int var;
     int value;
     size_t pc;
+    int is_const;
+    int64_t const_imm;
 };typedef struct C64DbgObs C64DbgObs;
 static int c64_unique_def(const C64 *c, IRValue v) {
     if (!c || !c->fn || v < 0) return 0;
@@ -1846,7 +1858,8 @@ static void value_home64(C64 *c, int v, DebugLocKind *kind,
     }
 }
 static void dbg_var_add_range64(DebugVar *dv, size_t pc_start, size_t pc_end,
-                                DebugLocKind kind, int fbreg, int dwarf_reg) {
+                                DebugLocKind kind, int fbreg, int dwarf_reg,
+                                int64_t const_imm) {
     if (kind == DBG_LOC_NONE || pc_end <= pc_start) return;
     if (dv->num_ranges >= dv->cap_ranges) {
         dv->cap_ranges = dv->cap_ranges ? dv->cap_ranges * 2 : 4;
@@ -1859,6 +1872,35 @@ static void dbg_var_add_range64(DebugVar *dv, size_t pc_start, size_t pc_end,
     r->loc_kind = kind;
     r->rbp_offset = fbreg;
     r->dwarf_reg = dwarf_reg;
+    r->const_imm = const_imm;
+}
+static int *c64_count_uses(const IRFunction *fn) {
+    int nv = fn->next_value_id > 0 ? fn->next_value_id : 1;
+    int *n = xmalloc((size_t)nv * sizeof(int));
+    runtime.memset(n, 0, (size_t)nv * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+            continue;
+        if (in->op != IR_ADDR && in->a >= 0 && in->a < nv) n[in->a]++;
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+            && in->b >= 0 && in->b < nv)
+            n[in->b]++;
+        if (in->op == IR_RETURN || in->op == IR_SELECT) {
+            if (in->c >= 0 && in->c < nv) n[in->c]++;
+            if (in->op == IR_RETURN && in->d >= 0 && in->d < nv) n[in->d]++;
+        }
+        if (in->op == IR_CALL || in->op == IR_ASM) {
+            if (in->op == IR_CALL && in->call_callee >= 0
+                && in->call_callee < nv)
+                n[in->call_callee]++;
+            for (int k = 0; k < in->call_nargs; k++) {
+                int v = in->call_args[k];
+                if (v >= 0 && v < nv) n[v]++;
+            }
+        }
+    }
+    return n;
 }
 static void fp_frame(C64 *c, int vt, int off, int is_double, int store, int aln) {
     emit_fp_addr_aligned(c, A64_X17, off, aln);
@@ -5948,6 +5990,7 @@ static void emit_function(C64 *c, int fi) {
     c->vararg_off = save_total + 8 * stack_arg_idx;
     int epilog = a64_new_label(a);
     c->epilog_label = epilog;
+    int *val_uses = c64_count_uses(fn);
     for (size_t j = nparams; j < fn->insts.len; j++) {
         const IRInst *s = &fn->insts.data[j];
         if (c64_ir_dump_on())
@@ -5964,8 +6007,10 @@ static void emit_function(C64 *c, int fi) {
                     dbg_obs = xrealloc(dbg_obs, cap_dbg_obs * sizeof(C64DbgObs));
                 }
                 dbg_obs[num_dbg_obs].var = s->imm;
-                dbg_obs[num_dbg_obs].value = s->a;
+                dbg_obs[num_dbg_obs].value = (s->d == 2) ? -1 : s->a;
                 dbg_obs[num_dbg_obs].pc = a->code.len;
+                dbg_obs[num_dbg_obs].is_const = (s->d == 2);
+                dbg_obs[num_dbg_obs].const_imm = (s->d == 2) ? s->float_imm : 0;
                 num_dbg_obs++;
             }
             continue;
@@ -5981,6 +6026,12 @@ static void emit_function(C64 *c, int fi) {
         }
         switch (s->op) {
         case IR_CONST: {
+            if (!s->is_float && !scalar_fp_val(c, s->dst)
+                && s->dst >= 0 && s->dst < fn->next_value_id
+                && val_uses[s->dst] == 0 && s->loc.line > 0) {
+                a64_word(a, 0xD503201Fu);
+                break;
+            }
             if (scalar_fp_val(c, s->dst) || s->is_float) {
                 if (s->width != 4 && s->width != 8)
                     c64_die(c, s, "long double");
@@ -6642,6 +6693,7 @@ static void emit_function(C64 *c, int fi) {
             break;
         }
     }
+    runtime.free(val_uses);
     a64_bind(a, epilog);
     mov_sp_like(a, A64_SP, A64_FP);
     for (int p = 0; p < ncs / 2; p++)
@@ -6700,6 +6752,10 @@ static void emit_function(C64 *c, int fi) {
                 && c->alloca_off[idv->alloca_ssa] != 0) {
                 dv.loc_kind = DBG_LOC_FBREG;
                 dv.rbp_offset = c->alloca_off[idv->alloca_ssa];
+            } else if (idv->const_len > 0 && idv->const_bytes) {
+                dv.loc_kind = DBG_LOC_IMPLICIT;
+                dv.implicit = idv->const_bytes;
+                dv.implicit_len = idv->const_len;
             } else if (idv->kind == IR_DBG_PARAM && idv->param_idx >= 0
                        && nparams > 0 && idv->param_idx < nparams
                        && arrive_kind && arrive_kind[idv->param_idx] != DBG_LOC_NONE) {
@@ -6719,7 +6775,7 @@ static void emit_function(C64 *c, int fi) {
                     if (dbg_obs[k].var == (int)di) { first = dbg_obs[k].pc; break; }
                 }
                 dbg_var_add_range64(&dv, dbg_start, first, dv.loc_kind,
-                                    dv.rbp_offset, dv.dwarf_reg);
+                                    dv.rbp_offset, dv.dwarf_reg, 0);
             }
             for (size_t k = 0; k < num_dbg_obs; k++) {
                 if (dbg_obs[k].var != (int)di) continue;
@@ -6730,8 +6786,16 @@ static void emit_function(C64 *c, int fi) {
                 DebugLocKind lk;
 int off;
 int dreg;
-                value_home64(c, dbg_obs[k].value, &lk, &off, &dreg);
-                dbg_var_add_range64(&dv, dbg_obs[k].pc, end, lk, off, dreg);
+                int64_t cimm = 0;
+                if (dbg_obs[k].is_const) {
+                    lk = DBG_LOC_CONST;
+                    off = 0;
+                    dreg = -1;
+                    cimm = dbg_obs[k].const_imm;
+                } else {
+                    value_home64(c, dbg_obs[k].value, &lk, &off, &dreg);
+                }
+                dbg_var_add_range64(&dv, dbg_obs[k].pc, end, lk, off, dreg, cimm);
             }
             emit_module_add_dbg_var(c->out, dbg_func_idx, &dv);
             runtime.free(dv.ranges);
