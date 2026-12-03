@@ -3,10 +3,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#if defined(__SANITIZE_ADDRESS__) || defined(__has_feature)
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define FAKECC_ASAN 1
+#  endif
+#endif
+#ifdef __SANITIZE_ADDRESS__
+#  define FAKECC_ASAN 1
+#endif
+#ifdef FAKECC_ASAN
 const char *__asan_default_options(void) {
     return "detect_leaks=0";
 }
+#undef FAKECC_ASAN
 #endif
 
 int t_total = 0;
