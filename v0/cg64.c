@@ -358,6 +358,7 @@ enum IROpcode {
     IR_VBAND,
     IR_VBOR,
     IR_VBXOR,
+    IR_VNARROW,
     IR_SITOFP,
     IR_FPTOSI,
     IR_FPEXT,
@@ -1460,6 +1461,9 @@ RAResult *reg_alloc_xmm(const IRFunction *fn);
 void ra_result_free(RAResult *ra);
 void ra_set_reserve_va_scratch(int on);
 void ra_set_o1_mode(int on);
+void ra_set_o2_mode(int on);
+void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
+                            const uint32_t *xmm_masks, int count);
 enum A64GpReg {
     A64_X0 = 0, A64_X1 = 1, A64_X2 = 2, A64_X3 = 3,
     A64_X4 = 4, A64_X5 = 5, A64_X6 = 6, A64_X7 = 7,

@@ -85,6 +85,7 @@ enum IROpcode {
     IR_VBAND,
     IR_VBOR,
     IR_VBXOR,
+    IR_VNARROW,
     IR_SITOFP,
     IR_FPTOSI,
     IR_FPEXT,
@@ -1583,13 +1584,191 @@ static int match_pack32_pair(const IRFunction *fn, const int *udef,
     }
     return 0;
 }
+static int opt_like_float(const IRFunction *fn, IRValue v) {
+    if (!fn || !fn->value_is_float || v < 0 || v >= fn->value_meta_cap) return 0;
+    return fn->value_is_float[v] != 0;
+}
+static int peephole_select(IRFunction *fn, const ConstCache *cc, const int *udef,
+                           IRInst *inst) {
+    if (!udef || inst->op != IR_SELECT || inst->is_float || inst->c < 0)
+        return 0;
+    int nv = fn->next_value_id;
+    if (inst->c >= nv || udef[inst->c] < 0) return 0;
+    const IRInst *cmp = &fn->insts.data[udef[inst->c]];
+    if ((cmp->op == IR_EQ || cmp->op == IR_NE) && !cmp->is_float) {
+        int af = 0, bf = 0;
+        int64_t av = 0, bv = 0;
+        const_cache_lookup(cc, cmp->a, &af, &av);
+        const_cache_lookup(cc, cmp->b, &bf, &bv);
+        IRValue nz = -1;
+        if (af && av == 0 && cmp->b >= 0 && !opt_like_float(fn, cmp->b))
+            nz = cmp->b;
+        else if (bf && bv == 0 && cmp->a >= 0 && !opt_like_float(fn, cmp->a))
+            nz = cmp->a;
+        if (nz >= 0) {
+            if (cmp->op == IR_EQ) {
+                IRValue tmp = inst->a;
+                inst->a = inst->b;
+                inst->b = tmp;
+            }
+            inst->c = nz;
+            return 1;
+        }
+    }
+    return 0;
+}
+static IRValue strip_cast_v(const IRFunction *fn, const int *udef, IRValue v) {
+    int nv = fn->next_value_id;
+    for (int d = 0; d < 6 && v >= 0 && v < nv && udef[v] >= 0; d++) {
+        const IRInst *in = &fn->insts.data[udef[v]];
+        if (in->op != IR_COPY && in->op != IR_SEXT && in->op != IR_ZEXT
+            && in->op != IR_TRUNC)
+            break;
+        v = in->a;
+    }
+    return v;
+}
+static int peephole_select_diff(IRFunction *fn, const ConstCache *cc, const int *udef) {
+    int nv = fn->next_value_id;
+    int changed = 0;
+    for (size_t si = 0; si < fn->insts.len; si++) {
+        IRInst *sel = &fn->insts.data[si];
+        if (sel->op != IR_SELECT || sel->is_float || sel->dst < 0 || sel->c < 0)
+            continue;
+        if (sel->c >= nv || udef[sel->c] < 0) continue;
+        int af = 0, bf = 0;
+        int64_t av = 0, bv = 0;
+        const_cache_lookup(cc, sel->a, &af, &av);
+        const_cache_lookup(cc, sel->b, &bf, &bv);
+        IRValue diff = -1;
+        int diff_is_true = 0;
+        if (bf && bv == 0 && !(af && av == 0)) {
+            diff = sel->a;
+            diff_is_true = 1;
+        } else if (af && av == 0 && !(bf && bv == 0)) {
+            diff = sel->b;
+            diff_is_true = 0;
+        } else {
+            continue;
+        }
+        if (diff < 0 || diff >= nv || udef[diff] < 0) continue;
+        const IRInst *sub = &fn->insts.data[udef[diff]];
+        if (sub->op != IR_SUB || sub->is_float) continue;
+        int saf = 0, sbf = 0;
+        int64_t sav = 0, sbv = 0;
+        const_cache_lookup(cc, sub->a, &saf, &sav);
+        const_cache_lookup(cc, sub->b, &sbf, &sbv);
+        IRValue var = -1;
+        int64_t imm = 0;
+        if (sbf && !saf) {
+            var = sub->a;
+            imm = sbv;
+        } else if (saf && !sbf) {
+            var = sub->b;
+            imm = sav;
+        } else {
+            continue;
+        }
+        if (imm < 0 || imm > 127) continue;
+        IRValue root = strip_cast_v(fn, udef, var);
+        const IRInst *cond = &fn->insts.data[udef[sel->c]];
+        if ((cond->op != IR_EQ && cond->op != IR_NE) || cond->is_float) continue;
+        int caf = 0, cbf = 0;
+        int64_t cav = 0, cbv = 0;
+        const_cache_lookup(cc, cond->a, &caf, &cav);
+        const_cache_lookup(cc, cond->b, &cbf, &cbv);
+        IRValue cvar = -1, cimm_v = -1;
+        int64_t cimm = 0;
+        if (cbf && !caf) {
+            cvar = cond->a;
+            cimm = cbv;
+            cimm_v = cond->b;
+        } else if (caf && !cbf) {
+            cvar = cond->b;
+            cimm = cav;
+            cimm_v = cond->a;
+        } else {
+            continue;
+        }
+        if (cimm != imm) continue;
+        if (strip_cast_v(fn, udef, cvar) != root) continue;
+        int zero_means_eq = (diff_is_true && cond->op == IR_NE)
+                         || (!diff_is_true && cond->op == IR_EQ);
+        IRValue tested = sel->dst;
+        int copy_i = -1;
+        int nuse = 0, ncmp = 0;
+        int cmp_at[8];
+        for (size_t ui = 0; ui < fn->insts.len; ui++) {
+            if (ui == si) continue;
+            const IRInst *u = &fn->insts.data[ui];
+            int uses = (u->a == sel->dst) || (u->b == sel->dst)
+                    || (u->op == IR_SELECT && u->c == sel->dst)
+                    || (u->op == IR_RETURN && (u->c == sel->dst || u->d == sel->dst));
+            if (!uses) continue;
+            nuse++;
+            if (u->op == IR_COPY && u->a == sel->dst && u->dst >= 0)
+                copy_i = (int)ui;
+        }
+        if (nuse == 1 && copy_i >= 0) {
+            IRValue cd = fn->insts.data[copy_i].dst;
+            int defs = 0;
+            for (size_t ui = 0; ui < fn->insts.len; ui++)
+                if (fn->insts.data[ui].dst == cd) defs++;
+            if (defs == 1) tested = cd;
+            else continue;
+        } else if (nuse != 0) {
+            tested = sel->dst;
+        } else {
+            continue;
+        }
+        nuse = 0;
+        ncmp = 0;
+        for (size_t ui = 0; ui < fn->insts.len; ui++) {
+            IRInst *u = &fn->insts.data[ui];
+            if ((size_t)copy_i == ui) continue;
+            int uses = (u->a == tested) || (u->b == tested)
+                    || (u->op == IR_SELECT && u->c == tested)
+                    || ((u->op == IR_RETURN || u->op == IR_SELECT) && u->c == tested);
+            if (!uses) continue;
+            nuse++;
+            int zf = 0, of = 0;
+            int64_t zv = 0, ov = 0;
+            const_cache_lookup(cc, u->a == tested ? u->b : u->a, &zf, &zv);
+            const_cache_lookup(cc, u->a == tested ? u->a : u->b, &of, &ov);
+            (void)of; (void)ov;
+            if ((u->op == IR_EQ || u->op == IR_NE) && !u->is_float && zf && zv == 0
+                && ncmp < 8) {
+                cmp_at[ncmp++] = (int)ui;
+            }
+        }
+        if (nuse == 0 || ncmp != nuse) continue;
+        for (int k = 0; k < ncmp; k++) {
+            IRInst *u = &fn->insts.data[cmp_at[k]];
+            int want_eq = (u->op == IR_EQ) ? zero_means_eq : !zero_means_eq;
+            u->op = want_eq ? IR_EQ : IR_NE;
+            u->a = cvar;
+            u->b = cimm_v;
+            u->is_float = 0;
+            u->is_unsigned = cond->is_unsigned;
+            u->width = cond->width > 0 ? cond->width : u->width;
+            changed = 1;
+        }
+    }
+    return changed;
+}
 int scalar_peephole(IRFunction *fn) {
     int changed = 0;
     ConstCache cc;
     const_cache_build(&cc, fn);
     int *udef = peephole_o1_mode ? build_unique_def_map(fn) : ((void*)0);
+    if (peephole_o1_mode && udef)
+        changed |= peephole_select_diff(fn, &cc, udef);
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *inst = &fn->insts.data[i];
+        if (peephole_o1_mode && peephole_select(fn, &cc, udef, inst)) {
+            changed = 1;
+            continue;
+        }
         if (inst->op == IR_ADD || inst->op == IR_SUB || inst->op == IR_MUL ||
             inst->op == IR_BAND || inst->op == IR_BOR || inst->op == IR_BXOR ||
             inst->op == IR_DIV || inst->op == IR_MOD ||

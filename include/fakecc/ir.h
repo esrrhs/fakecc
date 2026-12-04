@@ -54,6 +54,12 @@ typedef enum {
     IR_VBAND,       /* *dst = *a & *b (vector SIMD) */
     IR_VBOR,        /* *dst = *a | *b (vector SIMD) */
     IR_VBXOR,       /* *dst = *a ^ *b (vector SIMD) */
+    /* x86-64 narrow mixed signedness loop kernel.  This is a memory
+     * operation, not an SSA definition: dst is the byte output, a/b are
+     * signed-byte/signed-short inputs, c/d are the byte/word inputs, and
+     * call_args[0..2] are the short output, scalar round value, and a
+     * compiler-created 32-byte scratch buffer. */
+    IR_VNARROW,
     IR_SITOFP,      /* dst = (float)a — signed int → float; width = target */
     IR_FPTOSI,      /* dst = (int)a — float → signed int; width = target */
     IR_FPEXT,       /* dst = (double)(float)a — float → double */

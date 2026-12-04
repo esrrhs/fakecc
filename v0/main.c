@@ -358,6 +358,7 @@ enum IROpcode {
     IR_VBAND,
     IR_VBOR,
     IR_VBXOR,
+    IR_VNARROW,
     IR_SITOFP,
     IR_FPTOSI,
     IR_FPEXT,
@@ -1994,6 +1995,8 @@ int main(int argc, char **argv) {
             ld_script = argv[i] + 2;
         } else if (runtime.strcmp(argv[i], "-O0") == 0) {
             opt_level = 0;
+        } else if (runtime.strcmp(argv[i], "-O2") == 0) {
+            opt_level = 2;
         } else if (argv[i][0] == '-' && argv[i][1] == 'O' && argv[i][2] != '\0') {
             opt_level = 1;
         } else if (runtime.strcmp(argv[i], "-nostdlib") == 0) {

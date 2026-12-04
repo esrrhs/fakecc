@@ -49,6 +49,7 @@ except ImportError:
 
 DEFAULT_MAX_O0_GEOMEAN = 1.15
 DEFAULT_MAX_O1_GEOMEAN = 4.00
+DEFAULT_MAX_O2_GEOMEAN = 4.00
 DEFAULT_MAX_SELFHOST_O0 = 1.15
 
 
@@ -72,12 +73,15 @@ def parse_args(argv):
     p.add_argument("--cv-warn", type=float, default=0.05,
                    help="flag a result when sample cv exceeds this (default 0.05)")
     p.add_argument("--gate", action="store_true",
-                   help="enforce default red-line thresholds (-O0 geomean <= %.2fx, -O1 geomean <= %.2fx, selfhost -O0 <= %.2fx)"
-                        % (DEFAULT_MAX_O0_GEOMEAN, DEFAULT_MAX_O1_GEOMEAN, DEFAULT_MAX_SELFHOST_O0))
+                   help="enforce default red-line thresholds (-O0 geomean <= %.2fx, -O1 geomean <= %.2fx, -O2 geomean <= %.2fx, selfhost -O0 <= %.2fx)"
+                        % (DEFAULT_MAX_O0_GEOMEAN, DEFAULT_MAX_O1_GEOMEAN,
+                           DEFAULT_MAX_O2_GEOMEAN, DEFAULT_MAX_SELFHOST_O0))
     p.add_argument("--max-o0-geomean", type=float, default=0.0,
                    help="fail if microbench -O0 geomean ratio exceeds this")
     p.add_argument("--max-o1-geomean", type=float, default=0.0,
                    help="fail if microbench -O1 geomean ratio exceeds this")
+    p.add_argument("--max-o2-geomean", type=float, default=0.0,
+                   help="fail if microbench -O2 geomean ratio exceeds this")
     p.add_argument("--max-selfhost-o0", type=float, default=0.0,
                    help="fail if selfhost -O0 compiler ratio exceeds this")
     return p.parse_args(argv)
@@ -470,6 +474,7 @@ def main(argv):
     full_micro = (len(names) == total_micro and total_micro > 0)
     max_o0 = args.max_o0_geomean or (DEFAULT_MAX_O0_GEOMEAN if (args.gate and full_micro) else 0.0)
     max_o1 = args.max_o1_geomean or (DEFAULT_MAX_O1_GEOMEAN if (args.gate and full_micro) else 0.0)
+    max_o2 = args.max_o2_geomean or (DEFAULT_MAX_O2_GEOMEAN if (args.gate and full_micro) else 0.0)
     max_sh = args.max_selfhost_o0 or (DEFAULT_MAX_SELFHOST_O0 if (args.gate and want_selfhost) else 0.0)
 
     env = dict(os.environ)
@@ -503,6 +508,8 @@ def main(argv):
         gates.append("-O0 geomean <= %.2fx" % max_o0)
     if max_o1 > 0:
         gates.append("-O1 geomean <= %.2fx" % max_o1)
+    if max_o2 > 0:
+        gates.append("-O2 geomean <= %.2fx" % max_o2)
     if max_sh > 0:
         gates.append("selfhost -O0 <= %.2fx" % max_sh)
     if gates:
@@ -512,8 +519,8 @@ def main(argv):
     fail = 0
     rows = []
     selfhost_summary = None
-    # levels compared as pairs, plus gcc -O2 as a reference column
-    levels = ("O0", "O1")
+    # Compare each fakecc optimization level with the matching GCC level.
+    levels = ("O0", "O1", "O2")
 
     work = tempfile.mkdtemp(prefix="fakecc-bench-")
     try:
@@ -526,6 +533,7 @@ def main(argv):
             builds = [
                 ("fccO0", [args.fakecc, "-O0", src, "-o", os.path.join(work, name + ".fcc.O0")]),
                 ("fccO1", [args.fakecc, "-O1", src, "-o", os.path.join(work, name + ".fcc.O1")]),
+                ("fccO2", [args.fakecc, "-O2", src, "-o", os.path.join(work, name + ".fcc.O2")]),
                 ("gccO0", [args.gcc, "-std=gnu99", "-ffp-contract=off", "-O0", gcc_src, "-o", os.path.join(work, name + ".gcc.O0")]),
                 ("gccO1", [args.gcc, "-std=gnu99", "-ffp-contract=off", "-O1", gcc_src, "-o", os.path.join(work, name + ".gcc.O1")]),
                 ("gccO2", [args.gcc, "-std=gnu99", "-ffp-contract=off", "-O2", gcc_src, "-o", os.path.join(work, name + ".gcc.O2")]),
@@ -558,7 +566,7 @@ def main(argv):
             base = outputs["gccO0"]
             if any(outputs[k] != base for k in outputs):
                 print("MISMATCH %s" % name)
-                for k in ("fccO0", "fccO1", "gccO0", "gccO1", "gccO2"):
+                for k in ("fccO0", "fccO1", "fccO2", "gccO0", "gccO1", "gccO2"):
                     print("  %s: %s" % (k, outputs[k].decode("latin-1", "replace").strip()))
                 fail = 1
                 continue
@@ -616,9 +624,9 @@ def main(argv):
     if rows:
         print()
         print("--------------------------------------------------------------------------------")
-        print("%-8s %4s %10s %6s %10s %6s %6s %6s %10s %6s %8s %s"
+        print("%-8s %4s %10s %6s %10s %6s %6s %6s %10s %6s %10s %6s %8s %s"
               % ("bench", "reps", "fcc O0", "cv", "gcc O0", "cv", "O0x", "pair",
-                 "fcc O1", "O1x", "gcc O2", "note"))
+                 "fcc O1", "O1x", "fcc O2", "O2x", "gcc O2", "note"))
         print("--------------------------------------------------------------------------------")
         for row in rows:
             o0 = row["O0"]
@@ -627,19 +635,23 @@ def main(argv):
             notes.extend(o0["notes"])
             if o1["notes"]:
                 notes.extend("O1:" + n for n in o1["notes"])
-            print("%-8s %4d %8s ms %6s %8s ms %6s %5.2fx %5.2fx %8s ms %5.2fx %7s ms %s"
+            if row["O2"]["notes"]:
+                notes.extend("O2:" + n for n in row["O2"]["notes"])
+            print("%-8s %4d %8s ms %6s %8s ms %6s %5.2fx %5.2fx %8s ms %5.2fx %8s ms %5.2fx %7s ms %s"
                   % (row["name"], row["reps"],
                      fmt_ms(o0["fcc_med"]), "%.0f%%" % (100 * o0["fcc_cv"]),
                      fmt_ms(o0["gcc_med"]), "%.0f%%" % (100 * o0["gcc_cv"]),
                      o0["ratio"], o0["pair"],
                      fmt_ms(o1["fcc_med"]), o1["ratio"],
+                     fmt_ms(row["O2"]["fcc_med"]), row["O2"]["ratio"],
                      fmt_ms(row["gccO2"]),
                      ",".join(notes)))
         print("--------------------------------------------------------------------------------")
         g0 = geomean([r["O0"]["ratio"] for r in rows])
         g1 = geomean([r["O1"]["ratio"] for r in rows])
+        g2 = geomean([r["O2"]["ratio"] for r in rows])
         gp = geomean([r["O0"]["pair"] for r in rows])
-        print("geometric mean of median-CPU ratios   -O0: %.2fx   -O1: %.2fx" % (g0, g1))
+        print("geometric mean of median-CPU ratios   -O0: %.2fx   -O1: %.2fx   -O2: %.2fx" % (g0, g1, g2))
         print("geometric mean of paired -O0 ratios   -O0: %.2fx" % gp)
         print("(>1 means fakecc's binary is slower; cv is sample stddev/mean)")
 
@@ -656,6 +668,8 @@ def main(argv):
         redline_fails.append("microbench -O0 geomean %.2fx > max %.2fx" % (g0, max_o0))
     if rows and max_o1 > 0 and g1 > max_o1:
         redline_fails.append("microbench -O1 geomean %.2fx > max %.2fx" % (g1, max_o1))
+    if rows and max_o2 > 0 and g2 > max_o2:
+        redline_fails.append("microbench -O2 geomean %.2fx > max %.2fx" % (g2, max_o2))
     if selfhost_summary is not None and max_sh > 0 and selfhost_summary["ratio"] > max_sh:
         redline_fails.append("selfhost -O0 ratio %.2fx > max %.2fx"
                              % (selfhost_summary["ratio"], max_sh))

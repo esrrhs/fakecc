@@ -52,7 +52,7 @@ bench/
 # host fakecc（37 个微基准 + selfhost -O0 编译器自编译基准）
 bash bench/run_bench.sh ./build/fakecc
 
-# 开启红线门禁（-O0 几何平均 <= 1.15x，-O1 几何平均 <= 4.00x，selfhost -O0 <= 1.15x）
+# 开启红线门禁（-O0 几何平均 <= 1.15x，-O1/-O2 几何平均 <= 4.00x，selfhost -O0 <= 1.15x）
 bash bench/run_bench.sh ./build/fakecc --gate
 
 # 单独跑 selfhost -O0 编译器自编译基准并开启红线门禁
@@ -63,7 +63,7 @@ bash v0/stage2_check.sh
 bash bench/run_bench.sh v0/fakecc-1
 ```
 
-每个微基准 case 用 fakecc `-O0`/`-O1` 和 gcc `-O0`/`-O1`/`-O2` 各编一份，stdout 必须一致；`selfhost` 用例额外分别用 fakecc `-O0` 与 gcc `-O0` 编出两个编译器，对比两者编译整棵编译器源码树的 CPU 时间并校验产物字节级一致（`--no-selfhost` 可跳过）。传入 `--gate`（或 `--max-o0-geomean`、`--max-o1-geomean`、`--max-selfhost-o0`）时，超出性能红线直接判败。
+每个微基准 case 用 fakecc `-O0`/`-O1`/`-O2` 和 gcc `-O0`/`-O1`/`-O2` 各编一份，stdout 必须一致；`selfhost` 用例额外分别用 fakecc `-O0` 与 gcc `-O0` 编出两个编译器，对比两者编译整棵编译器源码树的 CPU 时间并校验产物字节级一致（`--no-selfhost` 可跳过）。传入 `--gate`（或 `--max-o0-geomean`、`--max-o1-geomean`、`--max-o2-geomean`、`--max-selfhost-o0`）时，超出性能红线直接判败。
 
 计时对齐 [Google Benchmark](https://github.com/google/benchmark) 的重复试验，而不是固定 3 次墙钟：
 

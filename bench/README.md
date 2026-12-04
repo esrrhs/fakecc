@@ -54,7 +54,7 @@ bench/
 # host fakecc (37 microbenchmarks + selfhost -O0 compiler benchmark)
 bash bench/run_bench.sh ./build/fakecc
 
-# enforce red-line thresholds (-O0 geomean <= 1.15x, -O1 geomean <= 4.00x, selfhost -O0 <= 1.15x)
+# enforce red-line thresholds (-O0 geomean <= 1.15x, -O1/-O2 geomean <= 4.00x, selfhost -O0 <= 1.15x)
 bash bench/run_bench.sh ./build/fakecc --gate
 
 # run only the selfhost -O0 compiler self-compile benchmark
@@ -65,7 +65,7 @@ bash v0/stage2_check.sh
 bash bench/run_bench.sh v0/fakecc-1
 ```
 
-Each microbenchmark case is built once with fakecc `-O0`/`-O1` and once with gcc `-O0`/`-O1`/`-O2`; stdout must match exactly. In addition, the `selfhost` case builds both `fakecc -O0` and `gcc -O0` compiler binaries, times each compiling the full translated compiler source tree, and verifies that the resulting compiler binaries are byte-identical (`--no-selfhost` skips this step). Passing `--gate` (or `--max-o0-geomean`, `--max-o1-geomean`, `--max-selfhost-o0`) fails the run when any ratio crosses its red line.
+Each microbenchmark case is built once with fakecc `-O0`/`-O1`/`-O2` and once with gcc `-O0`/`-O1`/`-O2`; stdout must match exactly. In addition, the `selfhost` case builds both `fakecc -O0` and `gcc -O0` compiler binaries, times each compiling the full translated compiler source tree, and verifies that the resulting compiler binaries are byte-identical (`--no-selfhost` skips this step). Passing `--gate` (or `--max-o0-geomean`, `--max-o1-geomean`, `--max-o2-geomean`, `--max-selfhost-o0`) fails the run when any ratio crosses its red line.
 
 Timing follows [Google Benchmark](https://github.com/google/benchmark)-style repeated trials rather than a fixed three wall-clock runs:
 

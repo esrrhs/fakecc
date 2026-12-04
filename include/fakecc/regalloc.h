@@ -98,6 +98,10 @@ typedef struct {
     int num_spill_slots;   /* total number of spill slots needed */
     int num_values;        /* fn->next_value_id — number of SSA values */
     int stack_size;        /* total stack allocation (16-byte aligned) for spills */
+    /* remat[v] != 0: spilled integer constant, reload with a mov-imm.
+     * 4 = movl imm32 (zero-extends), 8 = mov imm64. remat_imm holds the bits. */
+    unsigned char *remat;
+    int64_t *remat_imm;
 } RAResult;
 
 /* ------------------------------------------------------------------ */
@@ -169,5 +173,8 @@ void ra_set_reserve_va_scratch(int on);
  * copy/param biased coloring).  -O0 leaves it off so the historical -O0
  * register set and codegen stream stay unchanged. */
 void ra_set_o1_mode(int on);
+void ra_set_o2_mode(int on);
+void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
+                            const uint32_t *xmm_masks, int count);
 
 #endif /* FAKECC_REGALLOC_H */
