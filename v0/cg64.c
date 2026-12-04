@@ -1726,7 +1726,7 @@ static int is_remat_int(const C64 *c, IRValue v) {
 }
 static void commit(C64 *c, IRValue v, int srcreg) {
     if (home_reg(c, v) >= 0) return;
-    if (is_remat_int(c, v) || !has_spill_slot(c, v)) return;
+    if (is_remat_int(c, v)) return;
     frame_store(c, srcreg, spill_off(c, v), 8, 0);
 }
 static int scalar_fp_val(const C64 *c, IRValue v) {
@@ -1985,7 +1985,8 @@ static int load_op(C64 *c, IRValue v, int other) {
     if (d && d->op == IR_CONST) {
         int hr = home_reg(c, v);
         if (hr >= 0) return hr;
-        emit_mov_imm_w(c->as, scratch, d->imm, vw(c, v) == 8);
+        int64_t imm = d->is_float ? d->float_imm : d->imm;
+        emit_mov_imm_w(c->as, scratch, imm, vw(c, v) == 8);
         return scratch;
     }
     int r = home_reg(c, v);
@@ -2011,7 +2012,8 @@ static int load_ptrv(C64 *c, IRValue v, int other) {
     if (d && d->op == IR_CONST) {
         int hr = home_reg(c, v);
         if (hr >= 0) return hr;
-        emit_mov_imm_w(c->as, scratch, d->imm, vw(c, v) == 8);
+        int64_t imm = d->is_float ? d->float_imm : d->imm;
+        emit_mov_imm_w(c->as, scratch, imm, vw(c, v) == 8);
         return scratch;
     }
     int r = home_reg(c, v);
@@ -3967,7 +3969,7 @@ static void place_from(C64 *c, IRValue v, int src) {
     if (v < 0) return;
     int hr = home_reg(c, v);
     if (hr < 0) {
-        if (is_remat_int(c, v) || !has_spill_slot(c, v)) return;
+        if (is_remat_int(c, v)) return;
         frame_store(c, src, spill_off(c, v), 8, 0);
     } else if (hr != src)
         a64_mov_reg(c->as, hr, src, 1);
