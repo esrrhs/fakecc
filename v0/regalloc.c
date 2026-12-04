@@ -965,6 +965,8 @@ struct RAResult {
     int num_spill_slots;
     int num_values;
     int stack_size;
+    unsigned char *remat;
+    int64_t *remat_imm;
 };typedef struct RAResult RAResult;
 struct RaRegClass {
     const int *regs;
@@ -2584,11 +2586,21 @@ static int compute_spill_cost(int v, const LiveInfo *liv, const CFG *cfg,
         if (l->def_point >= 0 && (size_t)l->def_point < fn->insts.len) {
             int blk = inst_blk[l->def_point];
             cost += loop_weight(loop_depth[blk]);
+            if (loop_depth[blk] > 0) {
+                for (size_t i = 0; i < l->num_uses; i++) {
+                    int pt = l->use_points[i];
+                    int ub = (pt >= 0 && (size_t)pt < fn->insts.len) ? inst_blk[pt] : blk;
+                    if (ub != blk && loop_depth[ub] > 0) {
+                        cost *= 8;
+                        break;
+                    }
+                }
+            }
         }
         if (def_at && v >= 0 && v < fn->next_value_id && def_at[v] >= 0) {
             int dop = fn->insts.data[def_at[v]].op;
-            if (dop == IR_CONST)
-                cost = (cost + 3) / 4;
+            if (dop == IR_CONST && !fn->insts.data[def_at[v]].is_float)
+                cost = 1;
             else if (dop == IR_GADDR || dop == IR_GADDR_TLS || dop == IR_ADDR)
                 cost = 1;
         }
@@ -2643,6 +2655,25 @@ static void greedy_color(const InterfGraph *g, const int *order,
     for (int v = 0; v < n; v++)
         spill_cost[v] = compute_spill_cost(v, liv, cfg, fn, def_at,
                                            loop_depth, inst_blk);
+    if (ra_o1_mode && fn && n > 0) {
+        int *ndef = xmalloc((size_t)n * sizeof(int));
+        runtime.memset(ndef, 0, (size_t)n * sizeof(int));
+        for (size_t ii = 0; ii < fn->insts.len; ii++) {
+            int d = fn->insts.data[ii].dst;
+            if (d < 0 || d >= n) continue;
+            if (fn->insts.data[ii].op != IR_COPY || ndef[d] >= 3)
+                ndef[d] = 3;
+            else
+                ndef[d]++;
+        }
+        for (int v = 0; v < n; v++) {
+            if (ndef[v] == 2 && spill_cost[v] >= 8) {
+                int64_t c = (int64_t)spill_cost[v] * 32;
+                spill_cost[v] = c > 0x3fffffff ? 0x3fffffff : (int)c;
+            }
+        }
+        runtime.free(ndef);
+    }
     if (ra_o1_mode && fn && target_current()->arch == TARGET_ARCH_X86_64) {
         char *gep_cand = xmalloc((size_t)(n ? n : 1));
         int *dc = xmalloc((size_t)(n ? n : 1) * sizeof(int));
@@ -3139,11 +3170,57 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         } else {
         }
     }
+    unsigned char *remat = ((void*)0);
+    int64_t *remat_imm = ((void*)0);
+    if (!float_class && fn) {
+        int *def_at = build_def_index(fn);
+        int any = 0;
+        for (int v = 0; v < nv; v++) {
+            if (colors[v] >= 0 || v >= fn->next_value_id) continue;
+            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)) continue;
+            int di = def_at[v];
+            if (di < 0) continue;
+            const IRInst *d = &fn->insts.data[di];
+            if (d->op != IR_CONST || d->is_float || d->dst != v) continue;
+            if (!remat) {
+                remat = xmalloc((size_t)nv);
+                remat_imm = xmalloc((size_t)nv * sizeof(int64_t));
+                runtime.memset(remat, 0, (size_t)nv);
+            }
+            int w = d->width > 0 ? d->width : 8;
+            if (w <= 4) {
+                remat[v] = 4;
+                remat_imm[v] = (int64_t)(uint32_t)d->imm;
+            } else {
+                remat[v] = 8;
+                remat_imm[v] = d->imm;
+            }
+            spill_slots[v] = -1;
+            any = 1;
+        }
+        runtime.free(def_at);
+        if (any) {
+            int nsp = 0;
+            for (int v = 0; v < nv; v++) {
+                if (colors[v] < 0 && spill_slots[v] >= 0
+                    && value_in_class(fn, v, 0, cls->exclude_16byte_ld))
+                    spill_slots[v] = nsp++;
+            }
+            num_spills = nsp;
+        } else {
+            runtime.free(remat);
+            runtime.free(remat_imm);
+            remat = ((void*)0);
+            remat_imm = ((void*)0);
+        }
+    }
     RAResult *ra = xmalloc(sizeof(RAResult));
     ra->reg = colors;
     ra->spill_slot = spill_slots;
     ra->num_spill_slots = num_spills;
     ra->num_values = nv;
+    ra->remat = remat;
+    ra->remat_imm = remat_imm;
     if (float_class)
         ra->stack_size = cls->spill_bytes * num_spills;
     else {
@@ -3170,5 +3247,7 @@ void ra_result_free(RAResult *ra) {
     if (!ra) return;
     runtime.free(ra->reg);
     runtime.free(ra->spill_slot);
+    runtime.free(ra->remat);
+    runtime.free(ra->remat_imm);
     runtime.free(ra);
 }

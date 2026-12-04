@@ -7900,26 +7900,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
          * even if a later VLA moves rsp.  apply_args/result follow it. */
         int apply_args_rsp_off = -1, apply_result_rsp_off = -1, apply_saved_sp_rsp_off = -1;
         int aligned_call_saved_sp_rsp_off = -1;
-        int va_needs_fp_save = 0;
-        if (fn->is_variadic && target_current()->os != TOS_WINDOWS) {
-            for (size_t vi = 0; vi < fn->insts.len; vi++) {
-                const IRInst *vin = &fn->insts.data[vi];
-                if (vin->op == IR_CALL && vin->call_name
-                    && strcmp(vin->call_name, "va_arg") == 0
-                    && ((vin->dst >= 0
-                         && value_is_float_class(fn, vin->dst) == 1)
-                        || (vin->float_imm & 0x1f))) {
-                    va_needs_fp_save = 1;
-                    break;
-                }
-            }
-        }
         int bottom_extra = 0;
         if (fn->is_variadic && target_current()->os != TOS_WINDOWS)
-            /* A GP-only va_list never reads the XMM half of the SysV
-             * register-save area.  Keep the standard offsets for the fields,
-             * but reserve only the six GP slots in that case. */
-            bottom_extra = va_needs_fp_save ? 176 : 48;
+            /* Always reserve the full SysV 176-byte area.  A GP-only
+             * shrink is unsafe when the va_list escapes to a callee
+             * (printf sets up ap and calls vfprintf, which va_args
+             * doubles). */
+            bottom_extra = 176;
         if (fn->needs_apply_args) {
             apply_args_rsp_off = bottom_extra;
             bottom_extra += APPLY_ARGS_SIZE;
@@ -10104,23 +10091,21 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 };
                 for (int vr = gp_reg_idx; vr < 6; vr++)
                     emit_store_rsp_off(&out->text, va_gp_regs[vr], vr * 8);
-                if (va_needs_fp_save) {
-                    /* FP regs: only when the caller set %al (SysV vector
-                     * count), and only when this function actually va_args
-                     * an SSE value. */
-                    emit_byte(&out->text, 0x84); /* test %al, %al */
-                    emit_byte(&out->text, 0xC0);
-                    size_t skip_xmm = emit_jcc_rel32(&out->text, 0x84); /* je */
-                    emit_sse_store_rsp_off(&out->text, 0, 48);
-                    emit_sse_store_rsp_off(&out->text, 1, 64);
-                    emit_sse_store_rsp_off(&out->text, 2, 80);
-                    emit_sse_store_rsp_off(&out->text, 3, 96);
-                    emit_sse_store_rsp_off(&out->text, 4, 112);
-                    emit_sse_store_rsp_off(&out->text, 5, 128);
-                    emit_sse_store_rsp_off(&out->text, 6, 144);
-                    emit_sse_store_rsp_off(&out->text, 7, 160);
-                    patch_rel32(&out->text, skip_xmm, out->text.len);
-                }
+                /* FP regs: skip only when the caller set %al == 0.  The
+                 * va_list may escape to a callee that va_args an SSE
+                 * value, so the XMM half must be saved here. */
+                emit_byte(&out->text, 0x84); /* test %al, %al */
+                emit_byte(&out->text, 0xC0);
+                size_t skip_xmm = emit_jcc_rel32(&out->text, 0x84); /* je */
+                emit_sse_store_rsp_off(&out->text, 0, 48);
+                emit_sse_store_rsp_off(&out->text, 1, 64);
+                emit_sse_store_rsp_off(&out->text, 2, 80);
+                emit_sse_store_rsp_off(&out->text, 3, 96);
+                emit_sse_store_rsp_off(&out->text, 4, 112);
+                emit_sse_store_rsp_off(&out->text, 5, 128);
+                emit_sse_store_rsp_off(&out->text, 6, 144);
+                emit_sse_store_rsp_off(&out->text, 7, 160);
+                patch_rel32(&out->text, skip_xmm, out->text.len);
             }
         }
         if (fn->needs_apply_args)

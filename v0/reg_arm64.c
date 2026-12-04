@@ -965,6 +965,8 @@ struct RAResult {
     int num_spill_slots;
     int num_values;
     int stack_size;
+    unsigned char *remat;
+    int64_t *remat_imm;
 };typedef struct RAResult RAResult;
 struct RaRegClass {
     const int *regs;

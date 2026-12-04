@@ -3000,6 +3000,7 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
         const CFGBlock *blk = &cfg.blocks[bi];
         MemSlot slots[32];
         int nslots = 0;
+        int mem_killed = 0;
         if (blk->num_preds == 1) {
             int p = blk->preds[0];
             if (p >= 0 && (size_t)p < cfg.num && p != (int)bi && blk_done[p]) {
@@ -3036,6 +3037,7 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
             if (in->op == IR_CALL || in->op == IR_ASM || opt_op_vec_store(in->op)
                 || in->is_volatile) {
                 nslots = 0;
+                mem_killed = 1;
                 continue;
             }
 
@@ -3089,7 +3091,8 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                     in->b = -1;
                     in->imm = 0;
                     changed = 1;
-                } else if (blk->num_preds == 2 && n_load_phi < LOAD_PHI_MAX
+                } else if (!mem_killed && blk->num_preds == 2
+                           && n_load_phi < LOAD_PHI_MAX
                            && !in->is_volatile && !is_ld && w >= 4) {
                     int p0 = blk->preds[0], p1 = blk->preds[1];
                     int s0 = -1, s1 = -1;

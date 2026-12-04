@@ -1791,9 +1791,43 @@ int64_t rv;
             if (inst->op == IR_ADD) {
                 if (lf && lv == 0) { inst->op = IR_COPY; inst->a = inst->b; inst->b = -1; changed = 1; }
                 else if (rf && rv == 0) { inst->op = IR_COPY; inst->b = -1; changed = 1; }
+                else if (peephole_o1_mode && udef && ((rf && !lf) || (lf && !rf))) {
+                    IRValue xv = rf ? inst->a : inst->b;
+                    int64_t c = rf ? rv : lv;
+                    if (xv >= 0 && xv < fn->next_value_id && udef[xv] >= 0) {
+                        const IRInst *s = &fn->insts.data[udef[xv]];
+                        if (s->op == IR_SUB && !s->is_float && s->width == inst->width) {
+                            int sl, sr; int64_t slv, srv;
+                            const_cache_lookup(&cc, s->a, &sl, &slv);
+                            const_cache_lookup(&cc, s->b, &sr, &srv);
+                            if (sr && !sl && srv == c) {
+                                inst->op = IR_COPY; inst->a = s->a; inst->b = -1; changed = 1;
+                            }
+                        }
+                    }
+                }
             } else if (inst->op == IR_SUB) {
                 if (rf && rv == 0) { inst->op = IR_COPY; inst->b = -1; changed = 1; }
                 else if (lf && lv == 0) { inst->op = IR_NEG; inst->a = inst->b; inst->b = -1; changed = 1; }
+                else if (peephole_o1_mode && udef && rf && !lf
+                         && inst->a >= 0 && inst->a < fn->next_value_id && udef[inst->a] >= 0) {
+                    const IRInst *s = &fn->insts.data[udef[inst->a]];
+                    if (s->op == IR_COPY && s->a >= 0 && s->a < fn->next_value_id
+                        && udef[s->a] >= 0)
+                        s = &fn->insts.data[udef[s->a]];
+                    if (s->op == IR_ADD && !s->is_float && s->width == inst->width) {
+                        int sl, sr; int64_t slv, srv;
+                        const_cache_lookup(&cc, s->a, &sl, &slv);
+                        const_cache_lookup(&cc, s->b, &sr, &srv);
+                        IRValue base = -1;
+                        int64_t ac = 0;
+                        if (sr && !sl) { base = s->a; ac = srv; }
+                        else if (sl && !sr) { base = s->b; ac = slv; }
+                        if (base >= 0 && ac == rv) {
+                            inst->op = IR_COPY; inst->a = base; inst->b = -1; changed = 1;
+                        }
+                    }
+                }
             } else if (inst->op == IR_MUL) {
                 if (lf && lv == 0) { inst->op = IR_CONST; inst->a = -1; inst->b = -1; inst->imm = 0; changed = 1; }
                 else if (rf && rv == 0) { inst->op = IR_CONST; inst->a = -1; inst->b = -1; inst->imm = 0; changed = 1; }
@@ -1808,6 +1842,110 @@ int64_t rv;
             } else if (inst->op == IR_BAND) {
                 if (lf && lv == 0) { inst->op = IR_CONST; inst->a = -1; inst->b = -1; inst->imm = 0; changed = 1; }
                 else if (rf && rv == 0) { inst->op = IR_CONST; inst->a = -1; inst->b = -1; inst->imm = 0; changed = 1; }
+                else if (peephole_o1_mode && udef && ((rf && !lf) || (lf && !rf))) {
+                    IRValue sv0 = rf ? inst->a : inst->b;
+                    int64_t sm = rf ? rv : lv;
+                    int sw = inst->width ? inst->width : 4;
+                    uint64_t sall = (sw >= 8) ? ~(uint64_t)0 : ((1ULL << (sw * 8)) - 1);
+                    uint64_t srm = (uint64_t)sm & sall;
+                    if (sv0 >= 0 && sv0 < fn->next_value_id && udef[sv0] >= 0) {
+                        const IRInst *sh = &fn->insts.data[udef[sv0]];
+                        for (int hop = 0; hop < 3 && (sh->op == IR_COPY || sh->op == IR_TRUNC)
+                             && sh->a >= 0 && sh->a < fn->next_value_id && udef[sh->a] >= 0; hop++)
+                            sh = &fn->insts.data[udef[sh->a]];
+                        int sf = 0; int64_t ssh = 0;
+                        if (sh->op == IR_SHR && !sh->is_float
+                            && (const_cache_lookup(&cc, sh->b, &sf, &ssh), sf)
+                            && ssh > 0 && ssh < 64
+                            && sh->a >= 0 && sh->a < fn->next_value_id && udef[sh->a] >= 0) {
+                            const IRInst *zx = &fn->insts.data[udef[sh->a]];
+                            for (int hop = 0; hop < 2 && zx->op == IR_COPY && zx->a >= 0
+                                 && zx->a < fn->next_value_id && udef[zx->a] >= 0; hop++)
+                                zx = &fn->insts.data[udef[zx->a]];
+                            int nbits = 0;
+                            if (zx->op == IR_ZEXT && zx->imm > 0 && zx->imm <= 8)
+                                nbits = (int)zx->imm * 8;
+                            if (nbits > ssh) {
+                                uint64_t keep = (1ULL << (nbits - (int)ssh)) - 1;
+                                if ((~srm & keep) == 0) {
+                                    inst->op = IR_COPY;
+                                    inst->a = sv0;
+                                    inst->b = -1;
+                                    changed = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (inst->op == IR_BAND && peephole_o1_mode && udef && ((rf && !lf) || (lf && !rf))) {
+                    IRValue tv = rf ? inst->a : inst->b;
+                    int64_t m = rf ? rv : lv;
+                    int w = inst->width ? inst->width : 4;
+                    uint64_t all1 = (w >= 8) ? ~(uint64_t)0 : ((1ULL << (w * 8)) - 1);
+                    uint64_t rm = (uint64_t)m & all1;
+                    if (tv >= 0 && tv < fn->next_value_id && udef[tv] >= 0) {
+                        const IRInst *x = &fn->insts.data[udef[tv]];
+                        for (int hop = 0; hop < 2 && x->op == IR_COPY && x->a >= 0
+                             && x->a < fn->next_value_id && udef[x->a] >= 0; hop++)
+                            x = &fn->insts.data[udef[x->a]];
+                        if ((x->op == IR_BXOR || x->op == IR_BOR || x->op == IR_BAND)
+                            && !x->is_float) {
+                            uint64_t bits = 0;
+                            int ok = 1;
+                            IRValue sides[2] = { x->a, x->b };
+                            for (int s = 0; s < 2 && ok; s++) {
+                                IRValue sv = sides[s];
+                                int sf = 0; int64_t svv = 0;
+                                const_cache_lookup(&cc, sv, &sf, &svv);
+                                if (sf) { bits |= (uint64_t)svv & all1; continue; }
+                                if (sv < 0 || sv >= fn->next_value_id || udef[sv] < 0) {
+                                    ok = 0; break;
+                                }
+                                const IRInst *bd = &fn->insts.data[udef[sv]];
+                                int lim = (int)(all1 == ~(uint64_t)0 ? 64 : w * 8);
+                                for (int hop = 0; hop < 4; hop++) {
+                                    if (bd->op != IR_COPY && bd->op != IR_TRUNC
+                                        && bd->op != IR_ZEXT)
+                                        break;
+                                    if (bd->op == IR_TRUNC && bd->width > 0 && bd->width < 8
+                                        && bd->width * 8 < lim)
+                                        lim = bd->width * 8;
+                                    if (bd->a < 0 || bd->a >= fn->next_value_id
+                                        || udef[bd->a] < 0)
+                                        break;
+                                    bd = &fn->insts.data[udef[bd->a]];
+                                }
+                                int bf = 0; int64_t bv = 0;
+                                if (bd->op == IR_BAND && !bd->is_float) {
+                                    const_cache_lookup(&cc, bd->b, &bf, &bv);
+                                    if (!bf) const_cache_lookup(&cc, bd->a, &bf, &bv);
+                                } else if (bd->op == IR_SHR && !bd->is_float && bd->a >= 0
+                                           && bd->a < fn->next_value_id && udef[bd->a] >= 0) {
+                                    int shf = 0; int64_t shv = 0;
+                                    const_cache_lookup(&cc, bd->b, &shf, &shv);
+                                    const IRInst *zx = &fn->insts.data[udef[bd->a]];
+                                    if (shf && shv > 0 && shv < 64 && zx->op == IR_ZEXT
+                                        && zx->imm > 0 && zx->imm * 8 > shv) {
+                                        bf = 1;
+                                        bv = (int64_t)((1ULL << ((int)zx->imm * 8 - (int)shv)) - 1);
+                                    }
+                                }
+                                if (!bf) ok = 0;
+                                else {
+                                    uint64_t um = (uint64_t)bv & all1;
+                                    if (lim < 64) um &= (1ULL << lim) - 1;
+                                    bits |= um;
+                                }
+                            }
+                            if (ok && (bits & ~rm) == 0) {
+                                inst->op = IR_COPY;
+                                inst->a = tv;
+                                inst->b = -1;
+                                changed = 1;
+                            }
+                        }
+                    }
+                }
                 else if (peephole_o1_mode) {
                     int w = inst->width ? inst->width : 4;
                     uint64_t all1 = (w >= 8) ? ~(uint64_t)0 : ((uint64_t)1 << (w * 8)) - 1;
@@ -1825,6 +1963,21 @@ int64_t rv;
                 else if (rf && rv == 0) { inst->op = IR_COPY; inst->b = -1; changed = 1; }
             } else if (peephole_o1_mode && (inst->op == IR_SHL || inst->op == IR_SHR)) {
                 if (rf && rv == 0) { inst->op = IR_COPY; inst->b = -1; changed = 1; }
+                else if (inst->op == IR_SHR && rf && udef && rv > 0
+                         && inst->a >= 0 && inst->a < fn->next_value_id && udef[inst->a] >= 0) {
+                    const IRInst *s = &fn->insts.data[udef[inst->a]];
+                    for (int hop = 0; hop < 3 && s->op == IR_COPY && s->a >= 0
+                         && s->a < fn->next_value_id && udef[s->a] >= 0; hop++)
+                        s = &fn->insts.data[udef[s->a]];
+                    if (s->op == IR_ZEXT && s->imm > 0 && s->imm <= 8
+                        && rv >= (int64_t)s->imm * 8) {
+                        inst->op = IR_CONST;
+                        inst->a = -1;
+                        inst->b = -1;
+                        inst->imm = 0;
+                        changed = 1;
+                    }
+                }
             } else if (peephole_o1_mode && inst->op == IR_DIV) {
                 if (rf && rv == 1) { inst->op = IR_COPY; inst->b = -1; changed = 1; }
                 else if (rf && !inst->is_unsigned && rv == -1) { inst->op = IR_NEG; inst->b = -1; changed = 1; }
