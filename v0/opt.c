@@ -6540,6 +6540,346 @@ VecPtrAffine b_aff;
     cfg_free(&cfg);
     return 0;
 }
+struct SlpAff {
+    IRValue leaf[8];
+    const char *gname[8];
+    int64_t coeff[8];
+    int n;
+    int64_t disp;
+};typedef struct SlpAff SlpAff;
+static int slp_aff_add_term(SlpAff *a, IRValue leaf, const char *gname,
+                            int64_t c) {
+    if (!a || c == 0) return 1;
+    for (int i = 0; i < a->n; i++) {
+        int same = gname ? (a->gname[i] && runtime.strcmp(a->gname[i], gname) == 0)
+                         : (!a->gname[i] && a->leaf[i] == leaf);
+        if (same) {
+            if (__builtin_add_overflow(a->coeff[i], c, &a->coeff[i])) return 0;
+            return 1;
+        }
+    }
+    if (a->n >= 8) return 0;
+    a->leaf[a->n] = leaf;
+    a->gname[a->n] = gname;
+    a->coeff[a->n] = c;
+    a->n++;
+    return 1;
+}
+static int slp_aff_same_terms(const SlpAff *a, const SlpAff *b) {
+    if (!a || !b || a->n != b->n) return 0;
+    for (int i = 0; i < a->n; i++) {
+        int found = 0;
+        for (int j = 0; j < b->n; j++) {
+            int same = a->gname[i]
+                ? (b->gname[j] && runtime.strcmp(a->gname[i], b->gname[j]) == 0)
+                : (!b->gname[j] && a->leaf[i] == b->leaf[j]);
+            if (same) {
+                if (a->coeff[i] != b->coeff[j]) return 0;
+                found = 1;
+                break;
+            }
+        }
+        if (!found) return 0;
+    }
+    return 1;
+}
+static int slp_affine(const IRFunction *fn, const int *udef,
+                      const char *is_const, const int64_t *cval,
+                      IRValue v, SlpAff *out, int depth) {
+    if (!fn || !out || depth > 24 || v < 0 || v >= fn->next_value_id)
+        return 0;
+    runtime.memset(out, 0, sizeof(*out));
+    if (is_const[v]) {
+        out->disp = cval[v];
+        return 1;
+    }
+    if (udef[v] < 0) {
+        return slp_aff_add_term(out, v, ((void*)0), 1);
+    }
+    const IRInst *d = &fn->insts.data[udef[v]];
+    if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+        || d->op == IR_BITCAST || d->op == IR_TRUNC)
+        return slp_affine(fn, udef, is_const, cval, d->a, out, depth + 1);
+    if (d->op == IR_GADDR)
+        return slp_aff_add_term(out, -1, d->call_name, 1);
+    if (d->op == IR_ADDR)
+        return slp_aff_add_term(out, d->a, ((void*)0), 1);
+    if ((d->op == IR_ADD || d->op == IR_SUB) && !d->is_float) {
+SlpAff A;
+SlpAff B;
+        if (!slp_affine(fn, udef, is_const, cval, d->a, &A, depth + 1)
+            || !slp_affine(fn, udef, is_const, cval, d->b, &B, depth + 1))
+            return 0;
+        int neg = (d->op == IR_SUB);
+        *out = A;
+        if (neg) {
+            if (B.disp == (-9223372036854775807-1)) return 0;
+            if (__builtin_add_overflow(A.disp, -B.disp, &out->disp)) return 0;
+            for (int i = 0; i < B.n; i++) {
+                int64_t c = B.coeff[i];
+                if (c == (-9223372036854775807-1)) return 0;
+                if (!slp_aff_add_term(out, B.leaf[i], B.gname[i], -c))
+                    return 0;
+            }
+        } else {
+            if (__builtin_add_overflow(A.disp, B.disp, &out->disp)) return 0;
+            for (int i = 0; i < B.n; i++)
+                if (!slp_aff_add_term(out, B.leaf[i], B.gname[i], B.coeff[i]))
+                    return 0;
+        }
+        return 1;
+    }
+    if ((d->op == IR_MUL || d->op == IR_SHL) && !d->is_float) {
+        IRValue x = d->a, y = d->b;
+        int64_t scale = 0;
+        if (y >= 0 && y < fn->next_value_id && is_const[y])
+            scale = d->op == IR_SHL
+                ? (cval[y] >= 0 && cval[y] < 63 ? (int64_t)1 << cval[y] : 0)
+                : cval[y];
+        else if (d->op == IR_MUL && x >= 0 && x < fn->next_value_id
+                 && is_const[x]) {
+            IRValue tmp = x; x = y; y = tmp;
+            scale = cval[y];
+        }
+        if (scale == 0) return slp_aff_add_term(out, v, ((void*)0), 1);
+        SlpAff A;
+        if (!slp_affine(fn, udef, is_const, cval, x, &A, depth + 1))
+            return 0;
+        *out = A;
+        if (__builtin_mul_overflow(A.disp, scale, &out->disp)) return 0;
+        out->n = 0;
+        for (int i = 0; i < A.n; i++) {
+            int64_t c;
+            if (__builtin_mul_overflow(A.coeff[i], scale, &c)) return 0;
+            if (!slp_aff_add_term(out, A.leaf[i], A.gname[i], c)) return 0;
+        }
+        return 1;
+    }
+    return slp_aff_add_term(out, v, ((void*)0), 1);
+}
+static IRValue slp_peel_copy(const IRFunction *fn, const int *udef, IRValue v) {
+    int n = 0;
+    while (v >= 0 && v < fn->next_value_id && udef[v] >= 0 && n++ < 8) {
+        const IRInst *d = &fn->insts.data[udef[v]];
+        if (d->op != IR_COPY) break;
+        v = d->a;
+    }
+    return v;
+}
+struct SlpLane {
+    size_t store_i;
+    size_t add_i;
+    size_t ld0_i;
+    size_t ld1_i;
+    IRValue dst_ptr;
+    IRValue src0_ptr;
+    IRValue src1_ptr;
+    SlpAff dst_aff;
+    SlpAff src0_aff;
+    SlpAff src1_aff;
+    SourceLoc loc;
+};typedef struct SlpLane SlpLane;
+static int opt_slp_i32x4(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int *use_cnt = xmalloc((size_t)nv * sizeof(int));
+    runtime.memset(use_cnt, 0, (size_t)nv * sizeof(int));
+    for (size_t ui = 0; ui < fn->insts.len; ui++) {
+        const IRInst *in = &fn->insts.data[ui];
+        if (in->a >= 0 && in->a < nv) use_cnt[in->a]++;
+        if (in->b >= 0 && in->b < nv) use_cnt[in->b]++;
+        if (in->c >= 0 && in->c < nv) use_cnt[in->c]++;
+        if (in->d >= 0 && in->d < nv) use_cnt[in->d]++;
+        if (in->call_callee >= 0 && in->call_callee < nv) use_cnt[in->call_callee]++;
+        if (in->call_args) {
+            for (int k = 0; k < in->call_nargs; k++) {
+                IRValue av = in->call_args[k];
+                if (av >= 0 && av < nv) use_cnt[av]++;
+            }
+        }
+    }
+    char *skip = xmalloc(fn->insts.len);
+    runtime.memset(skip, 0, fn->insts.len);
+    int changed = 0;
+    for (size_t bi = 0; bi < cfg.num; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        if (blk->end < blk->start + 8) continue;
+        SlpLane lanes[32];
+        int nlanes = 0;
+        for (size_t ii = blk->start; ii < blk->end && nlanes < 32; ii++) {
+            const IRInst *st = &fn->insts.data[ii];
+            if (st->op != IR_STORE_PTR || st->is_float || st->is_volatile
+                || st->width != 4 || st->b < 0 || st->b >= nv
+                || st->a < 0 || st->a >= nv)
+                continue;
+            if (use_cnt[st->b] != 1) continue;
+            IRValue sumv = slp_peel_copy(fn, udef, st->b);
+            if (udef[sumv] < 0 || def_cnt[sumv] != 1 || use_cnt[sumv] != 1)
+                continue;
+            const IRInst *add = &fn->insts.data[udef[sumv]];
+            if (add->op != IR_ADD || add->is_float || add->width != 4
+                || add->a < 0 || add->a >= nv || add->b < 0 || add->b >= nv)
+                continue;
+            IRValue a0 = slp_peel_copy(fn, udef, add->a);
+            IRValue a1 = slp_peel_copy(fn, udef, add->b);
+            if (udef[a0] < 0 || udef[a1] < 0)
+                continue;
+            const IRInst *l0 = &fn->insts.data[udef[a0]];
+            const IRInst *l1 = &fn->insts.data[udef[a1]];
+            if (l0->op != IR_LOAD_PTR || l1->op != IR_LOAD_PTR
+                || l0->is_float || l1->is_float || l0->is_volatile
+                || l1->is_volatile || l0->width != 4 || l1->width != 4
+                || l0->a < 0 || l1->a < 0)
+                continue;
+            SlpLane ln;
+            runtime.memset(&ln, 0, sizeof(ln));
+            ln.store_i = ii;
+            ln.add_i = (size_t)udef[sumv];
+            ln.ld0_i = (size_t)udef[a0];
+            ln.ld1_i = (size_t)udef[a1];
+            ln.dst_ptr = st->a;
+            ln.src0_ptr = l0->a;
+            ln.src1_ptr = l1->a;
+            ln.loc = st->loc;
+            if (!slp_affine(fn, udef, is_const, cval, ln.dst_ptr,
+                            &ln.dst_aff, 0)
+                || !slp_affine(fn, udef, is_const, cval, ln.src0_ptr,
+                               &ln.src0_aff, 0)
+                || !slp_affine(fn, udef, is_const, cval, ln.src1_ptr,
+                               &ln.src1_aff, 0))
+                continue;
+            lanes[nlanes++] = ln;
+        }
+        char used[32];
+        runtime.memset(used, 0, sizeof(used));
+        for (int h = 0; h < nlanes; h++) {
+            if (used[h]) continue;
+            int idx[4] = {h, -1, -1, -1};
+            int64_t d0 = lanes[h].dst_aff.disp;
+            int found = 1;
+            for (int k = 1; k < 4; k++) {
+                int hit = -1;
+                for (int i = 0; i < nlanes; i++) {
+                    if (used[i] || i == h) continue;
+                    if (!slp_aff_same_terms(&lanes[i].dst_aff, &lanes[h].dst_aff))
+                        continue;
+                    if (!slp_aff_same_terms(&lanes[i].src0_aff, &lanes[h].src0_aff))
+                        continue;
+                    if (!slp_aff_same_terms(&lanes[i].src1_aff, &lanes[h].src1_aff))
+                        continue;
+                    if (lanes[i].dst_aff.disp != d0 + 4 * k) continue;
+                    if (lanes[i].src0_aff.disp != lanes[h].src0_aff.disp + 4 * k)
+                        continue;
+                    if (lanes[i].src1_aff.disp != lanes[h].src1_aff.disp + 4 * k)
+                        continue;
+                    hit = i;
+                    break;
+                }
+                if (hit < 0) { found = 0; break; }
+                idx[k] = hit;
+            }
+            if (!found) continue;
+            int64_t s0 = lanes[h].src0_aff.disp, s1 = lanes[h].src1_aff.disp;
+            int overlap = 0;
+            if (slp_aff_same_terms(&lanes[h].src0_aff, &lanes[h].dst_aff)
+                && s0 != d0
+                && !(s0 + 16 <= d0 || d0 + 16 <= s0))
+                overlap = 1;
+            if (slp_aff_same_terms(&lanes[h].src1_aff, &lanes[h].dst_aff)
+                && s1 != d0
+                && !(s1 + 16 <= d0 || d0 + 16 <= s1))
+                overlap = 1;
+            if (overlap) continue;
+            size_t lo = lanes[idx[0]].store_i, hi = lo;
+            for (int k = 0; k < 4; k++) {
+                const SlpLane *L = &lanes[idx[k]];
+                if (L->store_i < lo) lo = L->store_i;
+                if (L->store_i > hi) hi = L->store_i;
+                if (L->add_i < lo) lo = L->add_i;
+                if (L->add_i > hi) hi = L->add_i;
+                if (L->ld0_i < lo) lo = L->ld0_i;
+                if (L->ld0_i > hi) hi = L->ld0_i;
+                if (L->ld1_i < lo) lo = L->ld1_i;
+                if (L->ld1_i > hi) hi = L->ld1_i;
+            }
+            int dirty = 0;
+            for (size_t ii = lo; ii <= hi && !dirty; ii++) {
+                int member = 0;
+                for (int k = 0; k < 4; k++) {
+                    const SlpLane *L = &lanes[idx[k]];
+                    if (ii == L->store_i || ii == L->add_i
+                        || ii == L->ld0_i || ii == L->ld1_i)
+                        member = 1;
+                }
+                if (member) continue;
+                const IRInst *in = &fn->insts.data[ii];
+                if (in->op == IR_STORE_PTR || in->op == IR_STORE
+                    || in->op == IR_CALL || in->op == IR_ASM
+                    || in->is_volatile)
+                    dirty = 1;
+            }
+            if (dirty) continue;
+            size_t insert_at = lanes[idx[0]].store_i;
+            for (int k = 1; k < 4; k++)
+                if (lanes[idx[k]].store_i < insert_at)
+                    insert_at = lanes[idx[k]].store_i;
+            for (int k = 0; k < 4; k++) {
+                const SlpLane *L = &lanes[idx[k]];
+                skip[L->store_i] = 1;
+                skip[L->add_i] = 1;
+                if (use_cnt[fn->insts.data[L->ld0_i].dst] == 1)
+                    skip[L->ld0_i] = 1;
+                if (use_cnt[fn->insts.data[L->ld1_i].dst] == 1)
+                    skip[L->ld1_i] = 1;
+                used[idx[k]] = 1;
+                const IRInst *st2 = &fn->insts.data[L->store_i];
+                IRValue cv = st2->b;
+                int hops = 0;
+                while (cv >= 0 && cv < nv && udef[cv] >= 0 && hops++ < 8) {
+                    const IRInst *d = &fn->insts.data[udef[cv]];
+                    if (d->op != IR_COPY) break;
+                    skip[udef[cv]] = 1;
+                    cv = d->a;
+                }
+            }
+            skip[insert_at] = 2;
+            IRInst *slot = &fn->insts.data[insert_at];
+            IRValue dp = lanes[h].dst_ptr;
+            IRValue s0p = lanes[h].src0_ptr;
+            IRValue s1p = lanes[h].src1_ptr;
+            *slot = opt_make_inst(IR_VADD, dp, s0p, s1p, 4, 16, 1, 0,
+                                  lanes[h].loc);
+            changed = 1;
+        }
+    }
+    if (changed) {
+        IRInstArray out;
+        out.cap = fn->insts.len + 4;
+        out.len = 0;
+        out.data = xmalloc(out.cap * sizeof(IRInst));
+        for (size_t ii = 0; ii < fn->insts.len; ii++) {
+            if (skip[ii] == 1) continue;
+            opt_push_inst(&out, fn->insts.data[ii]);
+        }
+        runtime.free(fn->insts.data);
+        fn->insts = out;
+    }
+    runtime.free(skip);
+    runtime.free(use_cnt);
+    runtime.free(def_cnt);
+    runtime.free(udef);
+    runtime.free(is_const);
+    runtime.free(cval);
+    cfg_free(&cfg);
+    return changed;
+}
 static int match_packed_u64_lo(const IRFunction *fn, const int *udef,
                                const int *def_cnt, const char *is_const,
                                const int64_t *cval, int nv, IRValue v,
@@ -10146,6 +10486,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (ncbr >= 2 && opt_jump_thread(fn))
             scalar_opt_o1(fn);
         if (ncbr >= 1 && opt_if_convert(fn, 1))
+            scalar_opt_o1(fn);
+        if (g_opt_o2_mode && opt_slp_i32x4(fn))
             scalar_opt_o1(fn);
         opt_pair_divmod(fn);
         for (int st = 0; st < 8 && opt_sched_mask_test(fn); st++);
