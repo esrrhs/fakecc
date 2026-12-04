@@ -2470,14 +2470,14 @@ static size_t emit_lea_abs32(Buffer *b, int dst, int index, int scale2) {
 }
 
 static size_t emit_load_abs32(Buffer *b, int dst, int index, int scale2,
-                              int width, int is_unsigned, int dst_width) {
+                              int width, int is_unsigned) {
     /* Unsigned byte/word: movzbl/movzwl (no REX.W) like gcc -O0; writing
-     * a 32-bit dest zero-extends into the 64-bit home.  Signed normally
-     * keeps movsbq/movswq so negative values fill the upper half, but a
-     * value consumed as a 32-bit scalar only needs movsbl/movswl. */
-    int narrow32 = dst_width > 0 && dst_width <= 4
-                   && (width == 1 || width == 2);
-    int op_w = (width == 1 || width == 2) ? (is_unsigned || narrow32 ? 0 : 1)
+     * a 32-bit dest zero-extends into the 64-bit home.  Signed byte/word
+     * loads always use movsbq/movswq, matching emit_load_rip_w and
+     * emit_load_disp.  Narrowing to movsbl/movswl when the SSA dest is
+     * 1-4 bytes leaves the upper 32 bits zero, which is wrong when that
+     * value is later used as i64 (e.g. (unsigned long long)(signed char)). */
+    int op_w = (width == 1 || width == 2) ? (is_unsigned ? 0 : 1)
                                           : (width >= 8 ? 1 : 0);
     uint8_t op = 0x8B;
     if (width == 1) op = is_unsigned ? 0xB6 : 0xBE;
@@ -2892,6 +2892,32 @@ static int gp_home(const RAResult *ra, IRValue v) {
     if (!ra || v < 0 || v >= ra->num_values) return -1;
     int r = ra->reg[v];
     return (r >= 0 && r < 16) ? r : -1;
+}
+
+/* True if some SSA value's allocated GP home is register `r`. */
+static int gp_reg_is_home(const RAResult *ra, int r) {
+    if (!ra || r < 0) return 0;
+    for (int v = 0; v < ra->num_values; v++)
+        if (ra->reg[v] == r) return 1;
+    return 0;
+}
+
+/* Caller-saved scratch other than a, b, c, and RSP.  Prefer a register
+ * that is not any SSA value's home so isel does not clobber a loop-carried
+ * value that merely is not an operand of the current instruction. */
+static int pick_gp_scratch(const RAResult *ra, int a, int b, int c) {
+    static const int cands[] = {
+        REG_RAX, REG_RCX, REG_RDX, REG_RSI, REG_RDI,
+        REG_R8, REG_R9, REG_R10, REG_R11
+    };
+    int fallback = -1;
+    for (size_t i = 0; i < sizeof cands / sizeof cands[0]; i++) {
+        int r = cands[i];
+        if (r == a || r == b || r == c || r == REG_RSP) continue;
+        if (!gp_reg_is_home(ra, r)) return r;
+        if (fallback < 0) fallback = r;
+    }
+    return fallback >= 0 ? fallback : REG_RAX;
 }
 
 static void emit_movq_xmm_mem_disp(Buffer *b, int dst, int base, int off) {
@@ -11208,16 +11234,34 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 int64_t imm = 0;
                 int fb = ssa_const_imm(fn, ssa_def, inst->b, &imm) && imm_fits_i32(imm);
-                ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                /* Compare in the operands' homes when they have one.
+                 * Forcing both sides into RAX/RCX clobbers a live home
+                 * (cfg_rpo's hoisted &blk->num_succs lived in RAX, then
+                 *  `cmp ci, num` reused RAX for ci and the next inner-loop
+                 *  load used the stale pointer). */
+                int ah = gp_home(ra, inst->a);
+                int bh = fb ? -1 : gp_home(ra, inst->b);
+                int lhs = (ah >= 0 && ah != REG_RSP) ? ah
+                          : pick_gp_scratch(ra, -1, -1, -1);
+                int rhs = -1;
                 if (!fb)
-                    ensure_reg(&out->text, inst->b, REG_RCX, ra);
+                    rhs = (bh >= 0 && bh != REG_RSP && bh != lhs) ? bh
+                          : pick_gp_scratch(ra, lhs, -1, -1);
+                if (dr >= 0 && dr != REG_RSP && dr != lhs && dr != rhs)
+                    cc_dst = dr;
+                else
+                    cc_dst = pick_gp_scratch(ra, lhs, rhs, dr);
+                if (ah != lhs)
+                    ensure_reg(&out->text, inst->a, lhs, ra);
+                if (!fb && bh != rhs)
+                    ensure_reg(&out->text, inst->b, rhs, ra);
                 emit_xor_rr(&out->text, cc_dst);
                 if (fb && imm == 0)
-                    emit_test_r_w(&out->text, REG_RAX, width);
+                    emit_test_r_w(&out->text, lhs, width);
                 else if (fb)
-                    emit_cmp_imm_w(&out->text, REG_RAX, (int32_t)imm, width);
+                    emit_cmp_imm_w(&out->text, lhs, (int32_t)imm, width);
                 else
-                    emit_cmp_rr_w(&out->text, REG_RAX, REG_RCX, width);
+                    emit_cmp_rr_w(&out->text, lhs, rhs, width);
                 emit_setcc_r(&out->text, cc, cc_dst);
                 if (dr >= 0) {
                     if (dr != cc_dst) emit_mov_rr(&out->text, dr, cc_dst);
@@ -12202,8 +12246,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         if (abs_ok) {
                             size_t patch = emit_load_abs32(
                                 &out->text, dst_gp, idx_r, af_sc,
-                                inst->width, inst->is_unsigned,
-                                value_width_of(fn, inst->dst));
+                                inst->width, inst->is_unsigned);
                             emit_module_add_reloc(out, patch, R_X86_64_32S,
                                                   gsym, af_disp);
                         } else {
@@ -13128,6 +13171,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             case IR_LABEL: {
                 x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v,
                                 ld_off, fn, ssa_def);
+                /* A label is a join: a back-edge may arrive without
+                 * having just stored the forwarded spill.  Clearing here
+                 * forces the next emit_load_spill to reload from the frame
+                 * instead of emitting `mov %src, %dst` that would be wrong
+                 * on the back-edge (cfg_rpo's inner loop over already-
+                 * visited successors). */
+                spill_fwd_hold = 0;
+                last_mov_hold = 0;
+                spill_fwd_clear();
                 if (inst->imm >= 0 && inst->imm < nlabels) {
                     label_off[inst->imm] = out->text.len;
                 }

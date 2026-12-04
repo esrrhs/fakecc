@@ -2263,6 +2263,13 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
                             for (size_t pj = 0; pj < fn->insts.len; pj++) {
                                 if (!move_ld[pj]) continue;
                                 const IRInst *p = &fn->insts.data[pj];
+                                /* Only a previously hoisted LOAD_PTR is a
+                                 * value CSE candidate.  Address arithmetic
+                                 * marked in move_ld (ADDR/ADD of the same
+                                 * alloca) would otherwise match a later
+                                 * field load's MemKey and replace that load
+                                 * with a COPY of the address. */
+                                if (p->op != IR_LOAD_PTR) continue;
                                 if (p->width != w || p->is_unsigned != in->is_unsigned)
                                     continue;
                                 MemKey pk;
