@@ -159,6 +159,7 @@ void a64_lsrv(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_asrv(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_rorv(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_cset(A64Asm *a, int rd, int cond, int is64);
+void a64_csel(A64Asm *a, int rd, int rn, int rm, int cond, int is64);
 void a64_mvn(A64Asm *a, int rd, int rm, int is64);
 void a64_sxt(A64Asm *a, int rd, int rn, unsigned from_bytes, int is64);
 void a64_uxt(A64Asm *a, int rd, int rn, unsigned from_bytes, int is64);
@@ -293,7 +294,9 @@ enum DebugLocKind {
     DBG_LOC_REG = 2,
     DBG_LOC_ADDR = 3,
     DBG_LOC_ENTRY_VALUE = 4,
-    DBG_LOC_FBREG_VALUE = 5
+    DBG_LOC_FBREG_VALUE = 5,
+    DBG_LOC_CONST = 6,
+    DBG_LOC_IMPLICIT = 7
 };typedef enum DebugLocKind DebugLocKind;
 struct DebugLocRange {
     size_t pc_start;
@@ -301,6 +304,7 @@ struct DebugLocRange {
     DebugLocKind loc_kind;
     int rbp_offset;
     int dwarf_reg;
+    int64_t const_imm;
 };typedef struct DebugLocRange DebugLocRange;
 struct DebugMember {
     char *name;
@@ -327,6 +331,9 @@ struct DebugVar {
     DebugLocKind loc_kind;
     int rbp_offset;
     int dwarf_reg;
+    int64_t const_imm;
+    unsigned char *implicit;
+    int implicit_len;
     char *sym_name;
     int addr_sect;
     size_t addr_off;
@@ -570,6 +577,8 @@ enum IROpcode {
     IR_LOAD_PTR,
     IR_STORE_PTR,
     IR_COPY,
+    IR_SELECT,
+    IR_BITCAST,
     IR_LABEL,
     IR_BR,
     IR_CBR,
@@ -656,11 +665,16 @@ struct IRDebugVar {
     int num_members;
     int alloca_ssa;
     int param_idx;
+    unsigned char *const_bytes;
+    int const_len;
 };typedef struct IRDebugVar IRDebugVar;
 struct ExtractedMarker {
     int var;
     int value;
+    int addr_slot;
     int pos;
+    int is_const;
+    int64_t const_imm;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {
     char *name;
@@ -1444,6 +1458,7 @@ RAResult *reg_alloc(const IRFunction *fn);
 RAResult *reg_alloc_xmm(const IRFunction *fn);
 void ra_result_free(RAResult *ra);
 void ra_set_reserve_va_scratch(int on);
+void ra_set_o1_mode(int on);
 enum A64GpReg {
     A64_X0 = 0, A64_X1 = 1, A64_X2 = 2, A64_X3 = 3,
     A64_X4 = 4, A64_X5 = 5, A64_X6 = 6, A64_X7 = 7,

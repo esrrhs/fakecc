@@ -774,7 +774,9 @@ enum DebugLocKind {
     DBG_LOC_REG = 2,
     DBG_LOC_ADDR = 3,
     DBG_LOC_ENTRY_VALUE = 4,
-    DBG_LOC_FBREG_VALUE = 5
+    DBG_LOC_FBREG_VALUE = 5,
+    DBG_LOC_CONST = 6,
+    DBG_LOC_IMPLICIT = 7
 };typedef enum DebugLocKind DebugLocKind;
 struct DebugLocRange {
     size_t pc_start;
@@ -782,6 +784,7 @@ struct DebugLocRange {
     DebugLocKind loc_kind;
     int rbp_offset;
     int dwarf_reg;
+    int64_t const_imm;
 };typedef struct DebugLocRange DebugLocRange;
 struct DebugMember {
     char *name;
@@ -808,6 +811,9 @@ struct DebugVar {
     DebugLocKind loc_kind;
     int rbp_offset;
     int dwarf_reg;
+    int64_t const_imm;
+    unsigned char *implicit;
+    int implicit_len;
     char *sym_name;
     int addr_sect;
     size_t addr_off;
@@ -1024,6 +1030,8 @@ enum IROpcode {
     IR_LOAD_PTR,
     IR_STORE_PTR,
     IR_COPY,
+    IR_SELECT,
+    IR_BITCAST,
     IR_LABEL,
     IR_BR,
     IR_CBR,
@@ -1110,11 +1118,16 @@ struct IRDebugVar {
     int num_members;
     int alloca_ssa;
     int param_idx;
+    unsigned char *const_bytes;
+    int const_len;
 };typedef struct IRDebugVar IRDebugVar;
 struct ExtractedMarker {
     int var;
     int value;
+    int addr_slot;
     int pos;
+    int is_const;
+    int64_t const_imm;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {
     char *name;
@@ -1227,6 +1240,7 @@ static inline int ir_op_with_overflow(IROpcode op) {
 void codegen(const IRModule *ir, EmitModule *out, int want_debug);
 void codegen_set_code_model(int kernel);
 int codegen_code_model_is_kernel(void);
+void codegen_set_o1_mode(int on);
 int lex(const char *source, const char *filename, TokenArray *out);
 void opt(IRModule *ir, int opt_level, int want_debug);
 struct PkgContext;
@@ -1551,7 +1565,10 @@ int fakecc_compile_string_to_executable(const char *source,
         if (!pp->owns_files) continue;
         for (size_t f = 0; f < pp->nfiles; f++) {
             char *fake = path_join(pp->dir, "_.c");
-            if (lower_one_tu(&pp->files[f], fake, &all_mods[mi], opt_level, want_debug, &pkg) != FAKECC_OK) return FAKECC_ERR;
+            int file_opt = opt_level;
+            if (pp->name && runtime.strcmp(pp->name, "runtime") == 0 && file_opt < 1)
+                file_opt = 1;
+            if (lower_one_tu(&pp->files[f], fake, &all_mods[mi], file_opt, want_debug, &pkg) != FAKECC_OK) return FAKECC_ERR;
             runtime.free(fake);
             mod_ptrs[mi] = &all_mods[mi];
             mi++;
@@ -1704,7 +1721,10 @@ int fakecc_compile_files(const char **input_paths,
         if (!pp->owns_files) continue;
         for (size_t f = 0; f < pp->nfiles; f++) {
             char *fake = path_join(pp->dir, "_.c");
-            if (lower_one_tu(&pp->files[f], fake, &mods[mi], opt_level, want_debug, &pkg) != FAKECC_OK) return FAKECC_ERR;
+            int file_opt = opt_level;
+            if (pp->name && runtime.strcmp(pp->name, "runtime") == 0 && file_opt < 1)
+                file_opt = 1;
+            if (lower_one_tu(&pp->files[f], fake, &mods[mi], file_opt, want_debug, &pkg) != FAKECC_OK) return FAKECC_ERR;
             runtime.free(fake);
             mod_ptrs[mi] = &mods[mi];
             mi++;

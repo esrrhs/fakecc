@@ -100,6 +100,8 @@ enum IROpcode {
     IR_LOAD_PTR,
     IR_STORE_PTR,
     IR_COPY,
+    IR_SELECT,
+    IR_BITCAST,
     IR_LABEL,
     IR_BR,
     IR_CBR,
@@ -186,11 +188,16 @@ struct IRDebugVar {
     int num_members;
     int alloca_ssa;
     int param_idx;
+    unsigned char *const_bytes;
+    int const_len;
 };typedef struct IRDebugVar IRDebugVar;
 struct ExtractedMarker {
     int var;
     int value;
+    int addr_slot;
     int pos;
+    int is_const;
+    int64_t const_imm;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {
     char *name;
@@ -930,13 +937,20 @@ struct CFGBlock {
     size_t end;
     int *preds;
     size_t num_preds;
+    size_t cap_preds;
     int *succs;
     size_t num_succs;
+    size_t cap_succs;
+    int preds_buf[2];
+    int succs_buf[2];
 };typedef struct CFGBlock CFGBlock;
 struct CFG {
     CFGBlock *blocks;
     size_t num;
+    size_t cap;
     int entry;
+    int *label_map;
+    int label_map_cap;
 };typedef struct CFG CFG;
 void cfg_build(CFG *g, const IRInstArray *insts);
 void cfg_free(CFG *g);
@@ -950,6 +964,7 @@ struct DomTree {
     size_t n;
 };typedef struct DomTree DomTree;
 void domtree_build(DomTree *dt, const CFG *cfg);
+void domtree_build_idom(DomTree *dt, const CFG *cfg);
 int domtree_dominates(const DomTree *dt, int a, int b);
 void domtree_free(DomTree *dt);
 struct PhiArg { IRValue val; int pred; };typedef struct PhiArg PhiArg;
@@ -1115,6 +1130,19 @@ void mem2reg_writeback(
     inst_array_init(&out);
     for (size_t bi = 0; bi < cfg->num; bi++) {
         const CFGBlock *blk = &cfg->blocks[bi];
+        size_t term_idx = blk->end;
+        if (blk->end > blk->start) {
+            IROpcode last_op = fn->insts.data[blk->end - 1].op;
+            if (last_op == IR_BR || last_op == IR_CBR || last_op == IR_BR_TABLE
+                || last_op == IR_JMP_PTR || last_op == IR_RETURN)
+                term_idx = blk->end - 1;
+        }
+        size_t body_i = blk->start;
+        if (body_i < term_idx && !dead[body_i]
+            && fn->insts.data[body_i].op == IR_LABEL) {
+            inst_array_push(&out, fn->insts.data[body_i]);
+            body_i++;
+        }
         if (want_debug) {
             for (size_t phi_i = 0; phi_i < block_phi_info[bi].num_phis; phi_i++) {
                 IRPhi *phi = &block_phi_info[bi].phis[phi_i];
@@ -1128,23 +1156,22 @@ void mem2reg_writeback(
                 inst_array_push(&out, marker);
             }
         }
-        size_t term_idx = blk->end;
-        if (blk->end > blk->start) {
-            IROpcode last_op = fn->insts.data[blk->end - 1].op;
-            if (last_op == IR_BR || last_op == IR_CBR || last_op == IR_BR_TABLE
-                || last_op == IR_JMP_PTR || last_op == IR_RETURN)
-                term_idx = blk->end - 1;
-        }
-        for (size_t i = blk->start; i < term_idx; i++) {
+        for (size_t i = body_i; i < term_idx; i++) {
             if (!dead[i])
                 inst_array_push(&out, fn->insts.data[i]);
         }
+        size_t copy_start = out.len;
         for (size_t si = 0; si < blk->num_succs; si++) {
             int s = blk->succs[si];
             for (size_t phi_i = 0; phi_i < block_phi_info[s].num_phis; phi_i++) {
                 IRPhi *phi = &block_phi_info[s].phis[phi_i];
                 for (size_t ai = 0; ai < phi->num_args; ai++) {
                     if (phi->args[ai].pred == (int)bi) {
+                        int dup = 0;
+                        for (size_t ci = copy_start; ci < out.len; ci++) {
+                            if (out.data[ci].dst == phi->dst) { dup = 1; break; }
+                        }
+                        if (dup) break;
                         int dst_isfloat = (phi->dst < fn->value_meta_cap
                                            && fn->value_is_float)
                                           ? fn->value_is_float[phi->dst] : 0;
@@ -1407,6 +1434,37 @@ int opt_mem2reg(IRFunction *fn, int want_debug)
     BlockPhiInfo *bp = mem2reg_place_phis(
         &cfg, &dt, alloca_slots, num_alloca,
         (const char **)block_stores, &fn->next_value_id);
+    {
+        char *is_jmp_tgt = runtime.calloc(cfg.num ? cfg.num : 1, 1);
+        int any_jmp_ptr = 0;
+        for (size_t bi = 0; bi < cfg.num; bi++) {
+            const CFGBlock *b = &cfg.blocks[bi];
+            if (b->end > b->start
+                && fn->insts.data[b->end - 1].op == IR_JMP_PTR) {
+                any_jmp_ptr = 1;
+                for (size_t si = 0; si < b->num_succs; si++) {
+                    int s = b->succs[si];
+                    if (s >= 0 && (size_t)s < cfg.num) is_jmp_tgt[s] = 1;
+                }
+            }
+        }
+        if (any_jmp_ptr) {
+            for (size_t ai = 0; ai < num_alloca; ai++) {
+                int slot = alloca_slots[ai];
+                IRValue shared = -1;
+                for (size_t bi = 0; bi < cfg.num; bi++) {
+                    if (!is_jmp_tgt[bi]) continue;
+                    for (size_t pi = 0; pi < bp[bi].num_phis; pi++) {
+                        if (bp[bi].phis[pi].alloca_slot == slot) {
+                            if (shared < 0) shared = bp[bi].phis[pi].dst;
+                            else bp[bi].phis[pi].dst = shared;
+                        }
+                    }
+                }
+            }
+        }
+        runtime.free(is_jmp_tgt);
+    }
     for (size_t bi = 0; bi < cfg.num; bi++) runtime.free(block_stores[bi]);
     runtime.free(block_stores);
     for (size_t bi = 0; bi < cfg.num; bi++) {

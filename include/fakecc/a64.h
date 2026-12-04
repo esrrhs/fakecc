@@ -125,6 +125,7 @@ void a64_asrv(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_rorv(A64Asm *a, int rd, int rn, int rm, int is64);
 /* cset rd, cond (CSINC from ZZR); mvn rd, rm (ORN from ZR). */
 void a64_cset(A64Asm *a, int rd, int cond, int is64);
+void a64_csel(A64Asm *a, int rd, int rn, int rm, int cond, int is64);
 void a64_mvn(A64Asm *a, int rd, int rm, int is64);
 /* Sign/zero extension: from_bytes 1/2/4 (sxtb/sxth/sxtw & ux*). */
 void a64_sxt(A64Asm *a, int rd, int rn, unsigned from_bytes, int is64);

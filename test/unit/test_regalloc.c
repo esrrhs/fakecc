@@ -549,6 +549,77 @@ static void test_sret_dest_live_after_arm64_not_x86_fold(void) {
     inst_array_data_free(&fn.insts);
 }
 
+/* ================================================================ */
+/* Test: -O1 x86-64 allocator uses R14/R15 (10 GP regs, 0 spills)   */
+/* ================================================================ */
+
+static void test_ra_o1_uses_r14_r15(void) {
+    IRFunction fn;
+    memset(&fn, 0, sizeof(fn));
+    fn.next_value_id = 19;
+
+    /* 10 simultaneously live values summed at the end. */
+    for (int i = 0; i < 10; i++) {
+        push_inst(&fn.insts, IR_PARAM, i, -1, -1, i);
+    }
+    IRValue acc = 0;
+    int nxt = 10;
+    for (int i = 1; i < 10; i++) {
+        push_inst(&fn.insts, IR_ADD, nxt, acc, i, 0);
+        acc = nxt++;
+    }
+    push_inst(&fn.insts, IR_RETURN, -1, acc, -1, 0);
+
+    target_set_current(target_x86_64_linux());
+    ra_set_o1_mode(1);
+    RAResult *ra = reg_alloc(&fn);
+    ra_set_o1_mode(0);
+
+    T_ASSERT(ra != NULL);
+    T_ASSERT_EQ_INT(count_spilled(ra), 0);
+    int used_r14_or_r15 = 0;
+    for (int i = 0; i < 10; i++) {
+        if (ra->reg[i] == REG_R14 || ra->reg[i] == REG_R15)
+            used_r14_or_r15 = 1;
+    }
+    T_ASSERT(used_r14_or_r15);
+
+    ra_result_free(ra);
+    inst_array_data_free(&fn.insts);
+}
+
+/* ================================================================ */
+/* Test: IR_SELECT condition operand `c` is tracked for liveness    */
+/* ================================================================ */
+
+static void test_ra_o1_select_cond_live(void) {
+    IRFunction fn;
+    memset(&fn, 0, sizeof(fn));
+    fn.next_value_id = 5;
+
+    push_inst(&fn.insts, IR_PARAM,  0, -1, -1, 0); /* cond */
+    push_inst(&fn.insts, IR_PARAM,  1, -1, -1, 1); /* a */
+    push_inst(&fn.insts, IR_PARAM,  2, -1, -1, 2); /* b */
+    push_inst(&fn.insts, IR_ADD,    3,  1,  2, 0); /* live across cond */
+    push_inst(&fn.insts, IR_SELECT, 4,  3,  2, 0);
+    fn.insts.data[fn.insts.len - 1].c = 0;
+    push_inst(&fn.insts, IR_RETURN,-1,  4, -1, 0);
+
+    target_set_current(target_x86_64_linux());
+    ra_set_o1_mode(1);
+    RAResult *ra = reg_alloc(&fn);
+    ra_set_o1_mode(0);
+
+    T_ASSERT(ra != NULL);
+    T_ASSERT(ra->reg[0] >= 0);
+    T_ASSERT(ra->reg[3] >= 0);
+    /* cond (v0) is live across v3's definition, so they must not collide. */
+    T_ASSERT(ra->reg[0] != ra->reg[3]);
+
+    ra_result_free(ra);
+    inst_array_data_free(&fn.insts);
+}
+
 /* ---- main ---- */
 
 int main(void) {
@@ -565,6 +636,8 @@ int main(void) {
     test_ra_spill_pressure();
     test_ra_return_assigned();
     test_class_descriptors_x86();
+    test_ra_o1_uses_r14_r15();
+    test_ra_o1_select_cond_live();
 
     /* arm64 register file and allocation. */
     test_class_descriptors_arm64();

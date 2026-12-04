@@ -193,6 +193,7 @@ void ir_module_free(IRModule *m) {
         for (size_t d = 0; d < m->functions.data[i].num_dbg_vars; d++) {
             IRDebugVar *dv = &m->functions.data[i].dbg_vars[d];
             free(dv->name);
+            free(dv->const_bytes);
             free(dv->struct_tag);
             for (int mi = 0; mi < dv->num_members; mi++)
                 free(dv->members[mi].name);
@@ -599,75 +600,126 @@ static int get_value_is_unsigned(const IRFunction *fn, IRValue v) {
     return fn->value_is_unsigned[v];
 }
 
-/* ---- Address-taken analysis: does `name` have `&name` anywhere in expr? ---- */
-static int expr_takes_addr_of(const Expr *e, const char *name);
-static int stmt_takes_addr_of(const Stmt *s, const char *name);
+/* Address-taken names for the function currently being lowered.  A per-local
+ * rescan of the body is quadratic in the compiler's own functions and showed
+ * up as most of the self-host -O0 front end.  One walk records every `&var`. */
+static const FunctionDecl *g_pin_fd;
+static int g_pin_setjmp, g_pin_cgoto;
+static const char **g_pin_names;
+static int g_pin_n, g_pin_cap;
 
-static int expr_takes_addr_of(const Expr *e, const char *name) {
-    if (!e) return 0;
+static void pin_cache_forget(void) {
+    free(g_pin_names);
+    g_pin_names = NULL;
+    g_pin_n = 0;
+    g_pin_cap = 0;
+    g_pin_fd = NULL;
+    g_pin_setjmp = 0;
+    g_pin_cgoto = 0;
+}
+
+static void pin_note(const char *name) {
+    int i;
+    if (!name) return;
+    for (i = 0; i < g_pin_n; i++)
+        if (strcmp(g_pin_names[i], name) == 0) return;
+    if (g_pin_n >= g_pin_cap) {
+        g_pin_cap = g_pin_cap ? g_pin_cap * 2 : 8;
+        g_pin_names = realloc(g_pin_names, (size_t)g_pin_cap * sizeof(const char *));
+        if (!g_pin_names) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
+    }
+    g_pin_names[g_pin_n++] = name;
+}
+
+static void expr_collect_addr(const Expr *e);
+static void stmt_collect_addr(const Stmt *s);
+
+static void expr_collect_addr(const Expr *e) {
+    if (!e) return;
     switch (e->kind) {
-    case EX_INT_LIT: return 0;
-    case EX_FLOAT_LIT: return 0;
-    case EX_STR: return 0;
+    case EX_INT_LIT:
+    case EX_FLOAT_LIT:
+    case EX_STR:
+    case EX_VAR:
+    case EX_SIZEOF_TYPE:
+    case EX_ALIGNOF_TYPE:
+    case EX_LABEL_ADDR:
+        return;
     case EX_BINOP:
-        return expr_takes_addr_of(e->u.bin.l, name)
-            || expr_takes_addr_of(e->u.bin.r, name);
-    case EX_UNARY: return expr_takes_addr_of(e->u.un.operand, name);
-    case EX_VAR: return 0;
+        expr_collect_addr(e->u.bin.l);
+        expr_collect_addr(e->u.bin.r);
+        return;
+    case EX_UNARY:
+        expr_collect_addr(e->u.un.operand);
+        return;
     case EX_ASSIGN:
-        return expr_takes_addr_of(e->u.assign.lvalue, name)
-            || expr_takes_addr_of(e->u.assign.rvalue, name);
+        expr_collect_addr(e->u.assign.lvalue);
+        expr_collect_addr(e->u.assign.rvalue);
+        return;
     case EX_CALL: {
-        if (expr_takes_addr_of(e->u.call.callee, name)) return 1;
-        for (size_t i = 0; i < e->u.call.args.len; i++)
-            if (expr_takes_addr_of(e->u.call.args.data[i], name)) return 1;
-        return 0;
+        size_t i;
+        expr_collect_addr(e->u.call.callee);
+        for (i = 0; i < e->u.call.args.len; i++)
+            expr_collect_addr(e->u.call.args.data[i]);
+        return;
     }
     case EX_ADDR:
-        if (e->u.addr.operand->kind == EX_VAR &&
-            strcmp(e->u.addr.operand->u.var.name, name) == 0) return 1;
-        return expr_takes_addr_of(e->u.addr.operand, name);
-    case EX_DEREF: return expr_takes_addr_of(e->u.deref.operand, name);
+        if (e->u.addr.operand->kind == EX_VAR)
+            pin_note(e->u.addr.operand->u.var.name);
+        expr_collect_addr(e->u.addr.operand);
+        return;
+    case EX_DEREF:
+        expr_collect_addr(e->u.deref.operand);
+        return;
     case EX_INDEX:
-        return expr_takes_addr_of(e->u.idx.array, name)
-            || expr_takes_addr_of(e->u.idx.index, name);
+        expr_collect_addr(e->u.idx.array);
+        expr_collect_addr(e->u.idx.index);
+        return;
     case EX_MEMBER:
-        return expr_takes_addr_of(e->u.member.obj, name);
-    case EX_CAST: return expr_takes_addr_of(e->u.cast.operand, name);
-    case EX_SIZEOF_TYPE: return 0;
-    case EX_SIZEOF_EXPR: return expr_takes_addr_of(e->u.sizeof_e.operand, name);
+        expr_collect_addr(e->u.member.obj);
+        return;
+    case EX_CAST:
+        expr_collect_addr(e->u.cast.operand);
+        return;
+    case EX_SIZEOF_EXPR:
+        expr_collect_addr(e->u.sizeof_e.operand);
+        return;
     case EX_TERNARY:
-        return expr_takes_addr_of(e->u.tern.cond, name)
-            || expr_takes_addr_of(e->u.tern.then, name)
-            || expr_takes_addr_of(e->u.tern.else_, name);
+        expr_collect_addr(e->u.tern.cond);
+        expr_collect_addr(e->u.tern.then);
+        expr_collect_addr(e->u.tern.else_);
+        return;
     case EX_INC_DEC:
-        return expr_takes_addr_of(e->u.incdec.operand, name);
+        expr_collect_addr(e->u.incdec.operand);
+        return;
     case EX_COMPOUND_ASSIGN:
-        return expr_takes_addr_of(e->u.comp.lvalue, name)
-            || expr_takes_addr_of(e->u.comp.rvalue, name);
+        expr_collect_addr(e->u.comp.lvalue);
+        expr_collect_addr(e->u.comp.rvalue);
+        return;
     case EX_COMMA:
-        return expr_takes_addr_of(e->u.comma.lhs, name)
-            || expr_takes_addr_of(e->u.comma.rhs, name);
-    case EX_INIT_LIST:
-        for (int i = 0; i < e->u.init_list.num_elements; i++)
-            if (expr_takes_addr_of(e->u.init_list.elements[i], name)) return 1;
-        return 0;
+        expr_collect_addr(e->u.comma.lhs);
+        expr_collect_addr(e->u.comma.rhs);
+        return;
+    case EX_INIT_LIST: {
+        int i;
+        for (i = 0; i < e->u.init_list.num_elements; i++)
+            expr_collect_addr(e->u.init_list.elements[i]);
+        return;
+    }
     case EX_COMPOUND_LITERAL:
-        return expr_takes_addr_of(e->u.compound.init, name);
-    case EX_ALIGNOF_TYPE:
-        return 0; /* _Alignof(T) references no variable */
+        expr_collect_addr(e->u.compound.init);
+        return;
     case EX_ALIGNOF_EXPR:
-        return expr_takes_addr_of(e->u.alignof_e.operand, name);
+        expr_collect_addr(e->u.alignof_e.operand);
+        return;
     case EX_STMT_EXPR:
         if (e->u.stmt_expr.stmts) {
-            for (size_t i = 0; i < e->u.stmt_expr.stmts->len; i++)
-                if (stmt_takes_addr_of(&e->u.stmt_expr.stmts->data[i], name)) return 1;
+            size_t i;
+            for (i = 0; i < e->u.stmt_expr.stmts->len; i++)
+                stmt_collect_addr(&e->u.stmt_expr.stmts->data[i]);
         }
-        return 0;
-    case EX_LABEL_ADDR:
-        return 0; /* &&label references no variable */
+        return;
     }
-    return 0;
 }
 
 static int expr_has_label_addr(const Expr *e) {
@@ -688,54 +740,72 @@ static int expr_has_label_addr(const Expr *e) {
     return 0;
 }
 
-static int stmt_takes_addr_of(const Stmt *s, const char *name) {
-    if (!s) return 0;
+static void stmt_collect_addr(const Stmt *s) {
+    if (!s) return;
     switch (s->kind) {
-    case ST_DECL:   return s->u.decl.init && expr_takes_addr_of(s->u.decl.init, name);
-    case ST_EXPR:   return expr_takes_addr_of(s->u.expr, name);
-    case ST_RETURN: return expr_takes_addr_of(s->u.value, name);
+    case ST_DECL:
+        if (s->u.decl.init) expr_collect_addr(s->u.decl.init);
+        return;
+    case ST_EXPR:
+        expr_collect_addr(s->u.expr);
+        return;
+    case ST_RETURN:
+        expr_collect_addr(s->u.value);
+        return;
     case ST_IF:
-        if (expr_takes_addr_of(s->u.if_s.cond, name)) return 1;
-        if (stmt_takes_addr_of(s->u.if_s.then_s, name)) return 1;
-        return s->u.if_s.else_s && stmt_takes_addr_of(s->u.if_s.else_s, name);
+        expr_collect_addr(s->u.if_s.cond);
+        stmt_collect_addr(s->u.if_s.then_s);
+        stmt_collect_addr(s->u.if_s.else_s);
+        return;
     case ST_WHILE:
-        return expr_takes_addr_of(s->u.while_s.cond, name)
-            || stmt_takes_addr_of(s->u.while_s.body, name);
+        expr_collect_addr(s->u.while_s.cond);
+        stmt_collect_addr(s->u.while_s.body);
+        return;
     case ST_DO_WHILE:
-        return expr_takes_addr_of(s->u.do_s.cond, name)
-            || stmt_takes_addr_of(s->u.do_s.body, name);
+        expr_collect_addr(s->u.do_s.cond);
+        stmt_collect_addr(s->u.do_s.body);
+        return;
     case ST_GOTO:
-        return s->u.goto_s.target_expr && expr_takes_addr_of(s->u.goto_s.target_expr, name);
+        if (s->u.goto_s.target_expr) expr_collect_addr(s->u.goto_s.target_expr);
+        return;
     case ST_LABEL:
-        return stmt_takes_addr_of(s->u.label_s.stmt, name);
-    case ST_SWITCH:
-        if (expr_takes_addr_of(s->u.switch_s.cond, name)) return 1;
-        if (s->u.switch_s.body && stmt_takes_addr_of(s->u.switch_s.body, name)) return 1;
-        for (int i = 0; i < s->u.switch_s.num_cases; i++)
-            for (size_t j = 0; j < s->u.switch_s.cases[i].stmts.len; j++)
-                if (stmt_takes_addr_of(&s->u.switch_s.cases[i].stmts.data[j], name))
-                    return 1;
-        return 0;
+        stmt_collect_addr(s->u.label_s.stmt);
+        return;
+    case ST_SWITCH: {
+        int i;
+        expr_collect_addr(s->u.switch_s.cond);
+        if (s->u.switch_s.body) stmt_collect_addr(s->u.switch_s.body);
+        for (i = 0; i < s->u.switch_s.num_cases; i++) {
+            size_t j;
+            for (j = 0; j < s->u.switch_s.cases[i].stmts.len; j++)
+                stmt_collect_addr(&s->u.switch_s.cases[i].stmts.data[j]);
+        }
+        return;
+    }
     case ST_FOR:
-        if (s->u.for_s.init && stmt_takes_addr_of(s->u.for_s.init, name)) return 1;
-        if (s->u.for_s.cond && expr_takes_addr_of(s->u.for_s.cond, name)) return 1;
-        if (s->u.for_s.step && expr_takes_addr_of(s->u.for_s.step, name)) return 1;
-        return stmt_takes_addr_of(s->u.for_s.body, name);
-    case ST_ASM:
-        for (int i = 0; i < s->u.asm_s.num_outputs; i++)
-            if (expr_takes_addr_of(s->u.asm_s.outputs[i].expr, name)) return 1;
-        for (int i = 0; i < s->u.asm_s.num_inputs; i++)
-            if (expr_takes_addr_of(s->u.asm_s.inputs[i].expr, name)) return 1;
-        return 0;
+        if (s->u.for_s.init) stmt_collect_addr(s->u.for_s.init);
+        if (s->u.for_s.cond) expr_collect_addr(s->u.for_s.cond);
+        if (s->u.for_s.step) expr_collect_addr(s->u.for_s.step);
+        stmt_collect_addr(s->u.for_s.body);
+        return;
+    case ST_ASM: {
+        int i;
+        for (i = 0; i < s->u.asm_s.num_outputs; i++)
+            expr_collect_addr(s->u.asm_s.outputs[i].expr);
+        for (i = 0; i < s->u.asm_s.num_inputs; i++)
+            expr_collect_addr(s->u.asm_s.inputs[i].expr);
+        return;
+    }
     case ST_BREAK:
     case ST_CONTINUE:
-        return 0;
-    case ST_BLOCK:
-        for (size_t i = 0; i < s->u.block.len; i++)
-            if (stmt_takes_addr_of(&s->u.block.data[i], name)) return 1;
-        return 0;
+        return;
+    case ST_BLOCK: {
+        size_t i;
+        for (i = 0; i < s->u.block.len; i++)
+            stmt_collect_addr(&s->u.block.data[i]);
+        return;
     }
-    return 0;
+    }
 }
 
 static int64_t bitfield_mask64(int bit_width) {
@@ -1048,15 +1118,31 @@ static int fd_has_setjmp(const FunctionDecl *fd) {
 
 /* Is `name` pinned in the given function body? True iff array-typed
  * (its decl is TY_ARRAY, or param would be TY_PTR — the latter is fine) or
- * `&name` appears anywhere in the function, or the function uses computed gotos. */
+ * `&name` appears anywhere in the function, or the function uses computed gotos.
+ * setjmp / computed-goto / `&` are collected once per function. */
+static void pin_prepare(const FunctionDecl *fd) {
+    size_t i;
+    if (g_pin_fd == fd) return;
+    pin_cache_forget();
+    g_pin_fd = fd;
+    if (!fd) return;
+    g_pin_setjmp = fd_has_setjmp(fd);
+    g_pin_cgoto = fd_has_computed_goto(fd);
+    if (g_pin_setjmp || g_pin_cgoto) return;
+    for (i = 0; i < fd->body.len; i++)
+        stmt_collect_addr(&fd->body.data[i]);
+}
+
 static int is_pinned_in_body(const FunctionDecl *fd, const char *name, Type ty) {
+    int i;
     if (ty.kind == TY_ARRAY) return 1;
     if (ty.kind == TY_STRUCT) return 1;
     if (ty.is_vector) return 1;
-    if (fd_has_computed_goto(fd)) return 1;
-    if (fd_has_setjmp(fd)) return 1;
-    for (size_t i = 0; i < fd->body.len; i++)
-        if (stmt_takes_addr_of(&fd->body.data[i], name)) return 1;
+    pin_prepare(fd);
+    if (g_pin_cgoto || g_pin_setjmp) return 1;
+    if (!name) return 0;
+    for (i = 0; i < g_pin_n; i++)
+        if (strcmp(g_pin_names[i], name) == 0) return 1;
     return 0;
 }
 
@@ -8204,6 +8290,40 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
             IRValue buf_off16 = emit_bin_w(fn, IR_ADD, buf_ptr, c16, 8, 1, e->loc);
             emit_inst_w(fn, IR_STORE_PTR, -1, buf_off16, sp_val, 0, 8, 1, e->loc);
 
+            /* arm64 longjmp restores fp/sp and jumps to the resume label
+             * without the epilogues of the frames it unwound, so x19..x28
+             * would still hold the failing callee's values.  The builtin
+             * buffer is five words; writing the ten registers into it
+             * overflows void *buf[5] and a five-word memcpy never sees
+             * them.  Park the registers in their own frame slot and store
+             * that address at buf[3] (offset 24), which the five-word copy
+             * still carries.  x86 keeps the previous lowering: its setjmp
+             * tests already pass, and baking the snapshot into every
+             * linked runtime would change unrelated .text. */
+            if (target_current()->arch == TARGET_ARCH_ARM64) {
+                IRValue snap = emit_alloca(fn, 80, 8, 1, e->loc);
+                IRValue snap_addr = emit_bin_w(fn, IR_ADDR, snap, -1, 8, 1, e->loc);
+                IRValue c24 = new_value(fn);
+                emit_inst_w(fn, IR_CONST, c24, -1, -1, 24, 8, 1, e->loc);
+                IRValue buf_off24 = emit_bin_w(fn, IR_ADD, buf_ptr, c24, 8, 1, e->loc);
+                emit_inst_w(fn, IR_STORE_PTR, -1, buf_off24, snap_addr, 0, 8, 1, e->loc);
+
+                IRInst inst;
+                memset(&inst, 0, sizeof(inst));
+                inst.c = -1;
+                inst.d = -1;
+                inst.op = IR_CALL;
+                inst.dst = -1;
+                inst.a = -1;
+                inst.b = -1;
+                inst.loc = e->loc;
+                inst.call_name = xstrdup("__fakecc_setjmp_regs");
+                inst.call_callee = -1;
+                ir_call_reserve_args(&inst, 1);
+                inst.call_args[0] = snap_addr;
+                ir_inst_array_push(&fn->insts, inst);
+            }
+
             emit_br(fn, L_cont, e->loc);
             emit_label(fn, L_resume, e->loc);
             IRValue addr_ret2 = emit_bin_w(fn, IR_ADDR, ret_slot, -1, 8, 1, e->loc);
@@ -13438,6 +13558,7 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
         irfn.num_dbg_vars = 0;
         irfn.cap_dbg_vars = 0;
         g_ir_cur_fd = fd;
+        pin_cache_forget();
 
         IRSymTable st;
         irsymtable_init(&st);
@@ -13828,6 +13949,7 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
         g_ir_label_map = NULL;
         labelmap_free(&lm);
         g_ir_cur_fd = NULL;
+        pin_cache_forget();
 
         irsymtable_free(&st);
         ir_func_array_push(&ir->functions, irfn);

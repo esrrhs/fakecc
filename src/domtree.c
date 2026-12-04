@@ -8,11 +8,14 @@
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
-void domtree_build(DomTree *dt, const CFG *cfg) {
+void domtree_build_idom(DomTree *dt, const CFG *cfg) {
     size_t n = cfg->num;
     dt->n = n;
-    dt->idom = xmalloc(n * sizeof(int));
+    dt->idom = xmalloc((n ? n : 1) * sizeof(int));
+    dt->df = NULL;
+    dt->df_len = NULL;
     for (size_t i = 0; i < n; i++) dt->idom[i] = -1;
+    if (n == 0) return;
 
     /* Entry dominates itself — mark with a sentinel distinct from -1,
      * so it is recognised as "processed" during the dataflow iteration. */
@@ -25,22 +28,29 @@ void domtree_build(DomTree *dt, const CFG *cfg) {
      * have strictly smaller RPO numbers than their children. */
     int *rpo = cfg_rpo(cfg);
     if (!rpo) {
-        /* cfg_rpo failed — fall back to block-id comparison (likely
-         * correct for simple CFGs, but not guaranteed). */
         rpo = xmalloc(n * sizeof(int));
         for (size_t i = 0; i < n; i++) rpo[i] = (int)i;
+    }
+
+    /* Order blocks by RPO so iterative dataflow converges in ~2 passes. */
+    int *order = xmalloc(n * sizeof(int));
+    size_t num_reach = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (rpo[i] >= 0 && (size_t)rpo[i] < n) {
+            order[rpo[i]] = (int)i;
+            num_reach++;
+        }
     }
 
     /* --- Iterative dataflow --- */
     int changed = 1;
     while (changed) {
         changed = 0;
-        for (size_t bi = 0; bi < n; bi++) {
-            int b = (int)bi;
+        for (size_t idx = 0; idx < num_reach; idx++) {
+            int b = order[idx];
             if (b == cfg->entry) continue;
-            CFGBlock *blk = &cfg->blocks[bi];
+            CFGBlock *blk = &cfg->blocks[b];
 
-            /* Pick the first processed predecessor as the initial guess. */
             int new_idom = -1;
             for (size_t i = 0; i < blk->num_preds; i++) {
                 int p = blk->preds[i];
@@ -49,16 +59,13 @@ void domtree_build(DomTree *dt, const CFG *cfg) {
                     break;
                 }
             }
-            if (new_idom == -1) continue; /* no processed predecessor yet */
+            if (new_idom == -1) continue;
 
-            /* Intersect with the remaining processed predecessors. */
             for (size_t i = 0; i < blk->num_preds; i++) {
                 int p = blk->preds[i];
                 if (p == new_idom) continue;
                 if (dt->idom[p] == -1) continue;
 
-                /* Intersect: find the lowest common ancestor on the dom tree.
-                 * Uses RPO numbering so we can walk upward reliably. */
                 int f1 = new_idom, f2 = p;
                 while (f1 != f2) {
                     while (rpo[f1] > rpo[f2]) f1 = dt->idom[f1];
@@ -74,10 +81,17 @@ void domtree_build(DomTree *dt, const CFG *cfg) {
         }
     }
 
+    free(order);
     free(rpo);
 
     /* Entry's idom is conventionally -1 (no parent). */
     dt->idom[cfg->entry] = -1;
+}
+
+void domtree_build(DomTree *dt, const CFG *cfg) {
+    domtree_build_idom(dt, cfg);
+    size_t n = cfg->num;
+    if (n == 0) return;
 
     /* --- Dominance frontiers ---
      * For each block b with ≥ 2 predecessors: for each predecessor p,
@@ -85,9 +99,11 @@ void domtree_build(DomTree *dt, const CFG *cfg) {
      * DF[runner] for each intermediate node. */
     dt->df = xmalloc(n * sizeof(int *));
     dt->df_len = xmalloc(n * sizeof(size_t));
+    size_t *df_cap = xmalloc(n * sizeof(size_t));
     for (size_t i = 0; i < n; i++) {
         dt->df[i] = NULL;
         dt->df_len[i] = 0;
+        df_cap[i] = 0;
     }
 
     for (size_t bi = 0; bi < n; bi++) {
@@ -96,20 +112,21 @@ void domtree_build(DomTree *dt, const CFG *cfg) {
         for (size_t i = 0; i < b->num_preds; i++) {
             int runner = b->preds[i];
             while (runner != -1 && runner != dt->idom[bi]) {
-                /* Add (int)bi to df[runner] if not already present */
                 int found = 0;
                 for (size_t k = 0; k < dt->df_len[runner]; k++)
                     if (dt->df[runner][k] == (int)bi) { found = 1; break; }
                 if (!found) {
-                    size_t cap = (dt->df_len[runner] + 4) & ~(size_t)3;
-                    if (cap <= dt->df_len[runner]) cap = dt->df_len[runner] + 4;
-                    dt->df[runner] = xrealloc(dt->df[runner], cap * sizeof(int));
+                    if (dt->df_len[runner] >= df_cap[runner]) {
+                        df_cap[runner] = df_cap[runner] ? df_cap[runner] * 2 : 4;
+                        dt->df[runner] = xrealloc(dt->df[runner], df_cap[runner] * sizeof(int));
+                    }
                     dt->df[runner][dt->df_len[runner]++] = (int)bi;
                 }
                 runner = dt->idom[runner];
             }
         }
     }
+    free(df_cap);
 }
 
 int domtree_dominates(const DomTree *dt, int a, int b) {
@@ -123,8 +140,10 @@ int domtree_dominates(const DomTree *dt, int a, int b) {
 }
 
 void domtree_free(DomTree *dt) {
-    for (size_t i = 0; i < dt->n; i++) free(dt->df[i]);
-    free(dt->df);
+    if (dt->df) {
+        for (size_t i = 0; i < dt->n; i++) free(dt->df[i]);
+        free(dt->df);
+    }
     free(dt->df_len);
     free(dt->idom);
     dt->idom = NULL;

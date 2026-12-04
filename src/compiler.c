@@ -312,7 +312,10 @@ int fakecc_compile_string_to_executable(const char *source,
         if (!pp->owns_files) continue;
         for (size_t f = 0; f < pp->nfiles; f++) {
             char *fake = path_join(pp->dir, "_.c");
-            if (lower_one_tu(&pp->files[f], fake, &all_mods[mi], opt_level, want_debug, &pkg) != FAKECC_OK) return FAKECC_ERR;
+            int file_opt = opt_level;
+            if (pp->name && strcmp(pp->name, "runtime") == 0 && file_opt < 1)
+                file_opt = 1;
+            if (lower_one_tu(&pp->files[f], fake, &all_mods[mi], file_opt, want_debug, &pkg) != FAKECC_OK) return FAKECC_ERR;
             free(fake);
             mod_ptrs[mi] = &all_mods[mi];
             mi++;
@@ -488,7 +491,10 @@ int fakecc_compile_files(const char **input_paths,
         if (!pp->owns_files) continue;
         for (size_t f = 0; f < pp->nfiles; f++) {
             char *fake = path_join(pp->dir, "_.c");
-            if (lower_one_tu(&pp->files[f], fake, &mods[mi], opt_level, want_debug, &pkg) != FAKECC_OK) return FAKECC_ERR;
+            int file_opt = opt_level;
+            if (pp->name && strcmp(pp->name, "runtime") == 0 && file_opt < 1)
+                file_opt = 1;
+            if (lower_one_tu(&pp->files[f], fake, &mods[mi], file_opt, want_debug, &pkg) != FAKECC_OK) return FAKECC_ERR;
             free(fake);
             mod_ptrs[mi] = &mods[mi];
             mi++;

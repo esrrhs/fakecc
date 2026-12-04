@@ -117,7 +117,9 @@ enum DebugLocKind {
     DBG_LOC_REG = 2,
     DBG_LOC_ADDR = 3,
     DBG_LOC_ENTRY_VALUE = 4,
-    DBG_LOC_FBREG_VALUE = 5
+    DBG_LOC_FBREG_VALUE = 5,
+    DBG_LOC_CONST = 6,
+    DBG_LOC_IMPLICIT = 7
 };typedef enum DebugLocKind DebugLocKind;
 struct DebugLocRange {
     size_t pc_start;
@@ -125,6 +127,7 @@ struct DebugLocRange {
     DebugLocKind loc_kind;
     int rbp_offset;
     int dwarf_reg;
+    int64_t const_imm;
 };typedef struct DebugLocRange DebugLocRange;
 struct DebugMember {
     char *name;
@@ -151,6 +154,9 @@ struct DebugVar {
     DebugLocKind loc_kind;
     int rbp_offset;
     int dwarf_reg;
+    int64_t const_imm;
+    unsigned char *implicit;
+    int implicit_len;
     char *sym_name;
     int addr_sect;
     size_t addr_off;
@@ -520,6 +526,12 @@ static void debug_var_copy(DebugVar *dst, const DebugVar *src) {
     dst->loc_kind = src->loc_kind;
     dst->rbp_offset = src->rbp_offset;
     dst->dwarf_reg = src->dwarf_reg;
+    dst->const_imm = src->const_imm;
+    dst->implicit_len = src->implicit_len;
+    if (src->implicit && src->implicit_len > 0) {
+        dst->implicit = xmalloc((size_t)src->implicit_len);
+        runtime.memcpy(dst->implicit, src->implicit, (size_t)src->implicit_len);
+    }
     dst->sym_name = src->sym_name ? xstrdup(src->sym_name) : ((void*)0);
     dst->alloca_ssa = src->alloca_ssa;
     dst->param_idx = src->param_idx;
@@ -540,6 +552,7 @@ void debug_var_release(DebugVar *v) {
     runtime.free(v->sym_name);
     runtime.free(v->type_name);
     debug_members_free(v->members, v->num_members);
+    runtime.free(v->implicit);
     runtime.free(v->ranges);
     v->name = ((void*)0);
     v->file = ((void*)0);
@@ -547,6 +560,8 @@ void debug_var_release(DebugVar *v) {
     v->type_name = ((void*)0);
     v->members = ((void*)0);
     v->num_members = 0;
+    v->implicit = ((void*)0);
+    v->implicit_len = 0;
     v->ranges = ((void*)0);
     v->num_ranges = 0;
     v->cap_ranges = 0;
@@ -674,6 +689,10 @@ static void ser_var(Buffer *b, const DebugVar *v) {
     d_u32(b, (uint32_t)v->entry_dwarf_reg);
     d_u32(b, (uint32_t)v->addr_sect);
     d_u64(b, (uint64_t)v->addr_off);
+    d_u64(b, (uint64_t)v->const_imm);
+    d_u32(b, (uint32_t)(v->implicit_len > 0 ? v->implicit_len : 0));
+    if (v->implicit && v->implicit_len > 0)
+        d_bytes(b, v->implicit, (size_t)v->implicit_len);
     d_u32(b, (uint32_t)v->num_ranges);
     for (size_t i = 0; i < v->num_ranges; i++) {
         const DebugLocRange *r = &v->ranges[i];
@@ -682,6 +701,7 @@ static void ser_var(Buffer *b, const DebugVar *v) {
         d_u8(b, (uint8_t)r->loc_kind);
         d_u32(b, (uint32_t)r->rbp_offset);
         d_u32(b, (uint32_t)r->dwarf_reg);
+        d_u64(b, (uint64_t)r->const_imm);
     }
 }
 static int deser_var(const unsigned char **p, const unsigned char *end, DebugVar *v) {
@@ -739,19 +759,34 @@ static int deser_var(const unsigned char **p, const unsigned char *end, DebugVar
     v->addr_sect = (int)rd32(p);
     if (*p + 8 > end) return -1;
     v->addr_off = (size_t)rd64(p);
+    if (*p + 8 > end) return -1;
+    v->const_imm = (int64_t)rd64(p);
+    if (*p + 4 > end) return -1;
+    {
+        uint32_t ilen = rd32(p);
+        v->implicit_len = (int)ilen;
+        if (ilen > 0) {
+            if (*p + ilen > end) return -1;
+            v->implicit = xmalloc(ilen);
+            runtime.memcpy(v->implicit, *p, ilen);
+            *p += ilen;
+        }
+    }
     if (*p + 4 > end) return -1;
     uint32_t nranges = rd32(p);
     if (nranges > 0) {
         v->ranges = xmalloc(nranges * sizeof(DebugLocRange));
         v->cap_ranges = nranges;
         for (uint32_t i = 0; i < nranges; i++) {
-            if (*p + 25 > end) return -1;
+            if (*p + 33 > end) return -1;
             DebugLocRange *r = &v->ranges[i];
+            runtime.memset(r, 0, sizeof(*r));
             r->pc_start = (size_t)rd64(p);
             r->pc_end = (size_t)rd64(p);
             r->loc_kind = (DebugLocKind)**p; (*p)++;
             r->rbp_offset = (int)rd32(p);
             r->dwarf_reg = (int)rd32(p);
+            r->const_imm = (int64_t)rd64(p);
         }
         v->num_ranges = nranges;
     }
@@ -759,7 +794,7 @@ static int deser_var(const unsigned char **p, const unsigned char *end, DebugVar
 }
 void debug_serialize(const EmitModule *m, Buffer *out) {
     d_bytes(out, "FDBG", 4);
-    d_u32(out, 4);
+    d_u32(out, 5);
     ser_str(out, m->dbg_tu_name);
     d_u32(out, (uint32_t)m->num_dbg_lines);
     for (size_t i = 0; i < m->num_dbg_lines; i++) {
@@ -807,7 +842,7 @@ int debug_deserialize(EmitModule *m, const unsigned char *data, size_t len) {
     const unsigned char *p = data, *end = data + len;
     if (len < 8 || runtime.memcmp(p, "FDBG", 4) != 0) return -1;
     p += 4;
-    if (rd32(&p) != 4) return -1;
+    if (rd32(&p) != 5) return -1;
     if (deser_str(&p, end, &m->dbg_tu_name) < 0) return -1;
     if (p + 4 > end) return -1;
     uint32_t nlines = rd32(&p);
@@ -1078,7 +1113,8 @@ static uint32_t type_for_var(TypeDieCache *c, Buffer *info, const DebugVar *v) {
     return type_die_get(c, info, v->type_tag, v->width, v->is_unsigned, v->array_len);
 }
 static void emit_loc_bytes(Buffer *expr, DebugLocKind kind, int rbp_offset,
-                           int dwarf_reg) {
+                           int dwarf_reg, int64_t const_imm,
+                           const unsigned char *implicit, int implicit_len) {
     if (kind == DBG_LOC_FBREG) {
         d_u8(expr, 0x91); d_sleb(expr, rbp_offset);
     } else if (kind == DBG_LOC_REG) {
@@ -1088,6 +1124,19 @@ static void emit_loc_bytes(Buffer *expr, DebugLocKind kind, int rbp_offset,
     } else if (kind == DBG_LOC_FBREG_VALUE) {
         d_u8(expr, 0x91); d_sleb(expr, rbp_offset);
         d_u8(expr, 0x9f);
+    } else if (kind == DBG_LOC_CONST) {
+        if (const_imm < 0) {
+            d_u8(expr, 0x11);
+            d_sleb(expr, const_imm);
+        } else {
+            d_u8(expr, 0x10);
+            d_uleb(expr, (uint64_t)const_imm);
+        }
+        d_u8(expr, 0x9f);
+    } else if (kind == DBG_LOC_IMPLICIT && implicit && implicit_len > 0) {
+        d_u8(expr, 0x9e);
+        d_uleb(expr, (uint64_t)implicit_len);
+        d_bytes(expr, implicit, (size_t)implicit_len);
     } else if (kind == DBG_LOC_ENTRY_VALUE) {
         Buffer inner; buffer_init(&inner);
         if (dwarf_reg >= 0 && dwarf_reg <= 31)
@@ -1113,7 +1162,8 @@ static void emit_location_expr(Buffer *b, const DebugVar *v,
                                     text_base, sec_vaddr);
         d_u8(&expr, 0x03); d_u64(&expr, addr);
     } else {
-        emit_loc_bytes(&expr, v->loc_kind, v->rbp_offset, v->dwarf_reg);
+        emit_loc_bytes(&expr, v->loc_kind, v->rbp_offset, v->dwarf_reg,
+                       v->const_imm, v->implicit, v->implicit_len);
     }
     d_uleb(b, expr.len);
     d_bytes(b, expr.data, expr.len);
@@ -1127,7 +1177,8 @@ static uint32_t emit_loclist(Buffer *loc, const DebugVar *v,
     for (size_t i = 0; i < v->num_ranges; i++) {
         const DebugLocRange *r = &v->ranges[i];
         Buffer expr; buffer_init(&expr);
-        emit_loc_bytes(&expr, r->loc_kind, r->rbp_offset, r->dwarf_reg);
+        emit_loc_bytes(&expr, r->loc_kind, r->rbp_offset, r->dwarf_reg,
+                       r->const_imm, ((void*)0), 0);
         d_u64(loc, (uint64_t)r->pc_start);
         d_u64(loc, (uint64_t)r->pc_end);
         d_u16(loc, (uint16_t)expr.len);
@@ -1462,6 +1513,7 @@ static void refine_param_ranges(DebugVar *out, const DebugVar *v,
         r.loc_kind = v->loc_kind;
         r.rbp_offset = v->rbp_offset;
         r.dwarf_reg = v->dwarf_reg;
+        r.const_imm = v->const_imm;
         if (r.loc_kind == DBG_LOC_REG && dwarf_reg_is_caller_saved(r.dwarf_reg)) {
             for (size_t c = 0; c < f->num_call_sites; c++) {
                 size_t cp = f->call_sites[c].call_pc;
@@ -1491,6 +1543,7 @@ static void refine_param_ranges(DebugVar *out, const DebugVar *v,
             er->loc_kind = DBG_LOC_ENTRY_VALUE;
             er->rbp_offset = 0;
             er->dwarf_reg = v->entry_dwarf_reg;
+            er->const_imm = 0;
         }
         if (out->num_ranges >= out->cap_ranges) {
             out->cap_ranges = out->cap_ranges ? out->cap_ranges * 2 : 4;
@@ -1512,6 +1565,7 @@ static void refine_param_ranges(DebugVar *out, const DebugVar *v,
         er->loc_kind = DBG_LOC_ENTRY_VALUE;
         er->rbp_offset = 0;
         er->dwarf_reg = v->entry_dwarf_reg;
+        er->const_imm = 0;
     }
     runtime.free(clipped);
     out->loc_kind = DBG_LOC_NONE;

@@ -100,6 +100,8 @@ enum IROpcode {
     IR_LOAD_PTR,
     IR_STORE_PTR,
     IR_COPY,
+    IR_SELECT,
+    IR_BITCAST,
     IR_LABEL,
     IR_BR,
     IR_CBR,
@@ -186,11 +188,16 @@ struct IRDebugVar {
     int num_members;
     int alloca_ssa;
     int param_idx;
+    unsigned char *const_bytes;
+    int const_len;
 };typedef struct IRDebugVar IRDebugVar;
 struct ExtractedMarker {
     int var;
     int value;
+    int addr_slot;
     int pos;
+    int is_const;
+    int64_t const_imm;
 };typedef struct ExtractedMarker ExtractedMarker;
 struct IRFunction {
     char *name;
@@ -924,6 +931,283 @@ static inline int ir_op_with_overflow(IROpcode op) {
     return op == IR_ADDO || op == IR_SUBO || op == IR_MULO;
 }
 void opt(IRModule *ir, int opt_level, int want_debug);
+struct EmitRebase {
+    uint64_t slot;
+    uint64_t target;
+};typedef struct EmitRebase EmitRebase;
+struct EmitBind {
+    uint64_t slot;
+    char *name;
+};typedef struct EmitBind EmitBind;
+struct EmitSymbol {
+    char *name;
+    uint8_t binding;
+    uint8_t type;
+    uint16_t shndx;
+    size_t value;
+    size_t size;
+    uint16_t macho_desc;
+};typedef struct EmitSymbol EmitSymbol;
+struct EmitComdat {
+    char *sect_name;
+    uint8_t selection;
+    char *symbol;
+    char *assoc_name;
+    uint8_t keep;
+};typedef struct EmitComdat EmitComdat;
+struct EmitSpan {
+    uint16_t kind;
+    size_t off;
+    size_t len;
+    int comdat;
+};typedef struct EmitSpan EmitSpan;
+struct EmitWinUnwind {
+    size_t begin;
+    size_t end;
+    size_t after_push_rbp;
+    size_t after_set_fp;
+    size_t after_prolog;
+    uint32_t stack_alloc;
+    int8_t pushed[8];
+};typedef struct EmitWinUnwind EmitWinUnwind;
+struct EmitReloc {
+    size_t offset;
+    uint32_t type;
+    uint32_t sym;
+    int32_t addend;
+    uint16_t shndx;
+};typedef struct EmitReloc EmitReloc;
+enum DebugVarKind {
+    DBG_VAR_PARAM = 0,
+    DBG_VAR_LOCAL = 1,
+    DBG_VAR_GLOBAL = 2
+};typedef enum DebugVarKind DebugVarKind;
+enum DebugTypeTag {
+    DBG_TY_VOID = 0,
+    DBG_TY_INT = 1,
+    DBG_TY_FLOAT = 2,
+    DBG_TY_PTR = 3,
+    DBG_TY_ARRAY = 4,
+    DBG_TY_STRUCT = 5,
+    DBG_TY_BOOL = 6
+};typedef enum DebugTypeTag DebugTypeTag;
+enum DebugLocKind {
+    DBG_LOC_NONE = 0,
+    DBG_LOC_FBREG = 1,
+    DBG_LOC_REG = 2,
+    DBG_LOC_ADDR = 3,
+    DBG_LOC_ENTRY_VALUE = 4,
+    DBG_LOC_FBREG_VALUE = 5,
+    DBG_LOC_CONST = 6,
+    DBG_LOC_IMPLICIT = 7
+};typedef enum DebugLocKind DebugLocKind;
+struct DebugLocRange {
+    size_t pc_start;
+    size_t pc_end;
+    DebugLocKind loc_kind;
+    int rbp_offset;
+    int dwarf_reg;
+    int64_t const_imm;
+};typedef struct DebugLocRange DebugLocRange;
+struct DebugMember {
+    char *name;
+    int offset;
+    int bit_width;
+    int bit_offset;
+    DebugTypeTag type_tag;
+    int width;
+    int is_unsigned;
+};typedef struct DebugMember DebugMember;
+struct DebugVar {
+    char *name;
+    char *file;
+    int line;
+    DebugVarKind kind;
+    DebugTypeTag type_tag;
+    int width;
+    int is_unsigned;
+    int array_len;
+    char *type_name;
+    int struct_size;
+    DebugMember *members;
+    size_t num_members;
+    DebugLocKind loc_kind;
+    int rbp_offset;
+    int dwarf_reg;
+    int64_t const_imm;
+    unsigned char *implicit;
+    int implicit_len;
+    char *sym_name;
+    int addr_sect;
+    size_t addr_off;
+    DebugLocRange *ranges;
+    size_t num_ranges;
+    size_t cap_ranges;
+    int alloca_ssa;
+    int param_idx;
+    int entry_dwarf_reg;
+};typedef struct DebugVar DebugVar;
+struct DebugCallSiteParam {
+    int dwarf_reg;
+    unsigned char *value_expr;
+    size_t value_expr_len;
+};typedef struct DebugCallSiteParam DebugCallSiteParam;
+struct DebugCallSite {
+    size_t call_pc;
+    size_t return_pc;
+    char *callee_name;
+    DebugCallSiteParam *params;
+    size_t num_params;
+};typedef struct DebugCallSite DebugCallSite;
+struct DebugLineEntry {
+    char *file;
+    int line;
+    int col;
+    size_t pc_off;
+};typedef struct DebugLineEntry DebugLineEntry;
+struct DebugFunc {
+    char *name;
+    char *file;
+    int line;
+    size_t start_pc;
+    size_t end_pc;
+    size_t prologue_end_pc;
+    size_t after_push_rbp_pc;
+    size_t after_mov_rbp_pc;
+    size_t frame_size;
+    DebugVar *vars;
+    size_t num_vars;
+    size_t cap_vars;
+    DebugCallSite *call_sites;
+    size_t num_call_sites;
+    size_t cap_call_sites;
+};typedef struct DebugFunc DebugFunc;
+struct EmitModule {
+    int is_user_tu;
+    Buffer text;
+    Buffer rodata;
+    Buffer data;
+    size_t bss_size;
+    Buffer tdata;
+    size_t tbss_size;
+    Buffer thread_vars;
+    size_t thread_vars_align;
+    size_t text_align;
+    size_t rodata_align;
+    size_t data_align;
+    size_t bss_align;
+    size_t tdata_align;
+    size_t tbss_align;
+    Buffer init_array;
+    size_t init_array_align;
+    int *init_prio;
+    Buffer fini_array;
+    size_t fini_array_align;
+    int *fini_prio;
+    Buffer tls_callbacks;
+    size_t tls_callbacks_align;
+    EmitSymbol *syms;
+    size_t num_syms;
+    size_t cap_syms;
+    EmitReloc *relocs;
+    size_t num_relocs;
+    size_t cap_relocs;
+    EmitReloc *data_relocs;
+    size_t num_data_relocs;
+    size_t cap_data_relocs;
+    EmitRebase *rebases;
+    size_t num_rebases;
+    size_t cap_rebases;
+    EmitBind *binds;
+    size_t num_binds;
+    size_t cap_binds;
+    char *dbg_tu_name;
+    DebugLineEntry *dbg_lines;
+    size_t num_dbg_lines;
+    size_t cap_dbg_lines;
+    DebugFunc *dbg_funcs;
+    size_t num_dbg_funcs;
+    size_t cap_dbg_funcs;
+    DebugVar *dbg_globals;
+    size_t num_dbg_globals;
+    size_t cap_dbg_globals;
+    Buffer pdata;
+    Buffer xdata;
+    Buffer drectve;
+    EmitComdat *comdats;
+    size_t num_comdats;
+    size_t cap_comdats;
+    EmitSpan *spans;
+    size_t num_spans;
+    size_t cap_spans;
+    EmitReloc *pdata_relocs;
+    size_t num_pdata_relocs;
+    size_t cap_pdata_relocs;
+    EmitReloc *xdata_relocs;
+    size_t num_xdata_relocs;
+    size_t cap_xdata_relocs;
+    EmitWinUnwind *win_unwinds;
+    size_t num_win_unwinds;
+    size_t cap_win_unwinds;
+};typedef struct EmitModule EmitModule;
+void emit_module_init(EmitModule *m);
+void emit_module_free(EmitModule *m);
+int emit_module_add_symbol(EmitModule *m, const char *name,
+                            uint8_t binding, uint8_t type,
+                            uint16_t shndx, size_t value, size_t size);
+int emit_module_find_symbol(EmitModule *m, const char *name);
+int emit_module_add_undefined(EmitModule *m, const char *name);
+int emit_module_add_undefined_type(EmitModule *m, const char *name,
+                                   uint8_t st_type);
+void emit_module_add_reloc(EmitModule *m, size_t offset, uint32_t type,
+                           int sym, int32_t addend);
+void emit_module_add_data_reloc(EmitModule *m, size_t offset, uint32_t type,
+                                int sym, int32_t addend);
+void emit_module_add_rebase(EmitModule *m, uint64_t slot, uint64_t target);
+void emit_module_add_bind(EmitModule *m, uint64_t slot, const char *name);
+void emit_module_add_win_unwind(EmitModule *m, const EmitWinUnwind *u);
+void emit_module_add_comdat(EmitModule *m, const char *sect_name,
+                            uint8_t selection, const char *symbol,
+                            const char *assoc_name);
+void emit_module_add_span(EmitModule *m, uint16_t kind, size_t off,
+                          size_t len, int comdat);
+void emit_module_add_pdata_reloc(EmitModule *m, size_t offset, uint32_t type,
+                                 int sym, int32_t addend);
+void emit_module_add_xdata_reloc(EmitModule *m, size_t offset, uint32_t type,
+                                 int sym, int32_t addend);
+int emit_is_darwin_import(const char *name);
+struct EmitAuxLib {
+    char *install_name;
+    char **syms;
+    size_t nsyms;
+};typedef struct EmitAuxLib EmitAuxLib;
+void emit_aux_lib_add(char *install_name, char **syms, size_t nsyms);
+void emit_aux_rpath_add(const char *path);
+const EmitAuxLib *emit_aux_libs(size_t *n);
+const char * *emit_aux_rpaths(size_t *n);
+void emit_aux_reset(void);
+int emit_aux_lib_of(const char *name);
+void emit_obj(const EmitModule *m, const char *path);
+void emit_set_object_mode(int on);
+int emit_object_mode(void);
+void emit_set_multi_tu(int on);
+int emit_multi_tu(void);
+void emit_set_runtime_alloc(int on);
+int emit_runtime_alloc(void);
+int emit_obj_read(const char *path, EmitModule *m);
+void emit_link(EmitModule **mods, size_t n, const char *path,
+               const char **needed, size_t num_needed, int nodefaultlibs,
+               const char **lib_paths, size_t num_lib_paths,
+               int want_debug, int is_shared);
+void emit_elf(const EmitModule *m, const char *path);
+void link_set_image_base(uint64_t base);
+uint64_t link_image_base(void);
+int link_kernel_multiboot(const char **obj_paths, size_t npaths,
+                          const char *out_path);
+void codegen(const IRModule *ir, EmitModule *out, int want_debug);
+void codegen_set_code_model(int kernel);
+int codegen_code_model_is_kernel(void);
+void codegen_set_o1_mode(int on);
 struct CFGBlock {
     int id;
     int label;
@@ -931,13 +1215,20 @@ struct CFGBlock {
     size_t end;
     int *preds;
     size_t num_preds;
+    size_t cap_preds;
     int *succs;
     size_t num_succs;
+    size_t cap_succs;
+    int preds_buf[2];
+    int succs_buf[2];
 };typedef struct CFGBlock CFGBlock;
 struct CFG {
     CFGBlock *blocks;
     size_t num;
+    size_t cap;
     int entry;
+    int *label_map;
+    int label_map_cap;
 };typedef struct CFG CFG;
 void cfg_build(CFG *g, const IRInstArray *insts);
 void cfg_free(CFG *g);
@@ -951,6 +1242,7 @@ struct DomTree {
     size_t n;
 };typedef struct DomTree DomTree;
 void domtree_build(DomTree *dt, const CFG *cfg);
+void domtree_build_idom(DomTree *dt, const CFG *cfg);
 int domtree_dominates(const DomTree *dt, int a, int b);
 void domtree_free(DomTree *dt);
 struct PhiArg { IRValue val; int pred; };typedef struct PhiArg PhiArg;
@@ -994,8 +1286,11 @@ int opt_mem2reg(IRFunction *fn, int want_debug);
 int scalar_constfold(IRFunction *fn);
 int scalar_dce(IRFunction *fn);
 int scalar_peephole(IRFunction *fn);
+int scalar_copyprop(IRFunction *fn);
+int scalar_cfg_simplify(IRFunction *fn);
 void scalar_renumber(IRFunction *fn);
 void scalar_cleanup(IRFunction *fn);
+void scalar_opt_o1(IRFunction *fn);
 enum Reg {
     REG_RAX = 0,
     REG_RCX = 1,
@@ -1047,6 +1342,7 @@ RAResult *reg_alloc(const IRFunction *fn);
 RAResult *reg_alloc_xmm(const IRFunction *fn);
 void ra_result_free(RAResult *ra);
 void ra_set_reserve_va_scratch(int on);
+void ra_set_o1_mode(int on);
 typedef struct FILE FILE;
 typedef long fpos_t;
 static void pin_scalar_allocas(IRFunction *fn) {
@@ -1078,7 +1374,10 @@ static void extract_markers(IRFunction *fn, ExtractedMarker **out, int *nout) {
         *out = xrealloc(*out, ((size_t)*nout + 1) * sizeof(ExtractedMarker));
         (*out)[*nout].var = (int)in->imm;
         (*out)[*nout].value = in->a;
+        (*out)[*nout].addr_slot = (in->d == 1) ? in->b : -1;
         (*out)[*nout].pos = pos;
+        (*out)[*nout].is_const = (in->d == 2);
+        (*out)[*nout].const_imm = (in->d == 2) ? in->float_imm : 0;
         (*nout)++;
     }
     fn->insts.len = w;
@@ -1097,7 +1396,11 @@ static void reinsert_markers(IRFunction *fn, ExtractedMarker *markers, int nmark
             marker.op = IR_DBG_VALUE;
             marker.dst = -1;
             marker.imm = markers[mi].var;
-            marker.a = markers[mi].value;
+            marker.a = markers[mi].is_const ? -1 : markers[mi].value;
+            marker.b = markers[mi].addr_slot;
+            marker.d = markers[mi].is_const ? 2
+                     : (markers[mi].addr_slot >= 0) ? 1 : -1;
+            marker.float_imm = markers[mi].is_const ? markers[mi].const_imm : 0;
             if (out.len >= out.cap) { out.cap *= 2; out.data = xrealloc(out.data, out.cap * sizeof(IRInst)); }
             out.data[out.len++] = marker;
             mi++;
@@ -1112,7 +1415,11 @@ static void reinsert_markers(IRFunction *fn, ExtractedMarker *markers, int nmark
         marker.op = IR_DBG_VALUE;
         marker.dst = -1;
         marker.imm = markers[mi].var;
-        marker.a = markers[mi].value;
+        marker.a = markers[mi].is_const ? -1 : markers[mi].value;
+        marker.b = markers[mi].addr_slot;
+        marker.d = markers[mi].is_const ? 2
+                 : (markers[mi].addr_slot >= 0) ? 1 : -1;
+        marker.float_imm = markers[mi].is_const ? markers[mi].const_imm : 0;
         if (out.len >= out.cap) { out.cap *= 2; out.data = xrealloc(out.data, out.cap * sizeof(IRInst)); }
         out.data[out.len++] = marker;
         mi++;
@@ -1120,29 +1427,5087 @@ static void reinsert_markers(IRFunction *fn, ExtractedMarker *markers, int nmark
     runtime.free(fn->insts.data);
     fn->insts = out;
 }
+static int fn_uses_va_arg(const IRFunction *fn) {
+    if (!fn) return 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_CALL && in->call_name
+            && runtime.strcmp(in->call_name, "va_arg") == 0)
+            return 1;
+    }
+    return 0;
+}
+static void opt_push_inst(IRInstArray *a, IRInst inst) {
+    if (a->len >= a->cap) {
+        a->cap = a->cap ? a->cap * 2 : 32;
+        a->data = xrealloc(a->data, a->cap * sizeof(IRInst));
+    }
+    a->data[a->len++] = inst;
+}
+static void opt_push_inst_p(IRInstArray *a, const IRInst *inst) {
+    if (a->len >= a->cap) {
+        a->cap = a->cap ? a->cap * 2 : 32;
+        a->data = xrealloc(a->data, a->cap * sizeof(IRInst));
+    }
+    a->data[a->len++] = *inst;
+}
+static void opt_push_range(IRInstArray *a, const IRInst *src, size_t n) {
+    if (n == 0) return;
+    if (a->len + n > a->cap) {
+        size_t ncap = a->cap ? a->cap : 32;
+        while (ncap < a->len + n) ncap *= 2;
+        a->cap = ncap;
+        a->data = xrealloc(a->data, a->cap * sizeof(IRInst));
+    }
+    runtime.memcpy(a->data + a->len, src, n * sizeof(IRInst));
+    a->len += n;
+}
+static void opt_set_value_meta(IRFunction *fn, int v, int width,
+                               int is_unsigned, int is_float) {
+    if (!fn || !fn->value_width || v < 0) return;
+    if (v >= fn->value_meta_cap) {
+        int old_cap = fn->value_meta_cap;
+        int grow = old_cap ? old_cap : 32;
+        while (grow <= v) grow *= 2;
+        fn->value_width = xrealloc(fn->value_width, (size_t)grow * sizeof(int));
+        fn->value_is_unsigned = xrealloc(fn->value_is_unsigned, (size_t)grow * sizeof(int));
+        fn->value_is_float = xrealloc(fn->value_is_float, (size_t)grow * sizeof(int));
+        for (int i = old_cap; i < grow; i++) {
+            fn->value_width[i] = 4;
+            fn->value_is_unsigned[i] = 0;
+            fn->value_is_float[i] = 0;
+        }
+        fn->value_meta_cap = grow;
+    }
+    fn->value_width[v] = width;
+    fn->value_is_unsigned[v] = is_unsigned;
+    fn->value_is_float[v] = is_float;
+}
+static int opt_val_width(const IRFunction *fn, IRValue v) {
+    if (!fn || !fn->value_width || v < 0 || v >= fn->value_meta_cap) return 4;
+    return fn->value_width[v];
+}
+static int opt_val_unsigned(const IRFunction *fn, IRValue v) {
+    if (!fn || !fn->value_is_unsigned || v < 0 || v >= fn->value_meta_cap) return 0;
+    return fn->value_is_unsigned[v];
+}
+static int opt_val_float(const IRFunction *fn, IRValue v) {
+    if (!fn || !fn->value_is_float || v < 0 || v >= fn->value_meta_cap) return 0;
+    return fn->value_is_float[v];
+}
+static int opt_val_is_ld(const IRFunction *fn, IRValue v) {
+    int f = opt_val_float(fn, v);
+    if (!f || f == 4) return 0;
+    return opt_val_width(fn, v) == 16;
+}
+static int opt_op_vec_store(IROpcode op) {
+    return op == IR_VADD || op == IR_VSUB || op == IR_VMUL || op == IR_VDIV
+        || op == IR_VBAND || op == IR_VBOR || op == IR_VBXOR;
+}
+static void opt_free_inst_aux(IRInst *in) {
+    runtime.free(in->call_name);
+    runtime.free(in->call_args);
+    runtime.free(in->call_arg_on_stack);
+    runtime.free(in->call_arg_nbytes);
+    if (in->asm_constraints) {
+        for (int k = 0; k < in->call_nargs; k++) runtime.free(in->asm_constraints[k]);
+        runtime.free(in->asm_constraints);
+    }
+    runtime.free(in->asm_clobbers);
+    in->call_name = ((void*)0);
+    in->call_args = ((void*)0);
+    in->call_arg_on_stack = ((void*)0);
+    in->call_arg_nbytes = ((void*)0);
+    in->asm_constraints = ((void*)0);
+    in->asm_clobbers = ((void*)0);
+}
+static IRInst opt_make_inst(IROpcode op, IRValue dst, IRValue a, IRValue b,
+                            int64_t imm, int width, int is_unsigned,
+                            int is_float, SourceLoc loc) {
+    IRInst in;
+    runtime.memset(&in, 0, sizeof(in));
+    in.op = op;
+    in.dst = dst;
+    in.a = a;
+    in.b = b;
+    in.c = -1;
+    in.d = -1;
+    in.call_callee = -1;
+    in.imm = imm;
+    in.width = width;
+    in.is_unsigned = is_unsigned;
+    in.is_float = is_float;
+    in.loc = loc;
+    return in;
+}
+struct SroaField {
+    int off;
+    int width;
+    int is_float;
+    int is_unsigned;
+    int has_fp_pun;
+    IRValue new_alloca;
+};typedef struct SroaField SroaField;
+struct SroaInfo {
+    IRValue alloca_v;
+    int bytes;
+    int eligible;
+    int n_acc;
+    SroaField acc[32];
+    int n_fields;
+    SroaField fields[16];
+};typedef struct SroaInfo SroaInfo;
+static int sroa_add_access(SroaInfo *si, int off, int width,
+                           int is_float, int is_unsigned) {
+    for (int i = 0; i < si->n_acc; i++) {
+        if (si->acc[i].off == off && si->acc[i].width == width) {
+            if (si->acc[i].is_float != is_float) {
+                if ((width == 4 || width == 8)
+                    && (is_float == 0 || is_float == 1)
+                    && (si->acc[i].is_float == 0 || si->acc[i].is_float == 1)) {
+                    si->acc[i].is_float = 0;
+                    si->acc[i].is_unsigned = 1;
+                    si->acc[i].has_fp_pun = 1;
+                    return 1;
+                }
+                return 0;
+            }
+            return 1;
+        }
+    }
+    if (si->n_acc >= 32) return 0;
+    si->acc[si->n_acc].off = off;
+    si->acc[si->n_acc].width = width;
+    si->acc[si->n_acc].is_float = is_float;
+    si->acc[si->n_acc].is_unsigned = is_unsigned;
+    si->acc[si->n_acc].has_fp_pun = 0;
+    si->acc[si->n_acc].new_alloca = -1;
+    si->n_acc++;
+    return 1;
+}
+static int sroa_find_field(const SroaInfo *si, int off, int width) {
+    for (int i = 0; i < si->n_fields; i++) {
+        if (si->fields[i].off == off && si->fields[i].width == width)
+            return i;
+    }
+    return -1;
+}
+static int sroa_build_partition(SroaInfo *si) {
+    if (!si->eligible || si->n_acc == 0) return 0;
+    char split8[32];
+    char absorb4[32];
+    runtime.memset(split8, 0, sizeof(split8));
+    runtime.memset(absorb4, 0, sizeof(absorb4));
+    for (int i = 0; i < si->n_acc; i++) {
+        if (si->acc[i].width != 8) continue;
+        int o8 = si->acc[i].off;
+        int has_sub4 = 0;
+        int has_sub4_hi = 0;
+        int bad_sub = 0;
+        for (int j = 0; j < si->n_acc; j++) {
+            if (i == j) continue;
+            int oj = si->acc[j].off;
+            int wj = si->acc[j].width;
+            if (oj + wj <= o8 || oj >= o8 + 8) continue;
+            if (!si->acc[j].is_float && wj == 4 && oj == o8)
+                has_sub4 = 1;
+            else if (!si->acc[j].is_float && wj == 4 && oj == o8 + 4)
+                has_sub4_hi = 1;
+            else
+                bad_sub = 1;
+        }
+        if (bad_sub) return 0;
+        if (si->acc[i].is_float || si->acc[i].has_fp_pun) {
+            if (has_sub4_hi) return 0;
+            if (has_sub4) {
+                si->acc[i].is_float = 0;
+                si->acc[i].is_unsigned = 1;
+                si->acc[i].has_fp_pun = 1;
+                for (int j = 0; j < si->n_acc; j++) {
+                    if (j != i && !si->acc[j].is_float && si->acc[j].width == 4
+                        && si->acc[j].off == o8)
+                        absorb4[j] = 1;
+                }
+            }
+        } else if (has_sub4 || has_sub4_hi) {
+            split8[i] = 1;
+        }
+    }
+    si->n_fields = 0;
+    for (int i = 0; i < si->n_acc; i++) {
+        if (absorb4[i]) continue;
+        if (split8[i]) {
+            int o8 = si->acc[i].off;
+            int offs[2] = { o8, o8 + 4 };
+            for (int k = 0; k < 2; k++) {
+                if (sroa_find_field(si, offs[k], 4) >= 0) continue;
+                if (si->n_fields >= 16) return 0;
+                si->fields[si->n_fields].off = offs[k];
+                si->fields[si->n_fields].width = 4;
+                si->fields[si->n_fields].is_float = 0;
+                si->fields[si->n_fields].is_unsigned = 0;
+                si->fields[si->n_fields].has_fp_pun = 0;
+                si->fields[si->n_fields].new_alloca = -1;
+                si->n_fields++;
+            }
+        } else {
+            int idx = sroa_find_field(si, si->acc[i].off, si->acc[i].width);
+            if (idx >= 0) {
+                if (si->fields[idx].is_float != si->acc[i].is_float) return 0;
+                continue;
+            }
+            if (si->n_fields >= 16) return 0;
+            si->fields[si->n_fields] = si->acc[i];
+            si->fields[si->n_fields].new_alloca = -1;
+            si->n_fields++;
+        }
+    }
+    for (int i = 0; i < si->n_fields; i++) {
+        int a0 = si->fields[i].off;
+        int a1 = a0 + si->fields[i].width;
+        for (int j = i + 1; j < si->n_fields; j++) {
+            int b0 = si->fields[j].off;
+            int b1 = b0 + si->fields[j].width;
+            if (a0 < b1 && b0 < a1) return 0;
+        }
+    }
+    return si->n_fields > 0;
+}
+static int fn_has_setjmp_or_asm(const IRFunction *fn) {
+    if (!fn) return 0;
+    int has_laddr = 0, has_jmp_ptr = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LONGJMP || in->op == IR_ASM || in->op == IR_FRAME_ADDR)
+            return 1;
+        if (in->op == IR_LADDR) has_laddr = 1;
+        else if (in->op == IR_JMP_PTR) has_jmp_ptr = 1;
+        if (in->op == IR_CALL && in->call_name) {
+            if (runtime.strcmp(in->call_name, "setjmp") == 0
+                || runtime.strcmp(in->call_name, "_setjmp") == 0
+                || runtime.strcmp(in->call_name, "__builtin_setjmp") == 0
+                || runtime.strcmp(in->call_name, "sigsetjmp") == 0
+                || runtime.strcmp(in->call_name, "longjmp") == 0
+                || runtime.strcmp(in->call_name, "_longjmp") == 0
+                || runtime.strcmp(in->call_name, "__builtin_longjmp") == 0)
+                return 1;
+        }
+    }
+    if (has_laddr && !has_jmp_ptr) return 1;
+    return 0;
+}
+static int fn_has_nonlocal_cf(const IRFunction *fn) {
+    if (!fn) return 0;
+    if (fn_has_setjmp_or_asm(fn)) return 1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LADDR || in->op == IR_JMP_PTR)
+            return 1;
+    }
+    return 0;
+}
+static int opt_sroa(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0) return 0;
+    if (fn_has_setjmp_or_asm(fn)) return 0;
+    int *alloca_idx = xmalloc((size_t)nv * sizeof(int));
+    for (int v = 0; v < nv; v++) alloca_idx[v] = -1;
+    SroaInfo *cands = ((void*)0);
+    int ncands = 0, cap_cands = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ALLOCA && in->alloca_bytes > 0 && in->alloca_bytes <= 64
+            && in->imm < 32 && in->dst >= 0 && in->dst < nv) {
+            if (ncands >= cap_cands) {
+                cap_cands = cap_cands ? cap_cands * 2 : 8;
+                cands = xrealloc(cands, (size_t)cap_cands * sizeof(SroaInfo));
+            }
+            runtime.memset(&cands[ncands], 0, sizeof(SroaInfo));
+            cands[ncands].alloca_v = in->dst;
+            cands[ncands].bytes = in->alloca_bytes;
+            cands[ncands].eligible = 1;
+            alloca_idx[in->dst] = ncands;
+            ncands++;
+        }
+    }
+    if (ncands == 0) {
+        runtime.free(alloca_idx);
+        return 0;
+    }
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    runtime.memset(def_cnt, 0, (size_t)nv * sizeof(int));
+    runtime.memset(is_const, 0, (size_t)nv);
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->dst >= 0 && in->dst < nv && !opt_op_vec_store(in->op))
+            def_cnt[in->dst]++;
+        if (in->op == IR_CALL) {
+            if (in->b >= 0 && in->b < nv) def_cnt[in->b]++;
+            if (in->c >= 0 && in->c < nv) def_cnt[in->c]++;
+            if (in->d >= 0 && in->d < nv) def_cnt[in->d]++;
+        } else if (ir_op_with_overflow(in->op)) {
+            if (in->c >= 0 && in->c < nv) def_cnt[in->c]++;
+        }
+        if (in->op == IR_CONST && !in->is_float && in->dst >= 0 && in->dst < nv) {
+            is_const[in->dst] = 1;
+            cval[in->dst] = in->imm;
+        }
+    }
+    int *ptr_ci = xmalloc((size_t)nv * sizeof(int));
+    int *ptr_off = xmalloc((size_t)nv * sizeof(int));
+    for (int v = 0; v < nv; v++) { ptr_ci[v] = -1; ptr_off[v] = 0; }
+    for (int pass = 0; pass < 4; pass++) {
+        int ch = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            int d = in->dst;
+            if (d < 0 || d >= nv || def_cnt[d] != 1) continue;
+            if (in->op == IR_ADDR && in->a >= 0 && in->a < nv) {
+                int ci = alloca_idx[in->a];
+                if (ci >= 0 && ptr_ci[d] != ci) {
+                    ptr_ci[d] = ci;
+                    ptr_off[d] = 0;
+                    ch = 1;
+                }
+            } else if (in->op == IR_COPY && in->a >= 0 && in->a < nv) {
+                int ci = ptr_ci[in->a];
+                if (ci >= 0 && ptr_ci[d] != ci) {
+                    ptr_ci[d] = ci;
+                    ptr_off[d] = ptr_off[in->a];
+                    ch = 1;
+                }
+            } else if (in->op == IR_ADD && !in->is_float
+                       && in->a >= 0 && in->a < nv && in->b >= 0 && in->b < nv) {
+                if (ptr_ci[in->a] >= 0 && is_const[in->b] && def_cnt[in->b] == 1) {
+                    int ci = ptr_ci[in->a];
+                    int64_t noff = (int64_t)ptr_off[in->a] + cval[in->b];
+                    if (noff >= 0 && noff <= 64 && ptr_ci[d] != ci) {
+                        ptr_ci[d] = ci;
+                        ptr_off[d] = (int)noff;
+                        ch = 1;
+                    }
+                } else if (ptr_ci[in->b] >= 0 && is_const[in->a] && def_cnt[in->a] == 1) {
+                    int ci = ptr_ci[in->b];
+                    int64_t noff = (int64_t)ptr_off[in->b] + cval[in->a];
+                    if (noff >= 0 && noff <= 64 && ptr_ci[d] != ci) {
+                        ptr_ci[d] = ci;
+                        ptr_off[d] = (int)noff;
+                        ch = 1;
+                    }
+                }
+            }
+        }
+        if (!ch) break;
+    }
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE
+            || in->op == IR_ALLOCA)
+            continue;
+        if (in->op == IR_ADDR) {
+            if (in->a >= 0 && in->a < nv && alloca_idx[in->a] >= 0) {
+                int ci = alloca_idx[in->a];
+                if (in->dst < 0 || in->dst >= nv || ptr_ci[in->dst] != ci)
+                    cands[ci].eligible = 0;
+            }
+            continue;
+        }
+        if ((in->op == IR_COPY || in->op == IR_ADD) && in->dst >= 0 && in->dst < nv
+            && ptr_ci[in->dst] >= 0) {
+            continue;
+        }
+        if (in->op == IR_LOAD_PTR && in->a >= 0 && in->a < nv && ptr_ci[in->a] >= 0) {
+            int ci = ptr_ci[in->a];
+            int off = ptr_off[in->a];
+            int w = in->width;
+            int isf = opt_val_float(fn, in->dst);
+            if (in->is_volatile || opt_val_is_ld(fn, in->dst) || isf > 1
+                || (w != 1 && w != 2 && w != 4 && w != 8)
+                || off < 0 || off + w > cands[ci].bytes
+                || !sroa_add_access(&cands[ci], off, w, isf ? 1 : 0, in->is_unsigned)) {
+                cands[ci].eligible = 0;
+            }
+            continue;
+        }
+        if (in->op == IR_STORE_PTR && in->a >= 0 && in->a < nv && ptr_ci[in->a] >= 0) {
+            if (in->b >= 0 && in->b < nv && ptr_ci[in->b] >= 0)
+                cands[ptr_ci[in->b]].eligible = 0;
+            int ci = ptr_ci[in->a];
+            int off = ptr_off[in->a];
+            int w = in->width;
+            int isf = opt_val_float(fn, in->b);
+            if (in->is_volatile || opt_val_is_ld(fn, in->b) || isf > 1
+                || (w != 1 && w != 2 && w != 4 && w != 8)
+                || off < 0 || off + w > cands[ci].bytes
+                || !sroa_add_access(&cands[ci], off, w, isf ? 1 : 0, in->is_unsigned)) {
+                cands[ci].eligible = 0;
+            }
+            continue;
+        }
+        if (in->a >= 0 && in->a < nv) {
+            if (ptr_ci[in->a] >= 0) cands[ptr_ci[in->a]].eligible = 0;
+            if (alloca_idx[in->a] >= 0) cands[alloca_idx[in->a]].eligible = 0;
+        }
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+            && in->b >= 0 && in->b < nv) {
+            if (ptr_ci[in->b] >= 0) cands[ptr_ci[in->b]].eligible = 0;
+            if (alloca_idx[in->b] >= 0) cands[alloca_idx[in->b]].eligible = 0;
+        }
+        if (opt_op_vec_store(in->op) && in->dst >= 0 && in->dst < nv) {
+            if (ptr_ci[in->dst] >= 0) cands[ptr_ci[in->dst]].eligible = 0;
+        }
+        if (in->op == IR_RETURN) {
+            if (in->c >= 0 && in->c < nv && ptr_ci[in->c] >= 0) cands[ptr_ci[in->c]].eligible = 0;
+            if (in->d >= 0 && in->d < nv && ptr_ci[in->d] >= 0) cands[ptr_ci[in->d]].eligible = 0;
+        }
+        if (in->op == IR_CALL || in->op == IR_ASM) {
+            if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv
+                && ptr_ci[in->call_callee] >= 0)
+                cands[ptr_ci[in->call_callee]].eligible = 0;
+            for (int k = 0; k < in->call_nargs; k++) {
+                IRValue av = in->call_args[k];
+                if (av >= 0 && av < nv && ptr_ci[av] >= 0)
+                    cands[ptr_ci[av]].eligible = 0;
+            }
+        }
+    }
+    int fn_has_cf_or_call = 0;
+    size_t fn_nreal = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IROpcode op = fn->insts.data[i].op;
+        if (op == IR_DBG_VALUE) continue;
+        fn_nreal++;
+        if (op == IR_BR || op == IR_CBR || op == IR_BR_TABLE
+            || op == IR_JMP_PTR || op == IR_CALL) {
+            fn_has_cf_or_call = 1;
+        }
+    }
+    int any_sroa = 0;
+    for (int ci = 0; ci < ncands; ci++) {
+        if (!sroa_build_partition(&cands[ci])) {
+            cands[ci].eligible = 0;
+            continue;
+        }
+        if (!fn->is_static && !fn_has_cf_or_call && fn_nreal <= 25) {
+            int has_pun = 0;
+            for (int f = 0; f < cands[ci].n_fields; f++) {
+                if (cands[ci].fields[f].has_fp_pun) {
+                    has_pun = 1;
+                    break;
+                }
+            }
+            if (!has_pun) {
+                cands[ci].eligible = 0;
+                continue;
+            }
+        }
+        any_sroa = 1;
+        for (int f = 0; f < cands[ci].n_fields; f++) {
+            IRValue sv = fn->next_value_id++;
+            cands[ci].fields[f].new_alloca = sv;
+            opt_set_value_meta(fn, sv, cands[ci].fields[f].width,
+                               cands[ci].fields[f].is_unsigned,
+                               cands[ci].fields[f].is_float);
+        }
+    }
+    if (!any_sroa) {
+        runtime.free(ptr_ci); runtime.free(ptr_off);
+        runtime.free(def_cnt); runtime.free(is_const); runtime.free(cval);
+        runtime.free(alloca_idx); runtime.free(cands);
+        return 0;
+    }
+    if (fn->num_dbg_vars > 0) {
+        for (int ci = 0; ci < ncands; ci++) {
+            SroaInfo *si = &cands[ci];
+            if (!si->eligible) continue;
+            int vi = -1;
+            for (size_t dv = 0; dv < fn->num_dbg_vars; dv++) {
+                if (fn->dbg_vars[dv].alloca_ssa == si->alloca_v) {
+                    vi = (int)dv;
+                    break;
+                }
+            }
+            if (vi < 0) continue;
+            IRDebugVar *dv = &fn->dbg_vars[vi];
+            int nbytes = dv->width > 0 ? dv->width : si->bytes;
+            if (nbytes <= 0 || nbytes > 256 || nbytes != si->bytes) continue;
+            unsigned char *img = xmalloc((size_t)nbytes);
+            char *filled = xmalloc((size_t)nbytes);
+            runtime.memset(img, 0, (size_t)nbytes);
+            runtime.memset(filled, 0, (size_t)nbytes);
+            int ok = 1;
+            for (size_t i = 0; i < fn->insts.len && ok; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_STORE_PTR || in->a < 0 || in->a >= nv) continue;
+                if (ptr_ci[in->a] != ci) continue;
+                int off = ptr_off[in->a];
+                int w = in->width;
+                if (in->b < 0 || in->b >= nv || !is_const[in->b]
+                    || in->is_float || w < 1 || off < 0 || off + w > nbytes) {
+                    ok = 0;
+                    break;
+                }
+                uint64_t bits = (uint64_t)cval[in->b];
+                for (int b = 0; b < w; b++) {
+                    img[off + b] = (unsigned char)(bits >> (8 * b));
+                    filled[off + b] = 1;
+                }
+            }
+            if (ok) {
+                for (int b = 0; b < nbytes; b++) {
+                    if (!filled[b]) { ok = 0; break; }
+                }
+            }
+            if (ok) {
+                runtime.free(dv->const_bytes);
+                dv->const_bytes = img;
+                dv->const_len = nbytes;
+            } else {
+                runtime.free(img);
+            }
+            runtime.free(filled);
+        }
+    }
+    IRInstArray out;
+    out.data = ((void*)0); out.len = 0; out.cap = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst in = fn->insts.data[i];
+        if (in.op == IR_ALLOCA && in.dst >= 0 && in.dst < nv
+            && alloca_idx[in.dst] >= 0 && cands[alloca_idx[in.dst]].eligible) {
+            SroaInfo *si = &cands[alloca_idx[in.dst]];
+            for (int f = 0; f < si->n_fields; f++) {
+                IRInst al = opt_make_inst(IR_ALLOCA, si->fields[f].new_alloca,
+                                          -1, -1, 0, si->fields[f].width,
+                                          si->fields[f].is_unsigned,
+                                          si->fields[f].is_float, in.loc);
+                opt_push_inst(&out, al);
+            }
+            continue;
+        }
+        if (in.op == IR_LOAD_PTR && in.a >= 0 && in.a < nv
+            && ptr_ci[in.a] >= 0 && cands[ptr_ci[in.a]].eligible) {
+            SroaInfo *si = &cands[ptr_ci[in.a]];
+            int off = ptr_off[in.a];
+            int fi = sroa_find_field(si, off, in.width);
+            if (fi >= 0) {
+                int dst_f = opt_val_float(fn, in.dst) ? 1 : 0;
+                if (dst_f != si->fields[fi].is_float) {
+                    IRValue raw = fn->next_value_id++;
+                    opt_set_value_meta(fn, raw, in.width, 1, si->fields[fi].is_float);
+                    opt_push_inst(&out, opt_make_inst(IR_LOAD, raw,
+                                                      si->fields[fi].new_alloca, -1, 0,
+                                                      in.width, 1,
+                                                      si->fields[fi].is_float, in.loc));
+                    opt_push_inst(&out, opt_make_inst(IR_BITCAST, in.dst, raw, -1, 0,
+                                                      in.width, in.is_unsigned,
+                                                      dst_f, in.loc));
+                } else {
+                    in.op = IR_LOAD;
+                    in.a = si->fields[fi].new_alloca;
+                    opt_push_inst(&out, in);
+                }
+            } else if (in.width == 4 && !opt_val_float(fn, in.dst)
+                       && sroa_find_field(si, off, 8) >= 0) {
+                int f8 = sroa_find_field(si, off, 8);
+                IRValue v8 = fn->next_value_id++;
+                opt_set_value_meta(fn, v8, 8, 1, 0);
+                opt_push_inst(&out, opt_make_inst(IR_LOAD, v8,
+                                                  si->fields[f8].new_alloca, -1, 0,
+                                                  8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_TRUNC, in.dst, v8, -1, 0,
+                                                  4, in.is_unsigned, 0, in.loc));
+            } else {
+                int f_lo = sroa_find_field(si, off, 4);
+                int f_hi = sroa_find_field(si, off + 4, 4);
+                IRValue v_lo = fn->next_value_id++;
+                IRValue v_hi = fn->next_value_id++;
+                IRValue v_lo64 = fn->next_value_id++;
+                IRValue v_hi64 = fn->next_value_id++;
+                IRValue v_c32 = fn->next_value_id++;
+                IRValue v_hish = fn->next_value_id++;
+                opt_set_value_meta(fn, v_lo, 4, 1, 0);
+                opt_set_value_meta(fn, v_hi, 4, 1, 0);
+                opt_set_value_meta(fn, v_lo64, 8, 1, 0);
+                opt_set_value_meta(fn, v_hi64, 8, 1, 0);
+                opt_set_value_meta(fn, v_c32, 8, 1, 0);
+                opt_set_value_meta(fn, v_hish, 8, 1, 0);
+                opt_push_inst(&out, opt_make_inst(IR_LOAD, v_lo, si->fields[f_lo].new_alloca, -1, 0, 4, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_LOAD, v_hi, si->fields[f_hi].new_alloca, -1, 0, 4, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_ZEXT, v_lo64, v_lo, -1, 4, 8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_ZEXT, v_hi64, v_hi, -1, 4, 8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_CONST, v_c32, -1, -1, 32, 8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_SHL, v_hish, v_hi64, v_c32, 0, 8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_BOR, in.dst, v_lo64, v_hish, 0, 8, 1, 0, in.loc));
+            }
+            continue;
+        }
+        if (in.op == IR_STORE_PTR && in.a >= 0 && in.a < nv
+            && ptr_ci[in.a] >= 0 && cands[ptr_ci[in.a]].eligible) {
+            SroaInfo *si = &cands[ptr_ci[in.a]];
+            int off = ptr_off[in.a];
+            if (in.b >= 0 && in.b < nv && def_cnt[in.b] > 1) {
+                IRValue snap = fn->next_value_id++;
+                opt_set_value_meta(fn, snap, opt_val_width(fn, in.b),
+                                   opt_val_unsigned(fn, in.b),
+                                   opt_val_float(fn, in.b));
+                opt_push_inst(&out, opt_make_inst(IR_COPY, snap, in.b, -1, 0,
+                                                  opt_val_width(fn, in.b),
+                                                  opt_val_unsigned(fn, in.b),
+                                                  opt_val_float(fn, in.b), in.loc));
+                in.b = snap;
+            }
+            int fi = sroa_find_field(si, off, in.width);
+            if (fi >= 0) {
+                int src_f = opt_val_float(fn, in.b) ? 1 : 0;
+                if (src_f != si->fields[fi].is_float) {
+                    IRValue raw = fn->next_value_id++;
+                    opt_set_value_meta(fn, raw, in.width, 1, si->fields[fi].is_float);
+                    opt_push_inst(&out, opt_make_inst(IR_BITCAST, raw, in.b, -1, 0,
+                                                      in.width, 1,
+                                                      si->fields[fi].is_float, in.loc));
+                    opt_push_inst(&out, opt_make_inst(IR_STORE, -1,
+                                                      si->fields[fi].new_alloca, raw, 0,
+                                                      in.width, 1,
+                                                      si->fields[fi].is_float, in.loc));
+                } else {
+                    in.op = IR_STORE;
+                    in.a = si->fields[fi].new_alloca;
+                    opt_push_inst(&out, in);
+                }
+            } else if (in.width == 4 && !opt_val_float(fn, in.b)
+                       && sroa_find_field(si, off, 8) >= 0) {
+                int f8 = sroa_find_field(si, off, 8);
+                IRValue old8 = fn->next_value_id++;
+                IRValue cmask = fn->next_value_id++;
+                IRValue hi8 = fn->next_value_id++;
+                IRValue lo8 = fn->next_value_id++;
+                IRValue comb = fn->next_value_id++;
+                opt_set_value_meta(fn, old8, 8, 1, 0);
+                opt_set_value_meta(fn, cmask, 8, 1, 0);
+                opt_set_value_meta(fn, hi8, 8, 1, 0);
+                opt_set_value_meta(fn, lo8, 8, 1, 0);
+                opt_set_value_meta(fn, comb, 8, 1, 0);
+                opt_push_inst(&out, opt_make_inst(IR_LOAD, old8,
+                                                  si->fields[f8].new_alloca, -1, 0,
+                                                  8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_CONST, cmask, -1, -1,
+                                                  (int64_t)0xFFFFFFFF00000000ULL,
+                                                  8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_BAND, hi8, old8, cmask, 0,
+                                                  8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_ZEXT, lo8, in.b, -1, 4,
+                                                  8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_BOR, comb, hi8, lo8, 0,
+                                                  8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_STORE, -1,
+                                                  si->fields[f8].new_alloca, comb, 0,
+                                                  8, 1, 0, in.loc));
+            } else {
+                int f_lo = sroa_find_field(si, off, 4);
+                int f_hi = sroa_find_field(si, off + 4, 4);
+                IRValue v_lo = fn->next_value_id++;
+                IRValue v_c32 = fn->next_value_id++;
+                IRValue v_hi64 = fn->next_value_id++;
+                IRValue v_hi = fn->next_value_id++;
+                opt_set_value_meta(fn, v_lo, 4, 1, 0);
+                opt_set_value_meta(fn, v_c32, 8, 1, 0);
+                opt_set_value_meta(fn, v_hi64, 8, 1, 0);
+                opt_set_value_meta(fn, v_hi, 4, 1, 0);
+                opt_push_inst(&out, opt_make_inst(IR_TRUNC, v_lo, in.b, -1, 0, 4, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_STORE, -1, si->fields[f_lo].new_alloca, v_lo, 0, 4, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_CONST, v_c32, -1, -1, 32, 8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_SHR, v_hi64, in.b, v_c32, 0, 8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_TRUNC, v_hi, v_hi64, -1, 0, 4, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_STORE, -1, si->fields[f_hi].new_alloca, v_hi, 0, 4, 1, 0, in.loc));
+            }
+            continue;
+        }
+        opt_push_inst(&out, in);
+    }
+    runtime.free(fn->insts.data);
+    fn->insts = out;
+    runtime.free(ptr_ci); runtime.free(ptr_off);
+    runtime.free(def_cnt); runtime.free(is_const); runtime.free(cval);
+    runtime.free(alloca_idx); runtime.free(cands);
+    return 1;
+}
+static int inline_count_params(const IRFunction *fn) {
+    int n = 0;
+    while ((size_t)n < fn->insts.len && fn->insts.data[n].op == IR_PARAM) n++;
+    return n;
+}
+static int fn_is_inline_candidate(const IRFunction *fn, int *out_body_size) {
+    if (!fn || !fn->is_static || !fn->name) return 0;
+    if (fn->is_variadic || fn->is_naked || fn->has_dyn_alloca
+        || fn->needs_apply || fn->needs_apply_args || fn->is_weak
+        || fn->ret_is_complex_ld || fn->ret_x87_bytes
+        || fn->is_constructor || fn->is_destructor)
+        return 0;
+    if (fn->ret_is_struct) {
+        if (fn->ret_reg_n < 0 || fn->ret_reg_n > 2) return 0;
+        if (fn->ret_reg_n > 0) {
+            for (int k = 0; k < fn->ret_reg_n; k++) {
+                if (fn->ret_reg_cls[k] != SYSV_CLS_INTEGER) return 0;
+            }
+            if (fn->ret_reg_n == 1) {
+                int w = fn->ret_width;
+                if (w != 1 && w != 2 && w != 4 && w != 8) return 0;
+            } else {
+                int hi_w = fn->ret_width - 8;
+                if (hi_w != 1 && hi_w != 2 && hi_w != 4 && hi_w != 8) return 0;
+            }
+        }
+    }
+    int nparams = inline_count_params(fn);
+    for (int p = 0; p < nparams; p++) {
+        const IRInst *pi = &fn->insts.data[p];
+        if (pi->force_stack || pi->alloca_bytes > 8 || pi->align16) return 0;
+        if (opt_val_is_ld(fn, pi->dst)) return 0;
+    }
+    int size = 0;
+    for (size_t i = (size_t)nparams; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        switch (in->op) {
+        case IR_ASM:
+        case IR_LADDR:
+        case IR_JMP_PTR:
+        case IR_LONGJMP:
+        case IR_FRAME_ADDR:
+        case IR_RETURN_ADDR:
+        case IR_DYN_ALLOCA:
+        case IR_STACK_SAVE:
+        case IR_STACK_RESTORE:
+        case IR_PARAM:
+            return 0;
+        case IR_RETURN:
+            if (in->x87_pair || in->c >= 0 || in->d >= 0 || in->align16) return 0;
+            if (in->a >= 0 && opt_val_is_ld(fn, in->a)) return 0;
+            if (fn->ret_is_struct && fn->ret_reg_n > 0 && in->a < 0) {
+                if (i == (size_t)nparams) return 0;
+                const IRInst *prev = &fn->insts.data[i - 1];
+                if (prev->op != IR_CALL || prev->dst >= 0 || prev->a >= 0
+                    || prev->imm != 0 || prev->x87_pair)
+                    return 0;
+            }
+            size++;
+            break;
+        case IR_LABEL:
+        case IR_DBG_VALUE:
+            break;
+        default:
+            if (in->op == IR_CALL && in->call_name) {
+                if (runtime.strcmp(in->call_name, fn->name) == 0)
+                    return 0;
+                if (runtime.strcmp(in->call_name, "setjmp") == 0
+                    || runtime.strcmp(in->call_name, "_setjmp") == 0
+                    || runtime.strcmp(in->call_name, "__builtin_setjmp") == 0
+                    || runtime.strcmp(in->call_name, "sigsetjmp") == 0
+                    || runtime.strcmp(in->call_name, "longjmp") == 0
+                    || runtime.strcmp(in->call_name, "_longjmp") == 0
+                    || runtime.strcmp(in->call_name, "__builtin_longjmp") == 0)
+                    return 0;
+            }
+            size++;
+            break;
+        }
+    }
+    if (out_body_size) *out_body_size = size;
+    return 1;
+}
+static int callsite_can_inline(const IRFunction *caller,
+                               const IRFunction *callee,
+                               size_t call_idx, int *ret_mode_out) {
+    const IRInst *call = &caller->insts.data[call_idx];
+    if (call->op != IR_CALL || call->call_callee >= 0 || !call->call_name)
+        return 0;
+    if (runtime.strcmp(call->call_name, callee->name) != 0) return 0;
+    if (call->call_is_variadic || call->x87_pair || call->c >= 0 || call->d >= 0
+        || call->align16 != 0)
+        return 0;
+    int nparams = inline_count_params(callee);
+    if (call->call_nargs != nparams) return 0;
+    for (int k = 0; k < nparams; k++) {
+        if (call->call_arg_on_stack
+            && (call->call_arg_on_stack[k] & (16 | 64 | 32)))
+            return 0;
+        IRValue av = call->call_args[k];
+        IRValue pv = callee->insts.data[k].dst;
+        if (av < 0 || av >= caller->next_value_id || pv < 0 || pv >= callee->next_value_id)
+            return 0;
+        int af = opt_val_float(caller, av), pf = opt_val_float(callee, pv);
+        if (af != pf) return 0;
+        if (opt_val_is_ld(caller, av)) return 0;
+        if (opt_val_width(caller, av) != opt_val_width(callee, pv))
+            return 0;
+    }
+    if (!callee->ret_is_struct) {
+        if (call->a >= 0 || call->b >= 0) return 0;
+        if (call->dst < 0) {
+            *ret_mode_out = 0;
+            return 1;
+        }
+        if (opt_val_is_ld(caller, call->dst)) return 0;
+        int cf = opt_val_float(caller, call->dst);
+        int cw = opt_val_width(caller, call->dst);
+        for (size_t i = 0; i < callee->insts.len; i++) {
+            const IRInst *ri = &callee->insts.data[i];
+            if (ri->op != IR_RETURN) continue;
+            if (ri->a < 0) return 0;
+            if (opt_val_float(callee, ri->a) != cf) return 0;
+            if (opt_val_width(callee, ri->a) != cw) return 0;
+        }
+        *ret_mode_out = 1;
+        return 1;
+    }
+    if (callee->ret_reg_n == 0) {
+        if (call->dst >= 0 || call->a >= 0 || call->b >= 0) return 0;
+        *ret_mode_out = 0;
+        return 1;
+    }
+    if (call->dst < 0 && call->a >= 0 && call->b < 0
+        && call->imm == callee->ret_reg_n) {
+        *ret_mode_out = 2;
+        return 1;
+    }
+    if (call->dst >= 0 && call->a < 0
+        && ((callee->ret_reg_n == 1 && call->b < 0)
+            || (callee->ret_reg_n == 2 && call->b >= 0))) {
+        *ret_mode_out = 3;
+        return 1;
+    }
+    if (call->dst < 0 && call->a < 0 && call->b < 0 && call->imm == 0
+        && caller->ret_is_struct && caller->ret_reg_n == callee->ret_reg_n
+        && call_idx + 1 < caller->insts.len
+        && caller->insts.data[call_idx + 1].op == IR_RETURN
+        && caller->insts.data[call_idx + 1].a < 0) {
+        *ret_mode_out = 4;
+        return 1;
+    }
+    return 0;
+}
+static IRValue inline_map_val(const IRValue *vmap, int ncallee_vals, IRValue v) {
+    if (v < 0 || v >= ncallee_vals) return v;
+    return vmap[v];
+}
+static int inline_map_lbl(const int *lmap, int ncallee_lbls, int l) {
+    if (l < 0 || l >= ncallee_lbls) return l;
+    return lmap[l];
+}
+static void inline_one_callsite(IRFunction *caller, const IRFunction *callee,
+                                size_t call_idx, int ret_mode) {
+    IRInst call = caller->insts.data[call_idx];
+    int nparams = inline_count_params(callee);
+    int ncv = callee->next_value_id;
+    int ncl = callee->next_label_id;
+    IRValue *vmap = xmalloc((size_t)(ncv > 0 ? ncv : 1) * sizeof(IRValue));
+    for (int v = 0; v < ncv; v++) {
+        IRValue nv = caller->next_value_id++;
+        vmap[v] = nv;
+        opt_set_value_meta(caller, nv, opt_val_width(callee, v),
+                           opt_val_unsigned(callee, v),
+                           opt_val_float(callee, v));
+    }
+    int *lmap = xmalloc((size_t)(ncl > 0 ? ncl : 1) * sizeof(int));
+    for (int l = 0; l < ncl; l++) lmap[l] = caller->next_label_id++;
+    int ret_label = caller->next_label_id++;
+    IRInstArray hoisted_allocas;
+    hoisted_allocas.data = ((void*)0); hoisted_allocas.len = 0; hoisted_allocas.cap = 0;
+    IRInstArray body;
+    body.data = ((void*)0); body.len = 0; body.cap = 0;
+    for (int k = 0; k < nparams; k++) {
+        const IRInst *pi = &callee->insts.data[k];
+        IRInst cp = opt_make_inst(IR_COPY, vmap[pi->dst], call.call_args[k], -1,
+                                  0, pi->width ? pi->width : opt_val_width(callee, pi->dst),
+                                  pi->is_unsigned, opt_val_float(callee, pi->dst),
+                                  call.loc);
+        opt_push_inst(&body, cp);
+    }
+    for (size_t i = (size_t)nparams; i < callee->insts.len; i++) {
+        IRInst in = callee->insts.data[i];
+        if (in.op == IR_DBG_VALUE) continue;
+        if (in.op == IR_ALLOCA) {
+            in.dst = inline_map_val(vmap, ncv, in.dst);
+            in.call_name = ((void*)0); in.call_args = ((void*)0);
+            in.call_arg_on_stack = ((void*)0); in.call_arg_nbytes = ((void*)0);
+            in.asm_constraints = ((void*)0); in.asm_clobbers = ((void*)0);
+            opt_push_inst(&hoisted_allocas, in);
+            continue;
+        }
+        size_t ret_at = i + 1;
+        while (ret_at < callee->insts.len
+               && callee->insts.data[ret_at].op == IR_DBG_VALUE)
+            ret_at++;
+        if (in.op == IR_CALL && in.dst < 0 && in.a < 0 && in.imm == 0 && !in.x87_pair
+            && ret_at < callee->insts.len && callee->insts.data[ret_at].op == IR_RETURN
+            && callee->insts.data[ret_at].a < 0 && callee->ret_is_struct && callee->ret_reg_n > 0) {
+            in.call_name = in.call_name ? xstrdup(in.call_name) : ((void*)0);
+            if (in.call_nargs > 0 && in.call_args) {
+                IRValue *na = xmalloc((size_t)in.call_nargs * sizeof(IRValue));
+                for (int k = 0; k < in.call_nargs; k++)
+                    na[k] = inline_map_val(vmap, ncv, in.call_args[k]);
+                in.call_args = na;
+            } else {
+                in.call_args = ((void*)0);
+            }
+            if (in.call_nargs > 0 && in.call_arg_on_stack) {
+                unsigned char *ns = xmalloc((size_t)in.call_nargs);
+                runtime.memcpy(ns, in.call_arg_on_stack, (size_t)in.call_nargs);
+                in.call_arg_on_stack = ns;
+            } else {
+                in.call_arg_on_stack = ((void*)0);
+            }
+            if (in.call_nargs > 0 && in.call_arg_nbytes) {
+                int *nb = xmalloc((size_t)in.call_nargs * sizeof(int));
+                runtime.memcpy(nb, in.call_arg_nbytes, (size_t)in.call_nargs * sizeof(int));
+                in.call_arg_nbytes = nb;
+            } else {
+                in.call_arg_nbytes = ((void*)0);
+            }
+            in.call_callee = inline_map_val(vmap, ncv, in.call_callee);
+            if (ret_mode == 2) {
+                in.dst = -1;
+                in.a = call.a;
+                in.b = -1;
+                in.imm = call.imm;
+            } else if (ret_mode == 3) {
+                in.dst = call.dst;
+                in.a = -1;
+                in.b = call.b;
+                in.imm = 0;
+            }
+            opt_push_inst(&body, in);
+            if (ret_mode == 4) {
+                IRInst ret = opt_make_inst(IR_RETURN, -1, -1, -1, 0, 0, 0, 0, call.loc);
+                opt_push_inst(&body, ret);
+            } else {
+                opt_push_inst(&body, opt_make_inst(IR_BR, -1, -1, -1, ret_label, 0, 0, 0, call.loc));
+            }
+            i = ret_at;
+            continue;
+        }
+        if (in.op == IR_RETURN) {
+            IRValue ra = inline_map_val(vmap, ncv, in.a);
+            IRValue rb = inline_map_val(vmap, ncv, in.b);
+            if (ret_mode == 4) {
+                in.a = ra;
+                in.b = rb;
+                in.c = -1;
+                in.d = -1;
+                opt_push_inst(&body, in);
+            } else if (ret_mode == 1) {
+                int rw = opt_val_width(caller, call.dst);
+                int ru = opt_val_unsigned(caller, call.dst);
+                int rf = opt_val_float(caller, call.dst);
+                opt_push_inst(&body, opt_make_inst(IR_COPY, call.dst, ra, -1, 0, rw, ru, rf, call.loc));
+                opt_push_inst(&body, opt_make_inst(IR_BR, -1, -1, -1, ret_label, 0, 0, 0, call.loc));
+            } else if (ret_mode == 2) {
+                int w0 = (callee->ret_reg_n == 1) ? callee->ret_width : 8;
+                opt_push_inst(&body, opt_make_inst(IR_STORE_PTR, -1, call.a, ra, 0, w0, 1, 0, call.loc));
+                if (callee->ret_reg_n == 2 && rb >= 0) {
+                    int w1 = callee->ret_width - 8;
+                    IRValue c8 = caller->next_value_id++;
+                    IRValue p8 = caller->next_value_id++;
+                    opt_set_value_meta(caller, c8, 8, 1, 0);
+                    opt_set_value_meta(caller, p8, 8, 1, 0);
+                    opt_push_inst(&body, opt_make_inst(IR_CONST, c8, -1, -1, 8, 8, 1, 0, call.loc));
+                    opt_push_inst(&body, opt_make_inst(IR_ADD, p8, call.a, c8, 0, 8, 1, 0, call.loc));
+                    opt_push_inst(&body, opt_make_inst(IR_STORE_PTR, -1, p8, rb, 0, w1, 1, 0, call.loc));
+                }
+                opt_push_inst(&body, opt_make_inst(IR_BR, -1, -1, -1, ret_label, 0, 0, 0, call.loc));
+            } else if (ret_mode == 3) {
+                opt_push_inst(&body, opt_make_inst(IR_COPY, call.dst, ra, -1, 0,
+                                                   opt_val_width(caller, call.dst), 1,
+                                                   opt_val_float(caller, call.dst), call.loc));
+                if (callee->ret_reg_n == 2 && call.b >= 0 && rb >= 0) {
+                    opt_push_inst(&body, opt_make_inst(IR_COPY, call.b, rb, -1, 0,
+                                                       opt_val_width(caller, call.b), 1,
+                                                       opt_val_float(caller, call.b), call.loc));
+                }
+                opt_push_inst(&body, opt_make_inst(IR_BR, -1, -1, -1, ret_label, 0, 0, 0, call.loc));
+            } else {
+                opt_push_inst(&body, opt_make_inst(IR_BR, -1, -1, -1, ret_label, 0, 0, 0, call.loc));
+            }
+            continue;
+        }
+        if (in.op == IR_LABEL || in.op == IR_BR) {
+            in.imm = inline_map_lbl(lmap, ncl, (int)in.imm);
+        } else if (in.op == IR_CBR) {
+            in.a = inline_map_val(vmap, ncv, in.a);
+            in.imm = inline_map_lbl(lmap, ncl, (int)in.imm);
+            in.b = inline_map_lbl(lmap, ncl, in.b);
+        } else if (in.op == IR_BR_TABLE) {
+            in.a = inline_map_val(vmap, ncv, in.a);
+            in.imm = inline_map_lbl(lmap, ncl, (int)in.imm);
+            in.call_name = ((void*)0);
+            in.call_arg_on_stack = ((void*)0);
+            in.call_arg_nbytes = ((void*)0);
+            in.asm_constraints = ((void*)0);
+            in.asm_clobbers = ((void*)0);
+            if (in.call_nargs > 0 && in.call_args) {
+                IRValue *nt = xmalloc((size_t)in.call_nargs * sizeof(IRValue));
+                for (int k = 0; k < in.call_nargs; k++)
+                    nt[k] = inline_map_lbl(lmap, ncl, in.call_args[k]);
+                in.call_args = nt;
+            } else {
+                in.call_args = ((void*)0);
+            }
+        } else {
+            in.dst = inline_map_val(vmap, ncv, in.dst);
+            in.a = inline_map_val(vmap, ncv, in.a);
+            if (in.op != IR_CALL)
+                in.b = inline_map_val(vmap, ncv, in.b);
+            else
+                in.b = inline_map_val(vmap, ncv, in.b);
+            if (in.op == IR_CALL || ir_op_with_overflow(in.op)) {
+                in.c = inline_map_val(vmap, ncv, in.c);
+                in.d = inline_map_val(vmap, ncv, in.d);
+            }
+            if (in.call_name) in.call_name = xstrdup(in.call_name);
+            if (in.op == IR_CALL) {
+                in.call_callee = inline_map_val(vmap, ncv, in.call_callee);
+                if (in.call_nargs > 0 && in.call_args) {
+                    IRValue *na = xmalloc((size_t)in.call_nargs * sizeof(IRValue));
+                    for (int k = 0; k < in.call_nargs; k++)
+                        na[k] = inline_map_val(vmap, ncv, in.call_args[k]);
+                    in.call_args = na;
+                } else {
+                    in.call_args = ((void*)0);
+                }
+                if (in.call_nargs > 0 && in.call_arg_on_stack) {
+                    unsigned char *ns = xmalloc((size_t)in.call_nargs);
+                    runtime.memcpy(ns, in.call_arg_on_stack, (size_t)in.call_nargs);
+                    in.call_arg_on_stack = ns;
+                } else {
+                    in.call_arg_on_stack = ((void*)0);
+                }
+                if (in.call_nargs > 0 && in.call_arg_nbytes) {
+                    int *nb = xmalloc((size_t)in.call_nargs * sizeof(int));
+                    runtime.memcpy(nb, in.call_arg_nbytes, (size_t)in.call_nargs * sizeof(int));
+                    in.call_arg_nbytes = nb;
+                } else {
+                    in.call_arg_nbytes = ((void*)0);
+                }
+            }
+        }
+        opt_push_inst(&body, in);
+    }
+    if (ret_mode != 4) {
+        opt_push_inst(&body, opt_make_inst(IR_LABEL, -1, -1, -1, ret_label, 0, 0, 0, call.loc));
+    }
+    int caller_nparams = inline_count_params(caller);
+    IRInstArray out;
+    out.data = ((void*)0); out.len = 0;
+    out.cap = caller->insts.len + hoisted_allocas.len + body.len;
+    out.data = xmalloc((out.cap ? out.cap : 16) * sizeof(IRInst));
+    opt_push_range(&out, caller->insts.data, (size_t)caller_nparams);
+    opt_push_range(&out, hoisted_allocas.data, hoisted_allocas.len);
+    if (call_idx > (size_t)caller_nparams)
+        opt_push_range(&out, caller->insts.data + caller_nparams,
+                       call_idx - (size_t)caller_nparams);
+    opt_push_range(&out, body.data, body.len);
+    size_t after_idx = (ret_mode == 4) ? (call_idx + 2) : (call_idx + 1);
+    if (caller->insts.len > after_idx)
+        opt_push_range(&out, caller->insts.data + after_idx,
+                       caller->insts.len - after_idx);
+    opt_free_inst_aux(&caller->insts.data[call_idx]);
+    runtime.free(caller->insts.data);
+    caller->insts = out;
+    runtime.free(hoisted_allocas.data);
+    runtime.free(body.data);
+    runtime.free(vmap);
+    runtime.free(lmap);
+}
+static size_t fn_real_insts(const IRFunction *fn) {
+    size_t n = 0;
+    for (size_t i = 0; i < fn->insts.len; i++)
+        if (fn->insts.data[i].op != IR_DBG_VALUE) n++;
+    return n;
+}
+static void opt_inline_module(IRModule *ir) {
+    size_t nf = ir->functions.len;
+    if (nf < 2) return;
+    int *call_counts = xmalloc(nf * sizeof(int));
+    int *cand_size = xmalloc(nf * sizeof(int));
+    char *is_cand = xmalloc(nf);
+    for (int round = 0; round < 3; round++) {
+        runtime.memset(call_counts, 0, nf * sizeof(int));
+        for (size_t fi = 0; fi < nf; fi++) {
+            is_cand[fi] = (char)fn_is_inline_candidate(&ir->functions.data[fi],
+                                                       &cand_size[fi]);
+        }
+        for (size_t fi = 0; fi < nf; fi++) {
+            const IRFunction *caller = &ir->functions.data[fi];
+            for (size_t ii = 0; ii < caller->insts.len; ii++) {
+                const IRInst *in = &caller->insts.data[ii];
+                if (in->op != IR_CALL || in->call_callee >= 0 || !in->call_name)
+                    continue;
+                for (size_t ci = 0; ci < nf; ci++) {
+                    if (is_cand[ci] && runtime.strcmp(in->call_name, ir->functions.data[ci].name) == 0) {
+                        call_counts[ci]++;
+                        break;
+                    }
+                }
+            }
+        }
+        int any_inlined = 0;
+        for (size_t fi = 0; fi < nf; fi++) {
+            IRFunction *caller = &ir->functions.data[fi];
+            if (fn_real_insts(caller) > 1500) continue;
+            int caller_changed = 0;
+            for (size_t ii = 0; ii < caller->insts.len; ii++) {
+                if (fn_real_insts(caller) > 2000) break;
+                const IRInst *in = &caller->insts.data[ii];
+                if (in->op != IR_CALL || in->call_callee >= 0 || !in->call_name)
+                    continue;
+                int target = -1;
+                for (size_t ci = 0; ci < nf; ci++) {
+                    if (ci == fi || !is_cand[ci]) continue;
+                    if (runtime.strcmp(in->call_name, ir->functions.data[ci].name) == 0) {
+                        target = (int)ci;
+                        break;
+                    }
+                }
+                if (target < 0) continue;
+                int sz = cand_size[target];
+                int cc = call_counts[target];
+                int has_brt = 0;
+                if (sz > 200 && sz <= 380 && cc <= 2) {
+                    const IRFunction *cal = &ir->functions.data[target];
+                    for (size_t ki = 0; ki < cal->insts.len; ki++) {
+                        if (cal->insts.data[ki].op == IR_BR_TABLE) {
+                            has_brt = 1;
+                            break;
+                        }
+                    }
+                }
+                int ok_size = (sz <= 40)
+                              || (sz <= 120 && cc <= 8)
+                              || (sz <= 200 && cc <= 3)
+                              || (sz <= 380 && cc <= 2 && has_brt);
+                if (!ok_size) continue;
+                int ret_mode = 0;
+                if (!callsite_can_inline(caller, &ir->functions.data[target],
+                                         ii, &ret_mode))
+                    continue;
+                inline_one_callsite(caller, &ir->functions.data[target],
+                                    ii, ret_mode);
+                caller_changed = 1;
+                any_inlined = 1;
+                ii += (size_t)sz;
+                if (ii >= caller->insts.len) break;
+            }
+            if (caller_changed) {
+                if (opt_sroa(caller))
+                    opt_mem2reg(caller, 0);
+                scalar_opt_o1(caller);
+            }
+        }
+        if (!any_inlined) break;
+    }
+    runtime.free(call_counts);
+    runtime.free(cand_size);
+    runtime.free(is_cand);
+}
+static void opt_build_def_counts(const IRFunction *fn, int *def_cnt,
+                                 int *unique_def_idx, char *is_const,
+                                 int64_t *cval) {
+    int nv = fn->next_value_id;
+    if (nv <= 0) return;
+    size_t nvs = (size_t)nv;
+    runtime.memset(def_cnt, 0, nvs * sizeof(int));
+    if (unique_def_idx) {
+        for (int v = 0; v < nv; v++) unique_def_idx[v] = -1;
+    }
+    if (is_const) runtime.memset(is_const, 0, nvs);
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->dst >= 0 && in->dst < nv && !opt_op_vec_store(in->op)) {
+            def_cnt[in->dst]++;
+            if (unique_def_idx)
+                unique_def_idx[in->dst] = (def_cnt[in->dst] == 1) ? (int)i : -2;
+        }
+        if (in->op == IR_CALL) {
+            if (in->b >= 0 && in->b < nv) {
+                def_cnt[in->b]++;
+                if (unique_def_idx) unique_def_idx[in->b] = -2;
+            }
+            if (in->c >= 0 && in->c < nv) {
+                def_cnt[in->c]++;
+                if (unique_def_idx) unique_def_idx[in->c] = -2;
+            }
+            if (in->d >= 0 && in->d < nv) {
+                def_cnt[in->d]++;
+                if (unique_def_idx) unique_def_idx[in->d] = -2;
+            }
+        } else if (ir_op_with_overflow(in->op)) {
+            if (in->c >= 0 && in->c < nv) {
+                def_cnt[in->c]++;
+                if (unique_def_idx)
+                    unique_def_idx[in->c] = (def_cnt[in->c] == 1) ? (int)i : -2;
+            }
+        }
+        if (is_const && in->op == IR_CONST && !in->is_float
+            && in->dst >= 0 && in->dst < nv) {
+            is_const[in->dst] = 1;
+            cval[in->dst] = in->imm;
+        }
+    }
+    if (is_const) {
+        for (int v = 0; v < nv; v++) {
+            if (is_const[v] && def_cnt[v] != 1) is_const[v] = 0;
+        }
+    }
+}
+struct GvnEntry {
+    IROpcode op;
+    int width;
+    int is_unsigned;
+    int is_float;
+    int a_is_const;
+    int b_is_const;
+    int64_t a_key;
+    int64_t b_key;
+    int64_t imm;
+    const char *sym;
+    IRValue orig_a;
+    IRValue orig_b;
+    IRValue leader;
+};typedef struct GvnEntry GvnEntry;
+struct GvnCtx {
+    IRFunction *fn;
+    const CFG *cfg;
+    const DomTree *dt;
+    const int *def_cnt;
+    const char *is_const;
+    const int64_t *cval;
+    IRValue *vn;
+    int *vn_undo;
+    size_t vn_undo_len;
+    size_t vn_undo_cap;
+    GvnEntry *g_tbl;
+    size_t g_len;
+    size_t g_cap;
+    GvnEntry *l_tbl;
+    size_t l_len;
+    size_t l_cap;
+    int changed;
+};typedef struct GvnCtx GvnCtx;
+static int gvn_op_pure(IROpcode op) {
+    switch (op) {
+    case IR_ADD: case IR_SUB: case IR_MUL:
+    case IR_BAND: case IR_BOR: case IR_BXOR:
+    case IR_SHL: case IR_SHR: case IR_ROL:
+    case IR_NEG: case IR_BNOT:
+    case IR_SEXT: case IR_ZEXT: case IR_TRUNC:
+    case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+    case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: case IR_FCMP:
+    case IR_SITOFP: case IR_FPTOSI: case IR_FPEXT: case IR_FPTRUNC:
+    case IR_GADDR: case IR_FADDR:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static int gvn_op_comm(IROpcode op) {
+    return op == IR_ADD || op == IR_MUL || op == IR_BAND || op == IR_BOR
+        || op == IR_BXOR || op == IR_EQ || op == IR_NE
+        || op == IR_FADD || op == IR_FMUL;
+}
+static int gvn_entry_eq(const GvnEntry *x, const GvnEntry *y) {
+    if (x->op != y->op || x->width != y->width
+        || x->is_unsigned != y->is_unsigned || x->is_float != y->is_float
+        || x->a_is_const != y->a_is_const || x->b_is_const != y->b_is_const
+        || x->a_key != y->a_key || x->b_key != y->b_key || x->imm != y->imm)
+        return 0;
+    if (x->sym || y->sym) {
+        if (!x->sym || !y->sym) return 0;
+        return runtime.strcmp(x->sym, y->sym) == 0;
+    }
+    return 1;
+}
+static void gvn_push(GvnEntry **tbl, size_t *len, size_t *cap, GvnEntry e) {
+    if (*len >= *cap) {
+        *cap = *cap ? *cap * 2 : 32;
+        *tbl = xrealloc(*tbl, *cap * sizeof(GvnEntry));
+    }
+    (*tbl)[(*len)++] = e;
+}
+static void gvn_set_vn(GvnCtx *ctx, IRValue v, IRValue leader) {
+    if (ctx->vn_undo_len >= ctx->vn_undo_cap) {
+        ctx->vn_undo_cap = ctx->vn_undo_cap ? ctx->vn_undo_cap * 2 : 64;
+        ctx->vn_undo = xrealloc(ctx->vn_undo, ctx->vn_undo_cap * sizeof(int));
+    }
+    ctx->vn_undo[ctx->vn_undo_len++] = v;
+    ctx->vn[v] = leader;
+}
+static void gvn_dfs(GvnCtx *ctx, int b) {
+    size_t saved_g = ctx->g_len;
+    size_t saved_vn = ctx->vn_undo_len;
+    const CFGBlock *blk = &ctx->cfg->blocks[b];
+    int nv = ctx->fn->next_value_id;
+    for (size_t i = blk->start; i < blk->end; i++) {
+        IRInst *in = &ctx->fn->insts.data[i];
+        if (in->dst >= 0 && in->dst < nv && !opt_op_vec_store(in->op)) {
+            IRValue wd = in->dst;
+            size_t w = 0;
+            for (size_t k = 0; k < ctx->l_len; k++) {
+                if (ctx->l_tbl[k].orig_a == wd || ctx->l_tbl[k].orig_b == wd
+                    || ctx->l_tbl[k].leader == wd)
+                    continue;
+                ctx->l_tbl[w++] = ctx->l_tbl[k];
+            }
+            ctx->l_len = w;
+        }
+        if (in->op == IR_CALL) {
+            IRValue rv[3] = { in->b, in->c, in->d };
+            for (int r = 0; r < 3; r++) {
+                if (rv[r] < 0) continue;
+                size_t w = 0;
+                for (size_t k = 0; k < ctx->l_len; k++) {
+                    if (ctx->l_tbl[k].orig_a == rv[r] || ctx->l_tbl[k].orig_b == rv[r]
+                        || ctx->l_tbl[k].leader == rv[r])
+                        continue;
+                    ctx->l_tbl[w++] = ctx->l_tbl[k];
+                }
+                ctx->l_len = w;
+            }
+        }
+        if (!gvn_op_pure(in->op) || in->dst < 0 || in->dst >= nv) continue;
+        if (ctx->def_cnt[in->dst] != 1) continue;
+        if (opt_val_is_ld(ctx->fn, in->dst) || opt_val_float(ctx->fn, in->dst) > 1)
+            continue;
+        int local_only = (in->op == IR_GADDR || in->op == IR_FADDR);
+        IRValue ra = (in->a >= 0 && in->a < nv && ctx->vn[in->a] >= 0) ? ctx->vn[in->a] : in->a;
+        IRValue rb = (in->b >= 0 && in->b < nv && ctx->vn[in->b] >= 0) ? ctx->vn[in->b] : in->b;
+        GvnEntry e;
+        runtime.memset(&e, 0, sizeof(e));
+        e.op = in->op;
+        e.width = in->width;
+        e.is_unsigned = in->is_unsigned;
+        if (!in->is_float) {
+            switch (in->op) {
+            case IR_ADD: case IR_SUB: case IR_MUL: case IR_SHL:
+            case IR_BAND: case IR_BOR: case IR_BXOR:
+            case IR_EQ: case IR_NE:
+                e.is_unsigned = 0;
+                break;
+            default: break;
+            }
+        }
+        e.is_float = in->is_float;
+        e.imm = (in->op == IR_SEXT || in->op == IR_ZEXT || in->op == IR_FCMP) ? in->imm : 0;
+        e.sym = (in->op == IR_GADDR || in->op == IR_FADDR) ? in->call_name : ((void*)0);
+        e.orig_a = ra;
+        e.orig_b = rb;
+        e.leader = in->dst;
+        int a_ssa = 1, b_ssa = 1;
+        if (ra >= 0 && ra < nv) {
+            if (ctx->is_const[ra]) {
+                e.a_is_const = 1;
+                e.a_key = ctx->cval[ra];
+            } else {
+                e.a_is_const = 0;
+                e.a_key = ra;
+                if (ctx->def_cnt[ra] != 1) a_ssa = 0;
+            }
+        } else {
+            e.a_key = -1;
+        }
+        if (rb >= 0 && rb < nv) {
+            if (ctx->is_const[rb]) {
+                e.b_is_const = 1;
+                e.b_key = ctx->cval[rb];
+            } else {
+                e.b_is_const = 0;
+                e.b_key = rb;
+                if (ctx->def_cnt[rb] != 1) b_ssa = 0;
+            }
+        } else {
+            e.b_key = -1;
+        }
+        if (gvn_op_comm(in->op)) {
+            int swap = 0;
+            if (e.a_is_const > e.b_is_const) swap = 1;
+            else if (e.a_is_const == e.b_is_const && e.a_key > e.b_key) swap = 1;
+            if (swap) {
+                int tc = e.a_is_const; e.a_is_const = e.b_is_const; e.b_is_const = tc;
+                int64_t tk = e.a_key; e.a_key = e.b_key; e.b_key = tk;
+            }
+        }
+        IRValue found = -1;
+        int found_local = 0;
+        if (a_ssa && b_ssa && !local_only) {
+            for (size_t k = 0; k < ctx->g_len; k++) {
+                if (gvn_entry_eq(&ctx->g_tbl[k], &e)) {
+                    found = ctx->g_tbl[k].leader;
+                    break;
+                }
+            }
+        }
+        if (found < 0) {
+            for (size_t k = 0; k < ctx->l_len; k++) {
+                if (gvn_entry_eq(&ctx->l_tbl[k], &e)) {
+                    found = ctx->l_tbl[k].leader;
+                    found_local = 1;
+                    break;
+                }
+            }
+        }
+        if (found >= 0 && found != in->dst
+            && opt_val_float(ctx->fn, found) == opt_val_float(ctx->fn, in->dst)
+            && opt_val_width(ctx->fn, found) == opt_val_width(ctx->fn, in->dst)) {
+            if (in->call_name) { runtime.free(in->call_name); in->call_name = ((void*)0); }
+            in->op = IR_COPY;
+            in->a = found;
+            in->b = -1;
+            in->imm = 0;
+            if (ctx->def_cnt[found] == 1)
+                gvn_set_vn(ctx, in->dst, found);
+            (void)found_local;
+            ctx->changed = 1;
+        } else {
+            if (a_ssa && b_ssa && !local_only && ctx->g_len < 512)
+                gvn_push(&ctx->g_tbl, &ctx->g_len, &ctx->g_cap, e);
+            else if (ctx->l_len < 256)
+                gvn_push(&ctx->l_tbl, &ctx->l_len, &ctx->l_cap, e);
+        }
+    }
+    size_t parent_l_len = ctx->l_len;
+    int need_snap = 0;
+    if (parent_l_len > 0) {
+        for (size_t child = 0; child < ctx->dt->n; child++) {
+            if ((int)child != b && ctx->dt->idom[child] == b
+                && ctx->cfg->blocks[child].num_preds == 1) {
+                need_snap = 1;
+                break;
+            }
+        }
+    }
+    GvnEntry *parent_l_snap = ((void*)0);
+    if (need_snap) {
+        parent_l_snap = xmalloc(parent_l_len * sizeof(GvnEntry));
+        runtime.memcpy(parent_l_snap, ctx->l_tbl, parent_l_len * sizeof(GvnEntry));
+    }
+    for (size_t child = 0; child < ctx->dt->n; child++) {
+        if ((int)child != b && ctx->dt->idom[child] == b) {
+            if (ctx->cfg->blocks[child].num_preds == 1 && parent_l_len > 0) {
+                if (ctx->l_cap < parent_l_len) {
+                    ctx->l_cap = parent_l_len;
+                    ctx->l_tbl = xrealloc(ctx->l_tbl, ctx->l_cap * sizeof(GvnEntry));
+                }
+                runtime.memcpy(ctx->l_tbl, parent_l_snap, parent_l_len * sizeof(GvnEntry));
+                ctx->l_len = parent_l_len;
+            } else {
+                ctx->l_len = 0;
+            }
+            gvn_dfs(ctx, (int)child);
+        }
+    }
+    runtime.free(parent_l_snap);
+    while (ctx->vn_undo_len > saved_vn) {
+        int v = ctx->vn_undo[--ctx->vn_undo_len];
+        ctx->vn[v] = -1;
+    }
+    ctx->g_len = saved_g;
+}
+static int opt_gvn(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, ((void*)0), is_const, cval);
+    GvnCtx ctx;
+    runtime.memset(&ctx, 0, sizeof(ctx));
+    ctx.fn = fn;
+    ctx.cfg = &cfg;
+    ctx.dt = &dt;
+    ctx.def_cnt = def_cnt;
+    ctx.is_const = is_const;
+    ctx.cval = cval;
+    ctx.vn = xmalloc((size_t)nv * sizeof(IRValue));
+    for (int v = 0; v < nv; v++) ctx.vn[v] = -1;
+    gvn_dfs(&ctx, cfg.entry);
+    runtime.free(ctx.vn);
+    runtime.free(ctx.vn_undo);
+    runtime.free(ctx.g_tbl);
+    runtime.free(ctx.l_tbl);
+    runtime.free(def_cnt);
+    runtime.free(is_const);
+    runtime.free(cval);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return ctx.changed;
+}
+static int licm_op_hoistable(IROpcode op) {
+    switch (op) {
+    case IR_ADD: case IR_SUB: case IR_MUL:
+    case IR_BAND: case IR_BOR: case IR_BXOR:
+    case IR_SHL: case IR_SHR: case IR_ROL:
+    case IR_NEG: case IR_BNOT:
+    case IR_SEXT: case IR_ZEXT: case IR_TRUNC:
+    case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+    case IR_FADD: case IR_FSUB: case IR_FMUL:
+    case IR_SITOFP: case IR_FPEXT: case IR_FPTRUNC:
+        return 1;
+    default:
+        return 0;
+    }
+}
+struct NatLoop {
+    int header;
+    char *blocks;
+    int size;
+};typedef struct NatLoop NatLoop;
+static int opt_licm(IRFunction *fn) {
+    if (fn->next_value_id <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn))
+        return 0;
+    int total_changed = 0;
+    for (int pass = 0; pass < 16; pass++) {
+        CFG cfg;
+        cfg_build(&cfg, &fn->insts);
+        size_t nb = cfg.num;
+        if (nb < 2) { cfg_free(&cfg); break; }
+        DomTree dt;
+        domtree_build_idom(&dt, &cfg);
+        NatLoop *loops = ((void*)0);
+        int nloops = 0;
+        int *hdr_to_loop = xmalloc(nb * sizeof(int));
+        for (size_t i = 0; i < nb; i++) hdr_to_loop[i] = -1;
+        int *stk = xmalloc(nb * sizeof(int));
+        for (size_t bi = 0; bi < nb; bi++) {
+            const CFGBlock *b = &cfg.blocks[bi];
+            for (size_t si = 0; si < b->num_succs; si++) {
+                int h = b->succs[si];
+                if (h < 0 || (size_t)h >= nb) continue;
+                if (!domtree_dominates(&dt, h, (int)bi)) continue;
+                int li = hdr_to_loop[h];
+                if (li < 0) {
+                    loops = xrealloc(loops, (size_t)(nloops + 1) * sizeof(NatLoop));
+                    li = nloops++;
+                    loops[li].header = h;
+                    loops[li].blocks = xmalloc(nb);
+                    runtime.memset(loops[li].blocks, 0, nb);
+                    loops[li].blocks[h] = 1;
+                    loops[li].size = 1;
+                    hdr_to_loop[h] = li;
+                }
+                size_t sp = 0;
+                if (!loops[li].blocks[bi]) {
+                    loops[li].blocks[bi] = 1;
+                    loops[li].size++;
+                    stk[sp++] = (int)bi;
+                }
+                while (sp > 0) {
+                    int cur = stk[--sp];
+                    const CFGBlock *cb = &cfg.blocks[cur];
+                    for (size_t pi = 0; pi < cb->num_preds; pi++) {
+                        int p = cb->preds[pi];
+                        if (p >= 0 && (size_t)p < nb && !loops[li].blocks[p]) {
+                            loops[li].blocks[p] = 1;
+                            loops[li].size++;
+                            stk[sp++] = p;
+                        }
+                    }
+                }
+            }
+        }
+        runtime.free(stk);
+        runtime.free(hdr_to_loop);
+        if (nloops == 0) {
+            runtime.free(loops);
+            domtree_free(&dt);
+            cfg_free(&cfg);
+            break;
+        }
+        for (int a = 0; a < nloops; a++) {
+            for (int b = a + 1; b < nloops; b++) {
+                if (loops[b].size < loops[a].size) {
+                    NatLoop tmp = loops[a];
+                    loops[a] = loops[b];
+                    loops[b] = tmp;
+                }
+            }
+        }
+        int nv = fn->next_value_id;
+        int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+        int *udef_l = xmalloc((size_t)nv * sizeof(int));
+        char *is_const_l = xmalloc((size_t)nv);
+        int64_t *cval_l = xmalloc((size_t)nv * sizeof(int64_t));
+        opt_build_def_counts(fn, def_cnt, udef_l, is_const_l, cval_l);
+        int pass_changed = 0;
+        for (int li = 0; li < nloops; li++) {
+            int h = loops[li].header;
+            const char *in_loop = loops[li].blocks;
+            int pre = -1, n_out_preds = 0;
+            for (size_t pi = 0; pi < cfg.blocks[h].num_preds; pi++) {
+                int p = cfg.blocks[h].preds[pi];
+                if (p >= 0 && (size_t)p < nb && !in_loop[p]) {
+                    pre = p;
+                    n_out_preds++;
+                }
+            }
+            if (n_out_preds != 1 || pre < 0) continue;
+            if (cfg.blocks[pre].num_succs != 1) continue;
+            if (!domtree_dominates(&dt, pre, h)) continue;
+            char *def_in_loop = xmalloc((size_t)nv);
+            runtime.memset(def_in_loop, 0, (size_t)nv);
+            for (size_t bi = 0; bi < nb; bi++) {
+                if (!in_loop[bi]) continue;
+                for (size_t ii = cfg.blocks[bi].start; ii < cfg.blocks[bi].end; ii++) {
+                    const IRInst *in = &fn->insts.data[ii];
+                    if (in->dst >= 0 && in->dst < nv && !opt_op_vec_store(in->op))
+                        def_in_loop[in->dst] = 1;
+                    if (in->op == IR_CALL) {
+                        if (in->b >= 0 && in->b < nv) def_in_loop[in->b] = 1;
+                        if (in->c >= 0 && in->c < nv) def_in_loop[in->c] = 1;
+                        if (in->d >= 0 && in->d < nv) def_in_loop[in->d] = 1;
+                    } else if (ir_op_with_overflow(in->op) && in->c >= 0 && in->c < nv) {
+                        def_in_loop[in->c] = 1;
+                    }
+                }
+            }
+            char *inv_val = xmalloc((size_t)nv);
+            char *hoist_inst = xmalloc(fn->insts.len);
+            runtime.memset(inv_val, 0, (size_t)nv);
+            runtime.memset(hoist_inst, 0, fn->insts.len);
+            int n_real = 0;
+            for (int iter = 0; iter < 16; iter++) {
+                int ch = 0;
+                for (size_t bi = 0; bi < nb; bi++) {
+                    if (!in_loop[bi]) continue;
+                    for (size_t ii = cfg.blocks[bi].start; ii < cfg.blocks[bi].end; ii++) {
+                        if (hoist_inst[ii]) continue;
+                        const IRInst *in = &fn->insts.data[ii];
+                        if (in->dst < 0 || in->dst >= nv || def_cnt[in->dst] != 1)
+                            continue;
+                        if (opt_val_is_ld(fn, in->dst) || opt_val_float(fn, in->dst) > 1)
+                            continue;
+                        if (in->op == IR_CONST || in->op == IR_GADDR || in->op == IR_FADDR) {
+                            hoist_inst[ii] = 1;
+                            inv_val[in->dst] = 1;
+                            ch = 1;
+                            continue;
+                        }
+                        int hoist_ok = licm_op_hoistable(in->op);
+                        if (!hoist_ok && (in->op == IR_DIV || in->op == IR_MOD)
+                            && !in->is_float && in->b >= 0 && in->b < nv
+                            && is_const_l[in->b]
+                            && (cval_l[in->b] >= 2 || cval_l[in->b] <= -2))
+                            hoist_ok = 1;
+                        if (!hoist_ok) continue;
+                        if (n_real >= 20) continue;
+                        int a_ok = (in->a < 0) || (in->a < nv && (!def_in_loop[in->a] || inv_val[in->a]));
+                        int b_ok = (in->b < 0) || (in->b < nv && (!def_in_loop[in->b] || inv_val[in->b]));
+                        if (a_ok && b_ok) {
+                            hoist_inst[ii] = 2;
+                            inv_val[in->dst] = 2;
+                            n_real++;
+                            ch = 1;
+                        }
+                    }
+                }
+                if (!ch) break;
+            }
+            if (n_real > 0) {
+                char *need_dep = xmalloc((size_t)nv);
+                runtime.memset(need_dep, 0, (size_t)nv);
+                for (size_t ii = 0; ii < fn->insts.len; ii++) {
+                    if (hoist_inst[ii] != 2) continue;
+                    const IRInst *in = &fn->insts.data[ii];
+                    if (in->a >= 0 && in->a < nv && inv_val[in->a] == 1)
+                        need_dep[in->a] = 1;
+                    if (in->b >= 0 && in->b < nv && inv_val[in->b] == 1)
+                        need_dep[in->b] = 1;
+                }
+                for (size_t ii = 0; ii < fn->insts.len; ii++) {
+                    if (hoist_inst[ii] == 1) {
+                        IRValue d = fn->insts.data[ii].dst;
+                        if (d < 0 || d >= nv || !need_dep[d])
+                            hoist_inst[ii] = 0;
+                    }
+                }
+                runtime.free(need_dep);
+                size_t ins_pos = cfg.blocks[pre].end;
+                if (ins_pos > cfg.blocks[pre].start) {
+                    IROpcode lop = fn->insts.data[ins_pos - 1].op;
+                    if (lop == IR_BR || lop == IR_CBR || lop == IR_BR_TABLE
+                        || lop == IR_JMP_PTR || lop == IR_RETURN)
+                        ins_pos--;
+                }
+                while (ins_pos > cfg.blocks[pre].start) {
+                    const IRInst *prev = &fn->insts.data[ins_pos - 1];
+                    if (prev->op == IR_COPY && prev->dst >= 0 && prev->dst < nv
+                        && def_in_loop[prev->dst])
+                        ins_pos--;
+                    else
+                        break;
+                }
+                IRInstArray out;
+                out.data = xmalloc(fn->insts.len * sizeof(IRInst));
+                out.len = 0;
+                out.cap = fn->insts.len;
+                for (size_t ii = 0; ii < ins_pos; ii++) {
+                    if (!hoist_inst[ii])
+                        opt_push_inst_p(&out, &fn->insts.data[ii]);
+                }
+                for (size_t ii = 0; ii < fn->insts.len; ii++) {
+                    if (hoist_inst[ii])
+                        opt_push_inst_p(&out, &fn->insts.data[ii]);
+                }
+                for (size_t ii = ins_pos; ii < fn->insts.len; ii++) {
+                    if (!hoist_inst[ii])
+                        opt_push_inst_p(&out, &fn->insts.data[ii]);
+                }
+                runtime.free(fn->insts.data);
+                fn->insts = out;
+                pass_changed = 1;
+                total_changed = 1;
+            }
+            runtime.free(def_in_loop);
+            runtime.free(inv_val);
+            runtime.free(hoist_inst);
+            if (pass_changed) break;
+        }
+        runtime.free(def_cnt);
+        runtime.free(udef_l);
+        runtime.free(is_const_l);
+        runtime.free(cval_l);
+        for (int li = 0; li < nloops; li++) runtime.free(loops[li].blocks);
+        runtime.free(loops);
+        domtree_free(&dt);
+        cfg_free(&cfg);
+        if (!pass_changed) break;
+    }
+    return total_changed;
+}
+static int dist_gep_val_safe(const IRFunction *fn, const int *def_cnt,
+                             IRValue v, size_t from_i, size_t to_i) {
+    if (v < 0 || v >= fn->next_value_id) return 0;
+    if (def_cnt[v] == 1) return 1;
+    if (from_i >= to_i) return 0;
+    for (size_t k = from_i + 1; k < to_i; k++) {
+        const IRInst *in = &fn->insts.data[k];
+        if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_CBR
+            || in->op == IR_BR_TABLE || in->op == IR_JMP_PTR)
+            return 0;
+        if (in->dst == v && !opt_op_vec_store(in->op)) return 0;
+        if (in->op == IR_CALL && (in->b == v || in->c == v || in->d == v)) return 0;
+        if (ir_op_with_overflow(in->op) && in->c == v) return 0;
+    }
+    return 1;
+}
+static int opt_dist_gep(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
+    int has_sext48 = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_SEXT && in->imm == 4 && in->width == 8) {
+            has_sext48 = 1;
+            break;
+        }
+    }
+    if (!has_sext48) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    char *is_ptr_use = xmalloc((size_t)nv);
+    runtime.memset(is_ptr_use, 0, (size_t)nv);
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if ((in->op == IR_LOAD_PTR || in->op == IR_STORE_PTR)
+            && in->a >= 0 && in->a < nv)
+            is_ptr_use[in->a] = 1;
+    }
+    for (int p = 0; p < 3; p++) {
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_ADD && !in->is_float && in->width == 8
+                && in->dst >= 0 && in->dst < nv && is_ptr_use[in->dst]) {
+                if (in->a >= 0 && in->a < nv && opt_val_width(fn, in->a) == 8)
+                    is_ptr_use[in->a] = 1;
+                if (in->b >= 0 && in->b < nv && opt_val_width(fn, in->b) == 8)
+                    is_ptr_use[in->b] = 1;
+            }
+        }
+    }
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    size_t nb = cfg.num;
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
+    runtime.memset(inst_blk, 0, fn->insts.len * sizeof(int));
+    for (size_t bi = 0; bi < nb; bi++)
+        for (size_t ii = cfg.blocks[bi].start; ii < cfg.blocks[bi].end; ii++)
+            inst_blk[ii] = (int)bi;
+    NatLoop *loops = ((void*)0);
+    int nloops = 0;
+    int *hdr_to_loop = xmalloc((nb ? nb : 1) * sizeof(int));
+    for (size_t i = 0; i < nb; i++) hdr_to_loop[i] = -1;
+    int *stk = xmalloc((nb ? nb : 1) * sizeof(int));
+    for (size_t bi = 0; bi < nb; bi++) {
+        const CFGBlock *b = &cfg.blocks[bi];
+        for (size_t si = 0; si < b->num_succs; si++) {
+            int h = b->succs[si];
+            if (h < 0 || (size_t)h >= nb || !domtree_dominates(&dt, h, (int)bi)) continue;
+            int li = hdr_to_loop[h];
+            if (li < 0) {
+                loops = xrealloc(loops, (size_t)(nloops + 1) * sizeof(NatLoop));
+                li = nloops++;
+                loops[li].header = h;
+                loops[li].blocks = xmalloc(nb);
+                runtime.memset(loops[li].blocks, 0, nb);
+                loops[li].blocks[h] = 1;
+                loops[li].size = 1;
+                hdr_to_loop[h] = li;
+            }
+            size_t sp = 0;
+            if (!loops[li].blocks[bi]) {
+                loops[li].blocks[bi] = 1;
+                loops[li].size++;
+                stk[sp++] = (int)bi;
+            }
+            while (sp > 0) {
+                int cur = stk[--sp];
+                for (size_t pi = 0; pi < cfg.blocks[cur].num_preds; pi++) {
+                    int pr = cfg.blocks[cur].preds[pi];
+                    if (pr >= 0 && (size_t)pr < nb && !loops[li].blocks[pr]) {
+                        loops[li].blocks[pr] = 1;
+                        loops[li].size++;
+                        stk[sp++] = pr;
+                    }
+                }
+            }
+        }
+    }
+    runtime.free(stk);
+    runtime.free(hdr_to_loop);
+    int *blk_inner_loop = xmalloc((nb ? nb : 1) * sizeof(int));
+    for (size_t bi = 0; bi < nb; bi++) {
+        int best = -1, best_sz = 0x7fffffff;
+        for (int li = 0; li < nloops; li++) {
+            if (loops[li].blocks[bi] && loops[li].size < best_sz) {
+                best = li;
+                best_sz = loops[li].size;
+            }
+        }
+        blk_inner_loop[bi] = best;
+    }
+    char **loop_defs = ((void*)0);
+    if (nloops > 0) {
+        loop_defs = xmalloc((size_t)nloops * sizeof(char *));
+        for (int li = 0; li < nloops; li++) {
+            loop_defs[li] = xmalloc((size_t)nv);
+            runtime.memset(loop_defs[li], 0, (size_t)nv);
+            for (size_t bi = 0; bi < nb; bi++) {
+                if (!loops[li].blocks[bi]) continue;
+                for (size_t ii = cfg.blocks[bi].start; ii < cfg.blocks[bi].end; ii++) {
+                    const IRInst *in = &fn->insts.data[ii];
+                    if (in->dst >= 0 && in->dst < nv && !opt_op_vec_store(in->op))
+                        loop_defs[li][in->dst] = 1;
+                    if (in->op == IR_CALL) {
+                        if (in->b >= 0 && in->b < nv) loop_defs[li][in->b] = 1;
+                        if (in->c >= 0 && in->c < nv) loop_defs[li][in->c] = 1;
+                        if (in->d >= 0 && in->d < nv) loop_defs[li][in->d] = 1;
+                    } else if (ir_op_with_overflow(in->op) && in->c >= 0 && in->c < nv) {
+                        loop_defs[li][in->c] = 1;
+                    }
+                }
+            }
+        }
+    }
+    IRInstArray out;
+    out.data = ((void*)0);
+    out.len = 0;
+    out.cap = 0;
+    int changed = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *inp = &fn->insts.data[i];
+        int rewrote = 0;
+        if (inp->op == IR_ADD && !inp->is_float && inp->width == 8
+            && inp->dst >= 0 && inp->dst < nv && is_ptr_use[inp->dst]
+            && inp->a >= 0 && inp->a < nv && inp->b >= 0 && inp->b < nv) {
+            IRInst in = *inp;
+            IRValue sides[2] = { in.a, in.b };
+            for (int sd = 0; sd < 2 && !rewrote; sd++) {
+                IRValue base = sides[sd];
+                IRValue idx_op = sides[1 - sd];
+                if (idx_op < 0 || idx_op >= nv || udef[idx_op] < 0) continue;
+                IROpcode scale_op = IR_COPY;
+                int64_t scale_val = 1;
+                int64_t sh_amt = 0;
+                IRValue ext_v = idx_op;
+                const IRInst *mi = &fn->insts.data[udef[idx_op]];
+                if (mi->op == IR_MUL && !mi->is_float && mi->width == 8) {
+                    if (mi->b >= 0 && mi->b < nv && is_const[mi->b]
+                        && cval[mi->b] > 0 && cval[mi->b] <= 65536) {
+                        scale_op = IR_MUL; scale_val = cval[mi->b]; ext_v = mi->a;
+                    } else if (mi->a >= 0 && mi->a < nv && is_const[mi->a]
+                               && cval[mi->a] > 0 && cval[mi->a] <= 65536) {
+                        scale_op = IR_MUL; scale_val = cval[mi->a]; ext_v = mi->b;
+                    } else continue;
+                } else if (mi->op == IR_SHL && !mi->is_float && mi->width == 8) {
+                    if (mi->b >= 0 && mi->b < nv && is_const[mi->b]
+                        && cval[mi->b] >= 1 && cval[mi->b] <= 16) {
+                        scale_op = IR_SHL; sh_amt = cval[mi->b];
+                        scale_val = (int64_t)1 << sh_amt; ext_v = mi->a;
+                    } else continue;
+                }
+                if (ext_v < 0 || ext_v >= nv || udef[ext_v] < 0) continue;
+                const IRInst *ei = &fn->insts.data[udef[ext_v]];
+                if (ei->op != IR_SEXT || ei->imm != 4 || ei->width != 8) continue;
+                IRValue sv = ei->a;
+                if (sv < 0 || sv >= nv || udef[sv] < 0) continue;
+                const IRInst *si = &fn->insts.data[udef[sv]];
+                if ((si->op != IR_ADD && si->op != IR_SUB) || si->is_float
+                    || si->is_unsigned || si->width != 4)
+                    continue;
+                size_t si_pos = (size_t)udef[sv];
+                int c_side = -1;
+                if (si->b >= 0 && si->b < nv && is_const[si->b]
+                    && cval[si->b] >= -1024 && cval[si->b] <= 1024 && cval[si->b] != 0)
+                    c_side = 1;
+                else if (si->op == IR_ADD && si->a >= 0 && si->a < nv && is_const[si->a]
+                         && cval[si->a] >= -1024 && cval[si->a] <= 1024 && cval[si->a] != 0)
+                    c_side = 0;
+                if (c_side >= 0) {
+                    IRValue xv = c_side ? si->a : si->b;
+                    int64_t delta = c_side ? cval[si->b] : cval[si->a];
+                    if (si->op == IR_SUB) delta = -delta;
+                    int64_t scaled_delta = delta * scale_val;
+                    if (scaled_delta < -0x7fffffffLL || scaled_delta > 0x7fffffffLL)
+                        continue;
+                    if (!dist_gep_val_safe(fn, def_cnt, xv, si_pos, i)) continue;
+                    if (!changed) {
+                        out.cap = fn->insts.len + 32;
+                        out.data = xmalloc(out.cap * sizeof(IRInst));
+                        opt_push_range(&out, fn->insts.data, i);
+                    }
+                    IRValue e1 = fn->next_value_id++;
+                    opt_set_value_meta(fn, e1, 8, 0, 0);
+                    opt_push_inst(&out, opt_make_inst(IR_SEXT, e1, xv, -1, 4, 8, 0, 0, in.loc));
+                    IRValue m1 = e1;
+                    if (scale_op == IR_MUL || scale_op == IR_SHL) {
+                        IRValue cs = fn->next_value_id++;
+                        m1 = fn->next_value_id++;
+                        opt_set_value_meta(fn, cs, 8, 0, 0);
+                        opt_set_value_meta(fn, m1, 8, 0, 0);
+                        opt_push_inst(&out, opt_make_inst(IR_CONST, cs, -1, -1,
+                                                          scale_op == IR_MUL ? scale_val : sh_amt,
+                                                          8, 0, 0, in.loc));
+                        opt_push_inst(&out, opt_make_inst(scale_op, m1, e1, cs, 0, 8, 0, 0, in.loc));
+                    }
+                    IRValue p1 = fn->next_value_id++;
+                    IRValue coff = fn->next_value_id++;
+                    opt_set_value_meta(fn, p1, 8, 1, 0);
+                    opt_set_value_meta(fn, coff, 8, 0, 0);
+                    opt_push_inst(&out, opt_make_inst(IR_ADD, p1, base, m1, 0, 8, 1, 0, in.loc));
+                    opt_push_inst(&out, opt_make_inst(IR_CONST, coff, -1, -1,
+                                                      delta * scale_val, 8, 0, 0, in.loc));
+                    opt_push_inst(&out, opt_make_inst(IR_ADD, in.dst, p1, coff, 0, 8, 1, 0, in.loc));
+                    rewrote = 1;
+                    changed = 1;
+                    break;
+                }
+                int li = blk_inner_loop[inst_blk[i]];
+                if (li >= 0 && si->op == IR_ADD && si->a >= 0 && si->a < nv
+                    && si->b >= 0 && si->b < nv) {
+                    const char *dl = loop_defs[li];
+                    int base_inv = !dl[base]
+                        || (udef[base] >= 0 && fn->insts.data[udef[base]].op == IR_GADDR);
+                    int a_inv = !dl[si->a];
+                    int b_inv = !dl[si->b];
+                    if (base_inv && (a_inv != b_inv)) {
+                        IRValue inv_v = a_inv ? si->a : si->b;
+                        IRValue var_v = a_inv ? si->b : si->a;
+                        if (!dist_gep_val_safe(fn, def_cnt, inv_v, si_pos, i)) continue;
+                        if (!dist_gep_val_safe(fn, def_cnt, var_v, si_pos, i)) continue;
+                        if (!changed) {
+                            out.cap = fn->insts.len + 32;
+                            out.data = xmalloc(out.cap * sizeof(IRInst));
+                            opt_push_range(&out, fn->insts.data, i);
+                        }
+                        IRValue e_inv = fn->next_value_id++;
+                        opt_set_value_meta(fn, e_inv, 8, 0, 0);
+                        opt_push_inst(&out, opt_make_inst(IR_SEXT, e_inv, inv_v, -1, 4, 8, 0, 0, in.loc));
+                        IRValue m_inv = e_inv;
+                        if (scale_op == IR_MUL || scale_op == IR_SHL) {
+                            IRValue cs = fn->next_value_id++;
+                            m_inv = fn->next_value_id++;
+                            opt_set_value_meta(fn, cs, 8, 0, 0);
+                            opt_set_value_meta(fn, m_inv, 8, 0, 0);
+                            opt_push_inst(&out, opt_make_inst(IR_CONST, cs, -1, -1,
+                                                              scale_op == IR_MUL ? scale_val : sh_amt,
+                                                              8, 0, 0, in.loc));
+                            opt_push_inst(&out, opt_make_inst(scale_op, m_inv, e_inv, cs, 0, 8, 0, 0, in.loc));
+                        }
+                        IRValue row_base = fn->next_value_id++;
+                        opt_set_value_meta(fn, row_base, 8, 1, 0);
+                        opt_push_inst(&out, opt_make_inst(IR_ADD, row_base, base, m_inv, 0, 8, 1, 0, in.loc));
+                        IRValue e_var = fn->next_value_id++;
+                        opt_set_value_meta(fn, e_var, 8, 0, 0);
+                        opt_push_inst(&out, opt_make_inst(IR_SEXT, e_var, var_v, -1, 4, 8, 0, 0, in.loc));
+                        IRValue m_var = e_var;
+                        if (scale_op == IR_MUL || scale_op == IR_SHL) {
+                            IRValue cs2 = fn->next_value_id++;
+                            m_var = fn->next_value_id++;
+                            opt_set_value_meta(fn, cs2, 8, 0, 0);
+                            opt_set_value_meta(fn, m_var, 8, 0, 0);
+                            opt_push_inst(&out, opt_make_inst(IR_CONST, cs2, -1, -1,
+                                                              scale_op == IR_MUL ? scale_val : sh_amt,
+                                                              8, 0, 0, in.loc));
+                            opt_push_inst(&out, opt_make_inst(scale_op, m_var, e_var, cs2, 0, 8, 0, 0, in.loc));
+                        }
+                        opt_push_inst(&out, opt_make_inst(IR_ADD, in.dst, row_base, m_var, 0, 8, 1, 0, in.loc));
+                        rewrote = 1;
+                        changed = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!rewrote && changed)
+            opt_push_inst_p(&out, inp);
+    }
+    if (changed) {
+        runtime.free(fn->insts.data);
+        fn->insts = out;
+    }
+    for (int li = 0; li < nloops; li++) {
+        runtime.free(loops[li].blocks);
+        runtime.free(loop_defs[li]);
+    }
+    runtime.free(loops);
+    runtime.free(loop_defs);
+    runtime.free(blk_inner_loop);
+    runtime.free(inst_blk);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    runtime.free(is_ptr_use);
+    runtime.free(def_cnt);
+    runtime.free(udef);
+    runtime.free(is_const);
+    runtime.free(cval);
+    return changed;
+}
+struct MemKey {
+    int obj_kind;
+    IRValue base_v;
+    const char *gname;
+    IRValue idx_v;
+    int64_t idx_scale;
+    int64_t off;
+};typedef struct MemKey MemKey;
+struct MemSlot {
+    MemKey key;
+    int width;
+    int is_float;
+    int is_unsigned;
+    IRValue val;
+    int from_store;
+    int was_read;
+    int store_idx;
+};typedef struct MemSlot MemSlot;
+static int mem_peel_scaled_idx(const IRFunction *fn, const int *udef,
+                               const char *is_const, const int64_t *cval,
+                               IRValue v, IRValue *idx_out, int64_t *scale_out,
+                               int64_t *disp_out) {
+    int nv = fn->next_value_id;
+    int64_t scale = 1;
+    IRValue cur = v;
+    if (cur >= 0 && cur < nv && udef[cur] >= 0) {
+        const IRInst *d = &fn->insts.data[udef[cur]];
+        if (d->op == IR_MUL && !d->is_float) {
+            if (d->b >= 0 && d->b < nv && is_const[d->b] && cval[d->b] > 0) {
+                scale = cval[d->b];
+                cur = d->a;
+            } else if (d->a >= 0 && d->a < nv && is_const[d->a] && cval[d->a] > 0) {
+                scale = cval[d->a];
+                cur = d->b;
+            }
+        } else if (d->op == IR_SHL && !d->is_float && d->b >= 0 && d->b < nv
+                   && is_const[d->b] && cval[d->b] >= 0 && cval[d->b] <= 10) {
+            scale = (int64_t)1 << cval[d->b];
+            cur = d->a;
+        }
+    }
+    int64_t disp = 0;
+    if (cur >= 0 && cur < nv && udef[cur] >= 0) {
+        const IRInst *d = &fn->insts.data[udef[cur]];
+        if (d->op == IR_SEXT && d->a >= 0 && d->a < nv) {
+            IRValue inner = d->a;
+            if (udef[inner] >= 0) {
+                const IRInst *ad = &fn->insts.data[udef[inner]];
+                if ((ad->op == IR_ADD || ad->op == IR_SUB) && !ad->is_float
+                    && !ad->is_unsigned) {
+                    if (ad->b >= 0 && ad->b < nv && is_const[ad->b]
+                        && cval[ad->b] >= -1024 && cval[ad->b] <= 1024) {
+                        int64_t delta = (ad->op == IR_SUB) ? -cval[ad->b] : cval[ad->b];
+                        disp = delta * scale;
+                        cur = ad->a;
+                    } else if (ad->op == IR_ADD && ad->a >= 0 && ad->a < nv
+                               && is_const[ad->a]
+                               && cval[ad->a] >= -1024 && cval[ad->a] <= 1024) {
+                        disp = cval[ad->a] * scale;
+                        cur = ad->b;
+                    } else {
+                        cur = inner;
+                    }
+                } else {
+                    cur = inner;
+                }
+            } else {
+                cur = inner;
+            }
+        }
+    }
+    *idx_out = cur;
+    *scale_out = scale;
+    *disp_out = disp;
+    return 1;
+}
+static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
+                              const char *is_const, const int64_t *cval,
+                              IRValue ptr, MemKey *out) {
+    int nv = fn->next_value_id;
+    runtime.memset(out, 0, sizeof(*out));
+    out->obj_kind = 0;
+    out->base_v = ptr;
+    out->idx_v = -1;
+    out->idx_scale = 0;
+    out->off = 0;
+    IRValue cur = ptr;
+    for (int depth = 0; depth < 8 && cur >= 0 && cur < nv && udef[cur] >= 0; depth++) {
+        const IRInst *d = &fn->insts.data[udef[cur]];
+        if (d->op == IR_COPY && d->a >= 0) {
+            cur = d->a;
+            continue;
+        }
+        if (d->op == IR_ADD && !d->is_float) {
+            if (d->b >= 0 && d->b < nv && is_const[d->b]) {
+                out->off += cval[d->b];
+                cur = d->a;
+                continue;
+            }
+            if (d->a >= 0 && d->a < nv && is_const[d->a]) {
+                out->off += cval[d->a];
+                cur = d->b;
+                continue;
+            }
+            if (out->idx_v < 0) {
+                int a_is_obj = (d->a >= 0 && d->a < nv && udef[d->a] >= 0
+                                && (fn->insts.data[udef[d->a]].op == IR_GADDR
+                                    || fn->insts.data[udef[d->a]].op == IR_ADDR));
+                int b_is_obj = (d->b >= 0 && d->b < nv && udef[d->b] >= 0
+                                && (fn->insts.data[udef[d->b]].op == IR_GADDR
+                                    || fn->insts.data[udef[d->b]].op == IR_ADDR));
+                if (a_is_obj && !b_is_obj) {
+                    int64_t disp = 0;
+                    mem_peel_scaled_idx(fn, udef, is_const, cval, d->b,
+                                        &out->idx_v, &out->idx_scale, &disp);
+                    out->off += disp;
+                    cur = d->a;
+                    continue;
+                }
+                if (b_is_obj && !a_is_obj) {
+                    int64_t disp = 0;
+                    mem_peel_scaled_idx(fn, udef, is_const, cval, d->a,
+                                        &out->idx_v, &out->idx_scale, &disp);
+                    out->off += disp;
+                    cur = d->b;
+                    continue;
+                }
+                int b_is_idx = (d->b >= 0 && d->b < nv && udef[d->b] >= 0
+                                && (fn->insts.data[udef[d->b]].op == IR_MUL
+                                    || fn->insts.data[udef[d->b]].op == IR_SHL
+                                    || fn->insts.data[udef[d->b]].op == IR_SEXT));
+                if (b_is_idx) {
+                    int64_t disp = 0;
+                    mem_peel_scaled_idx(fn, udef, is_const, cval, d->b,
+                                        &out->idx_v, &out->idx_scale, &disp);
+                    out->off += disp;
+                    cur = d->a;
+                    continue;
+                }
+            }
+            break;
+        }
+        if (d->op == IR_SUB && !d->is_float && d->b >= 0 && d->b < nv && is_const[d->b]) {
+            out->off -= cval[d->b];
+            cur = d->a;
+            continue;
+        }
+        if (d->op == IR_GADDR && d->call_name) {
+            out->obj_kind = 1;
+            out->gname = d->call_name;
+            out->base_v = -1;
+            return;
+        }
+        if (d->op == IR_ADDR && d->a >= 0) {
+            out->obj_kind = 2;
+            out->base_v = d->a;
+            return;
+        }
+        break;
+    }
+    out->base_v = cur;
+}
+static int mem_global_distinct_ok(const IRModule *ir, const char *name) {
+    if (!ir || !name) return 0;
+    for (size_t i = 0; i < ir->aliases.len; i++) {
+        if ((ir->aliases.data[i].name && runtime.strcmp(ir->aliases.data[i].name, name) == 0)
+            || (ir->aliases.data[i].target && runtime.strcmp(ir->aliases.data[i].target, name) == 0))
+            return 0;
+    }
+    for (size_t i = 0; i < ir->globals.len; i++) {
+        if (ir->globals.data[i].name && runtime.strcmp(ir->globals.data[i].name, name) == 0)
+            return !ir->globals.data[i].is_weak;
+    }
+    return 0;
+}
+static int mem_alias(const IRModule *ir, const MemKey *a, int wa,
+                     const MemKey *b, int wb) {
+    int same_base = 0;
+    if (a->obj_kind == b->obj_kind && a->idx_v == b->idx_v
+        && a->idx_scale == b->idx_scale) {
+        if (a->obj_kind == 1)
+            same_base = (a->gname && b->gname && runtime.strcmp(a->gname, b->gname) == 0);
+        else
+            same_base = (a->base_v >= 0 && a->base_v == b->base_v);
+    }
+    if (same_base) {
+        if (a->off == b->off && wa == wb) return 2;
+        if (a->off + wa <= b->off || b->off + wb <= a->off) return 0;
+        return 1;
+    }
+    if (a->obj_kind == 1 && b->obj_kind == 1
+        && a->gname && b->gname && runtime.strcmp(a->gname, b->gname) != 0
+        && mem_global_distinct_ok(ir, a->gname)
+        && mem_global_distinct_ok(ir, b->gname))
+        return 0;
+    if (a->obj_kind == 2 && b->obj_kind == 2 && a->base_v != b->base_v)
+        return 0;
+    if ((a->obj_kind == 1 && b->obj_kind == 2)
+        || (a->obj_kind == 2 && b->obj_kind == 1))
+        return 0;
+    return 1;
+}
+static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0 || fn_has_setjmp_or_asm(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    char *dead_inst = xmalloc(fn->insts.len);
+    runtime.memset(dead_inst, 0, fn->insts.len);
+    int changed = 0;
+    int *rpo = cfg_rpo(&cfg);
+    int *order = xmalloc((cfg.num ? cfg.num : 1) * sizeof(int));
+    for (size_t i = 0; i < cfg.num; i++) order[i] = -1;
+    for (size_t b = 0; b < cfg.num; b++) {
+        if (rpo && rpo[b] >= 0 && (size_t)rpo[b] < cfg.num)
+            order[rpo[b]] = (int)b;
+    }
+    MemSlot (*end_slots)[32] = xmalloc((cfg.num ? cfg.num : 1) * sizeof(*end_slots));
+    int *end_nslots = xmalloc((cfg.num ? cfg.num : 1) * sizeof(int));
+    char *blk_done = xmalloc(cfg.num ? cfg.num : 1);
+    runtime.memset(end_nslots, 0, (cfg.num ? cfg.num : 1) * sizeof(int));
+    runtime.memset(blk_done, 0, cfg.num ? cfg.num : 1);
+    for (size_t ri = 0; ri < cfg.num; ri++) {
+        if (order[ri] < 0) continue;
+        size_t bi = (size_t)order[ri];
+        const CFGBlock *blk = &cfg.blocks[bi];
+        MemSlot slots[32];
+        int nslots = 0;
+        if (blk->num_preds == 1) {
+            int p = blk->preds[0];
+            if (p >= 0 && (size_t)p < cfg.num && p != (int)bi && blk_done[p]) {
+                for (int s = 0; s < end_nslots[p]; s++) {
+                    if (end_slots[p][s].width > 2 || end_slots[p][s].from_store)
+                        continue;
+                    slots[nslots] = end_slots[p][s];
+                    slots[nslots].was_read = 1;
+                    slots[nslots].store_idx = -1;
+                    nslots++;
+                }
+            }
+        }
+        for (size_t i = blk->start; i < blk->end; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if (in->dst >= 0 && in->dst < nv && !opt_op_vec_store(in->op)) {
+                IRValue wd = in->dst;
+                int w = 0;
+                for (int s = 0; s < nslots; s++) {
+                    if (slots[s].val == wd || slots[s].key.base_v == wd
+                        || slots[s].key.idx_v == wd)
+                        continue;
+                    slots[w++] = slots[s];
+                }
+                nslots = w;
+            }
+            if (in->op == IR_CALL || in->op == IR_ASM || opt_op_vec_store(in->op)
+                || in->is_volatile) {
+                nslots = 0;
+                continue;
+            }
+            if (in->op == IR_LOAD_PTR || in->op == IR_LOAD) {
+                int w = in->width;
+                int isf = opt_val_float(fn, in->dst);
+                int is_ld = opt_val_is_ld(fn, in->dst);
+                if (w != 1 && w != 2 && w != 4 && w != 8 && !(w == 16 && is_ld))
+                    continue;
+                if (!is_ld && isf > 1) continue;
+                MemKey k;
+                if (in->op == IR_LOAD) {
+                    k.obj_kind = 2;
+                    k.base_v = in->a;
+                    k.gname = ((void*)0);
+                    k.off = 0;
+                    k.idx_v = -1;
+                    k.idx_scale = 0;
+                } else {
+                    mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
+                }
+                int hit = -1;
+                for (int s = 0; s < nslots; s++) {
+                    int al = mem_alias(ir, &k, w, &slots[s].key, slots[s].width);
+                    if (al == 2 && slots[s].is_float == (isf ? 1 : 0)) {
+                        int val_w = opt_val_width(fn, slots[s].val);
+                        int ok_fwd = 0;
+                        if (w >= 4) {
+                            ok_fwd = (val_w == w);
+                        } else {
+                            ok_fwd = (!slots[s].from_store
+                                      && slots[s].is_unsigned == in->is_unsigned
+                                      && val_w == opt_val_width(fn, in->dst));
+                        }
+                        if (ok_fwd && opt_val_float(fn, slots[s].val) == isf
+                            && opt_val_is_ld(fn, slots[s].val) == is_ld) {
+                            hit = s;
+                            break;
+                        }
+                        slots[s].was_read = 1;
+                    } else if (al != 0) {
+                        slots[s].was_read = 1;
+                    }
+                }
+                if (hit >= 0) {
+                    in->op = IR_COPY;
+                    in->a = slots[hit].val;
+                    in->b = -1;
+                    in->imm = 0;
+                    changed = 1;
+                } else {
+                    if (nslots >= 32) {
+                        runtime.memmove(&slots[0], &slots[1], 31 * sizeof(MemSlot));
+                        nslots = 31;
+                    }
+                    slots[nslots].key = k;
+                    slots[nslots].width = w;
+                    slots[nslots].is_float = isf ? 1 : 0;
+                    slots[nslots].is_unsigned = in->is_unsigned;
+                    slots[nslots].val = in->dst;
+                    slots[nslots].from_store = 0;
+                    slots[nslots].was_read = 1;
+                    slots[nslots].store_idx = -1;
+                    nslots++;
+                }
+                continue;
+            }
+            if (in->op == IR_STORE_PTR || in->op == IR_STORE) {
+                int w = in->width;
+                int isf = opt_val_float(fn, in->b);
+                int is_ld = opt_val_is_ld(fn, in->b);
+                if ((w != 1 && w != 2 && w != 4 && w != 8 && !(w == 16 && is_ld))
+                    || (!is_ld && isf > 1)) {
+                    nslots = 0;
+                    continue;
+                }
+                MemKey k;
+                if (in->op == IR_STORE) {
+                    k.obj_kind = 2;
+                    k.base_v = in->a;
+                    k.gname = ((void*)0);
+                    k.off = 0;
+                    k.idx_v = -1;
+                    k.idx_scale = 0;
+                } else {
+                    mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
+                }
+                int nw = 0;
+                for (int s = 0; s < nslots; s++) {
+                    int al = mem_alias(ir, &k, w, &slots[s].key, slots[s].width);
+                    if (al == 0) {
+                        slots[nw++] = slots[s];
+                    } else if (al == 2 && slots[s].from_store
+                               && !slots[s].was_read && slots[s].store_idx >= 0) {
+                        dead_inst[slots[s].store_idx] = 1;
+                        changed = 1;
+                    }
+                }
+                nslots = nw;
+                if (nslots >= 32) {
+                    runtime.memmove(&slots[0], &slots[1], 31 * sizeof(MemSlot));
+                    nslots = 31;
+                }
+                slots[nslots].key = k;
+                slots[nslots].width = w;
+                slots[nslots].is_float = isf ? 1 : 0;
+                slots[nslots].is_unsigned = in->is_unsigned;
+                slots[nslots].val = in->b;
+                slots[nslots].from_store = 1;
+                slots[nslots].was_read = 0;
+                slots[nslots].store_idx = (int)i;
+                nslots++;
+            }
+        }
+        end_nslots[bi] = nslots;
+        for (int s = 0; s < nslots; s++) end_slots[bi][s] = slots[s];
+        blk_done[bi] = 1;
+    }
+    runtime.free(order);
+    runtime.free(rpo);
+    runtime.free(end_slots);
+    runtime.free(end_nslots);
+    runtime.free(blk_done);
+    int any_dead = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) if (dead_inst[i]) { any_dead = 1; break; }
+    if (any_dead) {
+        size_t w = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            if (dead_inst[i]) {
+                opt_free_inst_aux(&fn->insts.data[i]);
+                continue;
+            }
+            fn->insts.data[w++] = fn->insts.data[i];
+        }
+        fn->insts.len = w;
+    }
+    runtime.free(dead_inst);
+    runtime.free(def_cnt);
+    runtime.free(udef);
+    runtime.free(is_const);
+    runtime.free(cval);
+    cfg_free(&cfg);
+    return changed;
+}
+static int opt_loop_scalar_promote(const IRModule *ir, IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    size_t nb = cfg.num;
+    if (nb < 2) { cfg_free(&cfg); return 0; }
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    NatLoop *loops = ((void*)0);
+    int nloops = 0;
+    int *hdr_to_loop = xmalloc(nb * sizeof(int));
+    for (size_t i = 0; i < nb; i++) hdr_to_loop[i] = -1;
+    int *stk = xmalloc(nb * sizeof(int));
+    for (size_t bi = 0; bi < nb; bi++) {
+        const CFGBlock *b = &cfg.blocks[bi];
+        for (size_t si = 0; si < b->num_succs; si++) {
+            int h = b->succs[si];
+            if (h < 0 || (size_t)h >= nb || !domtree_dominates(&dt, h, (int)bi)) continue;
+            int li = hdr_to_loop[h];
+            if (li < 0) {
+                loops = xrealloc(loops, (size_t)(nloops + 1) * sizeof(NatLoop));
+                li = nloops++;
+                loops[li].header = h;
+                loops[li].blocks = xmalloc(nb);
+                runtime.memset(loops[li].blocks, 0, nb);
+                loops[li].blocks[h] = 1;
+                loops[li].size = 1;
+                hdr_to_loop[h] = li;
+            }
+            size_t sp = 0;
+            if (!loops[li].blocks[bi]) {
+                loops[li].blocks[bi] = 1;
+                loops[li].size++;
+                stk[sp++] = (int)bi;
+            }
+            while (sp > 0) {
+                int cur = stk[--sp];
+                for (size_t pi = 0; pi < cfg.blocks[cur].num_preds; pi++) {
+                    int pr = cfg.blocks[cur].preds[pi];
+                    if (pr >= 0 && (size_t)pr < nb && !loops[li].blocks[pr]) {
+                        loops[li].blocks[pr] = 1;
+                        loops[li].size++;
+                        stk[sp++] = pr;
+                    }
+                }
+            }
+        }
+    }
+    runtime.free(stk);
+    runtime.free(hdr_to_loop);
+    int promoted = 0;
+    for (int li = 0; li < nloops && !promoted; li++) {
+        int h = loops[li].header;
+        const char *in_loop = loops[li].blocks;
+        int pre = -1, n_pre = 0;
+        for (size_t pi = 0; pi < cfg.blocks[h].num_preds; pi++) {
+            int p = cfg.blocks[h].preds[pi];
+            if (p >= 0 && (size_t)p < nb && !in_loop[p]) { pre = p; n_pre++; }
+        }
+        if (n_pre != 1 || pre < 0 || cfg.blocks[pre].num_succs != 1) continue;
+        int exit_blk = -1, bad_exit = 0;
+        for (size_t bi = 0; bi < nb; bi++) {
+            if (!in_loop[bi]) continue;
+            for (size_t si = 0; si < cfg.blocks[bi].num_succs; si++) {
+                int s = cfg.blocks[bi].succs[si];
+                if (s >= 0 && (size_t)s < nb && !in_loop[s]) {
+                    if (exit_blk < 0) exit_blk = s;
+                    else if (exit_blk != s) bad_exit = 1;
+                }
+            }
+        }
+        if (bad_exit || exit_blk < 0) continue;
+        for (size_t pi = 0; pi < cfg.blocks[exit_blk].num_preds; pi++) {
+            int p = cfg.blocks[exit_blk].preds[pi];
+            if (p < 0 || (size_t)p >= nb || !in_loop[p]) { bad_exit = 1; break; }
+        }
+        if (bad_exit) continue;
+        int loop_bad = 0;
+        const char *cand_name = ((void*)0);
+        int cand_w = 0, cand_u = 0, cand_f = 0;
+        int cand_stores = 0;
+        int has_unknown_mem = 0;
+        for (size_t bi = 0; bi < nb && !loop_bad; bi++) {
+            if (!in_loop[bi]) continue;
+            for (size_t ii = cfg.blocks[bi].start; ii < cfg.blocks[bi].end; ii++) {
+                const IRInst *in = &fn->insts.data[ii];
+                if (in->op == IR_CALL || in->op == IR_ASM || in->op == IR_RETURN
+                    || opt_op_vec_store(in->op) || in->is_volatile) {
+                    loop_bad = 1;
+                    break;
+                }
+                if (in->op == IR_LOAD_PTR || in->op == IR_STORE_PTR) {
+                    MemKey k;
+                    mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
+                    if (k.obj_kind == 1 && k.idx_v < 0 && k.off == 0
+                        && mem_global_distinct_ok(ir, k.gname)
+                        && (in->width == 4 || in->width == 8)) {
+                        int isf = (in->op == IR_LOAD_PTR) ? opt_val_float(fn, in->dst)
+                                                          : opt_val_float(fn, in->b);
+                        int isld = (in->op == IR_LOAD_PTR) ? opt_val_is_ld(fn, in->dst)
+                                                           : opt_val_is_ld(fn, in->b);
+                        if (isld || isf > 1) { has_unknown_mem = 1; continue; }
+                        if (!cand_name) {
+                            cand_name = k.gname;
+                            cand_w = in->width;
+                            cand_u = in->is_unsigned;
+                            cand_f = isf;
+                        }
+                        if (runtime.strcmp(cand_name, k.gname) == 0) {
+                            if (in->width != cand_w || isf != cand_f) {
+                                loop_bad = 1;
+                                break;
+                            }
+                            if (in->op == IR_STORE_PTR) cand_stores++;
+                        }
+                    } else if (k.obj_kind != 1 && k.obj_kind != 2) {
+                        has_unknown_mem = 1;
+                    }
+                }
+            }
+        }
+        if (loop_bad || has_unknown_mem || !cand_name || cand_stores == 0) continue;
+        int offset_conflict = 0;
+        for (size_t bi = 0; bi < nb && !offset_conflict; bi++) {
+            if (!in_loop[bi]) continue;
+            for (size_t ii = cfg.blocks[bi].start; ii < cfg.blocks[bi].end; ii++) {
+                const IRInst *in = &fn->insts.data[ii];
+                if (in->op != IR_LOAD_PTR && in->op != IR_STORE_PTR) continue;
+                MemKey k;
+                mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
+                if (k.obj_kind == 1 && k.gname && runtime.strcmp(k.gname, cand_name) == 0
+                    && (k.idx_v >= 0 || k.off != 0))
+                    offset_conflict = 1;
+            }
+        }
+        if (offset_conflict) continue;
+        IRValue slot = fn->next_value_id++;
+        IRValue g_pre = fn->next_value_id++;
+        IRValue v_init = fn->next_value_id++;
+        IRValue g_exit = fn->next_value_id++;
+        IRValue v_fin = fn->next_value_id++;
+        opt_set_value_meta(fn, slot, cand_w, cand_u, cand_f);
+        opt_set_value_meta(fn, g_pre, 8, 1, 0);
+        opt_set_value_meta(fn, v_init, cand_w, cand_u, cand_f);
+        opt_set_value_meta(fn, g_exit, 8, 1, 0);
+        opt_set_value_meta(fn, v_fin, cand_w, cand_u, cand_f);
+        size_t pre_ins = cfg.blocks[pre].end;
+        if (pre_ins > cfg.blocks[pre].start) {
+            IROpcode lop = fn->insts.data[pre_ins - 1].op;
+            if (lop == IR_BR || lop == IR_CBR || lop == IR_BR_TABLE
+                || lop == IR_JMP_PTR || lop == IR_RETURN)
+                pre_ins--;
+        }
+        size_t exit_ins = cfg.blocks[exit_blk].start;
+        if (exit_ins < cfg.blocks[exit_blk].end
+            && fn->insts.data[exit_ins].op == IR_LABEL)
+            exit_ins++;
+        int nparams = inline_count_params(fn);
+        SourceLoc loc = fn->loc;
+        IRInstArray out;
+        out.data = xmalloc((fn->insts.len + 16) * sizeof(IRInst));
+        out.len = 0;
+        out.cap = fn->insts.len + 16;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            if (i == (size_t)nparams) {
+                opt_push_inst(&out, opt_make_inst(IR_ALLOCA, slot, -1, -1, 0,
+                                                  cand_w, cand_u, cand_f, loc));
+            }
+            if (i == pre_ins) {
+                IRInst ga = opt_make_inst(IR_GADDR, g_pre, -1, -1, 0, 8, 1, 0, loc);
+                ga.call_name = xstrdup(cand_name);
+                opt_push_inst(&out, ga);
+                opt_push_inst(&out, opt_make_inst(IR_LOAD_PTR, v_init, g_pre, -1, 0,
+                                                  cand_w, cand_u, cand_f, loc));
+                opt_push_inst(&out, opt_make_inst(IR_STORE, -1, slot, v_init, 0,
+                                                  cand_w, cand_u, cand_f, loc));
+            }
+            if (i == exit_ins) {
+                IRInst ga = opt_make_inst(IR_GADDR, g_exit, -1, -1, 0, 8, 1, 0, loc);
+                ga.call_name = xstrdup(cand_name);
+                opt_push_inst(&out, ga);
+                opt_push_inst(&out, opt_make_inst(IR_LOAD, v_fin, slot, -1, 0,
+                                                  cand_w, cand_u, cand_f, loc));
+                opt_push_inst(&out, opt_make_inst(IR_STORE_PTR, -1, g_exit, v_fin, 0,
+                                                  cand_w, cand_u, cand_f, loc));
+            }
+            IRInst in = fn->insts.data[i];
+            int blk_i = -1;
+            for (size_t bi = 0; bi < nb; bi++) {
+                if (i >= cfg.blocks[bi].start && i < cfg.blocks[bi].end) {
+                    blk_i = (int)bi; break;
+                }
+            }
+            if (blk_i >= 0 && in_loop[blk_i]
+                && (in.op == IR_LOAD_PTR || in.op == IR_STORE_PTR)) {
+                MemKey k;
+                mem_decompose_ptr(fn, udef, is_const, cval, in.a, &k);
+                if (k.obj_kind == 1 && k.idx_v < 0 && k.off == 0
+                    && k.gname && runtime.strcmp(k.gname, cand_name) == 0) {
+                    if (in.op == IR_STORE_PTR && in.b >= 0 && in.b < nv
+                        && def_cnt[in.b] > 1) {
+                        IRValue snap = fn->next_value_id++;
+                        opt_set_value_meta(fn, snap, cand_w, cand_u, cand_f);
+                        opt_push_inst(&out, opt_make_inst(IR_COPY, snap, in.b, -1, 0,
+                                                          cand_w, cand_u, cand_f, in.loc));
+                        in.b = snap;
+                    }
+                    in.op = (in.op == IR_LOAD_PTR) ? IR_LOAD : IR_STORE;
+                    in.a = slot;
+                }
+            }
+            opt_push_inst(&out, in);
+        }
+        if (pre_ins == fn->insts.len) {
+            IRInst ga = opt_make_inst(IR_GADDR, g_pre, -1, -1, 0, 8, 1, 0, loc);
+            ga.call_name = xstrdup(cand_name);
+            opt_push_inst(&out, ga);
+            opt_push_inst(&out, opt_make_inst(IR_LOAD_PTR, v_init, g_pre, -1, 0,
+                                              cand_w, cand_u, cand_f, loc));
+            opt_push_inst(&out, opt_make_inst(IR_STORE, -1, slot, v_init, 0,
+                                              cand_w, cand_u, cand_f, loc));
+        }
+        if (exit_ins == fn->insts.len) {
+            IRInst ga = opt_make_inst(IR_GADDR, g_exit, -1, -1, 0, 8, 1, 0, loc);
+            ga.call_name = xstrdup(cand_name);
+            opt_push_inst(&out, ga);
+            opt_push_inst(&out, opt_make_inst(IR_LOAD, v_fin, slot, -1, 0,
+                                              cand_w, cand_u, cand_f, loc));
+            opt_push_inst(&out, opt_make_inst(IR_STORE_PTR, -1, g_exit, v_fin, 0,
+                                              cand_w, cand_u, cand_f, loc));
+        }
+        runtime.free(fn->insts.data);
+        fn->insts = out;
+        promoted = 1;
+    }
+    for (int li = 0; li < nloops; li++) runtime.free(loops[li].blocks);
+    runtime.free(loops);
+    runtime.free(def_cnt);
+    runtime.free(udef);
+    runtime.free(is_const);
+    runtime.free(cval);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return promoted;
+}
+static void opt_pair_divmod(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 2 || fn_has_nonlocal_cf(fn)) return;
+    for (size_t i = 0; i + 2 < fn->insts.len; i++) {
+        IRInst *d1 = &fn->insts.data[i];
+        if ((d1->op != IR_DIV && d1->op != IR_MOD) || d1->is_float || d1->dst < 0)
+            continue;
+        IROpcode want = (d1->op == IR_DIV) ? IR_MOD : IR_DIV;
+        for (size_t j = i + 1; j < fn->insts.len && j <= i + 12; j++) {
+            IRInst *cur = &fn->insts.data[j];
+            if (cur->op == IR_LABEL || cur->op == IR_BR || cur->op == IR_CBR
+                || cur->op == IR_BR_TABLE || cur->op == IR_JMP_PTR
+                || cur->op == IR_RETURN || cur->op == IR_CALL || cur->op == IR_ASM)
+                break;
+            if (cur->op == want && !cur->is_float && cur->dst >= 0
+                && cur->a == d1->a && cur->b == d1->b
+                && cur->width == d1->width && cur->is_unsigned == d1->is_unsigned) {
+                if (j > i + 1) {
+                    IRInst saved = *cur;
+                    runtime.memmove(&fn->insts.data[i + 2], &fn->insts.data[i + 1],
+                            (j - (i + 1)) * sizeof(IRInst));
+                    fn->insts.data[i + 1] = saved;
+                }
+                i++;
+                break;
+            }
+            if ((cur->dst == d1->a || cur->dst == d1->b) && !opt_op_vec_store(cur->op))
+                break;
+        }
+    }
+}
+static int opt_iv_sr(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    size_t nb = cfg.num;
+    if (nb < 2) { cfg_free(&cfg); return 0; }
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    NatLoop *loops = ((void*)0);
+    int nloops = 0;
+    int *hdr_to_loop = xmalloc(nb * sizeof(int));
+    for (size_t i = 0; i < nb; i++) hdr_to_loop[i] = -1;
+    int *stk = xmalloc(nb * sizeof(int));
+    for (size_t bi = 0; bi < nb; bi++) {
+        const CFGBlock *b = &cfg.blocks[bi];
+        for (size_t si = 0; si < b->num_succs; si++) {
+            int h = b->succs[si];
+            if (h < 0 || (size_t)h >= nb || !domtree_dominates(&dt, h, (int)bi)) continue;
+            int li = hdr_to_loop[h];
+            if (li < 0) {
+                loops = xrealloc(loops, (size_t)(nloops + 1) * sizeof(NatLoop));
+                li = nloops++;
+                loops[li].header = h;
+                loops[li].blocks = xmalloc(nb);
+                runtime.memset(loops[li].blocks, 0, nb);
+                loops[li].blocks[h] = 1;
+                loops[li].size = 1;
+                hdr_to_loop[h] = li;
+            }
+            size_t sp = 0;
+            if (!loops[li].blocks[bi]) {
+                loops[li].blocks[bi] = 1;
+                loops[li].size++;
+                stk[sp++] = (int)bi;
+            }
+            while (sp > 0) {
+                int cur = stk[--sp];
+                for (size_t pi = 0; pi < cfg.blocks[cur].num_preds; pi++) {
+                    int pr = cfg.blocks[cur].preds[pi];
+                    if (pr >= 0 && (size_t)pr < nb && !loops[li].blocks[pr]) {
+                        loops[li].blocks[pr] = 1;
+                        loops[li].size++;
+                        stk[sp++] = pr;
+                    }
+                }
+            }
+        }
+    }
+    runtime.free(stk);
+    runtime.free(hdr_to_loop);
+    int total_changed = 0;
+    for (int li = 0; li < nloops && !total_changed; li++) {
+        int h = loops[li].header;
+        const char *in_loop = loops[li].blocks;
+        int pre = -1, n_pre = 0, latch = -1, n_latch = 0;
+        for (size_t pi = 0; pi < cfg.blocks[h].num_preds; pi++) {
+            int p = cfg.blocks[h].preds[pi];
+            if (p < 0 || (size_t)p >= nb) continue;
+            if (in_loop[p]) { latch = p; n_latch++; }
+            else { pre = p; n_pre++; }
+        }
+        if (n_pre != 1 || n_latch != 1 || pre < 0 || latch < 0 || latch == h) continue;
+        if (cfg.blocks[pre].num_succs != 1) continue;
+        if (cfg.blocks[latch].end <= cfg.blocks[latch].start) continue;
+        if (fn->insts.data[cfg.blocks[latch].end - 1].op != IR_BR) continue;
+        int has_call = 0;
+        for (size_t bi = 0; bi < nb && !has_call; bi++) {
+            if (!in_loop[bi]) continue;
+            for (size_t ii = cfg.blocks[bi].start; ii < cfg.blocks[bi].end; ii++) {
+                if (fn->insts.data[ii].op == IR_CALL || fn->insts.data[ii].op == IR_ASM) {
+                    has_call = 1; break;
+                }
+            }
+        }
+        if (has_call) continue;
+        IRValue iv_phi = -1, iv_init = -1;
+        int64_t iv_step = 0, iv_stride = 0;
+        size_t iv_pre_pos = 0, iv_latch_pos = 0, iv_mul_pos = 0;
+        int found = 0;
+        for (size_t ii = cfg.blocks[latch].start; ii < cfg.blocks[latch].end && !found; ii++) {
+            const IRInst *cp = &fn->insts.data[ii];
+            if (cp->op != IR_COPY || cp->dst < 0 || cp->dst >= nv) continue;
+            IRValue phi = cp->dst;
+            if (def_cnt[phi] != 2 || opt_val_width(fn, phi) != 4
+                || opt_val_float(fn, phi))
+                continue;
+            IRValue inext = cp->a;
+            if (inext < 0 || inext >= nv || udef[inext] < 0) continue;
+            const IRInst *ad = &fn->insts.data[udef[inext]];
+            if ((ad->op != IR_ADD && ad->op != IR_SUB) || ad->is_float
+                || ad->is_unsigned || ad->width != 4)
+                continue;
+            int64_t step = 0;
+            if (ad->a == phi && ad->b >= 0 && ad->b < nv && is_const[ad->b]
+                && cval[ad->b] >= -64 && cval[ad->b] <= 64 && cval[ad->b] != 0)
+                step = (ad->op == IR_SUB) ? -cval[ad->b] : cval[ad->b];
+            else if (ad->op == IR_ADD && ad->b == phi && ad->a >= 0 && ad->a < nv
+                     && is_const[ad->a] && cval[ad->a] >= -64 && cval[ad->a] <= 64
+                     && cval[ad->a] != 0)
+                step = cval[ad->a];
+            else
+                continue;
+            IRValue init_v = -1;
+            size_t pre_cp = 0;
+            for (size_t pi = cfg.blocks[pre].start; pi < cfg.blocks[pre].end; pi++) {
+                const IRInst *pcp = &fn->insts.data[pi];
+                if (pcp->op == IR_COPY && pcp->dst == phi && pcp->a >= 0 && pcp->a < nv) {
+                    init_v = pcp->a;
+                    pre_cp = pi;
+                    break;
+                }
+            }
+            if (init_v < 0) continue;
+            for (size_t bi = 0; bi < nb && !found; bi++) {
+                if (!in_loop[bi]) continue;
+                for (size_t mi = cfg.blocks[bi].start; mi < cfg.blocks[bi].end; mi++) {
+                    const IRInst *m = &fn->insts.data[mi];
+                    if (m->is_float || m->width != 8 || m->dst < 0 || m->dst >= nv
+                        || def_cnt[m->dst] != 1)
+                        continue;
+                    IRValue ev = -1;
+                    int64_t stride = 0;
+                    if (m->op == IR_MUL) {
+                        if (m->b >= 0 && m->b < nv && is_const[m->b]
+                            && cval[m->b] > 2 && cval[m->b] <= 4096
+                            && cval[m->b] != 4 && cval[m->b] != 8) {
+                            ev = m->a; stride = cval[m->b];
+                        } else if (m->a >= 0 && m->a < nv && is_const[m->a]
+                                   && cval[m->a] > 2 && cval[m->a] <= 4096
+                                   && cval[m->a] != 4 && cval[m->a] != 8) {
+                            ev = m->b; stride = cval[m->a];
+                        }
+                    } else if (m->op == IR_SHL && m->b >= 0 && m->b < nv
+                               && is_const[m->b] && cval[m->b] >= 4 && cval[m->b] <= 12) {
+                        ev = m->a; stride = (int64_t)1 << cval[m->b];
+                    }
+                    if (stride == 0 || ev < 0 || ev >= nv || udef[ev] < 0) continue;
+                    const IRInst *ei = &fn->insts.data[udef[ev]];
+                    if (ei->op != IR_SEXT || ei->imm != 4 || ei->width != 8 || ei->a != phi)
+                        continue;
+                    if (bi == (size_t)latch && mi >= ii) continue;
+                    iv_phi = phi;
+                    iv_init = init_v;
+                    iv_step = step;
+                    iv_stride = stride;
+                    iv_pre_pos = pre_cp;
+                    iv_latch_pos = ii;
+                    iv_mul_pos = mi;
+                    found = 1;
+                    break;
+                }
+            }
+        }
+        if (found) {
+            (void)iv_phi;
+            SourceLoc loc = fn->insts.data[iv_mul_pos].loc;
+            IRValue phi_iv = fn->next_value_id++;
+            IRValue e0 = fn->next_value_id++;
+            IRValue c_str = fn->next_value_id++;
+            IRValue iv0 = fn->next_value_id++;
+            IRValue c_inc = fn->next_value_id++;
+            IRValue iv_next = fn->next_value_id++;
+            opt_set_value_meta(fn, phi_iv, 8, 0, 0);
+            opt_set_value_meta(fn, e0, 8, 0, 0);
+            opt_set_value_meta(fn, c_str, 8, 0, 0);
+            opt_set_value_meta(fn, iv0, 8, 0, 0);
+            opt_set_value_meta(fn, c_inc, 8, 0, 0);
+            opt_set_value_meta(fn, iv_next, 8, 0, 0);
+            IRInstArray out;
+            out.data = xmalloc((fn->insts.len + 12) * sizeof(IRInst));
+            out.len = 0;
+            out.cap = fn->insts.len + 12;
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                if (i == iv_pre_pos) {
+                    opt_push_inst(&out, opt_make_inst(IR_SEXT, e0, iv_init, -1, 4, 8, 0, 0, loc));
+                    opt_push_inst(&out, opt_make_inst(IR_CONST, c_str, -1, -1, iv_stride, 8, 0, 0, loc));
+                    opt_push_inst(&out, opt_make_inst(IR_MUL, iv0, e0, c_str, 0, 8, 0, 0, loc));
+                    opt_push_inst(&out, opt_make_inst(IR_COPY, phi_iv, iv0, -1, 0, 8, 0, 0, loc));
+                }
+                if (i == iv_latch_pos) {
+                    opt_push_inst(&out, opt_make_inst(IR_CONST, c_inc, -1, -1,
+                                                      iv_step * iv_stride, 8, 0, 0, loc));
+                    opt_push_inst(&out, opt_make_inst(IR_ADD, iv_next, phi_iv, c_inc, 0, 8, 0, 0, loc));
+                    opt_push_inst(&out, opt_make_inst(IR_COPY, phi_iv, iv_next, -1, 0, 8, 0, 0, loc));
+                }
+                if (i == iv_mul_pos) {
+                    IRInst rep = opt_make_inst(IR_COPY, fn->insts.data[i].dst, phi_iv, -1,
+                                               0, 8, 0, 0, loc);
+                    opt_push_inst(&out, rep);
+                } else {
+                    opt_push_inst(&out, fn->insts.data[i]);
+                }
+            }
+            runtime.free(fn->insts.data);
+            fn->insts = out;
+            total_changed = 1;
+        }
+    }
+    for (int li = 0; li < nloops; li++) runtime.free(loops[li].blocks);
+    runtime.free(loops);
+    runtime.free(def_cnt);
+    runtime.free(udef);
+    runtime.free(is_const);
+    runtime.free(cval);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return total_changed;
+}
+static int rotate_hdr_op_pure(IROpcode op) {
+    switch (op) {
+    case IR_CONST: case IR_COPY:
+    case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+    case IR_ADD: case IR_SUB: case IR_BAND: case IR_BOR: case IR_BXOR:
+    case IR_SHL: case IR_SHR: case IR_SEXT: case IR_ZEXT: case IR_TRUNC:
+    case IR_FCMP:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static int opt_loop_rotate(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
+    int total_changed = 0;
+    for (int pass = 0; pass < 8; pass++) {
+        CFG cfg;
+        cfg_build(&cfg, &fn->insts);
+        size_t nb = cfg.num;
+        if (nb < 2) { cfg_free(&cfg); break; }
+        DomTree dt;
+        domtree_build_idom(&dt, &cfg);
+        nv = fn->next_value_id;
+        int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+        opt_build_def_counts(fn, def_cnt, ((void*)0), ((void*)0), ((void*)0));
+        NatLoop *loops = ((void*)0);
+        int nloops = 0;
+        int *hdr_to_loop = xmalloc(nb * sizeof(int));
+        for (size_t i = 0; i < nb; i++) hdr_to_loop[i] = -1;
+        int *stk = xmalloc(nb * sizeof(int));
+        for (size_t bi = 0; bi < nb; bi++) {
+            const CFGBlock *b = &cfg.blocks[bi];
+            for (size_t si = 0; si < b->num_succs; si++) {
+                int h = b->succs[si];
+                if (h < 0 || (size_t)h >= nb || !domtree_dominates(&dt, h, (int)bi)) continue;
+                int li = hdr_to_loop[h];
+                if (li < 0) {
+                    loops = xrealloc(loops, (size_t)(nloops + 1) * sizeof(NatLoop));
+                    li = nloops++;
+                    loops[li].header = h;
+                    loops[li].blocks = xmalloc(nb);
+                    runtime.memset(loops[li].blocks, 0, nb);
+                    loops[li].blocks[h] = 1;
+                    loops[li].size = 1;
+                    hdr_to_loop[h] = li;
+                }
+                size_t sp = 0;
+                if (!loops[li].blocks[bi]) {
+                    loops[li].blocks[bi] = 1;
+                    loops[li].size++;
+                    stk[sp++] = (int)bi;
+                }
+                while (sp > 0) {
+                    int cur = stk[--sp];
+                    for (size_t pi = 0; pi < cfg.blocks[cur].num_preds; pi++) {
+                        int pr = cfg.blocks[cur].preds[pi];
+                        if (pr >= 0 && (size_t)pr < nb && !loops[li].blocks[pr]) {
+                            loops[li].blocks[pr] = 1;
+                            loops[li].size++;
+                            stk[sp++] = pr;
+                        }
+                    }
+                }
+            }
+        }
+        runtime.free(stk);
+        runtime.free(hdr_to_loop);
+        int pass_changed = 0;
+        for (int li = 0; li < nloops && !pass_changed; li++) {
+            int h = loops[li].header;
+            const char *in_loop = loops[li].blocks;
+            const CFGBlock *hb = &cfg.blocks[h];
+            if (hb->end <= hb->start + 1) continue;
+            if (fn->insts.data[hb->start].op != IR_LABEL) continue;
+            int hdr_lbl = (int)fn->insts.data[hb->start].imm;
+            const IRInst *cbr = &fn->insts.data[hb->end - 1];
+            if (cbr->op != IR_CBR) continue;
+            {
+                size_t nreal = 0;
+                for (size_t ii = hb->start; ii < hb->end; ii++)
+                    if (fn->insts.data[ii].op != IR_DBG_VALUE) nreal++;
+                if (nreal > 10) continue;
+            }
+            int t_blk = cfg_find_label(&cfg, (int)cbr->imm);
+            int f_blk = cfg_find_label(&cfg, cbr->b);
+            if (t_blk < 0 || f_blk < 0 || t_blk == f_blk) continue;
+            int t_in = in_loop[t_blk] ? 1 : 0;
+            int f_in = in_loop[f_blk] ? 1 : 0;
+            if (t_in == f_in) continue;
+            int body_blk = t_in ? t_blk : f_blk;
+            if (body_blk == h) continue;
+            if (cfg.blocks[body_blk].start >= cfg.blocks[body_blk].end
+                || fn->insts.data[cfg.blocks[body_blk].start].op != IR_LABEL)
+                continue;
+            char *hdr_def = xmalloc((size_t)nv);
+            runtime.memset(hdr_def, 0, (size_t)nv);
+            int hdr_ok = 1;
+            for (size_t ii = hb->start + 1; ii < hb->end - 1; ii++) {
+                const IRInst *in = &fn->insts.data[ii];
+                if (in->op == IR_DBG_VALUE) continue;
+                if ((!rotate_hdr_op_pure(in->op)
+                     && !(in->op == IR_LOAD_PTR && !in->is_volatile))
+                    || in->dst < 0 || in->dst >= nv
+                    || def_cnt[in->dst] != 1) {
+                    hdr_ok = 0; break;
+                }
+                hdr_def[in->dst] = 1;
+            }
+            if (hdr_ok) {
+                for (size_t ii = 0; ii < fn->insts.len && hdr_ok; ii++) {
+                    if (ii >= hb->start && ii < hb->end) continue;
+                    const IRInst *in = &fn->insts.data[ii];
+                    if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+                        continue;
+                    if (in->op != IR_ADDR && in->a >= 0 && in->a < nv && hdr_def[in->a])
+                        hdr_ok = 0;
+                    if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                        && in->b >= 0 && in->b < nv && hdr_def[in->b])
+                        hdr_ok = 0;
+                    if (in->op == IR_RETURN) {
+                        if (in->c >= 0 && in->c < nv && hdr_def[in->c]) hdr_ok = 0;
+                        if (in->d >= 0 && in->d < nv && hdr_def[in->d]) hdr_ok = 0;
+                    }
+                    if (in->op == IR_CALL || in->op == IR_ASM) {
+                        if (in->op == IR_CALL && in->call_callee >= 0
+                            && in->call_callee < nv && hdr_def[in->call_callee])
+                            hdr_ok = 0;
+                        for (int k = 0; k < in->call_nargs; k++) {
+                            IRValue av = in->call_args[k];
+                            if (av >= 0 && av < nv && hdr_def[av]) hdr_ok = 0;
+                        }
+                    }
+                }
+            }
+            runtime.free(hdr_def);
+            if (!hdr_ok) continue;
+            int n_latches = 0, latches_ok = 1;
+            for (size_t pi = 0; pi < hb->num_preds; pi++) {
+                int p = hb->preds[pi];
+                if (p < 0 || (size_t)p >= nb || !in_loop[p]) continue;
+                if (p == h || cfg.blocks[p].end <= cfg.blocks[p].start) {
+                    latches_ok = 0; break;
+                }
+                const IRInst *last = &fn->insts.data[cfg.blocks[p].end - 1];
+                if (last->op != IR_BR || (int)last->imm != hdr_lbl) {
+                    latches_ok = 0; break;
+                }
+                n_latches++;
+            }
+            if (!latches_ok || n_latches == 0 || n_latches > 4) continue;
+            char *replace_br = xmalloc(fn->insts.len);
+            runtime.memset(replace_br, 0, fn->insts.len);
+            for (size_t pi = 0; pi < hb->num_preds; pi++) {
+                int p = hb->preds[pi];
+                if (p >= 0 && (size_t)p < nb && in_loop[p])
+                    replace_br[cfg.blocks[p].end - 1] = 1;
+            }
+            IRInstArray out;
+            out.data = xmalloc((fn->insts.len + (size_t)n_latches * (hb->end - hb->start))
+                               * sizeof(IRInst));
+            out.len = 0;
+            out.cap = fn->insts.len + (size_t)n_latches * (hb->end - hb->start);
+            IRValue *vmap = xmalloc((size_t)nv * sizeof(IRValue));
+            for (size_t ii = 0; ii < fn->insts.len; ii++) {
+                if (!replace_br[ii]) {
+                    opt_push_inst(&out, fn->insts.data[ii]);
+                    continue;
+                }
+                for (int v = 0; v < nv; v++) vmap[v] = v;
+                for (size_t hi = hb->start + 1; hi < hb->end - 1; hi++) {
+                    const IRInst *hin = &fn->insts.data[hi];
+                    if (hin->op == IR_DBG_VALUE) continue;
+                    IRValue nd = fn->next_value_id++;
+                    vmap[hin->dst] = nd;
+                    opt_set_value_meta(fn, nd, opt_val_width(fn, hin->dst),
+                                       opt_val_unsigned(fn, hin->dst),
+                                       opt_val_float(fn, hin->dst));
+                }
+                for (size_t hi = hb->start + 1; hi < hb->end; hi++) {
+                    IRInst hin = fn->insts.data[hi];
+                    if (hin.op == IR_DBG_VALUE) continue;
+                    if (hin.op == IR_CBR) {
+                        if (hin.a >= 0 && hin.a < nv) hin.a = vmap[hin.a];
+                    } else {
+                        if (hin.dst >= 0 && hin.dst < nv) hin.dst = vmap[hin.dst];
+                        if (hin.a >= 0 && hin.a < nv) hin.a = vmap[hin.a];
+                        if (hin.b >= 0 && hin.b < nv) hin.b = vmap[hin.b];
+                    }
+                    hin.call_name = ((void*)0); hin.call_args = ((void*)0);
+                    hin.call_arg_on_stack = ((void*)0); hin.call_arg_nbytes = ((void*)0);
+                    hin.asm_constraints = ((void*)0); hin.asm_clobbers = ((void*)0);
+                    opt_push_inst(&out, hin);
+                }
+            }
+            runtime.free(vmap);
+            runtime.free(replace_br);
+            runtime.free(fn->insts.data);
+            fn->insts = out;
+            pass_changed = 1;
+            total_changed = 1;
+        }
+        runtime.free(def_cnt);
+        for (int li = 0; li < nloops; li++) runtime.free(loops[li].blocks);
+        runtime.free(loops);
+        domtree_free(&dt);
+        cfg_free(&cfg);
+        if (!pass_changed) break;
+    }
+    return total_changed;
+}
+static int opt_loop_unroll2(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
+    int total_changed = 0;
+    int orig_max_lbl = fn->next_label_id;
+    for (int pass = 0; pass < 6; pass++) {
+        CFG cfg;
+        cfg_build(&cfg, &fn->insts);
+        size_t nb = cfg.num;
+        if (nb < 2) { cfg_free(&cfg); break; }
+        nv = fn->next_value_id;
+        int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+        int *udef = xmalloc((size_t)nv * sizeof(int));
+        char *is_const = xmalloc((size_t)nv);
+        int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+        opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+        int pass_changed = 0;
+        for (size_t bi = 0; bi < nb && !pass_changed; bi++) {
+            const CFGBlock *blk = &cfg.blocks[bi];
+            size_t blen = 0;
+            for (size_t ii = blk->start; ii < blk->end; ii++)
+                if (fn->insts.data[ii].op != IR_DBG_VALUE) blen++;
+            if (blen < 4 || blen > 52) continue;
+            if (fn->insts.data[blk->start].op != IR_LABEL) continue;
+            int body_lbl = (int)fn->insts.data[blk->start].imm;
+            if (body_lbl >= orig_max_lbl) continue;
+            const IRInst *cbr = &fn->insts.data[blk->end - 1];
+            if (cbr->op != IR_CBR) continue;
+            if ((int)cbr->imm != body_lbl) continue;
+            int exit_lbl = cbr->b;
+            if (exit_lbl == body_lbl) continue;
+            IRValue cond_v = cbr->a;
+            if (cond_v < 0 || cond_v >= nv || udef[cond_v] < 0) continue;
+            size_t cond_i = (size_t)udef[cond_v];
+            if (cond_i <= blk->start || cond_i >= blk->end - 1) continue;
+            const IRInst *cmp = &fn->insts.data[cond_i];
+            if (cmp->op != IR_LT || cmp->is_float || cmp->width != 4) continue;
+            IRValue phi_i = cmp->a;
+            IRValue limit = cmp->b;
+            int cmp_uns = cmp->is_unsigned ? 1 : 0;
+            if (phi_i < 0 || phi_i >= nv || limit < 0 || limit >= nv) continue;
+            if (def_cnt[phi_i] < 2 || opt_val_width(fn, phi_i) != 4
+                || opt_val_float(fn, phi_i))
+                continue;
+            int body_ok = 1;
+            int phi_i_defs = 0;
+            size_t phi_i_upd_idx = 0;
+            IRValue i_next_v = -1;
+            int64_t step = 0;
+            char *def_in_blk = xmalloc((size_t)nv);
+            runtime.memset(def_in_blk, 0, (size_t)nv);
+            for (size_t ii = blk->start + 1; ii < blk->end - 1; ii++) {
+                const IRInst *in = &fn->insts.data[ii];
+                if (in->op == IR_CALL || in->op == IR_ASM || in->op == IR_ALLOCA
+                    || in->op == IR_DYN_ALLOCA || in->op == IR_LONGJMP
+                    || in->op == IR_LADDR || in->op == IR_JMP_PTR
+                    || in->op == IR_RETURN || in->op == IR_BR
+                    || in->op == IR_CBR || in->op == IR_BR_TABLE
+                    || opt_op_vec_store(in->op) || in->is_volatile) {
+                    body_ok = 0; break;
+                }
+                if (in->dst >= 0 && in->dst < nv) {
+                    def_in_blk[in->dst] = 1;
+                    if (in->dst == phi_i) {
+                        phi_i_defs++;
+                        phi_i_upd_idx = ii;
+                        if (in->op != IR_COPY) { body_ok = 0; break; }
+                        i_next_v = in->a;
+                    }
+                }
+                if (ir_op_with_overflow(in->op) && in->c >= 0 && in->c < nv)
+                    def_in_blk[in->c] = 1;
+            }
+            if (!body_ok || phi_i_defs != 1 || (!is_const[limit] && def_in_blk[limit])
+                || i_next_v < 0 || i_next_v >= nv || udef[i_next_v] < 0) {
+                runtime.free(def_in_blk);
+                continue;
+            }
+            const IRInst *inc = &fn->insts.data[udef[i_next_v]];
+            if (inc->op != IR_ADD || inc->is_float || inc->width != 4) {
+                runtime.free(def_in_blk);
+                continue;
+            }
+            if (inc->a == phi_i && inc->b >= 0 && inc->b < nv && is_const[inc->b]
+                && cval[inc->b] >= 1 && cval[inc->b] <= 16)
+                step = cval[inc->b];
+            else if (inc->b == phi_i && inc->a >= 0 && inc->a < nv && is_const[inc->a]
+                     && cval[inc->a] >= 1 && cval[inc->a] <= 16)
+                step = cval[inc->a];
+            else {
+                runtime.free(def_in_blk);
+                continue;
+            }
+            if (phi_i_upd_idx >= cond_i) {
+                runtime.free(def_in_blk);
+                continue;
+            }
+            for (size_t ii = 0; ii < fn->insts.len && body_ok; ii++) {
+                if (ii >= blk->start && ii < blk->end) continue;
+                const IRInst *in = &fn->insts.data[ii];
+                if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+                    continue;
+                if (in->op != IR_ADDR && in->a >= 0 && in->a < nv
+                    && def_in_blk[in->a] && def_cnt[in->a] == 1)
+                    body_ok = 0;
+                if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                    && in->b >= 0 && in->b < nv
+                    && def_in_blk[in->b] && def_cnt[in->b] == 1)
+                    body_ok = 0;
+                if (in->op == IR_RETURN) {
+                    if (in->c >= 0 && in->c < nv && def_in_blk[in->c] && def_cnt[in->c] == 1)
+                        body_ok = 0;
+                    if (in->d >= 0 && in->d < nv && def_in_blk[in->d] && def_cnt[in->d] == 1)
+                        body_ok = 0;
+                }
+                if (in->op == IR_CALL || in->op == IR_ASM) {
+                    if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv
+                        && def_in_blk[in->call_callee] && def_cnt[in->call_callee] == 1)
+                        body_ok = 0;
+                    for (int k = 0; k < in->call_nargs; k++) {
+                        IRValue av = in->call_args[k];
+                        if (av >= 0 && av < nv && def_in_blk[av] && def_cnt[av] == 1)
+                            body_ok = 0;
+                    }
+                }
+            }
+            if (!body_ok) {
+                runtime.free(def_in_blk);
+                continue;
+            }
+            int limit_is_const = is_const[limit];
+            if (limit_is_const) {
+                if (cmp_uns) {
+                    if ((uint64_t)(uint32_t)cval[limit] < (uint64_t)(8 * step)) {
+                        runtime.free(def_in_blk); continue;
+                    }
+                } else {
+                    if (cval[limit] < 8 * step) {
+                        runtime.free(def_in_blk); continue;
+                    }
+                }
+            }
+            size_t body_end = cond_i;
+            if (body_end > blk->start + 1
+                && fn->insts.data[body_end - 1].op == IR_CONST
+                && (fn->insts.data[body_end - 1].dst == cmp->a
+                    || fn->insts.data[body_end - 1].dst == cmp->b))
+                body_end--;
+            if (body_end <= phi_i_upd_idx) {
+                runtime.free(def_in_blk); continue;
+            }
+            int factor = 2;
+            {
+                int n_phis_blk = 0, body_memops = 0, body_stores = 0;
+                int gp_memops = 0, ld_memops = 0;
+                for (size_t ii = blk->start + 1; ii < body_end; ii++) {
+                    const IRInst *bi_in = &fn->insts.data[ii];
+                    if (bi_in->op == IR_COPY && bi_in->dst >= 0 && bi_in->dst < nv
+                        && def_cnt[bi_in->dst] >= 2)
+                        n_phis_blk++;
+                    if (bi_in->op == IR_LOAD_PTR || bi_in->op == IR_STORE_PTR
+                        || bi_in->op == IR_LOAD || bi_in->op == IR_STORE) {
+                        body_memops++;
+                        if (bi_in->op == IR_STORE_PTR || bi_in->op == IR_STORE)
+                            body_stores++;
+                        int is_ld_op = (bi_in->width == 16
+                                        && ((bi_in->dst >= 0 && opt_val_is_ld(fn, bi_in->dst))
+                                            || (bi_in->b >= 0 && opt_val_is_ld(fn, bi_in->b))));
+                        if (is_ld_op) ld_memops++;
+                        else gp_memops++;
+                    }
+                }
+                if (n_phis_blk >= 5
+                    || (body_memops >= 6 && !(body_memops <= 8 && body_stores <= 1 && n_phis_blk <= 1 && blen <= 52))) {
+                    runtime.free(def_in_blk); continue;
+                }
+                if (ld_memops > 0 && gp_memops == 0 && n_phis_blk <= 1 && blen <= 40) {
+                    if (!limit_is_const || cval[limit] >= 8 * step)
+                        factor = 8;
+                    else if (!limit_is_const || cval[limit] >= 4 * step)
+                        factor = 4;
+                } else if (blen <= 24 && n_phis_blk <= 2 && body_memops <= 3) {
+                    if (!limit_is_const || cval[limit] >= 4 * step)
+                        factor = 4;
+                }
+            }
+            int64_t span = (int64_t)(factor - 1) * step;
+            int body2_lbl = fn->next_label_id++;
+            int rem_chk_lbl = fn->next_label_id++;
+            int rem_lbl = fn->next_label_id++;
+            int guard2_lbl = fn->next_label_id++;
+            SourceLoc loc = cbr->loc;
+            IRValue c_step = fn->next_value_id++;
+            IRValue limit2 = fn->next_value_id++;
+            IRValue c_enter = fn->next_value_id++;
+            IRValue c_back2 = fn->next_value_id++;
+            IRValue c_rem = fn->next_value_id++;
+            opt_set_value_meta(fn, c_step, 4, cmp_uns, 0);
+            opt_set_value_meta(fn, limit2, 4, cmp_uns, 0);
+            opt_set_value_meta(fn, c_enter, 4, 0, 0);
+            opt_set_value_meta(fn, c_back2, 4, 0, 0);
+            opt_set_value_meta(fn, c_rem, 4, 0, 0);
+            IRInstArray out;
+            out.cap = fn->insts.len + blen * (size_t)(factor + 1) + 24;
+            out.len = 0;
+            out.data = xmalloc(out.cap * sizeof(IRInst));
+            for (size_t ii = 0; ii < blk->start; ii++)
+                opt_push_inst(&out, fn->insts.data[ii]);
+            opt_push_inst(&out, fn->insts.data[blk->start]);
+            IRValue lim_use = limit;
+            if (limit_is_const) {
+                lim_use = fn->next_value_id++;
+                opt_set_value_meta(fn, lim_use, 4, cmp_uns, 0);
+                opt_push_inst(&out, opt_make_inst(IR_CONST, lim_use, -1, -1,
+                                                  cval[limit], 4, cmp_uns, 0, loc));
+            }
+            opt_push_inst(&out, opt_make_inst(IR_CONST, c_step, -1, -1, span, 4, cmp_uns, 0, loc));
+            if (!limit_is_const) {
+                IRValue c_ok = fn->next_value_id++;
+                opt_set_value_meta(fn, c_ok, 4, 0, 0);
+                opt_push_inst(&out, opt_make_inst(IR_GT, c_ok, lim_use, c_step, 0, 4, cmp_uns, 0, loc));
+                opt_push_inst(&out, opt_make_inst(IR_CBR, -1, c_ok, rem_lbl, guard2_lbl, 0, 0, 0, loc));
+                opt_push_inst(&out, opt_make_inst(IR_LABEL, -1, -1, -1, guard2_lbl, 0, 0, 0, loc));
+            }
+            opt_push_inst(&out, opt_make_inst(IR_SUB, limit2, lim_use, c_step, 0, 4, cmp_uns, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_LT, c_enter, phi_i, limit2, 0, 4, cmp_uns, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_CBR, -1, c_enter, rem_lbl, body2_lbl, 0, 0, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_LABEL, -1, -1, -1, body2_lbl, 0, 0, 0, loc));
+            int *blk_phi_cnt = xmalloc((size_t)nv * sizeof(int));
+            size_t *blk_phi_pos = xmalloc((size_t)nv * sizeof(size_t));
+            runtime.memset(blk_phi_cnt, 0, (size_t)nv * sizeof(int));
+            for (size_t ii = blk->start + 1; ii < body_end; ii++) {
+                const IRInst *orig = &fn->insts.data[ii];
+                if (orig->op == IR_COPY && orig->dst >= 0 && orig->dst < nv
+                    && def_cnt[orig->dst] > 1) {
+                    blk_phi_cnt[orig->dst]++;
+                    blk_phi_pos[orig->dst] = ii;
+                }
+            }
+            char *fwd_phi = xmalloc((size_t)nv);
+            runtime.memset(fwd_phi, 0, (size_t)nv);
+            for (int v = 0; v < nv; v++) {
+                if (blk_phi_cnt[v] != 1) continue;
+                int ok = 1;
+                for (size_t ii = blk_phi_pos[v] + 1; ii < body_end; ii++) {
+                    const IRInst *u = &fn->insts.data[ii];
+                    if (u->a == v || u->b == v) { ok = 0; break; }
+                }
+                if (ok) fwd_phi[v] = 1;
+            }
+            IRValue *phi_after0 = xmalloc((size_t)nv * sizeof(IRValue));
+            for (int v = 0; v < nv; v++) phi_after0[v] = v;
+            IRValue *vmap = xmalloc((size_t)nv * sizeof(IRValue));
+            for (int copy_k = 0; copy_k < factor; copy_k++) {
+                for (int v = 0; v < nv; v++) vmap[v] = (copy_k > 0) ? phi_after0[v] : v;
+                for (size_t ii = blk->start + 1; ii < body_end; ii++) {
+                    const IRInst *orig = &fn->insts.data[ii];
+                    if (orig->op == IR_DBG_VALUE) continue;
+                    if (orig->dst >= 0 && orig->dst < nv && def_cnt[orig->dst] == 1) {
+                        IRValue nd = fn->next_value_id++;
+                        vmap[orig->dst] = nd;
+                        opt_set_value_meta(fn, nd, opt_val_width(fn, orig->dst),
+                                           opt_val_unsigned(fn, orig->dst),
+                                           opt_val_float(fn, orig->dst));
+                    }
+                    if (ir_op_with_overflow(orig->op) && orig->c >= 0 && orig->c < nv
+                        && def_cnt[orig->c] == 1) {
+                        IRValue nc = fn->next_value_id++;
+                        vmap[orig->c] = nc;
+                        opt_set_value_meta(fn, nc, opt_val_width(fn, orig->c),
+                                           opt_val_unsigned(fn, orig->c),
+                                           opt_val_float(fn, orig->c));
+                    }
+                }
+                for (size_t ii = blk->start + 1; ii < body_end; ii++) {
+                    IRInst ci = fn->insts.data[ii];
+                    if (ci.op == IR_DBG_VALUE) continue;
+                    int is_fwd_copy = (ci.op == IR_COPY && ci.dst >= 0 && ci.dst < nv
+                                       && fwd_phi[ci.dst]);
+                    IRValue orig_dst = ci.dst;
+                    if (ci.op != IR_ADDR && ci.a >= 0 && ci.a < nv) ci.a = vmap[ci.a];
+                    if (ci.b >= 0 && ci.b < nv) ci.b = vmap[ci.b];
+                    if (is_fwd_copy && copy_k + 1 < factor) {
+                        phi_after0[orig_dst] = ci.a;
+                        continue;
+                    }
+                    if (ci.dst >= 0 && ci.dst < nv)
+                        ci.dst = is_fwd_copy ? orig_dst : vmap[ci.dst];
+                    if (ir_op_with_overflow(ci.op) && ci.c >= 0 && ci.c < nv)
+                        ci.c = vmap[ci.c];
+                    if (ci.call_name) ci.call_name = xstrdup(ci.call_name);
+                    ci.call_args = ((void*)0); ci.call_arg_on_stack = ((void*)0);
+                    ci.call_arg_nbytes = ((void*)0); ci.asm_constraints = ((void*)0);
+                    ci.asm_clobbers = ((void*)0);
+                    opt_push_inst(&out, ci);
+                }
+            }
+            runtime.free(vmap);
+            runtime.free(phi_after0);
+            runtime.free(fwd_phi);
+            runtime.free(blk_phi_cnt);
+            runtime.free(blk_phi_pos);
+            opt_push_inst(&out, opt_make_inst(IR_LT, c_back2, phi_i, limit2, 0, 4, cmp_uns, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_CBR, -1, c_back2, rem_chk_lbl, body2_lbl, 0, 0, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_LABEL, -1, -1, -1, rem_chk_lbl, 0, 0, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_LT, c_rem, phi_i, lim_use, 0, 4, cmp_uns, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_CBR, -1, c_rem, exit_lbl, rem_lbl, 0, 0, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_LABEL, -1, -1, -1, rem_lbl, 0, 0, 0, loc));
+            for (size_t ii = blk->start + 1; ii < blk->end - 1; ii++)
+                opt_push_inst(&out, fn->insts.data[ii]);
+            IRInst rem_cbr = fn->insts.data[blk->end - 1];
+            rem_cbr.imm = rem_lbl;
+            opt_push_inst(&out, rem_cbr);
+            for (size_t ii = blk->end; ii < fn->insts.len; ii++)
+                opt_push_inst(&out, fn->insts.data[ii]);
+            runtime.free(fn->insts.data);
+            fn->insts = out;
+            runtime.free(def_in_blk);
+            pass_changed = 1;
+            total_changed = 1;
+        }
+        runtime.free(def_cnt);
+        runtime.free(udef);
+        runtime.free(is_const);
+        runtime.free(cval);
+        cfg_free(&cfg);
+        if (!pass_changed) break;
+    }
+    return total_changed;
+}
+static int match_packed_u64_lo(const IRFunction *fn, const int *udef,
+                               const int *def_cnt, const char *is_const,
+                               const int64_t *cval, int nv, IRValue v,
+                               IRValue *out_v, int *out_is_c, int32_t *out_c) {
+    if (v < 0 || v >= nv) return 0;
+    if (is_const[v]) {
+        if (((uint64_t)cval[v] & 0xFFFFFFFF00000000ULL) != 0) return 0;
+        *out_v = -1;
+        *out_is_c = 1;
+        *out_c = (int32_t)(uint32_t)cval[v];
+        return 1;
+    }
+    if (udef[v] < 0) return 0;
+    const IRInst *d = &fn->insts.data[udef[v]];
+    if (d->op == IR_ZEXT && d->width == 8 && !d->is_float
+        && d->a >= 0 && d->a < nv && def_cnt[d->a] == 1
+        && opt_val_width(fn, d->a) == 4 && !opt_val_float(fn, d->a)) {
+        *out_v = d->a;
+        *out_is_c = 0;
+        *out_c = 0;
+        return 1;
+    }
+    return 0;
+}
+static int match_packed_u64_hi(const IRFunction *fn, const int *udef,
+                               const int *def_cnt, const char *is_const,
+                               const int64_t *cval, int nv, IRValue v,
+                               IRValue *out_v, int *out_is_c, int32_t *out_c) {
+    if (v < 0 || v >= nv) return 0;
+    if (is_const[v]) {
+        if (((uint64_t)cval[v] & 0xFFFFFFFFULL) != 0) return 0;
+        *out_v = -1;
+        *out_is_c = 1;
+        *out_c = (int32_t)((uint64_t)cval[v] >> 32);
+        return 1;
+    }
+    if (udef[v] < 0) return 0;
+    const IRInst *d = &fn->insts.data[udef[v]];
+    if (d->op != IR_SHL || d->width != 8 || d->is_float) return 0;
+    if (d->b < 0 || d->b >= nv || !is_const[d->b] || cval[d->b] != 32)
+        return 0;
+    IRValue z = d->a;
+    if (z < 0 || z >= nv || udef[z] < 0) return 0;
+    const IRInst *zd = &fn->insts.data[udef[z]];
+    if (zd->op == IR_ZEXT && zd->width == 8 && !zd->is_float
+        && zd->a >= 0 && zd->a < nv && def_cnt[zd->a] == 1
+        && opt_val_width(fn, zd->a) == 4 && !opt_val_float(fn, zd->a)) {
+        *out_v = zd->a;
+        *out_is_c = 0;
+        *out_c = 0;
+        return 1;
+    }
+    return 0;
+}
+static int opt_split_packed_i64(IRFunction *fn) {
+    int nv = fn ? fn->next_value_id : 0;
+    if (!fn || nv <= 0 || fn->insts.len == 0) return 0;
+    int has_shr32 = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if ((in->op == IR_SHR || in->op == IR_SHL) && !in->is_float && in->width == 8) {
+            has_shr32 = 1;
+            break;
+        }
+    }
+    if (!has_shr32) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    runtime.memset(def_cnt, 0, (size_t)nv * sizeof(int));
+    runtime.memset(is_const, 0, (size_t)nv);
+    for (int v = 0; v < nv; v++) udef[v] = -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->dst >= 0 && in->dst < nv && !opt_op_vec_store(in->op)) {
+            def_cnt[in->dst]++;
+            udef[in->dst] = (int)i;
+        }
+        if (in->op == IR_CALL) {
+            if (in->b >= 0 && in->b < nv) def_cnt[in->b]++;
+            if (in->c >= 0 && in->c < nv) def_cnt[in->c]++;
+            if (in->d >= 0 && in->d < nv) def_cnt[in->d]++;
+        } else if (ir_op_with_overflow(in->op) && in->c >= 0 && in->c < nv) {
+            def_cnt[in->c]++;
+        }
+    }
+    for (int v = 0; v < nv; v++) {
+        if (def_cnt[v] != 1) {
+            udef[v] = -1;
+        } else if (udef[v] >= 0) {
+            const IRInst *d = &fn->insts.data[udef[v]];
+            if (d->op == IR_CONST && !d->is_float) {
+                is_const[v] = 1;
+                cval[v] = d->imm;
+            }
+        }
+    }
+    int *ld_cand = xmalloc((size_t)nv * sizeof(int));
+    char *ld_need_lo = xmalloc((size_t)nv);
+    char *ld_need_hi = xmalloc((size_t)nv);
+    char *ld_lo_u = xmalloc((size_t)nv);
+    char *ld_hi_u = xmalloc((size_t)nv);
+    int *shr32_of = xmalloc((size_t)nv * sizeof(int));
+    runtime.memset(ld_need_lo, 0, (size_t)nv);
+    runtime.memset(ld_need_hi, 0, (size_t)nv);
+    runtime.memset(ld_lo_u, 0, (size_t)nv);
+    runtime.memset(ld_hi_u, 0, (size_t)nv);
+    for (int v = 0; v < nv; v++) {
+        ld_cand[v] = -1;
+        shr32_of[v] = -1;
+    }
+    int any_cand = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LOAD_PTR && in->width == 8 && !in->is_volatile
+            && !in->is_float && in->dst >= 0 && in->dst < nv
+            && def_cnt[in->dst] == 1 && !opt_val_float(fn, in->dst)) {
+            ld_cand[in->dst] = (int)i;
+            any_cand = 1;
+        }
+    }
+    if (any_cand) {
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_SHR && in->width == 8 && !in->is_float
+                && in->dst >= 0 && in->dst < nv && def_cnt[in->dst] == 1
+                && in->a >= 0 && in->a < nv && ld_cand[in->a] >= 0
+                && in->b >= 0 && in->b < nv && is_const[in->b] && cval[in->b] == 32) {
+                shr32_of[in->dst] = in->a;
+            }
+        }
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+                continue;
+            IRValue ops[4];
+            int nops = 0;
+            if (in->op != IR_ADDR && in->a >= 0 && in->a < nv) ops[nops++] = in->a;
+            if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                && in->b >= 0 && in->b < nv)
+                ops[nops++] = in->b;
+            if (opt_op_vec_store(in->op) && in->dst >= 0 && in->dst < nv)
+                ops[nops++] = in->dst;
+            if (in->op == IR_RETURN) {
+                if (in->c >= 0 && in->c < nv) ops[nops++] = in->c;
+                if (in->d >= 0 && in->d < nv) ops[nops++] = in->d;
+            }
+            for (int oi = 0; oi < nops; oi++) {
+                IRValue v = ops[oi];
+                if (ld_cand[v] >= 0) {
+                    if (in->op == IR_TRUNC && in->width == 4 && !in->is_float
+                        && oi == 0 && in->a == v) {
+                        ld_need_lo[v] = 1;
+                        ld_lo_u[v] = (char)in->is_unsigned;
+                    } else if (in->op == IR_SHR && in->dst >= 0 && in->dst < nv
+                               && shr32_of[in->dst] == v && oi == 0 && in->a == v) {
+                    } else {
+                        ld_cand[v] = -1;
+                    }
+                }
+                if (shr32_of[v] >= 0) {
+                    IRValue q = shr32_of[v];
+                    if (in->op == IR_TRUNC && in->width == 4 && !in->is_float
+                        && oi == 0 && in->a == v) {
+                        ld_need_hi[q] = 1;
+                        ld_hi_u[q] = (char)in->is_unsigned;
+                    } else if (q >= 0 && q < nv) {
+                        ld_cand[q] = -1;
+                    }
+                }
+            }
+            if (in->op == IR_CALL || in->op == IR_ASM) {
+                if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv) {
+                    IRValue v = in->call_callee;
+                    if (ld_cand[v] >= 0) ld_cand[v] = -1;
+                    if (shr32_of[v] >= 0) ld_cand[shr32_of[v]] = -1;
+                }
+                for (int k = 0; k < in->call_nargs; k++) {
+                    IRValue v = in->call_args[k];
+                    if (v < 0 || v >= nv) continue;
+                    if (ld_cand[v] >= 0) ld_cand[v] = -1;
+                    if (shr32_of[v] >= 0) ld_cand[shr32_of[v]] = -1;
+                }
+            }
+        }
+        for (int v = 0; v < nv; v++) {
+            if (ld_cand[v] >= 0 && !ld_need_lo[v] && !ld_need_hi[v])
+                ld_cand[v] = -1;
+        }
+    }
+    int has_packed_store = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_STORE_PTR || in->width != 8 || in->is_volatile
+            || in->is_float || in->b < 0 || in->b >= nv || udef[in->b] < 0)
+            continue;
+        const IRInst *bd = &fn->insts.data[udef[in->b]];
+        if (bd->op != IR_BOR || bd->width != 8 || bd->is_float) continue;
+        IRValue lv, hv; int lc, hc; int32_t lci, hci;
+        if ((match_packed_u64_lo(fn, udef, def_cnt, is_const, cval, nv, bd->a, &lv, &lc, &lci)
+             && match_packed_u64_hi(fn, udef, def_cnt, is_const, cval, nv, bd->b, &hv, &hc, &hci)
+             && (!lc || !hc))
+            || (match_packed_u64_lo(fn, udef, def_cnt, is_const, cval, nv, bd->b, &lv, &lc, &lci)
+                && match_packed_u64_hi(fn, udef, def_cnt, is_const, cval, nv, bd->a, &hv, &hc, &hci)
+                && (!lc || !hc))) {
+            has_packed_store = 1;
+            break;
+        }
+    }
+    int *lo_map = xmalloc((size_t)nv * sizeof(int));
+    int *hi_map = xmalloc((size_t)nv * sizeof(int));
+    int any_split = has_packed_store;
+    for (int v = 0; v < nv; v++) {
+        lo_map[v] = -1;
+        hi_map[v] = -1;
+        if (ld_cand[v] >= 0) {
+            if (!has_packed_store && ld_need_lo[v] && ld_need_hi[v]) {
+                ld_cand[v] = -1;
+                continue;
+            }
+            if (ld_need_lo[v]) {
+                lo_map[v] = fn->next_value_id++;
+                opt_set_value_meta(fn, lo_map[v], 4, ld_lo_u[v], 0);
+            }
+            if (ld_need_hi[v]) {
+                hi_map[v] = fn->next_value_id++;
+                opt_set_value_meta(fn, hi_map[v], 4, ld_hi_u[v], 0);
+            }
+            any_split = 1;
+        }
+    }
+    if (!any_split) {
+        runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+        runtime.free(ld_cand); runtime.free(ld_need_lo); runtime.free(ld_need_hi);
+        runtime.free(ld_lo_u); runtime.free(ld_hi_u); runtime.free(shr32_of);
+        runtime.free(lo_map); runtime.free(hi_map);
+        return 0;
+    }
+    IRInstArray out;
+    out.data = xmalloc((fn->insts.len + 64) * sizeof(IRInst));
+    out.len = 0;
+    out.cap = fn->insts.len + 64;
+    int changed = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst in = fn->insts.data[i];
+        if (in.op == IR_LOAD_PTR && in.dst >= 0 && in.dst < nv
+            && ld_cand[in.dst] == (int)i) {
+            IRValue q = in.dst;
+            if (lo_map[q] >= 0) {
+                opt_push_inst(&out, opt_make_inst(IR_LOAD_PTR, lo_map[q], in.a,
+                                                  -1, 0, 4, ld_lo_u[q], 0, in.loc));
+            }
+            if (hi_map[q] >= 0) {
+                IRValue c4 = fn->next_value_id++;
+                IRValue p4 = fn->next_value_id++;
+                opt_set_value_meta(fn, c4, 8, 1, 0);
+                opt_set_value_meta(fn, p4, 8, 1, 0);
+                opt_push_inst(&out, opt_make_inst(IR_CONST, c4, -1, -1, 4,
+                                                  8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_ADD, p4, in.a, c4, 0,
+                                                  8, 1, 0, in.loc));
+                opt_push_inst(&out, opt_make_inst(IR_LOAD_PTR, hi_map[q], p4,
+                                                  -1, 0, 4, ld_hi_u[q], 0, in.loc));
+            }
+            changed = 1;
+            continue;
+        }
+        if (in.op == IR_TRUNC && in.width == 4 && !in.is_float
+            && in.a >= 0 && in.a < nv) {
+            if (ld_cand[in.a] >= 0 && lo_map[in.a] >= 0) {
+                opt_push_inst(&out, opt_make_inst(IR_COPY, in.dst, lo_map[in.a],
+                                                  -1, 0, 4, in.is_unsigned, 0, in.loc));
+                changed = 1;
+                continue;
+            }
+            if (shr32_of[in.a] >= 0 && ld_cand[shr32_of[in.a]] >= 0
+                && hi_map[shr32_of[in.a]] >= 0) {
+                opt_push_inst(&out, opt_make_inst(IR_COPY, in.dst, hi_map[shr32_of[in.a]],
+                                                  -1, 0, 4, in.is_unsigned, 0, in.loc));
+                changed = 1;
+                continue;
+            }
+        }
+        if (in.op == IR_STORE_PTR && in.width == 8 && !in.is_volatile
+            && !in.is_float && in.b >= 0 && in.b < nv && udef[in.b] >= 0) {
+            const IRInst *bd = &fn->insts.data[udef[in.b]];
+            if (bd->op == IR_BOR && bd->width == 8 && !bd->is_float) {
+                IRValue lv = -1, hv = -1; int lc = 0, hc = 0; int32_t lci = 0, hci = 0;
+                int matched = 0;
+                if (match_packed_u64_lo(fn, udef, def_cnt, is_const, cval, nv, bd->a, &lv, &lc, &lci)
+                    && match_packed_u64_hi(fn, udef, def_cnt, is_const, cval, nv, bd->b, &hv, &hc, &hci)
+                    && (!lc || !hc)) {
+                    matched = 1;
+                } else if (match_packed_u64_lo(fn, udef, def_cnt, is_const, cval, nv, bd->b, &lv, &lc, &lci)
+                           && match_packed_u64_hi(fn, udef, def_cnt, is_const, cval, nv, bd->a, &hv, &hc, &hci)
+                           && (!lc || !hc)) {
+                    matched = 1;
+                }
+                if (matched) {
+                    if (lc) {
+                        lv = fn->next_value_id++;
+                        opt_set_value_meta(fn, lv, 4, 0, 0);
+                        opt_push_inst(&out, opt_make_inst(IR_CONST, lv, -1, -1,
+                                                          (int64_t)lci, 4, 0, 0, in.loc));
+                    }
+                    if (hc) {
+                        hv = fn->next_value_id++;
+                        opt_set_value_meta(fn, hv, 4, 0, 0);
+                        opt_push_inst(&out, opt_make_inst(IR_CONST, hv, -1, -1,
+                                                          (int64_t)hci, 4, 0, 0, in.loc));
+                    }
+                    IRValue c4 = fn->next_value_id++;
+                    IRValue p4 = fn->next_value_id++;
+                    opt_set_value_meta(fn, c4, 8, 1, 0);
+                    opt_set_value_meta(fn, p4, 8, 1, 0);
+                    opt_push_inst(&out, opt_make_inst(IR_STORE_PTR, -1, in.a, lv,
+                                                      0, 4, 0, 0, in.loc));
+                    opt_push_inst(&out, opt_make_inst(IR_CONST, c4, -1, -1, 4,
+                                                      8, 1, 0, in.loc));
+                    opt_push_inst(&out, opt_make_inst(IR_ADD, p4, in.a, c4, 0,
+                                                      8, 1, 0, in.loc));
+                    opt_push_inst(&out, opt_make_inst(IR_STORE_PTR, -1, p4, hv,
+                                                      0, 4, 0, 0, in.loc));
+                    changed = 1;
+                    continue;
+                }
+            }
+        }
+        opt_push_inst(&out, in);
+    }
+    runtime.free(fn->insts.data);
+    fn->insts = out;
+    runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+    runtime.free(ld_cand); runtime.free(ld_need_lo); runtime.free(ld_need_hi);
+    runtime.free(ld_lo_u); runtime.free(ld_hi_u); runtime.free(shr32_of);
+    runtime.free(lo_map); runtime.free(hi_map);
+    return changed;
+}
+static void opt_unpin_cgoto_scalars(IRFunction *fn) {
+    int nv = fn ? fn->next_value_id : 0;
+    if (!fn || nv <= 0 || fn->insts.len == 0) return;
+    int has_jmp_ptr = 0, has_laddr = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_JMP_PTR) has_jmp_ptr = 1;
+        else if (in->op == IR_LADDR) has_laddr = 1;
+        else if (in->op == IR_LONGJMP || in->op == IR_ASM) return;
+        else if (in->op == IR_CALL && in->call_name) {
+            if (runtime.strcmp(in->call_name, "setjmp") == 0
+                || runtime.strcmp(in->call_name, "_setjmp") == 0
+                || runtime.strcmp(in->call_name, "__builtin_setjmp") == 0
+                || runtime.strcmp(in->call_name, "sigsetjmp") == 0
+                || runtime.strcmp(in->call_name, "longjmp") == 0
+                || runtime.strcmp(in->call_name, "_longjmp") == 0
+                || runtime.strcmp(in->call_name, "__builtin_longjmp") == 0)
+                return;
+        }
+    }
+    if (!has_jmp_ptr || !has_laddr) return;
+    char *cand = xmalloc((size_t)nv);
+    int *aw = xmalloc((size_t)nv * sizeof(int));
+    int *af = xmalloc((size_t)nv * sizeof(int));
+    runtime.memset(cand, 0, (size_t)nv);
+    runtime.memset(aw, 0, (size_t)nv * sizeof(int));
+    runtime.memset(af, 0, (size_t)nv * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv
+            && in->alloca_bytes > 0 && in->alloca_bytes == in->width
+            && (in->width == 1 || in->width == 2 || in->width == 4 || in->width == 8)
+            && in->imm < 32 && !opt_val_is_ld(fn, in->dst)
+            && opt_val_float(fn, in->dst) != 4) {
+            cand[in->dst] = 1;
+            aw[in->dst] = in->width;
+            af[in->dst] = opt_val_float(fn, in->dst);
+        }
+    }
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ALLOCA || in->op == IR_LABEL || in->op == IR_BR
+            || in->op == IR_DBG_VALUE)
+            continue;
+        if (in->op == IR_LOAD && in->a >= 0 && in->a < nv && cand[in->a]) {
+            if (in->is_volatile || in->width != aw[in->a]
+                || opt_val_float(fn, in->dst) != af[in->a])
+                cand[in->a] = 0;
+            continue;
+        }
+        if (in->op == IR_STORE && in->a >= 0 && in->a < nv && cand[in->a]) {
+            if (in->is_volatile || in->width != aw[in->a]
+                || opt_val_float(fn, in->b) != af[in->a])
+                cand[in->a] = 0;
+            if (in->b >= 0 && in->b < nv) cand[in->b] = 0;
+            continue;
+        }
+        if (in->a >= 0 && in->a < nv) cand[in->a] = 0;
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+            && in->b >= 0 && in->b < nv)
+            cand[in->b] = 0;
+        if (opt_op_vec_store(in->op) && in->dst >= 0 && in->dst < nv)
+            cand[in->dst] = 0;
+        if (in->op == IR_RETURN) {
+            if (in->c >= 0 && in->c < nv) cand[in->c] = 0;
+            if (in->d >= 0 && in->d < nv) cand[in->d] = 0;
+        }
+        if (in->op == IR_CALL || in->op == IR_ASM) {
+            if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv)
+                cand[in->call_callee] = 0;
+            for (int k = 0; k < in->call_nargs; k++) {
+                IRValue av = in->call_args[k];
+                if (av >= 0 && av < nv) cand[av] = 0;
+            }
+        }
+    }
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv && cand[in->dst])
+            in->alloca_bytes = 0;
+    }
+    runtime.free(cand);
+    runtime.free(aw);
+    runtime.free(af);
+}
+static int opt_nonneg_iv_divmod(IRFunction *fn) {
+    int nv = fn ? fn->next_value_id : 0;
+    if (!fn || nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn))
+        return 0;
+    int has_sdiv = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if ((in->op == IR_DIV || in->op == IR_MOD) && !in->is_float && !in->is_unsigned) {
+            has_sdiv = 1;
+            break;
+        }
+    }
+    if (!has_sdiv) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    if (cfg.num < 2) { cfg_free(&cfg); return 0; }
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
+    runtime.memset(inst_blk, 0, fn->insts.len * sizeof(int));
+    for (size_t bi = 0; bi < cfg.num; bi++) {
+        for (size_t ii = cfg.blocks[bi].start; ii < cfg.blocks[bi].end; ii++)
+            inst_blk[ii] = (int)bi;
+    }
+    char *in_loop = xmalloc(cfg.num);
+    int *stk = xmalloc(cfg.num * sizeof(int));
+    int changed = 0;
+    for (size_t li = 0; li < cfg.num; li++) {
+        const CFGBlock *lb = &cfg.blocks[li];
+        for (size_t si = 0; si < lb->num_succs; si++) {
+            int h = lb->succs[si];
+            if (h < 0 || (size_t)h >= cfg.num || !domtree_dominates(&dt, h, (int)li))
+                continue;
+            runtime.memset(in_loop, 0, cfg.num);
+            in_loop[h] = 1;
+            size_t sp = 0;
+            if (!in_loop[li]) { in_loop[li] = 1; stk[sp++] = (int)li; }
+            while (sp > 0) {
+                int cur = stk[--sp];
+                const CFGBlock *cb = &cfg.blocks[cur];
+                for (size_t pi = 0; pi < cb->num_preds; pi++) {
+                    int p = cb->preds[pi];
+                    if (p >= 0 && (size_t)p < cfg.num && !in_loop[p]) {
+                        in_loop[p] = 1;
+                        stk[sp++] = p;
+                    }
+                }
+            }
+            IRValue guard_v = -1;
+            const CFGBlock *gb = &cfg.blocks[li];
+            if (gb->end > gb->start) {
+                const IRInst *last = &fn->insts.data[gb->end - 1];
+                if (last->op == IR_CBR && last->a >= 0 && last->a < nv
+                    && udef[last->a] >= 0) {
+                    const IRInst *cmp = &fn->insts.data[udef[last->a]];
+                    if (cmp->op == IR_LT && !cmp->is_unsigned && !cmp->is_float
+                        && cmp->width == 4 && cmp->a >= 0 && cmp->a < nv
+                        && last->imm == cfg.blocks[h].label) {
+                        guard_v = cmp->a;
+                    }
+                }
+            }
+            if (guard_v < 0 && cfg.blocks[h].end > cfg.blocks[h].start) {
+                const IRInst *last = &fn->insts.data[cfg.blocks[h].end - 1];
+                if (last->op == IR_CBR && last->a >= 0 && last->a < nv
+                    && udef[last->a] >= 0) {
+                    const IRInst *cmp = &fn->insts.data[udef[last->a]];
+                    if (cmp->op == IR_LT && !cmp->is_unsigned && !cmp->is_float
+                        && cmp->width == 4 && cmp->a >= 0 && cmp->a < nv) {
+                        int tb = cfg_find_label(&cfg, last->imm);
+                        if (tb >= 0 && (size_t)tb < cfg.num && in_loop[tb])
+                            guard_v = cmp->a;
+                    }
+                }
+            }
+            if (guard_v < 0) continue;
+            IRValue phi_i = guard_v;
+            if (def_cnt[phi_i] == 1 && udef[phi_i] >= 0) {
+                const IRInst *gd = &fn->insts.data[udef[phi_i]];
+                if (gd->op == IR_ADD && !gd->is_float && gd->width == 4) {
+                    if (gd->a >= 0 && gd->a < nv && gd->b >= 0 && gd->b < nv
+                        && is_const[gd->b] && cval[gd->b] == 1)
+                        phi_i = gd->a;
+                    else if (gd->b >= 0 && gd->b < nv && gd->a >= 0 && gd->a < nv
+                             && is_const[gd->a] && cval[gd->a] == 1)
+                        phi_i = gd->b;
+                }
+            }
+            if (phi_i < 0 || phi_i >= nv || def_cnt[phi_i] != 2
+                || opt_val_width(fn, phi_i) != 4 || opt_val_float(fn, phi_i))
+                continue;
+            int init_ok = 0, step_ok = 0;
+            for (size_t ii = 0; ii < fn->insts.len; ii++) {
+                const IRInst *in = &fn->insts.data[ii];
+                if (in->dst != phi_i || opt_op_vec_store(in->op)) continue;
+                int blk = inst_blk[ii];
+                if (!in_loop[blk]) {
+                    if (domtree_dominates(&dt, blk, h)) {
+                        if (in->op == IR_CONST && !in->is_float
+                            && in->imm >= 0 && in->imm <= 0x7fffffffLL)
+                            init_ok = 1;
+                        else if (in->op == IR_COPY && in->a >= 0 && in->a < nv
+                                 && is_const[in->a] && cval[in->a] >= 0
+                                 && cval[in->a] <= 0x7fffffffLL)
+                            init_ok = 1;
+                    }
+                } else {
+                    if (in->op == IR_COPY && in->a >= 0 && in->a < nv
+                        && udef[in->a] >= 0) {
+                        const IRInst *ad = &fn->insts.data[udef[in->a]];
+                        if (ad->op == IR_ADD && !ad->is_float && ad->width == 4) {
+                            if ((ad->a == phi_i && ad->b >= 0 && ad->b < nv
+                                 && is_const[ad->b] && cval[ad->b] == 1)
+                                || (ad->b == phi_i && ad->a >= 0 && ad->a < nv
+                                    && is_const[ad->a] && cval[ad->a] == 1))
+                                step_ok = 1;
+                        }
+                    }
+                }
+            }
+            if (!init_ok || !step_ok) continue;
+            for (size_t bi = 0; bi < cfg.num; bi++) {
+                if (!in_loop[bi]) continue;
+                for (size_t ii = cfg.blocks[bi].start; ii < cfg.blocks[bi].end; ii++) {
+                    IRInst *in = &fn->insts.data[ii];
+                    if ((in->op != IR_DIV && in->op != IR_MOD) || in->is_unsigned
+                        || in->is_float || in->width != 4)
+                        continue;
+                    if (in->a != phi_i || in->b < 0 || in->b >= nv
+                        || !is_const[in->b])
+                        continue;
+                    int64_t dv = cval[in->b];
+                    if (dv < 2 || dv > 0x40000000LL) continue;
+                    uint64_t du = (uint64_t)dv;
+                    if ((du & (du - 1)) != 0) continue;
+                    in->is_unsigned = 1;
+                    changed = 1;
+                }
+            }
+        }
+    }
+    runtime.free(stk);
+    runtime.free(in_loop);
+    runtime.free(inst_blk);
+    runtime.free(def_cnt);
+    runtime.free(udef);
+    runtime.free(is_const);
+    runtime.free(cval);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return changed;
+}
+static int opt_is_ifconv_pure(const IRInst *in) {
+    if (!in || in->is_float || in->is_volatile || in->dst < 0) return 0;
+    if (in->width != 1 && in->width != 2 && in->width != 4 && in->width != 8)
+        return 0;
+    switch (in->op) {
+    case IR_CONST:
+    case IR_COPY:
+    case IR_ADD: case IR_SUB: case IR_MUL:
+    case IR_BAND: case IR_BOR: case IR_BXOR:
+    case IR_SHL: case IR_SHR: case IR_ROL:
+    case IR_NEG: case IR_BNOT:
+    case IR_SEXT: case IR_ZEXT: case IR_TRUNC:
+    case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+    case IR_SELECT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static int opt_ifconv_parse_arm(const IRFunction *fn, const CFGBlock *blk,
+                                const int *def_cnt, int nv,
+                                size_t *pure_idx, int *npure_out,
+                                IRValue *phi_dst, IRValue *phi_val,
+                                int *nphi_out) {
+    size_t start = blk->start;
+    size_t end = blk->end;
+    if (start < end && fn->insts.data[start].op == IR_LABEL) start++;
+    if (end > start) {
+        IROpcode lop = fn->insts.data[end - 1].op;
+        if (lop == IR_BR) {
+            end--;
+        } else if (lop == IR_CBR || lop == IR_BR_TABLE || lop == IR_JMP_PTR
+                   || lop == IR_RETURN) {
+            return 0;
+        }
+    }
+    int npure = 0, nphi = 0;
+    for (size_t i = start; i < end; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_DBG_VALUE) continue;
+        if (in->op == IR_COPY && in->dst >= 0 && in->dst < nv
+            && in->a >= 0 && in->a < nv && def_cnt[in->dst] >= 2) {
+            int w = opt_val_width(fn, in->dst);
+            if ((w != 4 && w != 8) || opt_val_float(fn, in->dst)
+                || opt_val_float(fn, in->a))
+                return 0;
+            for (int k = 0; k < nphi; k++)
+                if (phi_dst[k] == in->dst) return 0;
+            if (nphi >= 2) return 0;
+            phi_dst[nphi] = in->dst;
+            phi_val[nphi] = in->a;
+            nphi++;
+        } else if (nphi == 0 && opt_is_ifconv_pure(in)
+                   && in->dst >= 0 && in->dst < nv && def_cnt[in->dst] == 1) {
+            if (npure >= 4) return 0;
+            pure_idx[npure++] = i;
+        } else {
+            return 0;
+        }
+    }
+    if (nphi == 0) return 0;
+    for (int p = 0; p < npure; p++) {
+        IRValue tv = fn->insts.data[pure_idx[p]].dst;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            if (i >= blk->start && i < blk->end) continue;
+            const IRInst *u = &fn->insts.data[i];
+            if (u->op == IR_LABEL || u->op == IR_BR || u->op == IR_DBG_VALUE)
+                continue;
+            if (u->op != IR_ADDR && u->a == tv) return 0;
+            if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM && u->b == tv)
+                return 0;
+            if ((u->op == IR_RETURN || u->op == IR_SELECT) && u->c == tv) return 0;
+            if (u->op == IR_RETURN && u->d == tv) return 0;
+            if (opt_op_vec_store(u->op) && u->dst == tv) return 0;
+            if (u->op == IR_CALL || u->op == IR_ASM) {
+                if (u->op == IR_CALL && u->call_callee == tv) return 0;
+                for (int k = 0; k < u->call_nargs; k++)
+                    if (u->call_args[k] == tv) return 0;
+            }
+        }
+    }
+    *npure_out = npure;
+    *nphi_out = nphi;
+    return 1;
+}
+static int opt_if_convert(IRFunction *fn, int allow_diamond) {
+    if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0
+        || fn_has_nonlocal_cf(fn))
+        return 0;
+    int total_changed = 0;
+    for (int iter = 0; iter < 16; iter++) {
+        int nv = fn->next_value_id;
+        CFG cfg;
+        cfg_build(&cfg, &fn->insts);
+        if (cfg.num < 3) { cfg_free(&cfg); break; }
+        DomTree dt;
+        domtree_build_idom(&dt, &cfg);
+        int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+        int *udef = xmalloc((size_t)nv * sizeof(int));
+        char *is_const = xmalloc((size_t)nv);
+        int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+        opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+        int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
+        runtime.memset(inst_blk, 0, fn->insts.len * sizeof(int));
+        for (size_t bi = 0; bi < cfg.num; bi++) {
+            for (size_t ii = cfg.blocks[bi].start; ii < cfg.blocks[bi].end; ii++)
+                inst_blk[ii] = (int)bi;
+        }
+        char *is_ovf_val = xmalloc((size_t)nv);
+        runtime.memset(is_ovf_val, 0, (size_t)nv);
+        for (size_t oi = 0; oi < fn->insts.len; oi++) {
+            const IRInst *ov = &fn->insts.data[oi];
+            if (ir_op_with_overflow(ov->op) && ov->c >= 0 && ov->c < nv)
+                is_ovf_val[ov->c] = 1;
+        }
+        int did_one = 0;
+        for (size_t bi = 0; bi < cfg.num && !did_one; bi++) {
+            const CFGBlock *b0 = &cfg.blocks[bi];
+            if (b0->end <= b0->start) continue;
+            const IRInst *cbr = &fn->insts.data[b0->end - 1];
+            if (cbr->op != IR_CBR || cbr->a < 0 || cbr->a >= nv) continue;
+            if (opt_val_float(fn, cbr->a)) continue;
+            if (is_ovf_val[cbr->a]) continue;
+            int bt = cfg_find_label(&cfg, cbr->imm);
+            int bf = cfg_find_label(&cfg, cbr->b);
+            if (bt < 0 || bf < 0 || bt == bf || bt == (int)bi || bf == (int)bi)
+                continue;
+            int is_diamond = 0, is_tri = 0, arm_is_true = 0, tri_shared_arm = 0;
+            int join = -1;
+            size_t pt[4], pf[4];
+            int npt = 0, npf = 0;
+            IRValue pdt[2], pvt[2], pdf[2], pvf[2];
+            int nphit = 0, nphif = 0;
+            if (allow_diamond && bt != cfg.entry && bf != cfg.entry
+                && cfg.blocks[bt].num_preds == 1 && cfg.blocks[bf].num_preds == 1
+                && cfg.blocks[bt].num_succs == 1 && cfg.blocks[bf].num_succs == 1
+                && cfg.blocks[bt].succs[0] == cfg.blocks[bf].succs[0]) {
+                join = cfg.blocks[bt].succs[0];
+                if (join >= 0 && join != bt && join != bf
+                    && cfg.blocks[join].label >= 0
+                    && opt_ifconv_parse_arm(fn, &cfg.blocks[bt], def_cnt, nv,
+                                            pt, &npt, pdt, pvt, &nphit)
+                    && opt_ifconv_parse_arm(fn, &cfg.blocks[bf], def_cnt, nv,
+                                            pf, &npf, pdf, pvf, &nphif)
+                    && nphit == nphif) {
+                    int real_ops = 0;
+                    for (int p = 0; p < npt; p++)
+                        if (fn->insts.data[pt[p]].op != IR_CONST) real_ops++;
+                    for (int p = 0; p < npf; p++)
+                        if (fn->insts.data[pf[p]].op != IR_CONST) real_ops++;
+                    if (real_ops <= 3) {
+                        IRValue matched_vf[2] = {-1, -1};
+                        int all_match = 1;
+                        for (int k = 0; k < nphit; k++) {
+                            int found = 0;
+                            for (int m = 0; m < nphif; m++) {
+                                if (pdf[m] == pdt[k]) {
+                                    matched_vf[k] = pvf[m];
+                                    found = 1;
+                                    break;
+                                }
+                            }
+                            if (!found) { all_match = 0; break; }
+                        }
+                        if (all_match) {
+                            for (int k = 0; k < nphit; k++) pvf[k] = matched_vf[k];
+                            is_diamond = 1;
+                        }
+                    }
+                }
+            }
+            if (!is_diamond) {
+                int arm = -1;
+                if (bt != cfg.entry && cfg.blocks[bt].num_succs == 1
+                    && cfg.blocks[bt].succs[0] == bf) {
+                    arm = bt; join = bf; arm_is_true = 1;
+                } else if (bf != cfg.entry && cfg.blocks[bf].num_succs == 1
+                           && cfg.blocks[bf].succs[0] == bt) {
+                    arm = bf; join = bt; arm_is_true = 0;
+                }
+                if (arm >= 0 && join >= 0 && cfg.blocks[join].label >= 0
+                    && opt_ifconv_parse_arm(fn, &cfg.blocks[arm], def_cnt, nv,
+                                            pt, &npt, pdt, pvt, &nphit)) {
+                    int shared = (cfg.blocks[arm].num_preds > 1);
+                    if (!shared || (npt <= 2 && nphit <= 2)) {
+                        int dom_ok = 1;
+                        for (int k = 0; k < nphit && dom_ok; k++) {
+                            IRValue pv = pdt[k];
+                            int has_dom = 0;
+                            for (size_t ii = 0; ii < fn->insts.len; ii++) {
+                                const IRInst *d = &fn->insts.data[ii];
+                                if (d->dst != pv || opt_op_vec_store(d->op)) continue;
+                                int db = inst_blk[ii];
+                                if ((db == (int)bi && ii < b0->end - 1)
+                                    || (db != (int)bi && domtree_dominates(&dt, db, (int)bi))) {
+                                    has_dom = 1;
+                                    break;
+                                }
+                            }
+                            if (!has_dom) dom_ok = 0;
+                        }
+                        if (dom_ok) {
+                            is_tri = 1;
+                            tri_shared_arm = shared;
+                        }
+                    }
+                }
+            }
+            if (!is_diamond && !is_tri) continue;
+            IRValue cond_v = cbr->a;
+            SourceLoc cbr_loc = cbr->loc;
+            int join_lbl = cfg.blocks[join].label;
+            IRInstArray out;
+            out.data = xmalloc((fn->insts.len + 24) * sizeof(IRInst));
+            out.len = 0;
+            out.cap = fn->insts.len + 24;
+            opt_push_range(&out, fn->insts.data, b0->end - 1);
+            if (tri_shared_arm) {
+                IRValue old_t[4], new_t[4];
+                for (int p = 0; p < npt; p++) {
+                    IRInst cl = fn->insts.data[pt[p]];
+                    old_t[p] = cl.dst;
+                    new_t[p] = fn->next_value_id++;
+                    opt_set_value_meta(fn, new_t[p], opt_val_width(fn, old_t[p]),
+                                       opt_val_unsigned(fn, old_t[p]), 0);
+                    cl.dst = new_t[p];
+                    for (int q = 0; q < p; q++) {
+                        if (cl.a == old_t[q]) cl.a = new_t[q];
+                        if (cl.b == old_t[q]) cl.b = new_t[q];
+                        if (cl.op == IR_SELECT && cl.c == old_t[q]) cl.c = new_t[q];
+                    }
+                    opt_push_inst(&out, cl);
+                }
+                for (int k = 0; k < nphit; k++) {
+                    for (int q = 0; q < npt; q++) {
+                        if (pvt[k] == old_t[q]) { pvt[k] = new_t[q]; break; }
+                    }
+                }
+            } else {
+                for (int p = 0; p < npt; p++)
+                    opt_push_inst(&out, fn->insts.data[pt[p]]);
+            }
+            if (is_diamond) {
+                for (int p = 0; p < npf; p++)
+                    opt_push_inst(&out, fn->insts.data[pf[p]]);
+            }
+            IRValue sel_v[2] = {-1, -1};
+            int sel_skip[2] = {0, 0};
+            for (int k = 0; k < nphit; k++) {
+                IRValue pv = pdt[k];
+                int pw = opt_val_width(fn, pv);
+                int pu = opt_val_unsigned(fn, pv);
+                IRValue tv = is_diamond ? pvt[k] : (arm_is_true ? pvt[k] : pv);
+                IRValue fv = is_diamond ? pvf[k] : (arm_is_true ? pv : pvt[k]);
+                if (!is_diamond && tv != fv) {
+                    IRValue oth = arm_is_true ? tv : fv;
+                    IRValue src_pv = pv, src_oth = oth;
+                    int seen_pv = 0, seen_oth = 0;
+                    for (size_t bi2 = b0->end - 1; bi2 > b0->start; bi2--) {
+                        const IRInst *prev = &fn->insts.data[bi2 - 1];
+                        if (!seen_pv && prev->dst == src_pv) {
+                            if (prev->op == IR_COPY && prev->a >= 0)
+                                src_pv = prev->a;
+                            else
+                                seen_pv = 1;
+                        }
+                        if (!seen_oth && prev->dst == src_oth) {
+                            if (prev->op == IR_COPY && prev->a >= 0)
+                                src_oth = prev->a;
+                            else
+                                seen_oth = 1;
+                        }
+                        if (src_pv == src_oth) {
+                            sel_skip[k] = 1;
+                            break;
+                        }
+                        if (seen_pv && seen_oth) break;
+                    }
+                }
+                if (sel_skip[k] || (tv == fv && tv == pv)) {
+                    sel_skip[k] = 1;
+                    continue;
+                }
+                if (tv == fv) {
+                    sel_v[k] = tv;
+                    continue;
+                }
+                sel_v[k] = fn->next_value_id++;
+                opt_set_value_meta(fn, sel_v[k], pw, pu, 0);
+                IRInst sel = opt_make_inst(IR_SELECT, sel_v[k], tv, fv, 0,
+                                           pw, pu, 0, cbr_loc);
+                sel.c = cond_v;
+                opt_push_inst(&out, sel);
+            }
+            for (int k = 0; k < nphit; k++) {
+                if (sel_skip[k]) continue;
+                IRValue pv = pdt[k];
+                int pw = opt_val_width(fn, pv);
+                int pu = opt_val_unsigned(fn, pv);
+                opt_push_inst(&out, opt_make_inst(IR_COPY, pv, sel_v[k], -1, 0,
+                                                  pw, pu, 0, cbr_loc));
+            }
+            opt_push_inst(&out, opt_make_inst(IR_BR, -1, -1, -1, join_lbl,
+                                              0, 0, 0, cbr_loc));
+            if (fn->insts.len > b0->end)
+                opt_push_range(&out, fn->insts.data + b0->end, fn->insts.len - b0->end);
+            runtime.free(fn->insts.data);
+            fn->insts = out;
+            did_one = 1;
+            total_changed = 1;
+        }
+        runtime.free(is_ovf_val);
+        runtime.free(inst_blk);
+        runtime.free(def_cnt);
+        runtime.free(udef);
+        runtime.free(is_const);
+        runtime.free(cval);
+        domtree_free(&dt);
+        cfg_free(&cfg);
+        if (!did_one) break;
+        scalar_cfg_simplify(fn);
+    }
+    return total_changed;
+}
+static int opt_reassoc_add(IRFunction *fn) {
+    if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0) return 0;
+    int n_add = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ADD && !in->is_float && (in->width == 4 || in->width == 8))
+            if (++n_add >= 2) break;
+    }
+    if (n_add < 2) return 0;
+    int total = 0;
+    for (int pass = 0; pass < 12; pass++) {
+        int nv = fn->next_value_id;
+        int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+        int *udef = xmalloc((size_t)nv * sizeof(int));
+        char *is_const = xmalloc((size_t)nv);
+        int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+        opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+        int *use_cnt = xmalloc((size_t)nv * sizeof(int));
+        runtime.memset(use_cnt, 0, (size_t)nv * sizeof(int));
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+                continue;
+            if (in->op != IR_ADDR && in->a >= 0 && in->a < nv) use_cnt[in->a]++;
+            if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                && in->b >= 0 && in->b < nv)
+                use_cnt[in->b]++;
+            if ((in->op == IR_RETURN || in->op == IR_SELECT)
+                && in->c >= 0 && in->c < nv)
+                use_cnt[in->c]++;
+            if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
+                use_cnt[in->d]++;
+            if (opt_op_vec_store(in->op) && in->dst >= 0 && in->dst < nv)
+                use_cnt[in->dst]++;
+            if (in->op == IR_CALL || in->op == IR_ASM) {
+                if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv)
+                    use_cnt[in->call_callee]++;
+                for (int k = 0; k < in->call_nargs; k++) {
+                    IRValue av = in->call_args[k];
+                    if (av >= 0 && av < nv) use_cnt[av]++;
+                }
+            }
+        }
+        int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
+        int cur_blk = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            IROpcode op = fn->insts.data[i].op;
+            if (op == IR_LABEL && i > 0) cur_blk++;
+            inst_blk[i] = cur_blk;
+            if (op == IR_BR || op == IR_CBR || op == IR_BR_TABLE
+                || op == IR_JMP_PTR || op == IR_RETURN)
+                cur_blk++;
+        }
+        int any_cand = 0;
+        for (size_t i = 0; i < fn->insts.len && !any_cand; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_ADD && !in->is_float && (in->width == 4 || in->width == 8)
+                && in->dst >= 0 && in->dst < nv && in->a >= 0 && in->a < nv
+                && in->b >= 0 && in->b < nv && !is_const[in->a] && !is_const[in->b]) {
+                if ((udef[in->a] >= 0 && fn->insts.data[udef[in->a]].op == IR_ADD)
+                    || (udef[in->b] >= 0 && fn->insts.data[udef[in->b]].op == IR_ADD))
+                    any_cand = 1;
+            }
+        }
+        if (!any_cand) {
+            runtime.free(inst_blk);
+            runtime.free(use_cnt);
+            runtime.free(def_cnt);
+            runtime.free(udef);
+            runtime.free(is_const);
+            runtime.free(cval);
+            break;
+        }
+        IRInstArray out;
+        out.cap = 0;
+        out.len = 0;
+        out.data = ((void*)0);
+        int changed = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *inp = &fn->insts.data[i];
+            if (inp->op == IR_ADD && !inp->is_float && (inp->width == 4 || inp->width == 8)
+                && inp->dst >= 0 && inp->dst < nv && inp->a >= 0 && inp->a < nv
+                && inp->b >= 0 && inp->b < nv && !is_const[inp->a] && !is_const[inp->b]) {
+                IRInst in = *inp;
+                IRValue other = -1, inner_y = -1, inner_c = -1;
+                int matched = 0;
+                for (int side = 0; side < 2 && !matched; side++) {
+                    IRValue cand = side ? in.a : in.b;
+                    IRValue oth = side ? in.b : in.a;
+                    if (use_cnt[cand] < 1 || use_cnt[cand] > 2 || udef[cand] < 0) continue;
+                    size_t cdi = (size_t)udef[cand];
+                    if (cdi >= i || inst_blk[cdi] != inst_blk[i]) continue;
+                    const IRInst *cd = &fn->insts.data[cdi];
+                    if (cd->op != IR_ADD || cd->is_float || cd->width != in.width)
+                        continue;
+                    IRValue y = -1, c = -1;
+                    if (cd->b >= 0 && cd->b < nv && is_const[cd->b]
+                        && cd->a >= 0 && cd->a < nv && !is_const[cd->a]) {
+                        y = cd->a; c = cd->b;
+                    } else if (cd->a >= 0 && cd->a < nv && is_const[cd->a]
+                               && cd->b >= 0 && cd->b < nv && !is_const[cd->b]) {
+                        y = cd->b; c = cd->a;
+                    } else {
+                        continue;
+                    }
+                    if (in.width == 8 && udef[y] >= 0) {
+                        IROpcode yop = fn->insts.data[udef[y]].op;
+                        if (yop == IR_ADDR || yop == IR_GADDR || yop == IR_GADDR_TLS)
+                            continue;
+                    }
+                    int redef = 0;
+                    if (def_cnt[y] > 1) {
+                        for (size_t k = cdi + 1; k < i; k++) {
+                            if (fn->insts.data[k].dst == y) { redef = 1; break; }
+                        }
+                    }
+                    if (redef) continue;
+                    other = oth;
+                    inner_y = y;
+                    inner_c = c;
+                    matched = 1;
+                }
+                if (matched) {
+                    if (!changed) {
+                        out.cap = fn->insts.len + 32;
+                        out.data = xmalloc(out.cap * sizeof(IRInst));
+                        opt_push_range(&out, fn->insts.data, i);
+                    }
+                    IRValue t = fn->next_value_id++;
+                    opt_set_value_meta(fn, t, in.width, in.is_unsigned, 0);
+                    opt_push_inst(&out, opt_make_inst(IR_ADD, t, other, inner_y, 0,
+                                                      in.width, in.is_unsigned, 0, in.loc));
+                    in.a = t;
+                    in.b = inner_c;
+                    opt_push_inst(&out, in);
+                    changed = 1;
+                    continue;
+                }
+                int rep_matched = 0;
+                IRValue rep_x = -1, rep_y = -1;
+                int64_t rep_k = 0;
+                for (int side = 0; side < 2 && !rep_matched; side++) {
+                    IRValue lhs = side ? in.b : in.a;
+                    IRValue y = side ? in.a : in.b;
+                    if (use_cnt[lhs] != 1 || udef[lhs] < 0) continue;
+                    size_t ldi = (size_t)udef[lhs];
+                    if (ldi >= i || inst_blk[ldi] != inst_blk[i]) continue;
+                    const IRInst *ld = &fn->insts.data[ldi];
+                    if (ld->op != IR_ADD || ld->is_float || ld->width != in.width)
+                        continue;
+                    if (ld->a < 0 || ld->a >= nv || ld->b < 0 || ld->b >= nv)
+                        continue;
+                    for (int ls = 0; ls < 2 && !rep_matched; ls++) {
+                        IRValue term = ls ? ld->a : ld->b;
+                        IRValue x = ls ? ld->b : ld->a;
+                        if (is_const[x]) continue;
+                        int64_t mult = 0;
+                        if (term == y) {
+                            mult = 2;
+                        } else if (use_cnt[term] == 1 && udef[term] >= 0
+                                   && (size_t)udef[term] < ldi
+                                   && inst_blk[udef[term]] == inst_blk[i]) {
+                            const IRInst *td = &fn->insts.data[udef[term]];
+                            if (td->op == IR_MUL && !td->is_float && td->width == in.width) {
+                                if (td->a == y && td->b >= 0 && td->b < nv
+                                    && is_const[td->b] && cval[td->b] >= 2 && cval[td->b] <= 64)
+                                    mult = cval[td->b] + 1;
+                                else if (td->b == y && td->a >= 0 && td->a < nv
+                                         && is_const[td->a] && cval[td->a] >= 2 && cval[td->a] <= 64)
+                                    mult = cval[td->a] + 1;
+                            } else if (td->op == IR_SHL && !td->is_float && td->width == in.width
+                                       && td->a == y && td->b >= 0 && td->b < nv
+                                       && is_const[td->b] && cval[td->b] >= 1 && cval[td->b] <= 5) {
+                                mult = (1LL << cval[td->b]) + 1;
+                            }
+                        }
+                        if (mult < 2) continue;
+                        int redef = 0;
+                        if (def_cnt[x] > 1 || def_cnt[y] > 1) {
+                            for (size_t k = ldi + 1; k < i; k++) {
+                                IRValue kd = fn->insts.data[k].dst;
+                                if (kd == x || kd == y) { redef = 1; break; }
+                            }
+                        }
+                        if (redef) continue;
+                        rep_x = x;
+                        rep_y = y;
+                        rep_k = mult;
+                        rep_matched = 1;
+                    }
+                }
+                if (rep_matched) {
+                    if (!changed) {
+                        out.cap = fn->insts.len + 32;
+                        out.data = xmalloc(out.cap * sizeof(IRInst));
+                        opt_push_range(&out, fn->insts.data, i);
+                    }
+                    IRValue ck = fn->next_value_id++;
+                    IRValue mulv = fn->next_value_id++;
+                    opt_set_value_meta(fn, ck, in.width, in.is_unsigned, 0);
+                    opt_set_value_meta(fn, mulv, in.width, in.is_unsigned, 0);
+                    opt_push_inst(&out, opt_make_inst(IR_CONST, ck, -1, -1, rep_k,
+                                                      in.width, in.is_unsigned, 0, in.loc));
+                    opt_push_inst(&out, opt_make_inst(IR_MUL, mulv, rep_y, ck, 0,
+                                                      in.width, in.is_unsigned, 0, in.loc));
+                    in.a = rep_x;
+                    in.b = mulv;
+                    opt_push_inst(&out, in);
+                    changed = 1;
+                    continue;
+                }
+            }
+            if (changed)
+                opt_push_inst_p(&out, inp);
+        }
+        if (changed) {
+            runtime.free(fn->insts.data);
+            fn->insts = out;
+        }
+        runtime.free(inst_blk);
+        runtime.free(use_cnt);
+        runtime.free(def_cnt);
+        runtime.free(udef);
+        runtime.free(is_const);
+        runtime.free(cval);
+        if (!changed) break;
+        total = 1;
+        scalar_opt_o1(fn);
+    }
+    return total;
+}
+static int opt_jt_edge_known(const IRFunction *fn, const CFG *cfg,
+                             const int *known, int pred, int succ,
+                             IRValue cond_v) {
+    const CFGBlock *pb = &cfg->blocks[pred];
+    if (pb->end > pb->start) {
+        const IRInst *last = &fn->insts.data[pb->end - 1];
+        if (last->op == IR_CBR && last->a == cond_v && last->imm != last->b) {
+            int slbl = cfg->blocks[succ].label;
+            if (slbl >= 0) {
+                if (last->imm == slbl) return 1;
+                if (last->b == slbl) return -1;
+            }
+            return 0;
+        }
+    }
+    return known[pred];
+}
+static int opt_jump_thread(IRFunction *fn) {
+    if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0
+        || fn_has_nonlocal_cf(fn))
+        return 0;
+    int total_changed = 0;
+    for (int iter = 0; iter < 8; iter++) {
+        int nv = fn->next_value_id;
+        CFG cfg;
+        cfg_build(&cfg, &fn->insts);
+        size_t nb = cfg.num;
+        if (nb < 4) { cfg_free(&cfg); break; }
+        int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+        opt_build_def_counts(fn, def_cnt, ((void*)0), ((void*)0), ((void*)0));
+        int *cbr_uses = xmalloc((size_t)nv * sizeof(int));
+        runtime.memset(cbr_uses, 0, (size_t)nv * sizeof(int));
+        for (size_t ci = 0; ci < nb; ci++) {
+            const CFGBlock *cb = &cfg.blocks[ci];
+            if (cb->end <= cb->start) continue;
+            const IRInst *cbr = &fn->insts.data[cb->end - 1];
+            if (cbr->op == IR_CBR && cbr->a >= 0 && cbr->a < nv)
+                cbr_uses[cbr->a]++;
+        }
+        int *known = xmalloc(nb * sizeof(int));
+        int did_one = 0;
+        for (size_t ci = 0; ci < nb && !did_one; ci++) {
+            const CFGBlock *cb = &cfg.blocks[ci];
+            if (cb->end <= cb->start) continue;
+            const IRInst *cbr = &fn->insts.data[cb->end - 1];
+            if (cbr->op != IR_CBR || cbr->a < 0 || cbr->a >= nv) continue;
+            if (def_cnt[cbr->a] != 1 || cbr_uses[cbr->a] < 2) continue;
+            int lt = (int)cbr->imm, lf = cbr->b;
+            if (lt < 0 || lf < 0 || lt == lf || lt == cb->label || lf == cb->label)
+                continue;
+            IRValue cond_v = cbr->a;
+            runtime.memset(known, 0, nb * sizeof(int));
+            for (int r = 0; r < 8; r++) {
+                int ch = 0;
+                for (size_t b = 0; b < nb; b++) {
+                    if ((int)b == cfg.entry || cfg.blocks[b].num_preds == 0) continue;
+                    int all_k = 0;
+                    int ok = 1;
+                    for (size_t pi = 0; pi < cfg.blocks[b].num_preds; pi++) {
+                        int p = cfg.blocks[b].preds[pi];
+                        int ek = opt_jt_edge_known(fn, &cfg, known, p, (int)b, cond_v);
+                        if (ek == 0) { ok = 0; break; }
+                        if (all_k == 0) all_k = ek;
+                        else if (all_k != ek) { ok = 0; break; }
+                    }
+                    if (ok && all_k != 0 && known[b] != all_k) {
+                        known[b] = all_k;
+                        ch = 1;
+                    }
+                }
+                if (!ch) break;
+            }
+            if (known[ci] != 0) {
+                IRInst *mc = &fn->insts.data[cb->end - 1];
+                mc->op = IR_BR;
+                mc->a = -1;
+                mc->b = -1;
+                mc->imm = (known[ci] > 0) ? lt : lf;
+                did_one = 1;
+                total_changed = 1;
+                break;
+            }
+            if (cb->label < 0 || cb->end <= cb->start
+                || fn->insts.data[cb->start].op != IR_LABEL)
+                continue;
+            {
+                size_t bi = cb->start + 1;
+                while (bi < cb->end && fn->insts.data[bi].op == IR_DBG_VALUE)
+                    bi++;
+                if (bi + 1 != cb->end || fn->insts.data[bi].op != IR_CBR)
+                    continue;
+            }
+            for (size_t pi = 0; pi < cb->num_preds && !did_one; pi++) {
+                int mb = cb->preds[pi];
+                if (mb < 0 || (size_t)mb >= nb || mb == (int)ci) continue;
+                const CFGBlock *mblk = &cfg.blocks[mb];
+                if (mblk->num_succs != 1 || mblk->succs[0] != (int)ci) continue;
+                if (mblk->end <= mblk->start) continue;
+                int ends_br = (fn->insts.data[mblk->end - 1].op == IR_BR);
+                if (known[mb] != 0) {
+                    int tgt = (known[mb] > 0) ? lt : lf;
+                    if (ends_br) {
+                        fn->insts.data[mblk->end - 1].imm = tgt;
+                    } else {
+                        IRInstArray out;
+                        out.cap = fn->insts.len + 2;
+                        out.len = 0;
+                        out.data = xmalloc(out.cap * sizeof(IRInst));
+                        opt_push_range(&out, fn->insts.data, mblk->end);
+                        opt_push_inst(&out, opt_make_inst(IR_BR, -1, -1, -1, tgt,
+                                                          0, 0, 0, cbr->loc));
+                        if (fn->insts.len > mblk->end)
+                            opt_push_range(&out, fn->insts.data + mblk->end,
+                                           fn->insts.len - mblk->end);
+                        runtime.free(fn->insts.data);
+                        fn->insts = out;
+                    }
+                    did_one = 1;
+                    total_changed = 1;
+                    break;
+                }
+                if (mblk->num_preds != 2 || mblk->label < 0 || mb == cfg.entry)
+                    continue;
+                int p0 = mblk->preds[0], p1 = mblk->preds[1];
+                if (p0 == mb || p1 == mb || p0 == (int)ci || p1 == (int)ci)
+                    continue;
+                int k0 = opt_jt_edge_known(fn, &cfg, known, p0, mb, cond_v);
+                int k1 = opt_jt_edge_known(fn, &cfg, known, p1, mb, cond_v);
+                if (k0 == 0 || k1 == 0 || k0 == k1) continue;
+                const CFGBlock *pb0 = &cfg.blocks[p0];
+                int p0_expl = (pb0->end > pb0->start
+                               && (fn->insts.data[pb0->end - 1].op == IR_BR
+                                   || fn->insts.data[pb0->end - 1].op == IR_CBR));
+                if (!p0_expl) {
+                    int tmp = p0; p0 = p1; p1 = tmp;
+                    tmp = k0; k0 = k1; k1 = tmp;
+                    pb0 = &cfg.blocks[p0];
+                    p0_expl = (pb0->end > pb0->start
+                               && (fn->insts.data[pb0->end - 1].op == IR_BR
+                                   || fn->insts.data[pb0->end - 1].op == IR_CBR));
+                    if (!p0_expl) continue;
+                }
+                size_t m_start = mblk->start;
+                if (m_start < mblk->end && fn->insts.data[m_start].op == IR_LABEL)
+                    m_start++;
+                size_t m_end = ends_br ? (mblk->end - 1) : mblk->end;
+                size_t nreal = 0;
+                for (size_t ii = m_start; ii < m_end; ii++)
+                    if (fn->insts.data[ii].op != IR_DBG_VALUE) nreal++;
+                if (nreal > 18) continue;
+                int clonable = 1;
+                char *m_def = xmalloc((size_t)nv);
+                runtime.memset(m_def, 0, (size_t)nv);
+                for (size_t ii = m_start; ii < m_end; ii++) {
+                    const IRInst *in = &fn->insts.data[ii];
+                    if (in->op == IR_CALL || in->op == IR_ASM || in->op == IR_ALLOCA
+                        || in->op == IR_DYN_ALLOCA || in->op == IR_LABEL
+                        || in->op == IR_BR || in->op == IR_CBR
+                        || in->op == IR_BR_TABLE || in->op == IR_JMP_PTR
+                        || in->op == IR_RETURN || in->op == IR_LADDR
+                        || in->op == IR_LONGJMP
+                        || opt_op_vec_store(in->op) || in->is_volatile) {
+                        clonable = 0; break;
+                    }
+                    if (in->op == IR_DBG_VALUE) continue;
+                    if (in->dst >= 0 && in->dst < nv) {
+                        if (in->dst == cond_v) { clonable = 0; break; }
+                        if (def_cnt[in->dst] == 1) m_def[in->dst] = 1;
+                    }
+                    if (ir_op_with_overflow(in->op) && in->c >= 0 && in->c < nv)
+                        clonable = 0;
+                }
+                for (size_t ii = 0; ii < fn->insts.len && clonable; ii++) {
+                    if (ii >= mblk->start && ii < mblk->end) continue;
+                    const IRInst *u = &fn->insts.data[ii];
+                    if (u->op == IR_LABEL || u->op == IR_BR || u->op == IR_DBG_VALUE)
+                        continue;
+                    if (u->op != IR_ADDR && u->a >= 0 && u->a < nv && m_def[u->a])
+                        clonable = 0;
+                    if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                        && u->b >= 0 && u->b < nv && m_def[u->b])
+                        clonable = 0;
+                    if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                        && u->c >= 0 && u->c < nv && m_def[u->c])
+                        clonable = 0;
+                    if (u->op == IR_RETURN && u->d >= 0 && u->d < nv && m_def[u->d])
+                        clonable = 0;
+                    if (u->op == IR_CALL || u->op == IR_ASM) {
+                        if (u->op == IR_CALL && u->call_callee >= 0
+                            && u->call_callee < nv && m_def[u->call_callee])
+                            clonable = 0;
+                        for (int k = 0; k < u->call_nargs; k++) {
+                            IRValue av = u->call_args[k];
+                            if (av >= 0 && av < nv && m_def[av]) clonable = 0;
+                        }
+                    }
+                }
+                if (!clonable) { runtime.free(m_def); continue; }
+                int clone_lbl = fn->next_label_id++;
+                int tgt0 = (k0 > 0) ? lt : lf;
+                int tgt1 = (k1 > 0) ? lt : lf;
+                IRInst *p0_term = &fn->insts.data[pb0->end - 1];
+                if (p0_term->op == IR_BR && p0_term->imm == mblk->label) {
+                    p0_term->imm = clone_lbl;
+                } else if (p0_term->op == IR_CBR) {
+                    if (p0_term->imm == mblk->label) p0_term->imm = clone_lbl;
+                    else if (p0_term->b == mblk->label) p0_term->b = clone_lbl;
+                }
+                IRValue *vmap = xmalloc((size_t)nv * sizeof(IRValue));
+                for (int v = 0; v < nv; v++) vmap[v] = v;
+                for (size_t ii = m_start; ii < m_end; ii++) {
+                    IRValue d = fn->insts.data[ii].dst;
+                    if (d >= 0 && d < nv && m_def[d]) {
+                        IRValue nd = fn->next_value_id++;
+                        vmap[d] = nd;
+                        opt_set_value_meta(fn, nd, opt_val_width(fn, d),
+                                           opt_val_unsigned(fn, d),
+                                           opt_val_float(fn, d));
+                    }
+                }
+                IRInstArray out;
+                out.cap = fn->insts.len + (m_end - m_start) + 8;
+                out.len = 0;
+                out.data = xmalloc(out.cap * sizeof(IRInst));
+                if (ends_br && mblk->end > 0) {
+                    opt_push_range(&out, fn->insts.data, mblk->end - 1);
+                    IRInst br1 = fn->insts.data[mblk->end - 1];
+                    br1.imm = tgt1;
+                    opt_push_inst_p(&out, &br1);
+                } else {
+                    opt_push_range(&out, fn->insts.data, mblk->end);
+                }
+                if (!ends_br) {
+                    opt_push_inst(&out, opt_make_inst(IR_BR, -1, -1, -1, tgt1,
+                                                      0, 0, 0, cbr->loc));
+                }
+                opt_push_inst(&out, opt_make_inst(IR_LABEL, -1, -1, -1, clone_lbl,
+                                                  0, 0, 0, cbr->loc));
+                for (size_t ii = m_start; ii < m_end; ii++) {
+                    IRInst cl = fn->insts.data[ii];
+                    if (cl.op == IR_DBG_VALUE) continue;
+                    if (cl.op != IR_ADDR && cl.a >= 0 && cl.a < nv) cl.a = vmap[cl.a];
+                    if (cl.op != IR_CBR && cl.b >= 0 && cl.b < nv) cl.b = vmap[cl.b];
+                    if (cl.op == IR_SELECT && cl.c >= 0 && cl.c < nv) cl.c = vmap[cl.c];
+                    if (cl.dst >= 0 && cl.dst < nv) cl.dst = vmap[cl.dst];
+                    if (cl.call_name) cl.call_name = xstrdup(cl.call_name);
+                    cl.call_args = ((void*)0); cl.call_arg_on_stack = ((void*)0);
+                    cl.call_arg_nbytes = ((void*)0); cl.asm_constraints = ((void*)0);
+                    cl.asm_clobbers = ((void*)0);
+                    opt_push_inst(&out, cl);
+                }
+                opt_push_inst(&out, opt_make_inst(IR_BR, -1, -1, -1, tgt0,
+                                                  0, 0, 0, cbr->loc));
+                if (fn->insts.len > mblk->end)
+                    opt_push_range(&out, fn->insts.data + mblk->end,
+                                   fn->insts.len - mblk->end);
+                runtime.free(fn->insts.data);
+                fn->insts = out;
+                runtime.free(vmap);
+                runtime.free(m_def);
+                did_one = 1;
+                total_changed = 1;
+                break;
+            }
+        }
+        runtime.free(known);
+        runtime.free(cbr_uses);
+        runtime.free(def_cnt);
+        cfg_free(&cfg);
+        if (!did_one) break;
+        scalar_opt_o1(fn);
+    }
+    return total_changed;
+}
+static int fn_has_potential_loop(const IRFunction *fn) {
+    if (!fn || fn->insts.len == 0) return 0;
+    int max_lbl = -1;
+    int has_br_or_cbr = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL && in->imm > max_lbl) max_lbl = (int)in->imm;
+        else if (in->op == IR_BR || in->op == IR_CBR) has_br_or_cbr = 1;
+        else if (in->op == IR_BR_TABLE || in->op == IR_JMP_PTR) return 1;
+    }
+    if (!has_br_or_cbr || max_lbl < 0) return 0;
+    if (max_lbl > 100000) return 1;
+    char *seen = xmalloc((size_t)(max_lbl + 1));
+    runtime.memset(seen, 0, (size_t)(max_lbl + 1));
+    int back = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL && in->imm >= 0 && in->imm <= max_lbl) {
+            seen[in->imm] = 1;
+        } else if (in->op == IR_BR) {
+            if (in->imm >= 0 && in->imm <= max_lbl && seen[in->imm]) { back = 1; break; }
+        } else if (in->op == IR_CBR) {
+            if ((in->imm >= 0 && in->imm <= max_lbl && seen[in->imm])
+                || (in->b >= 0 && in->b <= max_lbl && seen[in->b])) { back = 1; break; }
+        }
+    }
+    runtime.free(seen);
+    return back;
+}
+static int fn_count_cbr(const IRFunction *fn) {
+    int n = 0;
+    for (size_t i = 0; i < fn->insts.len; i++)
+        if (fn->insts.data[i].op == IR_CBR) n++;
+    return n;
+}
 void opt(IRModule *ir, int opt_level, int want_debug) {
-    ra_set_reserve_va_scratch(opt_level > 0);
+    ra_set_o1_mode(opt_level > 0);
+    codegen_set_o1_mode(opt_level > 0);
+    if (opt_level == 0) {
+        for (size_t i = 0; i < ir->functions.len; i++) {
+            IRFunction *fn = &ir->functions.data[i];
+            ra_set_reserve_va_scratch(0);
+            pin_scalar_allocas(fn);
+            scalar_cleanup(fn);
+            if (want_debug) {
+                ExtractedMarker *markers = ((void*)0);
+                int nmarkers = 0;
+                extract_markers(fn, &markers, &nmarkers);
+                fn->ra = reg_alloc(fn);
+                fn->ra_xmm = reg_alloc_xmm(fn);
+                if (nmarkers > 0) reinsert_markers(fn, markers, nmarkers);
+                runtime.free(markers);
+            } else {
+                fn->ra = reg_alloc(fn);
+                fn->ra_xmm = reg_alloc_xmm(fn);
+            }
+        }
+        ra_set_o1_mode(0);
+        return;
+    }
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
-        if (opt_level == 0)
-            pin_scalar_allocas(fn);
-        else
+        opt_unpin_cgoto_scalars(fn);
+        opt_mem2reg(fn, want_debug);
+        scalar_opt_o1(fn);
+        if (opt_sroa(fn)) {
             opt_mem2reg(fn, want_debug);
+            scalar_opt_o1(fn);
+        }
+    }
+    opt_inline_module(ir);
+    for (size_t i = 0; i < ir->functions.len; i++) {
+        IRFunction *fn = &ir->functions.data[i];
+        int has_loop = fn_has_potential_loop(fn);
+        int ch = 0;
+        if (opt_split_packed_i64(fn)) {
+            scalar_opt_o1(fn);
+            ch = 1;
+        }
+        if (has_loop && opt_loop_scalar_promote(ir, fn)) {
+            opt_mem2reg(fn, want_debug);
+            scalar_opt_o1(fn);
+            ch = 1;
+        }
+        if (opt_dist_gep(fn)) {
+            opt_reassoc_add(fn);
+            opt_gvn(fn);
+            scalar_opt_o1(fn);
+            ch = 1;
+        }
+        if (opt_local_mem(ir, fn)) { scalar_opt_o1(fn); ch = 1; }
+        if (opt_gvn(fn)) { scalar_opt_o1(fn); ch = 1; }
+        if (has_loop && opt_licm(fn)) {
+            opt_gvn(fn);
+            scalar_opt_o1(fn);
+            ch = 1;
+        }
+        if (has_loop && opt_dist_gep(fn)) {
+            opt_reassoc_add(fn);
+            opt_gvn(fn);
+            scalar_opt_o1(fn);
+            opt_licm(fn);
+            opt_gvn(fn);
+            scalar_opt_o1(fn);
+            ch = 1;
+        }
+        if (ch && opt_local_mem(ir, fn))
+            scalar_opt_o1(fn);
+        if (has_loop && opt_iv_sr(fn)) {
+            opt_iv_sr(fn);
+            opt_gvn(fn);
+            scalar_opt_o1(fn);
+        }
+        if (has_loop && opt_loop_rotate(fn)) {
+            scalar_opt_o1(fn);
+        }
+        if (has_loop && opt_nonneg_iv_divmod(fn)) {
+            scalar_opt_o1(fn);
+        }
+        if (opt_reassoc_add(fn)) {
+            scalar_opt_o1(fn);
+        }
+        if (has_loop && opt_loop_unroll2(fn)) {
+            scalar_opt_o1(fn);
+            if (opt_dist_gep(fn))
+                scalar_opt_o1(fn);
+            opt_local_mem(ir, fn);
+            opt_gvn(fn);
+            scalar_opt_o1(fn);
+        }
+        int ncbr = fn_count_cbr(fn);
+        if (ncbr >= 1 && opt_if_convert(fn, 0))
+            scalar_opt_o1(fn);
+        if (ncbr >= 2 && opt_jump_thread(fn))
+            scalar_opt_o1(fn);
+        if (ncbr >= 1 && opt_if_convert(fn, 1))
+            scalar_opt_o1(fn);
+        opt_pair_divmod(fn);
+    }
+    ra_set_reserve_va_scratch(1);
+    for (size_t i = 0; i < ir->functions.len; i++) {
+        IRFunction *fn = &ir->functions.data[i];
+        (void)fn_uses_va_arg;
         if (want_debug) {
-            scalar_cleanup(fn);
             ExtractedMarker *markers = ((void*)0);
             int nmarkers = 0;
             extract_markers(fn, &markers, &nmarkers);
             fn->ra = reg_alloc(fn);
             fn->ra_xmm = reg_alloc_xmm(fn);
-            if (nmarkers > 0)
-                reinsert_markers(fn, markers, nmarkers);
+            if (nmarkers > 0) reinsert_markers(fn, markers, nmarkers);
             runtime.free(markers);
         } else {
-            scalar_cleanup(fn);
             fn->ra = reg_alloc(fn);
             fn->ra_xmm = reg_alloc_xmm(fn);
         }
     }
     ra_set_reserve_va_scratch(0);
+    ra_set_o1_mode(0);
 }

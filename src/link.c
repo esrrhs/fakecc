@@ -258,11 +258,108 @@ static size_t so_symbol_lookup(const char **lib_paths, size_t npaths,
 
 typedef struct { int defined; int shndx; size_t value; uint8_t binding; uint8_t type; } LinkSymInfo;
 
+/* One slot per defined symbol name.  cls is the best export seen so far
+ * (2 = STB_GLOBAL, 1 = STB_WEAK, 0 = SHN_COMMON, -1 = local only) and
+ * gsi is the earliest symbol of that class, matching a forward scan.
+ * any_defined is every defined name, including STB_LOCAL. */
+typedef struct {
+    const char *name;
+    size_t gsi;
+    int cls;
+    int any_defined;
+} ExpSlot;
+
+static ExpSlot *g_exp;
+static size_t g_exp_mask;
+
+static unsigned exp_hash(const char *s) {
+    unsigned h = 2166136261u;
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static ExpSlot *exp_slot(const char *nm, int insert) {
+    size_t n;
+    if (!g_exp || !nm) return NULL;
+    for (n = 0; n <= g_exp_mask; n++) {
+        ExpSlot *s = &g_exp[(exp_hash(nm) + (unsigned)n) & g_exp_mask];
+        if (!s->name) {
+            if (!insert) return NULL;
+            s->name = nm;
+            s->gsi = (size_t)-1;
+            s->cls = -1;
+            s->any_defined = 0;
+            return s;
+        }
+        if (strcmp(s->name, nm) == 0) return s;
+    }
+    return NULL;
+}
+
+/* The self-host link resolves every relocation by name.  Scanning every
+ * module symbol for each one is quadratic in the compiler's own symbol
+ * table and is most of a fakecc -O0 link. */
+static void export_index_build(EmitModule **mods, size_t nmods,
+                               const size_t *mod_sym_base,
+                               const LinkSymInfo *sinfo, size_t total_syms) {
+    size_t cap = 16;
+    size_t mi, mj;
+    free(g_exp);
+    g_exp = NULL;
+    while (cap < total_syms * 2 + 16) cap *= 2;
+    g_exp = calloc(cap, sizeof(ExpSlot));
+    if (!g_exp) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
+    g_exp_mask = cap - 1;
+    for (mi = 0; mi < nmods; mi++) {
+        EmitModule *om = mods[mi];
+        for (mj = 0; mj < om->num_syms; mj++) {
+            size_t ogsi = mod_sym_base[mi] + mj;
+            int cls, sh;
+            uint8_t b;
+            ExpSlot *s;
+            if (!sinfo[ogsi].defined || !om->syms[mj].name) continue;
+            s = exp_slot(om->syms[mj].name, 1);
+            if (!s) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
+            s->any_defined = 1;
+            sh = sinfo[ogsi].shndx;
+            b = sinfo[ogsi].binding;
+            cls = -1;
+            if (sh == SHN_COMMON) cls = 0;
+            else if (b == STB_GLOBAL) cls = 2;
+            else if (b == STB_WEAK) cls = 1;
+            if (cls > s->cls) {
+                s->cls = cls;
+                s->gsi = ogsi;
+            }
+        }
+    }
+}
+
+static void export_index_free(void) {
+    free(g_exp);
+    g_exp = NULL;
+    g_exp_mask = 0;
+}
+
+static int export_any_defined(const char *nm) {
+    ExpSlot *s = exp_slot(nm, 0);
+    return s && s->any_defined;
+}
+
 /* Prefer STB_GLOBAL, then STB_WEAK, then SHN_COMMON. */
 static size_t find_export_gsi(EmitModule **mods, size_t n, const size_t *mod_sym_base,
                               const LinkSymInfo *sinfo, const char *nm) {
     size_t best_g = (size_t)-1, best_w = (size_t)-1, best_c = (size_t)-1;
+    ExpSlot *hit;
     if (!nm || !nm[0]) return (size_t)-1;
+    if (g_exp) {
+        hit = exp_slot(nm, 0);
+        if (!hit || hit->cls < 0) return (size_t)-1;
+        return hit->gsi;
+    }
     for (size_t mi = 0; mi < n; mi++) {
         EmitModule *om = mods[mi];
         for (size_t mj = 0; mj < om->num_syms; mj++) {
@@ -1003,6 +1100,27 @@ static size_t emit_plt_entry(Buffer *code, size_t idx, size_t plt0_off,
 /* emit_link                                                           */
 /* ================================================================== */
 
+/* Snapshot the destination length inside this function.  In the big
+ * linker, a copy of that length taken before buffer_append was read back
+ * as the post-append length, so new constructor slots kept priority 0
+ * and ran in source order. */
+static void append_prio_array(Buffer *dst, const Buffer *src, int **concat_prio,
+                              const int *src_prio) {
+    size_t before = dst->len;
+    buffer_append(dst, src->data, src->len);
+    size_t nnew = dst->len / 8;
+    size_t nold = before / 8;
+    if (nnew == 0) return;
+    *concat_prio = realloc(*concat_prio, nnew * sizeof(int));
+    if (!*concat_prio) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
+    for (size_t s = nold; s < nnew; s++)
+        (*concat_prio)[s] = INIT_PRIO_DEFAULT;
+    if (src_prio && src->len > 0) {
+        size_t ms = src->len / 8;
+        memcpy(*concat_prio + nold, src_prio, ms * sizeof(int));
+    }
+}
+
 typedef struct { int prio; size_t idx; } ArrSlotOrd;
 
 /* Stable sort of 8-byte constructor/destructor slots by priority (smaller first).
@@ -1177,40 +1295,10 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
         tbss_size += m->tbss_size;
         pad_buf_to(&initarr, m->init_array_align ? m->init_array_align : 8);
         mod_init_off[i] = initarr.len;
-        {
-            size_t before = initarr.len;
-            buffer_append(&initarr, m->init_array.data, m->init_array.len);
-            size_t nnew = initarr.len / 8;
-            size_t nold = before / 8;
-            if (nnew > 0) {
-                concat_init_prio = realloc(concat_init_prio, nnew * sizeof(int));
-                if (!concat_init_prio) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
-                for (size_t s = nold; s < nnew; s++)
-                    concat_init_prio[s] = INIT_PRIO_DEFAULT;
-                if (m->init_prio) {
-                    size_t ms = m->init_array.len / 8;
-                    memcpy(concat_init_prio + nold, m->init_prio, ms * sizeof(int));
-                }
-            }
-        }
+        append_prio_array(&initarr, &m->init_array, &concat_init_prio, m->init_prio);
         pad_buf_to(&finiarr, m->fini_array_align ? m->fini_array_align : 8);
         mod_fini_off[i] = finiarr.len;
-        {
-            size_t before = finiarr.len;
-            buffer_append(&finiarr, m->fini_array.data, m->fini_array.len);
-            size_t nnew = finiarr.len / 8;
-            size_t nold = before / 8;
-            if (nnew > 0) {
-                concat_fini_prio = realloc(concat_fini_prio, nnew * sizeof(int));
-                if (!concat_fini_prio) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
-                for (size_t s = nold; s < nnew; s++)
-                    concat_fini_prio[s] = INIT_PRIO_DEFAULT;
-                if (m->fini_prio) {
-                    size_t ms = m->fini_array.len / 8;
-                    memcpy(concat_fini_prio + nold, m->fini_prio, ms * sizeof(int));
-                }
-            }
-        }
+        append_prio_array(&finiarr, &m->fini_array, &concat_fini_prio, m->fini_prio);
     }
     size_t *init_remap = NULL, *fini_remap = NULL;
     sort_array_slots(&initarr, concat_init_prio, &init_remap);
@@ -1241,6 +1329,7 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
             sinfo[gsi].defined = (m->syms[j].shndx != SECT_UNDEF);
         }
     }
+    export_index_build(mods, n, mod_sym_base, sinfo, total_syms);
 
     /* Tentative COMMON (SHN_COMMON) symbols share one BSS slot per name
      * unless a real GLOBAL/WEAK definition exists.  st_value is alignment. */
@@ -1354,19 +1443,7 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
             if (reloc_ext_idx[gsi] >= 0) continue;
             const char *nm = m->syms[m->data_relocs[r].sym].name
                              ? m->syms[m->data_relocs[r].sym].name : "";
-            int resolved = 0;
-            for (size_t mi = 0; mi < n && !resolved; mi++) {
-                EmitModule *om = mods[mi];
-                for (size_t mj = 0; mj < om->num_syms; mj++) {
-                    size_t ogsi = mod_sym_base[mi] + mj;
-                    if (sinfo[ogsi].defined && om->syms[mj].name
-                        && strcmp(om->syms[mj].name, nm) == 0) {
-                        resolved = 1;
-                        break;
-                    }
-                }
-            }
-            if (!resolved)
+            if (!export_any_defined(nm))
                 reloc_ext_idx[gsi] = ext_find_or_add(&ext_list, &num_ext, nm);
         }
     }
@@ -3117,6 +3194,7 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
     free(mod_text_off); free(mod_rodata_off); free(mod_data_off); free(mod_bss_off);
     free(mod_tdata_off); free(mod_tbss_off); free(mod_init_off); free(mod_fini_off);
     free(mod_sym_base); free(sym_addr); free(sinfo); free(reloc_ext_idx);
+    export_index_free();
     free(commons);
     free(reloc_data_abs_idx); free(reloc_data_got_idx);
     free(reloc_tls_ie_idx); free(tls_ie_gsi); free(tls_ie_name); free(tls_ie_tpoff);

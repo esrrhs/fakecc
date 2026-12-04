@@ -427,6 +427,12 @@ void a64_cset(A64Asm *a, int rd, int cond, int is64) {
     a64_word(a, w);
 }
 
+void a64_csel(A64Asm *a, int rd, int rn, int rm, int cond, int is64) {
+    uint32_t w = (is64 ? 0x9A800000u : 0x1A800000u)
+               | RM(rm) | ((unsigned)cond << 12) | RN(rn) | RD(rd);
+    a64_word(a, w);
+}
+
 /* MVN: ORN Xd, XZR, Xm. */
 void a64_mvn(A64Asm *a, int rd, int rm, int is64) {
     uint32_t w = (is64 ? 0xAA2003E0u : 0x2A2003E0u) | RM(rm) | RD(rd);

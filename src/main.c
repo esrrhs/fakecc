@@ -26,10 +26,24 @@
 #define rt_mkdir_one(p) mkdir((p), 0755)
 #endif
 
-#if defined(__SANITIZE_ADDRESS__) || defined(__has_feature)
+/* Leak detection is off only for a real ASan build.
+ * `defined(__has_feature)` is true for every Clang run, and macOS `gcc` is
+ * Clang, so that test pulled this function into v0/main.c and failed the
+ * bootstrap source sync.  GCC sets `__SANITIZE_ADDRESS__`; Clang reports
+ * `__has_feature(address_sanitizer)`.  Neither is set by `cc -E`. */
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define FAKECC_ASAN 1
+#  endif
+#endif
+#ifdef __SANITIZE_ADDRESS__
+#  define FAKECC_ASAN 1
+#endif
+#ifdef FAKECC_ASAN
 const char *__asan_default_options(void) {
     return "detect_leaks=0";
 }
+#undef FAKECC_ASAN
 #endif
 
 static char *read_file(const char *path) {
@@ -1249,7 +1263,14 @@ int main(int argc, char **argv) {
              * own relocations, and this is exactly what a `-c` input looks
              * like to the rest of the link. */
             if (is_rt) emit_set_object_mode(1);
-            if (lower_tu(&pp->files[f], fake, &mods[mi], opt_level, want_debug, &pkg) != FAKECC_OK)
+            /* User -O0 stays -O0.  The builtin runtime is the same code a
+             * default -O1 link already compiles; an -O0 memcpy/malloc/strcmp
+             * is what makes a fakecc -O0 compiler lose the self-host gate
+             * to the gcc -O0 compiler, which links libc. */
+            int file_opt = opt_level;
+            if (strcmp(pp->name, rt_pkg_name()) == 0 && file_opt < 1)
+                file_opt = 1;
+            if (lower_tu(&pp->files[f], fake, &mods[mi], file_opt, want_debug, &pkg) != FAKECC_OK)
                 exit(1);
             if (is_rt) {
                 emit_set_object_mode(0);

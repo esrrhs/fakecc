@@ -25,13 +25,27 @@ int scalar_dce(IRFunction *fn);
  * 0-x→-x, etc.).  Returns 1 if any substitution was made. */
 int scalar_peephole(IRFunction *fn);
 
+/* Copy propagation: replace uses of single-def COPYs and trivial phis
+ * with their source values when the source is not redefined along the way.
+ * Returns 1 if any substitution was made. */
+int scalar_copyprop(IRFunction *fn);
+
+/* CFG simplification: fold constant/degenerate CBRs, remove fallthrough
+ * BRs, and drop unreachable blocks (when no computed goto is present).
+ * Returns 1 if any change was made. */
+int scalar_cfg_simplify(IRFunction *fn);
+
 /* Value renumbering: compact SSA value ids to tighten the stack frame.
  * Does not return a "changed" flag — always rewrites. */
 void scalar_renumber(IRFunction *fn);
 
 /* Run constfold, dce, and peephole iteratively to a fixed point,
  * then renumber values.  This is the recommended convenience entry
- * point for the scalar optimization phase. */
+ * point for the scalar optimization phase (-O0). */
 void scalar_cleanup(IRFunction *fn);
+
+/* Full -O1 scalar optimization loop: copyprop, constfold, peephole,
+ * cfg_simplify, and dce iterated to a fixed point, followed by renumber. */
+void scalar_opt_o1(IRFunction *fn);
 
 #endif /* FAKECC_SCALAR_OPT_H */
