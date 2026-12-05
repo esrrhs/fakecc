@@ -389,6 +389,100 @@ static void test_module_cache_and_modfile(void) {
     free(v1dir);
 }
 
+/* Minimal version selection: A wants C v1.2.0, B wants C v1.5.0, the main
+ * module imports C without a ref.  The build list must contain exactly one
+ * C, at v1.5.0, and the loaded Package must carry that version. */
+static void test_mvs_picks_max(void) {
+    char *root = make_root();
+    mkdir_nested(root, "example.com/a");
+    mkdir_nested(root, "example.com/b");
+    mkdir_nested(root, "example.com/c@v1.2.0");
+    mkdir_nested(root, "example.com/c@v1.5.0");
+    char adir[256], bdir[256], c12[256], c15[256];
+    snprintf(adir, sizeof adir, "%s/example.com/a", root);
+    snprintf(bdir, sizeof bdir, "%s/example.com/b", root);
+    snprintf(c12, sizeof c12, "%s/example.com/c@v1.2.0", root);
+    snprintf(c15, sizeof c15, "%s/example.com/c@v1.5.0", root);
+
+    free(write_file(adir, "a.c", "package a;\nint av(void) { return 1; }\n"));
+    free(write_file(adir, "fakecc.mod",
+                    "module example.com/a\nrequire example.com/c v1.2.0\n"));
+    free(write_file(bdir, "b.c", "package b;\nint bv(void) { return 2; }\n"));
+    free(write_file(bdir, "fakecc.mod",
+                    "module example.com/b\nrequire example.com/c v1.5.0\n"));
+    free(write_file(c12, "c.c", "package c;\nint cv(void) { return 12; }\n"));
+    free(write_file(c15, "c.c", "package c;\nint cv(void) { return 15; }\n"));
+    char *mainc = write_file(root, "mvs.c",
+        "package main;\n"
+        "import \"example.com/a\";\n"
+        "import \"example.com/b\";\n"
+        "import \"example.com/c\";\n"
+        "int main(void) { return a.av() + b.bv() + c.cv(); }\n");
+
+    PkgContext ctx;
+    pkg_ctx_init(&ctx);
+    pkg_ctx_add_path(&ctx, root);
+    pkg_ctx_set_offline(&ctx, 1);
+    const char *files[1];
+    files[0] = mainc;
+    T_ASSERT(pkg_ctx_resolve_modules(&ctx, files, 1) == FAKECC_OK);
+
+    const PkgModule *mod = pkg_find_module(&ctx, "example.com/c");
+    T_ASSERT(mod != NULL);
+    T_ASSERT(mod->version != NULL);
+    T_ASSERT_STR_EQ(mod->version, "v1.5.0");
+    T_ASSERT(strstr(mod->dir, "c@v1.5.0") != NULL);
+
+    SourceLoc loc = {0};
+    Package *pc = pkg_load_spec(&ctx, "example.com/c", NULL, NULL, loc);
+    T_ASSERT(pc != NULL);
+    T_ASSERT(pc->ref != NULL);
+    T_ASSERT_STR_EQ(pc->ref, "v1.5.0");
+    T_ASSERT(pkg_find_func(pc, "cv") != NULL);
+
+    /* Looking the same path up again at the selected version is a hit; a
+     * different version is never silently reused. */
+    T_ASSERT(pkg_find_path_ver(&ctx, "example.com/c", "v1.5.0") == pc);
+    T_ASSERT(pkg_find_path_ver(&ctx, "example.com/c", "v1.2.0") == NULL);
+
+    free(mainc);
+    pkg_ctx_free(&ctx);
+}
+
+/* An unversioned import of a dependency's dependency resolves to the
+ * version the graph selected, not to HEAD. */
+static void test_transitive_requirement(void) {
+    char *root = make_root();
+    mkdir_nested(root, "example.com/a");
+    mkdir_nested(root, "example.com/c@v1.0.0");
+    char adir[256], cdir[256];
+    snprintf(adir, sizeof adir, "%s/example.com/a", root);
+    snprintf(cdir, sizeof cdir, "%s/example.com/c@v1.0.0", root);
+    free(write_file(adir, "a.c", "package a;\nint av(void) { return 1; }\n"));
+    free(write_file(adir, "fakecc.mod",
+                    "module example.com/a\nrequire example.com/c v1.0.0\n"));
+    free(write_file(cdir, "c.c", "package c;\nint cv(void) { return 9; }\n"));
+    char *mainc = write_file(root, "t.c",
+        "package main;\n"
+        "import \"example.com/a\";\n"
+        "import \"example.com/c\";\n"
+        "int main(void) { return a.av() + c.cv(); }\n");
+
+    PkgContext ctx;
+    pkg_ctx_init(&ctx);
+    pkg_ctx_add_path(&ctx, root);
+    pkg_ctx_set_offline(&ctx, 1);
+    const char *files[1];
+    files[0] = mainc;
+    T_ASSERT(pkg_ctx_resolve_modules(&ctx, files, 1) == FAKECC_OK);
+    const PkgModule *mod = pkg_find_module(&ctx, "example.com/c");
+    T_ASSERT(mod != NULL && mod->version != NULL);
+    T_ASSERT_STR_EQ(mod->version, "v1.0.0");
+
+    free(mainc);
+    pkg_ctx_free(&ctx);
+}
+
 int main(void) {
     test_load_and_export();
     test_cycle_detected();
@@ -396,5 +490,7 @@ int main(void) {
     test_pkg_typedef_enum();
     test_go_style_imports();
     test_module_cache_and_modfile();
+    test_mvs_picks_max();
+    test_transitive_requirement();
     return t_finalize();
 }

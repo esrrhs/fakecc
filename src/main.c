@@ -162,10 +162,16 @@ static void usage(void) {
             "  --offline       never fetch remote packages (cache/local only)\n"
             "  --modfile=PATH  read module/require/replace rules (default: find\n"
             "                  fakecc.mod in this directory or a parent)\n"
+            "  --mod=MODE      readonly (never rewrite fakecc.mod/fakecc.sum)\n"
+            "                  or mod (the default: update them when needed)\n"
             "  FAKECC_RT       override path to the runtime/ directory\n"
             "  FAKECC_PKG      colon-separated package search path\n"
             "  FAKECC_MODCACHE module cache root for remote imports\n"
-            "  FAKECC_PKG_OFFLINE  disable network fetching\n");
+            "  FAKECC_PKG_OFFLINE  disable network fetching\n"
+            "\n"
+            "module commands:\n"
+            "  fakecc mod <tidy|graph|list|verify|download>\n"
+            "  fakecc get <module>[@<version>|@latest] [-u]\n");
     exit(1);
 }
 
@@ -665,6 +671,126 @@ static char *find_modfile_upwards(void) {
     return NULL;
 }
 
+/* `fakecc mod ...`: module maintenance, which takes no source inputs. */
+/* `fakecc get` shares the module setup with `fakecc mod`, then edits the
+ * module file and downloads what it now requires. */
+static int run_get_subcommand(int argc, char **argv) {
+    PkgContext pkg;
+    pkg_ctx_init(&pkg);
+    add_pkg_env_paths(&pkg);
+    const char *explicit_modfile = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strncmp(argv[i], "--pkg-cache=", 12) == 0)
+            pkg_ctx_set_cache_dir(&pkg, argv[i] + 12);
+        else if (strncmp(argv[i], "--modfile=", 10) == 0)
+            explicit_modfile = argv[i] + 10;
+        else if (strcmp(argv[i], "--offline") == 0)
+            pkg_ctx_set_offline(&pkg, 1);
+        else if (strncmp(argv[i], "--mod=", 6) == 0
+                 && strcmp(argv[i] + 6, "readonly") == 0)
+            pkg.mod_readonly = 1;
+    }
+    const char *cache_env = getenv("FAKECC_MODCACHE");
+    if (cache_env && cache_env[0]) pkg_ctx_set_cache_dir(&pkg, cache_env);
+    if (getenv("FAKECC_PKG_OFFLINE")) pkg_ctx_set_offline(&pkg, 1);
+
+    char *modfile = explicit_modfile ? xstrdup(explicit_modfile)
+                                     : find_modfile_upwards();
+    if (!modfile) {
+        fprintf(stderr, "fakecc get: no fakecc.mod found\n");
+        pkg_ctx_free(&pkg);
+        return 1;
+    }
+    if (pkg_ctx_load_modfile(&pkg, modfile) != 0) {
+        fprintf(stderr, "fakecc get: cannot read '%s'\n", modfile);
+        free(modfile);
+        pkg_ctx_free(&pkg);
+        return 1;
+    }
+    char *mdir = dir_of(modfile);
+    size_t sn = strlen(mdir) + 16;
+    char *sum = xmalloc(sn);
+    snprintf(sum, sn, "%s/fakecc.sum", mdir);
+    free(mdir);
+    free(modfile);
+    pkg.sum_path = sum;
+
+    char *args[16];
+    int nargs = 0;
+    for (int i = 0; i < argc && nargs < 16; i++) {
+        if (strncmp(argv[i], "--", 2) == 0) continue;
+        args[nargs++] = argv[i];
+    }
+    int rc = pkg_get_command(&pkg, nargs, args);
+    pkg_ctx_free(&pkg);
+    return rc;
+}
+
+static int run_mod_subcommand(int argc, char **argv) {
+    PkgContext pkg;
+    pkg_ctx_init(&pkg);
+    add_pkg_env_paths(&pkg);
+    const char *explicit_modfile = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strncmp(argv[i], "--pkg-cache=", 12) == 0)
+            pkg_ctx_set_cache_dir(&pkg, argv[i] + 12);
+        else if (strncmp(argv[i], "--modfile=", 10) == 0)
+            explicit_modfile = argv[i] + 10;
+        else if (strcmp(argv[i], "--offline") == 0)
+            pkg_ctx_set_offline(&pkg, 1);
+        else if (strncmp(argv[i], "--mod=", 6) == 0
+                 && strcmp(argv[i] + 6, "readonly") == 0)
+            pkg.mod_readonly = 1;
+    }
+    const char *cache_env = getenv("FAKECC_MODCACHE");
+    if (cache_env && cache_env[0]) pkg_ctx_set_cache_dir(&pkg, cache_env);
+    if (getenv("FAKECC_PKG_OFFLINE")) pkg_ctx_set_offline(&pkg, 1);
+
+    char *modfile = explicit_modfile ? xstrdup(explicit_modfile)
+                                     : find_modfile_upwards();
+    if (!modfile) {
+        fprintf(stderr, "fakecc mod: no fakecc.mod found\n");
+        pkg_ctx_free(&pkg);
+        return 1;
+    }
+    if (pkg_ctx_load_modfile(&pkg, modfile) != 0) {
+        fprintf(stderr, "fakecc mod: cannot read '%s'\n", modfile);
+        free(modfile);
+        pkg_ctx_free(&pkg);
+        return 1;
+    }
+    char *mdir = dir_of(modfile);
+    size_t sn = strlen(mdir) + 16;
+    char *sum = xmalloc(sn);
+    snprintf(sum, sn, "%s/fakecc.sum", mdir);
+    free(mdir);
+    free(modfile);
+    pkg.sum_path = sum;
+    /* Module commands work on the whole module, not one file. */
+    pkg.mod_scan_dir = 1;
+
+    /* Keep the subcommand and its non-option arguments only. */
+    char *sub[8];
+    int nsub = 0;
+    for (int i = 0; i < argc && nsub < 8; i++) {
+        if (argv[i][0] == '-' && argv[i][1] == '-') continue;
+        sub[nsub++] = argv[i];
+    }
+    if (nsub == 0) {
+        fprintf(stderr,
+                "usage: fakecc mod <tidy|graph|list|verify|download>\n");
+        pkg_ctx_free(&pkg);
+        return 2;
+    }
+    if (pkg_ctx_resolve_modules(&pkg, NULL, 0) != FAKECC_OK) {
+        pkg_ctx_free(&pkg);
+        return 1;
+    }
+    int rc = pkg_mod_command(&pkg, nsub, sub);
+    pkg_ctx_free(&pkg);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     int compile_only = 0;
     int nasm_fmt = -1; /* -1 unset, 0=bin, 1=elf64 */
@@ -686,7 +812,15 @@ int main(int argc, char **argv) {
     int x86_vec_enable = 0;          /* -mavx / -mavx512f explicitly requested */
     const char *cli_cache = NULL;    /* --pkg-cache=DIR */
     const char *cli_modfile = NULL;  /* --modfile=PATH */
+    const char *cli_mod = NULL;      /* --mod=MODE */
     int cli_offline = 0;             /* --offline */
+
+    /* `fakecc mod ...` is a maintenance command, not a compile: dispatch it
+     * before the compile driver's argument checks. */
+    if (argc >= 2 && strcmp(argv[1], "mod") == 0)
+        return run_mod_subcommand(argc - 2, argv + 2);
+    if (argc >= 2 && strcmp(argv[1], "get") == 0)
+        return run_get_subcommand(argc - 2, argv + 2);
 
     /* Pre-scan for --target so library name resolution (-l, .so/.dylib) can be
      * target-aware before the main argument parsing loop. */
@@ -730,6 +864,8 @@ int main(int argc, char **argv) {
             cli_offline = 1;
         } else if (strncmp(argv[i], "--modfile=", 10) == 0) {
             cli_modfile = argv[i] + 10;
+        } else if (strncmp(argv[i], "--mod=", 6) == 0) {
+            cli_mod = argv[i] + 6;
         } else if (strcmp(argv[i], "-f") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "fakecc: -f needs an argument\n");
@@ -960,10 +1096,21 @@ int main(int argc, char **argv) {
     if (cli_cache) pkg_ctx_set_cache_dir(&pkg, cli_cache);
     if (cli_offline || getenv("FAKECC_PKG_OFFLINE"))
         pkg_ctx_set_offline(&pkg, 1);
+    if (cli_mod && strcmp(cli_mod, "readonly") == 0)
+        pkg.mod_readonly = 1;
     char *modfile = cli_modfile ? xstrdup(cli_modfile) : find_modfile_upwards();
     if (modfile) {
-        if (pkg_ctx_load_modfile(&pkg, modfile) != 0)
+        if (pkg_ctx_load_modfile(&pkg, modfile) != 0) {
             fprintf(stderr, "fakecc: warning: cannot read '%s'\n", modfile);
+        } else {
+            /* fakecc.sum lives next to the module file, like go.sum. */
+            char *mdir = dir_of(modfile);
+            size_t sn = strlen(mdir) + 16;
+            char *sum = xmalloc(sn);
+            snprintf(sum, sn, "%s/fakecc.sum", mdir);
+            free(mdir);
+            pkg.sum_path = sum;
+        }
         free(modfile);
     }
 
@@ -980,6 +1127,23 @@ int main(int argc, char **argv) {
         char *d = dir_of(inputs[i]);
         pkg_ctx_add_path(&pkg, d);
         free(d);
+    }
+
+    /* Resolve the module graph before parsing anything: minimal version
+     * selection needs the whole graph, and a version chosen after a package
+     * was already compiled could not be applied. */
+    {
+        const char **files = malloc((size_t)(ninputs + 1) * sizeof(char *));
+        int nfiles = 0;
+        for (int i = 0; i < ninputs; i++) {
+            if (is_obj_input(inputs[i]) || is_asm_input(inputs[i])) continue;
+            files[nfiles++] = inputs[i];
+        }
+        if (pkg_ctx_resolve_modules(&pkg, files, nfiles) != FAKECC_OK) {
+            free(files);
+            exit(1);
+        }
+        free(files);
     }
 
     /* Local-Exec TPOFF32 only for final ELF executables.  Relocatable

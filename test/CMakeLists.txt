@@ -147,6 +147,10 @@ add_executable(test_pkg unit/test_pkg.c)
 target_link_libraries(test_pkg PRIVATE fakecc_core test_framework)
 add_test(NAME test_pkg COMMAND test_pkg)
 
+add_executable(test_version unit/test_version.c)
+target_link_libraries(test_version PRIVATE fakecc_core test_framework)
+add_test(NAME test_version COMMAND test_version)
+
 add_executable(test_die_at unit/test_die_at.c)
 target_link_libraries(test_die_at PRIVATE fakecc_core test_framework)
 add_test(NAME test_die_at COMMAND test_die_at)
@@ -276,3 +280,11 @@ add_test(NAME e2e_pkg_import
          COMMAND bash ${CMAKE_SOURCE_DIR}/test/e2e/run_pkg_import_e2e.sh $<TARGET_FILE:fakecc>
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 set_tests_properties(e2e_pkg_import PROPERTIES TIMEOUT 300)
+
+# Module workflows: pseudo-versions from branch/commit pins, subdirectory
+# modules with <subdir>/vX.Y.Z tags, fakecc get, strict semver, cache
+# hashing and case escaping.  Same insteadOf trick, no network needed.
+add_test(NAME e2e_pkg_modules
+         COMMAND bash ${CMAKE_SOURCE_DIR}/test/e2e/run_pkg_modules_e2e.sh $<TARGET_FILE:fakecc>
+         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(e2e_pkg_modules PROPERTIES TIMEOUT 300)
