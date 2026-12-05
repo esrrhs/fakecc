@@ -7243,6 +7243,195 @@ static int opt_if_convert(IRFunction *fn, int allow_diamond) {
     return total_changed;
 }
 
+
+
+/* Peel a short unique-def COPY chain (at most `max_hops`). */
+static IRValue opt_sca_peel_copy(const IRFunction *fn, const int *udef,
+                                 const int *def_cnt, IRValue v, int max_hops) {
+    int nv = fn->next_value_id;
+    for (int h = 0; h < max_hops && v >= 0 && v < nv
+         && udef[v] >= 0 && def_cnt[v] == 1; h++) {
+        const IRInst *d = &fn->insts.data[udef[v]];
+        if (d->op != IR_COPY || d->a < 0 || d->a >= nv) break;
+        v = d->a;
+    }
+    return v;
+}
+
+/* opt_select_cond_add — SELECT(ADD(base, addend), base, c) with c in {0,1}
+ * becomes ADD(base, BAND(addend, NEG(c))) (gcc-style negl/and).  Accepts a
+ * single COPY wrapper on the false arm or on either ADD operand so the
+ * if-convert shape SELECT(ADD(v,a), COPY(v), c) matches. */
+static int opt_select_cond_add(IRFunction *fn) {
+    if (!g_opt_o2_mode || !fn || fn->next_value_id <= 0 || fn->insts.len == 0)
+        return 0;
+    int nv = fn->next_value_id;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    memset(def_cnt, 0, (size_t)nv * sizeof(int));
+    memset(udef, -1, (size_t)nv * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRValue d = fn->insts.data[i].dst;
+        if (d < 0 || d >= nv) continue;
+        def_cnt[d]++;
+        if (udef[d] < 0) udef[d] = (int)i;
+    }
+
+    int changed = 0;
+    IRInstArray out;
+    out.data = xmalloc((fn->insts.len * 2 + 8) * sizeof(IRInst));
+    out.len = 0;
+    out.cap = fn->insts.len * 2 + 8;
+
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst in = fn->insts.data[i];
+        if (in.op != IR_SELECT || in.is_float || (in.width != 4 && in.width != 8)
+            || in.a < 0 || in.a >= nv || in.b < 0 || in.b >= nv
+            || in.c < 0 || in.c >= nv) {
+            opt_push_inst(&out, in);
+            continue;
+        }
+        /* SELECT truth is nonzero/zero.  NEG(c) is only a valid all-ones
+         * mask when c is exactly 0 or 1.  Prove that before rewriting. */
+        {
+            IRValue cond = in.c;
+            int cdef = udef[cond];
+            int cond_is_01 = 0;
+            /* Peel COPY / TRUNC / ZEXT / SEXT so bit-and-1 and setcc results
+             * that were width-adjusted still count as 0/1. */
+            for (int hop = 0; hop < 6 && cdef >= 0 && def_cnt[cond] == 1; hop++) {
+                const IRInst *cd0 = &fn->insts.data[cdef];
+                int pop = (int)cd0->op;
+                if ((pop == IR_COPY || pop == IR_TRUNC || pop == IR_ZEXT
+                     || pop == IR_SEXT)
+                    && cd0->a >= 0 && cd0->a < nv) {
+                    cond = cd0->a;
+                    cdef = udef[cond];
+                    continue;
+                }
+                break;
+            }
+            if (cdef >= 0 && def_cnt[cond] == 1) {
+                const IRInst *cd = &fn->insts.data[cdef];
+                int cop = (int)cd->op;
+                /* After peel, compare/BAND width may be narrower than SELECT;
+                 * 0/1 still zero-extends safely into the NEG mask width. */
+                if (cop == IR_EQ || cop == IR_NE || cop == IR_LT || cop == IR_LE
+                    || cop == IR_GT || cop == IR_GE) {
+                    if (!cd->is_float)
+                        cond_is_01 = 1;
+                } else if (cop == IR_BAND && !cd->is_float) {
+                    int64_t imm = 0;
+                    int has_imm = 0;
+                    if (cd->a >= 0 && cd->a < nv && udef[cd->a] >= 0
+                        && fn->insts.data[udef[cd->a]].op == IR_CONST) {
+                        imm = fn->insts.data[udef[cd->a]].imm;
+                        has_imm = 1;
+                    } else if (cd->b >= 0 && cd->b < nv && udef[cd->b] >= 0
+                               && fn->insts.data[udef[cd->b]].op == IR_CONST) {
+                        imm = fn->insts.data[udef[cd->b]].imm;
+                        has_imm = 1;
+                    }
+                    if (has_imm && imm == 1)
+                        cond_is_01 = 1;
+                } else if (cop == IR_CONST && (cd->imm == 0 || cd->imm == 1)) {
+                    cond_is_01 = 1;
+                }
+            }
+            if (!cond_is_01) {
+                opt_push_inst(&out, in);
+                continue;
+            }
+            in.c = cond;
+        }
+        if (def_cnt[in.a] != 1 || udef[in.a] < 0) {
+            opt_push_inst(&out, in);
+            continue;
+        }
+        const IRInst *add = &fn->insts.data[udef[in.a]];
+        if (add->op != IR_ADD || add->is_float || add->width != in.width
+            || add->a < 0 || add->a >= nv || add->b < 0 || add->b >= nv) {
+            opt_push_inst(&out, in);
+            continue;
+        }
+
+        IRValue base = -1, addend = -1;
+        /* Reaching def of false arm: walk back to the latest def of in.b
+         * before this SELECT (handles multi-def phi-slot COPYs). */
+        int fdef = -1;
+        for (size_t j = i; j > 0; j--) {
+            if (fn->insts.data[j - 1].dst == in.b) { fdef = (int)(j - 1); break; }
+        }
+        IRValue fsrc = in.b;
+        if (fdef >= 0 && fn->insts.data[fdef].op == IR_COPY
+            && fn->insts.data[fdef].a >= 0)
+            fsrc = fn->insts.data[fdef].a;
+        /* Phi-web: false arm and ADD base may be distinct SSA ids that
+         * COPY-reach the same root (if-convert leaves both live). */
+        IRValue froot = opt_sca_peel_copy(fn, udef, def_cnt, fsrc, 4);
+        IRValue aroot = opt_sca_peel_copy(fn, udef, def_cnt, add->a, 4);
+        IRValue broot = opt_sca_peel_copy(fn, udef, def_cnt, add->b, 4);
+
+        if (add->a == in.b || add->a == fsrc || aroot == froot || aroot == in.b) {
+            base = add->a;
+            addend = add->b;
+        } else if (add->b == in.b || add->b == fsrc || broot == froot
+                   || broot == in.b) {
+            base = add->b;
+            addend = add->a;
+        }
+
+        if (base < 0) {
+            opt_push_inst(&out, in);
+            continue;
+        }
+
+        /* Only rewrite when the ADD feeding the SELECT is sole-use (the
+         * SELECT), so we do not leave a dead-but-live ADD with side uses. */
+        int add_uses = 0;
+        for (size_t j = 0; j < fn->insts.len; j++) {
+            const IRInst *u = &fn->insts.data[j];
+            if (u->a == in.a) add_uses++;
+            if (u->b == in.a) add_uses++;
+            if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == in.a)
+                add_uses++;
+            if (u->op == IR_CALL) {
+                for (int k = 0; k < u->call_nargs; k++)
+                    if (u->call_args[k] == in.a) add_uses++;
+            }
+        }
+        if (add_uses != 1) {
+            opt_push_inst(&out, in);
+            continue;
+        }
+
+        int w = in.width;
+        int uns = in.is_unsigned;
+        IRValue vneg = fn->next_value_id++;
+        IRValue vmask = fn->next_value_id++;
+        IRValue vadd = fn->next_value_id++;
+        opt_set_value_meta(fn, vneg, w, uns, 0);
+        opt_set_value_meta(fn, vmask, w, uns, 0);
+        opt_set_value_meta(fn, vadd, w, uns, 0);
+        /* Grow udef/def_cnt not needed — we only emit into out. */
+        opt_push_inst(&out, opt_make_inst(IR_NEG, vneg, in.c, -1, 0, w, uns, 0, in.loc));
+        opt_push_inst(&out, opt_make_inst(IR_BAND, vmask, addend, vneg, 0, w, uns, 0, in.loc));
+        opt_push_inst(&out, opt_make_inst(IR_ADD, vadd, base, vmask, 0, w, uns, 0, in.loc));
+        /* Keep SELECT's dst via COPY so later uses of the old SELECT id work. */
+        opt_push_inst(&out, opt_make_inst(IR_COPY, in.dst, vadd, -1, 0, w, uns, 0, in.loc));
+        changed = 1;
+    }
+    free(def_cnt);
+    free(udef);
+    if (!changed) {
+        free(out.data);
+        return 0;
+    }
+    free(fn->insts.data);
+    fn->insts = out;
+    return 1;
+}
+
 /* Hoist additive constants out of integer ADD chains:
  *   ADD(x, ADD(y, c)) -> ADD(ADD(x, y), c)
  *   ADD(ADD(x, c), y) -> ADD(ADD(x, y), c)
@@ -10074,6 +10263,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (ncbr >= 2 && opt_jump_thread(fn))
             scalar_opt_o1(fn);
         if (ncbr >= 1 && opt_if_convert(fn, 1))
+            scalar_opt_o1(fn);
+        if (g_opt_o2_mode && opt_select_cond_add(fn))
             scalar_opt_o1(fn);
         /* After inlining, IV, GEP distribution and if-conversion, pack
          * adjacent 4-int adds into a 16-byte IR_VADD (SSE paddd). */

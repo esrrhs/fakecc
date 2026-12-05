@@ -119,7 +119,7 @@ static void module_free(EmitModule *m) {
 
 static void usage(void) {
     fprintf(stderr,
-            "usage: fakecc [-c] [-shared] [-g] [-O0|-O1] [-mcmodel=small|kernel]\n"
+            "usage: fakecc [-c] [-shared] [-g] [-O0|-O1|-O2|-O3] [-mcmodel=small|kernel]\n"
             "              [--image-base=ADDR] [--kernel-multiboot]\n"
             "              [-T script|--script=path]\n"
             "              [-mavx|-mno-avx] [-mavx512f|-mno-avx512f]\n"
@@ -788,8 +788,13 @@ int main(int argc, char **argv) {
             opt_level = 0;
         } else if (strcmp(argv[i], "-O2") == 0) {
             opt_level = 2;
+        } else if (strcmp(argv[i], "-O3") == 0) {
+            /* -O3 currently shares the -O2 opt pipeline (g_opt_o2_mode is
+             * opt_level >= 2).  Kept as a distinct level so later passes can
+             * grow beyond -O2 without changing the flag again. */
+            opt_level = 3;
         } else if (argv[i][0] == '-' && argv[i][1] == 'O' && argv[i][2] != '\0') {
-            /* -O1/-O3/-Os/-Ofast use the baseline optimization pipeline. */
+            /* -O1/-Os/-Ofast use the baseline optimization pipeline. */
             opt_level = 1;
         } else if (strcmp(argv[i], "-nostdlib") == 0) {
             nostdlib = 1;
