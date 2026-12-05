@@ -85,6 +85,7 @@ enum IROpcode {
     IR_VBAND,
     IR_VBOR,
     IR_VBXOR,
+    IR_VNARROW,
     IR_SITOFP,
     IR_FPTOSI,
     IR_FPEXT,
@@ -964,6 +965,8 @@ struct RAResult {
     int num_spill_slots;
     int num_values;
     int stack_size;
+    unsigned char *remat;
+    int64_t *remat_imm;
 };typedef struct RAResult RAResult;
 struct RaRegClass {
     const int *regs;
@@ -982,6 +985,9 @@ RAResult *reg_alloc_xmm(const IRFunction *fn);
 void ra_result_free(RAResult *ra);
 void ra_set_reserve_va_scratch(int on);
 void ra_set_o1_mode(int on);
+void ra_set_o2_mode(int on);
+void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
+                            const uint32_t *xmm_masks, int count);
 enum A64GpReg {
     A64_X0 = 0, A64_X1 = 1, A64_X2 = 2, A64_X3 = 3,
     A64_X4 = 4, A64_X5 = 5, A64_X6 = 6, A64_X7 = 7,
@@ -1083,11 +1089,118 @@ typedef long fpos_t;
 typedef RaRegClass RegClass;
 static int ra_reserve_va_scratch = 0;
 static int ra_o1_mode = 0;
+static int ra_o2_mode = 0;
+static const char **ra_callee_names;
+static const uint32_t *ra_callee_gp_masks;
+static const uint32_t *ra_callee_xmm_masks;
+static int ra_callee_count;
+static int value_is_float_class(const IRFunction *fn, int v);
 void ra_set_reserve_va_scratch(int on) {
     ra_reserve_va_scratch = on ? 1 : 0;
 }
 void ra_set_o1_mode(int on) {
     ra_o1_mode = on ? 1 : 0;
+}
+void ra_set_o2_mode(int on) {
+    ra_o2_mode = on ? 1 : 0;
+}
+void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
+                            const uint32_t *xmm_masks, int count) {
+    ra_callee_names = names;
+    ra_callee_gp_masks = gp_masks;
+    ra_callee_xmm_masks = xmm_masks;
+    ra_callee_count = count > 0 ? count : 0;
+}
+static unsigned ra_inline_builtin_clobbers(const IRInst *inst,
+                                           const RegClass *cls,
+                                           int float_class) {
+    if (!ra_o2_mode || !inst || inst->op != IR_CALL || !inst->call_name)
+        return cls->caller_saved;
+    if (runtime.strcmp(inst->call_name, "va_start") != 0
+        && runtime.strcmp(inst->call_name, "va_arg") != 0
+        && runtime.strcmp(inst->call_name, "va_end") != 0)
+        return cls->caller_saved;
+    if (runtime.strcmp(inst->call_name, "va_start") == 0
+        || runtime.strcmp(inst->call_name, "va_end") == 0)
+        return 0;
+    if (float_class) {
+        if (!inst->is_float && !(inst->float_imm & 0x10))
+            return 0;
+        for (int i = 0; i < cls->nregs; i++)
+            if (cls->regs[i] == 0) return 1u << i;
+        return 0;
+    }
+    if (inst->imm > 0 && !inst->is_float) {
+        for (int i = 0; i < cls->nregs; i++)
+            if (cls->regs[i] == REG_RSI) return 1u << i;
+    }
+    return 0;
+}
+static int ra_lookup_callee(const IRInst *inst, uint32_t *gp_mask,
+                            uint32_t *xmm_mask) {
+    if (!ra_o2_mode || !inst || inst->op != IR_CALL || !inst->call_name)
+        return 0;
+    for (int i = 0; i < ra_callee_count; i++) {
+        if (ra_callee_names[i] && runtime.strcmp(ra_callee_names[i], inst->call_name) == 0) {
+            if (gp_mask) *gp_mask = ra_callee_gp_masks[i];
+            if (xmm_mask) *xmm_mask = ra_callee_xmm_masks[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+static unsigned ra_physical_mask_to_colors(const RegClass *cls, uint32_t mask) {
+    unsigned out = 0;
+    for (int i = 0; i < cls->nregs; i++) {
+        int r = cls->regs[i];
+        if (r >= 0 && r < 32 && (mask & (1u << r)))
+            out |= 1u << i;
+    }
+    return out;
+}
+static unsigned ra_call_arg_clobbers(const IRFunction *fn, const IRInst *inst,
+                                     const RegClass *cls, int float_class,
+                                     int over) {
+    static const int gp_args[] = {
+        REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9
+    };
+    int gp = 0, xmm = 0;
+    unsigned mask = 0;
+    if (!inst->call_args) return 0;
+    for (int k = 0; k < inst->call_nargs; k++) {
+        IRValue av = inst->call_args[k];
+        if (inst->call_arg_on_stack && inst->call_arg_on_stack[k]) continue;
+        if (inst->call_arg_nbytes && inst->call_arg_nbytes[k] > 0) continue;
+        int is_xmm = av >= 0 && value_is_float_class(fn, av);
+        if (is_xmm) {
+            if (float_class && xmm < 8 && av != over)
+                mask |= ra_physical_mask_to_colors(cls, 1u << xmm);
+            xmm++;
+        } else {
+            if (!float_class && gp < 6 && av != over)
+                mask |= ra_physical_mask_to_colors(cls, 1u << gp_args[gp]);
+            gp++;
+        }
+    }
+    return mask;
+}
+static unsigned ra_call_clobbers(const IRFunction *fn, const IRInst *inst,
+                                 const RegClass *cls, int float_class,
+                                 int over) {
+    if (inst->call_name
+        && (runtime.strcmp(inst->call_name, "va_start") == 0
+            || runtime.strcmp(inst->call_name, "va_arg") == 0
+            || runtime.strcmp(inst->call_name, "va_end") == 0)) {
+        return ra_inline_builtin_clobbers(inst, cls, float_class);
+    }
+    uint32_t gp_mask = 0, xmm_mask = 0;
+    if (ra_lookup_callee(inst, &gp_mask, &xmm_mask)) {
+        unsigned mask = ra_physical_mask_to_colors(
+            cls, float_class ? xmm_mask : gp_mask);
+        mask |= ra_call_arg_clobbers(fn, inst, cls, float_class, over);
+        return mask;
+    }
+    return cls->caller_saved;
 }
 static const RaRegClasses *ra_classes_x86(void) {
     static const int GP_NO_R11[] = {
@@ -1316,7 +1429,8 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
             const IRInst *in = &fn->insts.data[i];
             int is_vec = (in->op == IR_VADD || in->op == IR_VSUB || in->op == IR_VMUL
                           || in->op == IR_VDIV || in->op == IR_VBAND
-                          || in->op == IR_VBOR || in->op == IR_VBXOR);
+                          || in->op == IR_VBOR || in->op == IR_VBXOR
+                          || in->op == IR_VNARROW);
             if (in->dst >= 0 && in->dst < nv && !is_vec)
                 def_cnt[in->dst]++;
             if (in->op == IR_CALL) {
@@ -1656,7 +1770,8 @@ static void liv_add_use(LiveInfo *l, int pt) {
 }
 static int ir_op_vec_store(int op) {
     return op == IR_VADD || op == IR_VSUB || op == IR_VMUL || op == IR_VDIV
-        || op == IR_VBAND || op == IR_VBOR || op == IR_VBXOR;
+        || op == IR_VBAND || op == IR_VBOR || op == IR_VBXOR
+        || op == IR_VNARROW;
 }
 static int add_gep_fold_extras(const IRFunction *fn, const int *def,
                                const IRInst *inst, IRValue *extra, int cap) {
@@ -1704,6 +1819,13 @@ static LiveInfo *compute_liveness(const IRFunction *fn) {
         if (inst->op == IR_CALL || inst->op == IR_ASM) {
             if (inst->op == IR_CALL && inst->call_callee >= 0 && inst->call_callee < nv)
                 liv_add_use(&liv[inst->call_callee], (int)i);
+            for (int k = 0; k < inst->call_nargs; k++) {
+                IRValue av = inst->call_args[k];
+                if (av >= 0 && av < nv) liv_add_use(&liv[av], (int)i);
+            }
+        } else if (inst->op == IR_VNARROW) {
+            if (inst->c >= 0 && inst->c < nv) liv_add_use(&liv[inst->c], (int)i);
+            if (inst->d >= 0 && inst->d < nv) liv_add_use(&liv[inst->d], (int)i);
             for (int k = 0; k < inst->call_nargs; k++) {
                 IRValue av = inst->call_args[k];
                 if (av >= 0 && av < nv) liv_add_use(&liv[av], (int)i);
@@ -1863,6 +1985,20 @@ static void compute_use_def(const IRFunction *fn, const CFG *cfg,
                         !bs_test(&def_b[bi], av))
                         bs_set(&use_b[bi], av);
                 }
+            } else if (inst->op == IR_VNARROW) {
+                IRValue extra[2] = { inst->c, inst->d };
+                for (int k = 0; k < 2; k++) {
+                    IRValue av = extra[k];
+                    if (av >= 0 && av < use_b[bi].nv
+                        && !bs_test(&def_b[bi], av))
+                        bs_set(&use_b[bi], av);
+                }
+                for (int k = 0; k < inst->call_nargs; k++) {
+                    IRValue av = inst->call_args[k];
+                    if (av >= 0 && av < use_b[bi].nv
+                        && !bs_test(&def_b[bi], av))
+                        bs_set(&use_b[bi], av);
+                }
             }
             if (inst->op == IR_LOAD_PTR || inst->op == IR_STORE_PTR) {
                 IRValue extra[12];
@@ -1990,10 +2126,13 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                 bs_set(&live, inst->a);
             if (inst->op == IR_CALL || inst->op == IR_ASM) {
                 for (int _wi = 0; _wi < (&live)->num_words; _wi++) if ((&live)->w[_wi] != 0) for (int _bi = 0, _base = _wi << 6; _bi < 64 && _base + _bi < (&live)->nv; _bi++) if (((&live)->w[_wi] >> _bi) & 1ULL) for (int over = _base + _bi, _once = 1; _once; _once = 0) {
+                    unsigned call_clobbers = (inst->op == IR_CALL)
+                        ? ra_call_clobbers(fn, inst, cls, float_class, (int)over)
+                        : cls->caller_saved;
                     if ((int)over != inst->dst && (int)over != inst->b &&
                         (int)over != inst->c && (int)over != inst->d &&
                         value_in_class(fn, (int)over, float_class, cls->exclude_16byte_ld))
-                        forbid_mask[over] |= cls->caller_saved;
+                        forbid_mask[over] |= call_clobbers;
                 }
             }
             if (inst->dst >= 0 && inst->dst < nv &&
@@ -2041,6 +2180,22 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                     IRValue av = inst->call_args[k];
                     if (av >= 0 && av < nv &&
                         value_in_class(fn, av, float_class, cls->exclude_16byte_ld))
+                        bs_set(&live, av);
+                }
+            } else if (inst->op == IR_VNARROW) {
+                IRValue extra[2] = { inst->c, inst->d };
+                for (int k = 0; k < 2; k++) {
+                    IRValue av = extra[k];
+                    if (av >= 0 && av < nv
+                        && value_in_class(fn, av, float_class,
+                                          cls->exclude_16byte_ld))
+                        bs_set(&live, av);
+                }
+                for (int k = 0; k < inst->call_nargs; k++) {
+                    IRValue av = inst->call_args[k];
+                    if (av >= 0 && av < nv
+                        && value_in_class(fn, av, float_class,
+                                          cls->exclude_16byte_ld))
                         bs_set(&live, av);
                 }
             }
@@ -2156,6 +2311,24 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                 if (inst->dst >= 0 && inst->dst < nv)
                     ig_add_edge(g, inst->c, inst->dst);
                 bs_clr(&live, inst->c);
+            }
+            if (inst->op == IR_VNARROW) {
+                IRValue vv[7] = { inst->a, inst->b, inst->c, inst->d,
+                                  inst->call_nargs > 0 ? inst->call_args[0] : -1,
+                                  inst->call_nargs > 1 ? inst->call_args[1] : -1,
+                                  inst->call_nargs > 2 ? inst->call_args[2] : -1 };
+                for (int q = 0; q < 7; q++) {
+                    if (vv[q] < 0 || vv[q] >= nv
+                        || !value_in_class(fn, vv[q], float_class,
+                                           cls->exclude_16byte_ld))
+                        continue;
+                    for (int r = q + 1; r < 7; r++) {
+                        if (vv[r] >= 0 && vv[r] < nv
+                            && value_in_class(fn, vv[r], float_class,
+                                              cls->exclude_16byte_ld))
+                            ig_add_edge(g, vv[q], vv[r]);
+                    }
+                }
             }
             if (inst->a >= 0 && inst->a < nv &&
                 value_in_class(fn, inst->a, float_class, cls->exclude_16byte_ld))
@@ -2413,11 +2586,21 @@ static int compute_spill_cost(int v, const LiveInfo *liv, const CFG *cfg,
         if (l->def_point >= 0 && (size_t)l->def_point < fn->insts.len) {
             int blk = inst_blk[l->def_point];
             cost += loop_weight(loop_depth[blk]);
+            if (loop_depth[blk] > 0) {
+                for (size_t i = 0; i < l->num_uses; i++) {
+                    int pt = l->use_points[i];
+                    int ub = (pt >= 0 && (size_t)pt < fn->insts.len) ? inst_blk[pt] : blk;
+                    if (ub != blk && loop_depth[ub] > 0) {
+                        cost *= 8;
+                        break;
+                    }
+                }
+            }
         }
         if (def_at && v >= 0 && v < fn->next_value_id && def_at[v] >= 0) {
             int dop = fn->insts.data[def_at[v]].op;
-            if (dop == IR_CONST)
-                cost = (cost + 3) / 4;
+            if (dop == IR_CONST && !fn->insts.data[def_at[v]].is_float)
+                cost = 1;
             else if (dop == IR_GADDR || dop == IR_GADDR_TLS || dop == IR_ADDR)
                 cost = 1;
         }
@@ -2472,6 +2655,25 @@ static void greedy_color(const InterfGraph *g, const int *order,
     for (int v = 0; v < n; v++)
         spill_cost[v] = compute_spill_cost(v, liv, cfg, fn, def_at,
                                            loop_depth, inst_blk);
+    if (ra_o1_mode && fn && n > 0) {
+        int *ndef = xmalloc((size_t)n * sizeof(int));
+        runtime.memset(ndef, 0, (size_t)n * sizeof(int));
+        for (size_t ii = 0; ii < fn->insts.len; ii++) {
+            int d = fn->insts.data[ii].dst;
+            if (d < 0 || d >= n) continue;
+            if (fn->insts.data[ii].op != IR_COPY || ndef[d] >= 3)
+                ndef[d] = 3;
+            else
+                ndef[d]++;
+        }
+        for (int v = 0; v < n; v++) {
+            if (ndef[v] == 2 && spill_cost[v] >= 8) {
+                int64_t c = (int64_t)spill_cost[v] * 32;
+                spill_cost[v] = c > 0x3fffffff ? 0x3fffffff : (int)c;
+            }
+        }
+        runtime.free(ndef);
+    }
     if (ra_o1_mode && fn && target_current()->arch == TARGET_ARCH_X86_64) {
         char *gep_cand = xmalloc((size_t)(n ? n : 1));
         int *dc = xmalloc((size_t)(n ? n : 1) * sizeof(int));
@@ -2869,10 +3071,36 @@ static void greedy_color(const InterfGraph *g, const int *order,
             int ch = 0;
             for (size_t i = 0; i < fn->insts.len; i++) {
                 const IRInst *in = &fn->insts.data[i];
-                if (in->op != IR_COPY) continue;
+                int two_addr = in->op == IR_ADD || in->op == IR_SUB || in->op == IR_MUL
+                            || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR
+                            || in->op == IR_SHL || in->op == IR_SHR || in->op == IR_ROL;
+                int comm = in->op == IR_ADD || in->op == IR_MUL
+                        || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR;
+                if (in->op != IR_COPY && !two_addr) continue;
                 int u = in->dst, w = in->a;
                 if (u < 0 || u >= n || w < 0 || w >= n || u == w) continue;
                 int cu = colors[u], cw = colors[w];
+                if (two_addr) {
+                    if (cu < 0) continue;
+                    int peers[2];
+                    int np = 0;
+                    if (cw >= 0 && cw != cu) peers[np++] = w;
+                    if (comm && in->b >= 0 && in->b < n && in->b != u) {
+                        int cb = colors[in->b];
+                        if (cb >= 0 && cb != cu) peers[np++] = in->b;
+                    }
+                    for (int p = 0; p < np; p++) {
+                        int peer = peers[p];
+                        int cp = colors[peer];
+                        if (cp < 0 || (forbid_mask[u] & (1u << cp))) continue;
+                        int ok = 1;
+                        for (size_t j = 0; j < g->nodes[u].degree; j++) {
+                            if (colors[g->nodes[u].neighbors[j]] == cp) { ok = 0; break; }
+                        }
+                        if (ok) { colors[u] = cp; ch = 1; break; }
+                    }
+                    continue;
+                }
                 if (cu < 0 || cw < 0 || cu == cw) continue;
                 if (!(forbid_mask[w] & (1u << cu))) {
                     int ok = 1;
@@ -2942,11 +3170,57 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         } else {
         }
     }
+    unsigned char *remat = ((void*)0);
+    int64_t *remat_imm = ((void*)0);
+    if (!float_class && fn) {
+        int *def_at = build_def_index(fn);
+        int any = 0;
+        for (int v = 0; v < nv; v++) {
+            if (colors[v] >= 0 || v >= fn->next_value_id) continue;
+            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)) continue;
+            int di = def_at[v];
+            if (di < 0) continue;
+            const IRInst *d = &fn->insts.data[di];
+            if (d->op != IR_CONST || d->is_float || d->dst != v) continue;
+            if (!remat) {
+                remat = xmalloc((size_t)nv);
+                remat_imm = xmalloc((size_t)nv * sizeof(int64_t));
+                runtime.memset(remat, 0, (size_t)nv);
+            }
+            int w = d->width > 0 ? d->width : 8;
+            if (w <= 4) {
+                remat[v] = 4;
+                remat_imm[v] = (int64_t)(uint32_t)d->imm;
+            } else {
+                remat[v] = 8;
+                remat_imm[v] = d->imm;
+            }
+            spill_slots[v] = -1;
+            any = 1;
+        }
+        runtime.free(def_at);
+        if (any) {
+            int nsp = 0;
+            for (int v = 0; v < nv; v++) {
+                if (colors[v] < 0 && spill_slots[v] >= 0
+                    && value_in_class(fn, v, 0, cls->exclude_16byte_ld))
+                    spill_slots[v] = nsp++;
+            }
+            num_spills = nsp;
+        } else {
+            runtime.free(remat);
+            runtime.free(remat_imm);
+            remat = ((void*)0);
+            remat_imm = ((void*)0);
+        }
+    }
     RAResult *ra = xmalloc(sizeof(RAResult));
     ra->reg = colors;
     ra->spill_slot = spill_slots;
     ra->num_spill_slots = num_spills;
     ra->num_values = nv;
+    ra->remat = remat;
+    ra->remat_imm = remat_imm;
     if (float_class)
         ra->stack_size = cls->spill_bytes * num_spills;
     else {
@@ -2973,5 +3247,7 @@ void ra_result_free(RAResult *ra) {
     if (!ra) return;
     runtime.free(ra->reg);
     runtime.free(ra->spill_slot);
+    runtime.free(ra->remat);
+    runtime.free(ra->remat_imm);
     runtime.free(ra);
 }

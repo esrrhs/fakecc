@@ -311,8 +311,17 @@ static int dst_reg(C64 *c, IRValue v) {
     return r >= 0 ? r : SCR0;
 }
 
+/* Integer IR_CONST values may be rematerialized (ra->remat) instead of
+ * occupying a register or a spill slot.  Treating a missing slot as
+ * fp+0 used to store those constants over the saved frame record. */
+static int is_remat_int(const C64 *c, IRValue v) {
+    return c->ra && c->ra->remat && v >= 0 && v < c->ra->num_values
+        && c->ra->remat[v];
+}
+
 static void commit(C64 *c, IRValue v, int srcreg) {
     if (home_reg(c, v) >= 0) return;
+    if (is_remat_int(c, v)) return;
     frame_store(c, srcreg, spill_off(c, v), 8, 0);
 }
 
@@ -632,7 +641,9 @@ static int load_op(C64 *c, IRValue v, int other) {
     if (d && d->op == IR_CONST) {
         int hr = home_reg(c, v);
         if (hr >= 0) return hr;  /* materialized at its CONST definition */
-        emit_mov_imm_w(c->as, scratch, d->imm, vw(c, v) == 8);
+        /* Decimal/float CONST keeps the payload in float_imm; imm is 0. */
+        int64_t imm = d->is_float ? d->float_imm : d->imm;
+        emit_mov_imm_w(c->as, scratch, imm, vw(c, v) == 8);
         return scratch;
     }
     /* Prefer an existing home.  Rematerializing into x16/x17 first clobbered
@@ -646,12 +657,25 @@ static int load_op(C64 *c, IRValue v, int other) {
             return scratch;
         }
     }
+    if (is_remat_int(c, v)) {
+        emit_mov_imm_w(c->as, scratch, c->ra->remat_imm[v],
+                       c->ra->remat[v] > 4);
+        return scratch;
+    }
     frame_load(c, scratch, spill_off(c, v), 8, 1, 0);
     return scratch;
 }
 
 static int load_ptrv(C64 *c, IRValue v, int other) {
     int scratch = (other == SCR0) ? SCR1 : SCR0;
+    const IRInst *d = def_inst(c, v);
+    if (d && d->op == IR_CONST) {
+        int hr = home_reg(c, v);
+        if (hr >= 0) return hr;
+        int64_t imm = d->is_float ? d->float_imm : d->imm;
+        emit_mov_imm_w(c->as, scratch, imm, vw(c, v) == 8);
+        return scratch;
+    }
     int r = home_reg(c, v);
     if (r >= 0) return r;
     {
@@ -660,6 +684,11 @@ static int load_ptrv(C64 *c, IRValue v, int other) {
             c64_emit_folded_ptr(c, scratch, off, addend, aln);
             return scratch;
         }
+    }
+    if (is_remat_int(c, v)) {
+        emit_mov_imm_w(c->as, scratch, c->ra->remat_imm[v],
+                       c->ra->remat[v] > 4);
+        return scratch;
     }
     frame_load(c, scratch, spill_off(c, v), 8, 1, 0);
     return scratch;
@@ -2874,9 +2903,10 @@ static int safe_tmp(int a, int b, int c, int d) {
 static void place_from(C64 *c, IRValue v, int src) {
     if (v < 0) return;
     int hr = home_reg(c, v);
-    if (hr < 0)
+    if (hr < 0) {
+        if (is_remat_int(c, v)) return;
         frame_store(c, src, spill_off(c, v), 8, 0);
-    else if (hr != src)
+    } else if (hr != src)
         a64_mov_reg(c->as, hr, src, 1);
 }
 
@@ -5490,6 +5520,10 @@ static void emit_function(C64 *c, int fi) {
                 if (h < 0) commit_fp(c, s->dst, tmp);
                 break;
             }
+            /* Rematerialized integer constants have no home and no spill
+             * slot; uses emit a mov-imm instead of a frame reload. */
+            if (is_remat_int(c, s->dst))
+                break;
             int d = dst_reg(c, s->dst);
             emit_mov_imm_w(a, d, s->imm, s->width == 8);
             commit(c, s->dst, d);
