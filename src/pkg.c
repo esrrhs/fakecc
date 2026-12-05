@@ -9,6 +9,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The downloader needs mkdir()/system(), which only exist in the Stage0
+ * (libc-linked) compiler.  The self-hosted compiler has no libc and no
+ * network: it can still import anything already in the module cache, but
+ * must never try to spawn git.  translate.py preprocesses with
+ * -DFAKECC_SELFHOST, so this whole block disappears from v0/. */
+#ifndef FAKECC_SELFHOST
+#  ifdef _WIN32
+#    include <direct.h>
+#  else
+#    include <sys/stat.h>
+#  endif
+#endif
+
 /* Directory listing: Stage0 (gcc/clang) uses portable libc <dirent.h>;
  * the self-hosted dialect has no libc, so translate.py defines
  * FAKECC_SELFHOST and we go through raw Linux __syscall. */
@@ -33,6 +46,9 @@ extern int __fakecc_dir_close(void *dir);
 
 void pkg_ctx_init(PkgContext *ctx) {
     memset(ctx, 0, sizeof(*ctx));
+#ifndef FAKECC_SELFHOST
+    ctx->allow_remote = 1;
+#endif
 }
 
 void pkg_ctx_free(PkgContext *ctx) {
@@ -41,6 +57,8 @@ void pkg_ctx_free(PkgContext *ctx) {
     for (size_t i = 0; i < ctx->npkgs; i++) {
         Package *p = ctx->pkgs[i];
         free(p->name);
+        free(p->path);
+        free(p->ref);
         free(p->dir);
         if (p->owns_files) {
             for (size_t f = 0; f < p->nfiles; f++)
@@ -68,6 +86,17 @@ void pkg_ctx_free(PkgContext *ctx) {
     free(ctx->pkgs);
     for (size_t i = 0; i < ctx->nloading; i++) free(ctx->loading[i]);
     free(ctx->loading);
+    for (size_t i = 0; i < ctx->naliases; i++) free(ctx->aliases[i].qual);
+    free(ctx->aliases);
+    free(ctx->cache_dir);
+    free(ctx->mod_dir);
+    free(ctx->module_path);
+    for (size_t i = 0; i < ctx->nrules; i++) {
+        free(ctx->rules[i].path);
+        free(ctx->rules[i].ref);
+        free(ctx->rules[i].replace);
+    }
+    free(ctx->rules);
     memset(ctx, 0, sizeof(*ctx));
 }
 
@@ -81,9 +110,40 @@ void pkg_ctx_add_path(PkgContext *ctx, const char *dir) {
 }
 
 Package *pkg_find(const PkgContext *ctx, const char *name) {
+    if (!name) return NULL;
+    /* `import alias "path";` makes alias.sym resolve to that package. */
+    for (size_t i = 0; i < ctx->naliases; i++)
+        if (strcmp(ctx->aliases[i].qual, name) == 0) return ctx->aliases[i].pkg;
     for (size_t i = 0; i < ctx->npkgs; i++)
-        if (strcmp(ctx->pkgs[i]->name, name) == 0) return ctx->pkgs[i];
+        if (ctx->pkgs[i]->name && strcmp(ctx->pkgs[i]->name, name) == 0)
+            return ctx->pkgs[i];
     return NULL;
+}
+
+Package *pkg_find_path(const PkgContext *ctx, const char *path) {
+    if (!path) return NULL;
+    for (size_t i = 0; i < ctx->npkgs; i++)
+        if (ctx->pkgs[i]->path && strcmp(ctx->pkgs[i]->path, path) == 0)
+            return ctx->pkgs[i];
+    return NULL;
+}
+
+/* Register a source-level qualifier that differs from the package clause. */
+static void register_alias(PkgContext *ctx, const char *qual, Package *pkg) {
+    if (!qual || !pkg || !pkg->name || strcmp(qual, pkg->name) == 0) return;
+    for (size_t i = 0; i < ctx->naliases; i++)
+        if (strcmp(ctx->aliases[i].qual, qual) == 0) {
+            ctx->aliases[i].pkg = pkg;
+            return;
+        }
+    if (ctx->naliases >= ctx->cap_aliases) {
+        ctx->cap_aliases = ctx->cap_aliases ? ctx->cap_aliases * 2 : 4;
+        ctx->aliases = xrealloc(ctx->aliases,
+                                ctx->cap_aliases * sizeof(PkgAlias));
+    }
+    ctx->aliases[ctx->naliases].qual = xstrdup(qual);
+    ctx->aliases[ctx->naliases].pkg = pkg;
+    ctx->naliases++;
 }
 
 const PkgFuncExport *pkg_find_func(const Package *pkg, const char *name) {
@@ -362,6 +422,314 @@ static char *find_pkg_dir(PkgContext *ctx, const char *name) {
     return NULL;
 }
 
+/* ------------------------------------------------------------------ */
+/* Go-style import paths, fakecc.mod and the module cache               */
+/* ------------------------------------------------------------------ */
+
+static int safe_path_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '.' || c == '-' || c == '_' || c == '/' || c == '@';
+}
+
+/* Import paths come from source text and end up in shell commands, so keep
+ * the alphabet tiny: no spaces, quotes, '..', '$', ';', backticks, etc. */
+static int valid_import_path(const char *p) {
+    size_t n;
+    if (!p || !p[0]) return 0;
+    n = strlen(p);
+    if (p[0] == '/' || p[n - 1] == '/') return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!safe_path_char(p[i])) return 0;
+        if (p[i] == '/' && p[i + 1] == '/') return 0;
+        if (p[i] == '.' && p[i + 1] == '.') return 0;
+    }
+    return 1;
+}
+
+static int valid_ref(const char *r) {
+    if (!r) return 1;
+    if (!r[0]) return 0;
+    for (size_t i = 0; r[i]; i++)
+        if (!((r[i] >= 'a' && r[i] <= 'z') || (r[i] >= 'A' && r[i] <= 'Z')
+              || (r[i] >= '0' && r[i] <= '9')
+              || r[i] == '.' || r[i] == '-' || r[i] == '_'))
+            return 0;
+    return 1;
+}
+
+/* A path whose first segment is a domain (contains '.') can be remote. */
+static int is_remote_path(const char *p) {
+    const char *slash = strchr(p, '/');
+    if (!slash) return 0;
+    for (const char *q = p; q < slash; q++)
+        if (*q == '.') return 1;
+    return 0;
+}
+
+static char *substr_n(const char *s, size_t n) {
+    char *r = xmalloc(n + 1);
+    memcpy(r, s, n);
+    r[n] = '\0';
+    return r;
+}
+
+static char *dir_name_of(const char *path) {
+    const char *slash = strrchr(path, '/');
+    const char *back = strrchr(path, '\\');
+    if (back && (!slash || back > slash)) slash = back;
+    if (!slash) return xstrdup(".");
+    if (slash == path) return xstrdup("/");
+    return substr_n(path, (size_t)(slash - path));
+}
+
+char *pkg_default_cache_dir(void) {
+    const char *env = getenv("FAKECC_MODCACHE");
+    if (env && env[0]) return xstrdup(env);
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+    if (!home || !home[0]) return xstrdup(".fakecc/pkg/mod");
+    return path_join(home, ".fakecc/pkg/mod");
+}
+
+static char *cache_root(PkgContext *ctx) {
+    if (ctx->cache_dir) return xstrdup(ctx->cache_dir);
+    return pkg_default_cache_dir();
+}
+
+void pkg_ctx_set_cache_dir(PkgContext *ctx, const char *dir) {
+    if (!dir || !dir[0]) return;
+    free(ctx->cache_dir);
+    ctx->cache_dir = xstrdup(dir);
+}
+
+void pkg_ctx_set_offline(PkgContext *ctx, int offline) {
+    ctx->offline = offline ? 1 : 0;
+}
+
+/* ---- fakecc.mod ---------------------------------------------------- */
+
+static void mod_add_rule(PkgContext *ctx, const char *path,
+                         const char *ref, const char *replace) {
+    ModRule *r = NULL;
+    for (size_t i = 0; i < ctx->nrules; i++)
+        if (strcmp(ctx->rules[i].path, path) == 0) { r = &ctx->rules[i]; break; }
+    if (!r) {
+        if (ctx->nrules >= ctx->cap_rules) {
+            ctx->cap_rules = ctx->cap_rules ? ctx->cap_rules * 2 : 4;
+            ctx->rules = xrealloc(ctx->rules,
+                                  ctx->cap_rules * sizeof(ModRule));
+        }
+        r = &ctx->rules[ctx->nrules++];
+        memset(r, 0, sizeof(*r));
+        r->path = xstrdup(path);
+    }
+    if (ref) { free(r->ref); r->ref = xstrdup(ref); }
+    if (replace) { free(r->replace); r->replace = xstrdup(replace); }
+}
+
+int pkg_ctx_load_modfile(PkgContext *ctx, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); return -1; }
+    char *buf = xmalloc((size_t)sz + 1);
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    fclose(f);
+    free(ctx->mod_dir);
+    ctx->mod_dir = dir_name_of(path);
+
+    char *p = buf;
+    while (*p) {
+        char *line = p;
+        char *nl = strchr(p, '\n');
+        if (nl) { *nl = '\0'; p = nl + 1; }
+        else p += strlen(p);
+        char *comment = strstr(line, "//");
+        if (comment) *comment = '\0';
+        char *words[8];
+        int nw = 0;
+        char *q = line;
+        while (*q && nw < 8) {
+            while (*q == ' ' || *q == '\t' || *q == '\r') q++;
+            if (!*q) break;
+            words[nw++] = q;
+            while (*q && *q != ' ' && *q != '\t' && *q != '\r') q++;
+            if (*q) *q++ = '\0';
+        }
+        if (nw == 0) continue;
+        if (strcmp(words[0], "module") == 0 && nw >= 2) {
+            free(ctx->module_path);
+            ctx->module_path = xstrdup(words[1]);
+        } else if (strcmp(words[0], "require") == 0 && nw >= 2) {
+            mod_add_rule(ctx, words[1], nw >= 3 ? words[2] : NULL, NULL);
+        } else if (strcmp(words[0], "replace") == 0 && nw >= 4
+                   && strcmp(words[2], "=>") == 0) {
+            const char *d = words[3];
+            int absolute = d[0] == '/' || d[0] == '\\'
+                        || (d[1] == ':' && d[0] >= 'A' && d[0] <= 'z');
+            char *resolved;
+            if (absolute) resolved = xstrdup(d);
+            else resolved = path_join(ctx->mod_dir, d);
+            mod_add_rule(ctx, words[1], NULL, resolved);
+            free(resolved);
+        }
+    }
+    free(buf);
+    return 0;
+}
+
+/* Longest matching rule; a repository rule covers all its subpackages. */
+static const ModRule *find_rule(const PkgContext *ctx, const char *path) {
+    const ModRule *best = NULL;
+    size_t bestlen = 0;
+    for (size_t i = 0; i < ctx->nrules; i++) {
+        const char *r = ctx->rules[i].path;
+        size_t n = strlen(r);
+        if (n >= bestlen && strncmp(path, r, n) == 0
+            && (path[n] == '\0' || path[n] == '/')) {
+            best = &ctx->rules[i];
+            bestlen = n;
+        }
+    }
+    return best;
+}
+
+/* ---- remote fetching ------------------------------------------------ */
+
+#ifndef FAKECC_SELFHOST
+static void ensure_dirs(const char *path) {
+    char buf[1024];
+    size_t n = strlen(path);
+    if (n >= sizeof(buf)) return;
+    memcpy(buf, path, n + 1);
+    for (size_t i = 1; i < n; i++) {
+        if (buf[i] == '/' || buf[i] == '\\') {
+            char save = buf[i];
+            buf[i] = '\0';
+#ifdef _WIN32
+            _mkdir(buf);
+#else
+            mkdir(buf, 0755);
+#endif
+            buf[i] = save;
+        }
+    }
+}
+
+/* Clone a repository into dst.  Everything interpolated into the command
+ * has passed valid_import_path()/valid_ref(), so no shell metacharacter
+ * can reach system(). */
+static int fetch_repo(const char *host, const char *repo, const char *ref,
+                      const char *dst, SourceLoc loc) {
+    (void)loc;
+    size_t url_n = strlen(host) + strlen(repo) + 16;
+    char *url = xmalloc(url_n);
+    snprintf(url, url_n, "https://%s/%s", host, repo);
+    size_t cmd_n = url_n + strlen(dst) * 3
+                 + (ref ? strlen(ref) : 0) + 256;
+    char *cmd = xmalloc(cmd_n);
+    ensure_dirs(dst);
+    snprintf(cmd, cmd_n,
+             "git clone --quiet --depth 1 \"%s\" \"%s\"", url, dst);
+    int ok = (system(cmd) == 0);
+    if (ok && ref && ref[0] && strcmp(ref, "HEAD") != 0) {
+        snprintf(cmd, cmd_n,
+                 "git -C \"%s\" fetch --quiet --depth 1 origin \"%s\" "
+                 "&& git -C \"%s\" checkout --quiet FETCH_HEAD",
+                 dst, ref, dst);
+        if (system(cmd) != 0)
+            fprintf(stderr,
+                    "fakecc: warning: cannot check out ref '%s' in '%s'; "
+                    "using the default branch\n", ref, dst);
+    }
+    free(cmd);
+    free(url);
+    return ok && is_dir(dst);
+}
+#endif
+
+/* Resolve a remote import path to a directory: cache hit, or a download.
+ *   spec = host/owner/repo[/sub...]
+ *   cache = <root>/<host>/<owner>/<repo>@<ref-or-HEAD>[/sub...]
+ */
+static char *resolve_remote(PkgContext *ctx, const char *spec,
+                            const char *ref, SourceLoc loc) {
+    const char *s1 = strchr(spec, '/');
+    const char *s2 = s1 ? strchr(s1 + 1, '/') : NULL;
+    const char *s3 = s2 ? strchr(s2 + 1, '/') : NULL;
+    if (!s1 || !s2) {
+        die_at(loc.file, loc.line, loc.col,
+               "invalid remote import path '%s' (want host/owner/repo)", spec);
+        return NULL;
+    }
+    char *host = substr_n(spec, (size_t)(s1 - spec));
+    const char *repo_end = s3 ? s3 : spec + strlen(spec);
+    char *repo = substr_n(s1 + 1, (size_t)(repo_end - (s1 + 1)));
+    const char *sub = s3 ? s3 + 1 : NULL;
+    const char *tag = (ref && ref[0]) ? ref : "HEAD";
+
+    char *root = cache_root(ctx);
+    size_t need = strlen(root) + strlen(host) + strlen(repo)
+                + strlen(tag) + 8;
+    char *key = xmalloc(need);
+    snprintf(key, need, "%s/%s/%s@%s", root, host, repo, tag);
+    char *dir = sub ? path_join(key, sub) : xstrdup(key);
+
+    if (!is_dir(key)) {
+#ifdef FAKECC_SELFHOST
+        die_at(loc.file, loc.line, loc.col,
+               "package '%s' is not in the module cache (%s); the self-hosted "
+               "compiler cannot fetch it - pre-populate FAKECC_MODCACHE",
+               spec, root);
+        free(dir);
+        dir = NULL;
+#else
+        if (ctx->offline || !ctx->allow_remote) {
+            die_at(loc.file, loc.line, loc.col,
+                   "package '%s' is not cached and network fetching is "
+                   "disabled (FAKECC_PKG_OFFLINE)", spec);
+            free(dir);
+            dir = NULL;
+        } else {
+            fprintf(stderr, "fakecc: fetching %s@%s\n", spec, tag);
+            if (!fetch_repo(host, repo, ref, key, loc)) {
+                die_at(loc.file, loc.line, loc.col,
+                       "failed to fetch '%s' (git clone failed); install git "
+                       "or pre-populate FAKECC_MODCACHE", spec);
+                free(dir);
+                dir = NULL;
+            }
+        }
+#endif
+    }
+    if (dir && (!is_dir(dir) || !dir_has_c(dir))) {
+        die_at(loc.file, loc.line, loc.col,
+               "package '%s' has no .c sources in '%s'", spec, dir);
+        free(dir);
+        dir = NULL;
+    }
+    free(root);
+    free(host);
+    free(repo);
+    free(key);
+    return dir;
+}
+
+/* Look up an import path under every search root, Go-style: the path maps
+ * directly onto nested directories. */
+static char *find_pkg_dir_path(PkgContext *ctx, const char *path) {
+    for (int i = 0; i < ctx->npaths; i++) {
+        char *cand = path_join(ctx->search_paths[i], path);
+        if (is_dir(cand) && dir_has_c(cand)) return cand;
+        free(cand);
+    }
+    return NULL;
+}
+
 static void loading_push(PkgContext *ctx, const char *name) {
     if (ctx->nloading >= ctx->cap_loading) {
         ctx->cap_loading = ctx->cap_loading ? ctx->cap_loading * 2 : 4;
@@ -613,73 +981,153 @@ static void build_exports(Package *pkg) {
 /* Load                                                                */
 /* ------------------------------------------------------------------ */
 
+/* Legacy `import IDENT;` entry point. */
 Package *pkg_load(PkgContext *ctx, const char *name, SourceLoc loc) {
+    return pkg_load_spec(ctx, name, NULL, NULL, loc);
+}
+
+Package *pkg_load_spec(PkgContext *ctx, const char *spec, const char *ref,
+                       const char *qualifier, SourceLoc loc) {
     if (fakecc_had_error()) return NULL;
-    /* Cycle check before cache: an in-progress package is already in the
-     * cache shell (so siblings can see it), so a reverse import must die
-     * here rather than returning the incomplete Package. */
-    if (loading_contains(ctx, name)) {
+    if (!valid_import_path(spec) || !valid_ref(ref)) {
         die_at(loc.file, loc.line, loc.col,
-               "import cycle involving package '%s'", name);
+               "invalid import path '%s'", spec ? spec : "(null)");
+        return NULL;
+    }
+    int is_path = strchr(spec, '/') != NULL;
+    const char *use_ref = ref;
+    char *replaced = NULL;
+
+    /* fakecc.mod: `require` pins a version, `replace` maps to a local tree. */
+    const ModRule *rule = find_rule(ctx, spec);
+    if (rule) {
+        if (!use_ref && rule->ref) use_ref = rule->ref;
+        if (rule->replace) {
+            const char *rest = spec + strlen(rule->path);
+            if (*rest == '/') rest++;
+            replaced = *rest ? path_join(rule->replace, rest)
+                             : xstrdup(rule->replace);
+        }
+    }
+    /* `module example.com/me/app` makes app/sub resolve inside the module. */
+    if (!replaced && ctx->module_path && ctx->mod_dir) {
+        size_t n = strlen(ctx->module_path);
+        if (strncmp(spec, ctx->module_path, n) == 0
+            && (spec[n] == '\0' || spec[n] == '/')) {
+            const char *rest = spec[n] == '/' ? spec + n + 1 : "";
+            replaced = *rest ? path_join(ctx->mod_dir, rest)
+                             : xstrdup(ctx->mod_dir);
+        }
+    }
+
+    /* Cycle check before cache: an in-progress package is already in the
+     * cache shell, so a reverse import must die here. */
+    if (loading_contains(ctx, spec)) {
+        die_at(loc.file, loc.line, loc.col,
+               "import cycle involving package '%s'", spec);
+        free(replaced);
         return NULL;
     }
 
-    Package *cached = pkg_find(ctx, name);
-    if (cached) return cached;
+    Package *cached = is_path ? pkg_find_path(ctx, spec) : pkg_find(ctx, spec);
+    if (cached) {
+        free(replaced);
+        register_alias(ctx, qualifier, cached);
+        return cached;
+    }
 
-    char *dir = find_pkg_dir(ctx, name);
+    char *dir = NULL;
+    if (replaced) {
+        if (is_dir(replaced) && dir_has_c(replaced)) {
+            dir = replaced;
+        } else {
+            die_at(loc.file, loc.line, loc.col,
+                   "replacement directory '%s' for '%s' has no .c sources",
+                   replaced, spec);
+            free(replaced);
+            return NULL;
+        }
+    } else if (is_path) {
+        dir = find_pkg_dir_path(ctx, spec);
+        if (!dir && is_remote_path(spec))
+            dir = resolve_remote(ctx, spec, use_ref, loc);
+    } else {
+        dir = find_pkg_dir(ctx, spec);
+    }
     if (!dir) {
         die_at(loc.file, loc.line, loc.col,
-               "package '%s' not found (search path has %d entries)",
-               name, ctx->npaths);
+               "package '%s' not found (search path has %d entries; "
+               "module cache: %s)", spec, ctx->npaths,
+               ctx->cache_dir ? ctx->cache_dir : "(default)");
         return NULL;
     }
 
-    loading_push(ctx, name);
+    loading_push(ctx, spec);
 
     size_t nnames = 0;
     char **names = list_c_files(dir, &nnames);
+    TokenArray *all_tokens = xmalloc(nnames * sizeof(TokenArray));
+    for (size_t i = 0; i < nnames; i++) {
+        char *fpath = path_join(dir, names[i]);
+        char *src = read_file(fpath);
+        token_array_init(&all_tokens[i]);
+        lex(src, fpath, &all_tokens[i]);
+        free(src);
+        /* fpath stays alive: token locations point into it. */
+    }
+
+    /* Go: the package clause, not the directory basename, is the name. */
+    char *decl_name = NULL;
+    if (nnames > 0 && all_tokens[0].len >= 2
+        && all_tokens[0].data[0].kind == TK_KW_PACKAGE
+        && all_tokens[0].data[1].kind == TK_IDENT)
+        decl_name = xstrdup(all_tokens[0].data[1].text);
+    if (!decl_name) {
+        const char *slash = strrchr(spec, '/');
+        decl_name = xstrdup(slash ? slash + 1 : spec);
+    }
 
     Package *pkg = xmalloc(sizeof(Package));
     memset(pkg, 0, sizeof(*pkg));
-    pkg->name = xstrdup(name);
+    pkg->name = decl_name;
+    pkg->path = is_path ? xstrdup(spec) : NULL;
+    pkg->ref = use_ref ? xstrdup(use_ref) : NULL;
     pkg->dir = dir;
     pkg->files = xmalloc(nnames * sizeof(TranslationUnit));
     memset(pkg->files, 0, nnames * sizeof(TranslationUnit));
     pkg->nfiles = nnames;
     pkg->owns_files = 1;
+    for (size_t i = 0; i < nnames; i++) tu_init(&pkg->files[i]);
 
-    /* Register early so same-package sibling lookups during parse can see
-     * the Package shell (files filled in as we go). Exports come later. */
+    /* Register early so same-package sibling lookups during parse see the
+     * shell under its real package name. */
     pkgs_push(ctx, pkg);
-
-    TokenArray *all_tokens = xmalloc(nnames * sizeof(TokenArray));
-    for (size_t i = 0; i < nnames; i++) {
-        char *path = path_join(dir, names[i]);
-        char *src = read_file(path);
-        token_array_init(&all_tokens[i]);
-        lex(src, path, &all_tokens[i]);
-        tu_init(&pkg->files[i]);
-        free(src);
-        (void)path;
-    }
+    register_alias(ctx, qualifier, pkg);
 
     for (size_t i = 0; i < nnames; i++) {
         /* parse_in_pkg resolves imports recursively via this same ctx. */
         parse_in_pkg(&all_tokens[i], &pkg->files[i], ctx);
-
+        if (fakecc_had_error()) break;
         if (!pkg->files[i].package.name
-            || strcmp(pkg->files[i].package.name, name) != 0) {
+            || strcmp(pkg->files[i].package.name, decl_name) != 0) {
+            die_at(pkg->files[i].package.loc.file,
+                   pkg->files[i].package.loc.line,
+                   pkg->files[i].package.loc.col,
+                   "package name '%s' does not match package '%s'",
+                   pkg->files[i].package.name
+                       ? pkg->files[i].package.name : "(none)",
+                   decl_name);
+            break;
+        }
+        /* Legacy `import IDENT;` still requires directory == package name. */
+        if (!is_path && strcmp(decl_name, spec) != 0) {
             die_at(pkg->files[i].package.loc.file,
                    pkg->files[i].package.loc.line,
                    pkg->files[i].package.loc.col,
                    "package name '%s' does not match directory '%s'",
-                   pkg->files[i].package.name
-                       ? pkg->files[i].package.name : "(none)",
-                   name);
-            return NULL;
+                   decl_name, spec);
+            break;
         }
-
         token_array_free(&all_tokens[i]);
         free(names[i]);
     }

@@ -36,7 +36,9 @@ typedef struct {
 } PkgGlobalExport;
 
 struct Package {
-    char *name;                 /* package name (= directory basename) */
+    char *name;                 /* package clause name (`package X;`) */
+    char *path;                 /* import path it was loaded by, else NULL */
+    char *ref;                  /* @ref used for this package, else NULL */
     char *dir;                  /* absolute-ish path used to load it */
     TranslationUnit *files;     /* array of TUs, one per .c */
     size_t nfiles;
@@ -54,27 +56,67 @@ struct Package {
     EnumRegistry enums;
 };
 
+/* An import qualifier that differs from the package's real name.  Go allows
+ * `import foo "example.com/bar";`; `foo.sym` must still resolve, so the
+ * context keeps a qualifier -> Package map alongside the package cache. */
+typedef struct {
+    char *qual;
+    Package *pkg;               /* not owned */
+} PkgAlias;
+
+/* One `require` / `replace` line from fakecc.mod. */
+typedef struct {
+    char *path;                 /* module path */
+    char *ref;                  /* required version (may be NULL) */
+    char *replace;              /* local directory (may be NULL) */
+} ModRule;
+
 struct PkgContext {
     char **search_paths;        /* owned; searched in order */
     int npaths;
     Package **pkgs;             /* owned pointers; cache of loaded packages */
     size_t npkgs;
     size_t cap_pkgs;
-    /* Stack of package names currently being loaded (cycle detection). */
+    /* Stack of import specs currently being loaded (cycle detection). */
     char **loading;
     size_t nloading;
     size_t cap_loading;
+    PkgAlias *aliases;          /* qualifier -> Package */
+    size_t naliases;
+    size_t cap_aliases;
+    /* Go-style module cache and module file. */
+    char *cache_dir;            /* owned; root of the download cache */
+    char *mod_dir;              /* owned; directory holding fakecc.mod */
+    char *module_path;          /* owned; `module` line */
+    ModRule *rules;             /* owned */
+    size_t nrules;
+    size_t cap_rules;
+    int offline;                /* 1 = never fetch from the network */
+    int allow_remote;           /* 0 in the self-hosted (no-libc) compiler */
 };
 
 void pkg_ctx_init(PkgContext *ctx);
 void pkg_ctx_free(PkgContext *ctx);
 /* Append a directory to the search path (deduped). */
 void pkg_ctx_add_path(PkgContext *ctx, const char *dir);
+/* Root of the Go-style module cache.  NULL picks pkg_default_cache_dir(). */
+void pkg_ctx_set_cache_dir(PkgContext *ctx, const char *dir);
+char *pkg_default_cache_dir(void);
+/* 1 forbids network fetches; only local paths and cached repos are used. */
+void pkg_ctx_set_offline(PkgContext *ctx, int offline);
+/* Read a fakecc.mod (module / require / replace). Returns 0 on success. */
+int pkg_ctx_load_modfile(PkgContext *ctx, const char *path);
 
-/* Load package `name` (or return the cached copy). Dies on missing package,
- * package/directory name mismatch, or import cycle. `loc` is the import site
- * used in diagnostics (may be zeroed for driver-initiated loads). */
+/* Legacy `import IDENT;` entry point.  Kept for the driver and the tests. */
 Package *pkg_load(PkgContext *ctx, const char *name, SourceLoc loc);
+
+/* Go-style import.  `spec` is an import path ("github.com/u/r/sub") or a
+ * legacy simple name; `ref` is an optional tag/branch/commit; `qualifier` is
+ * an optional explicit alias.  Resolves local directories first, then the
+ * module cache, then downloads from the network.  Dies with a diagnostic on
+ * missing packages, bad paths, or import cycles. */
+Package *pkg_load_spec(PkgContext *ctx, const char *spec, const char *ref,
+                       const char *qualifier, SourceLoc loc);
 
 /* Register already-parsed TUs as package `name` for same-package visibility.
  * Does not take ownership of the TUs (caller frees them).  If `name` is
@@ -84,8 +126,11 @@ Package *pkg_load(PkgContext *ctx, const char *name, SourceLoc loc);
 Package *pkg_register_tus(PkgContext *ctx, const char *name,
                           TranslationUnit **tus, size_t ntus);
 
-/* Look up a previously loaded package; NULL if never loaded. */
+/* Look up a previously loaded package; NULL if never loaded.  `pkg_find`
+ * also resolves import aliases registered by `import alias "path";`. */
 Package *pkg_find(const PkgContext *ctx, const char *name);
+/* Look up by import path (the cache key for path imports). */
+Package *pkg_find_path(const PkgContext *ctx, const char *path);
 
 /* Export-table lookups (NULL / 0 if absent). */
 const PkgFuncExport *pkg_find_func(const Package *pkg, const char *name);

@@ -268,3 +268,11 @@ add_test(NAME e2e_lldb
 add_test(NAME e2e_cli
          COMMAND bash ${CMAKE_SOURCE_DIR}/test/e2e/run_cli_e2e.sh $<TARGET_FILE:fakecc>
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Go-style package imports: nested paths, remote fetch, module cache,
+# fakecc.mod and offline mode.  Network-free: a local git repository is
+# wired up with git's insteadOf to stand in for the remote host.
+add_test(NAME e2e_pkg_import
+         COMMAND bash ${CMAKE_SOURCE_DIR}/test/e2e/run_pkg_import_e2e.sh $<TARGET_FILE:fakecc>
+         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(e2e_pkg_import PROPERTIES TIMEOUT 300)

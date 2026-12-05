@@ -20,23 +20,45 @@
 
 ## 核心设计与语言特性
 
-### 1. 现代 Package 模块系统（替代宏与头文件）
+### 1. Go 风格 Package 模块系统（替代宏与头文件，可直接 import 网上仓库）
 
-传统 C 语言依赖预处理器进行文本级拼接（`#include`）与宏展开（`#define`），极易引发命名污染、符号冲突以及编译膨胀。FakeCC 彻底移除了预处理器，改用现代模块系统：
+传统 C 语言依赖预处理器进行文本级拼接（`#include`）与宏展开（`#define`），极易引发命名污染、符号冲突以及编译膨胀。FakeCC 彻底移除了预处理器，改用 Go 风格的包系统：
 
-- **文件声明包名**：每个源文件顶部通过 `package pkg_name;` 声明所属包；
-- **同包自动互见**：同一个 package 目录下的所有源文件自动共享 `typedef`、`struct`、`union`、`enum` 和全局声明，无需维护头文件；
-- **包间导入**：跨包调用使用 `import other_pkg;`，在代码中通过限定名访问：
-  ```c
-  package main;
-  import runtime;
+**组织形式**：**一个目录 = 一个 package**，目录里所有 `.c` 自动同包互见（`typedef`、`struct`、`union`、`enum` 与全局声明无需头文件）；不同 package 是搜索根下的不同目录，路径允许多级嵌套。**包名由文件里的 `package X;` 决定**，不要求等于目录名（与 Go 一致）。`static` 符号仅包内可见，非 `static` 导出。
 
-  int main(void) {
-      runtime.printf("hello %d\n", 42);
-      return 0;
-  }
-  ```
-- **包级作用域**：`static` 声明将符号限制在当前包内，外部不可见；非 static 符号导出供其他包使用。
+**本地导入**（旧式简单名与 Go 风格路径都支持）：
+```c
+package main;
+import runtime;                     // 旧式简单名
+import "example.com/team/math";     // Go 风格 import path（多级目录）
+import m "example.com/team/calc";   // 显式别名
+
+int main(void) { return math.add(1, 2) + m.mul(3, 4); }
+```
+未写别名时，限定名就是包声明里的名字；也可写 `import alias "path";` 自行指定。
+
+**导入 GitHub 上的仓库**（语言层面直接支持，无需预先手动下载）：
+```c
+package main;
+import "github.com/someone/somelib";          // 仓库根包
+import "github.com/someone/somelib/extra";    // 子目录也是一个包
+import "github.com/someone/somelib@v1.2.0";  // tag / 分支 / commit
+
+int main(void) { return somelib.run(); }
+```
+解析顺序是「本地搜索路径 → 模块缓存 → 网络」：`FAKECC_PKG`（及输入文件所在目录）下若已有对应的多级目录就直接编译；否则把 `host/owner/repo` 用 `git clone --depth 1` 拉取到模块缓存，再一起编译链接进最终可执行文件。缓存命中后完全离线可用；`@ref` 会生成独立的缓存键。
+
+**模块文件 `fakecc.mod`**（类似 go.mod，放在项目目录并自动向上查找）：
+```
+module example.com/me/app
+require github.com/someone/somelib v1.2.0
+replace example.com/team/math => ../local/math
+```
+`require` 为未写 `@ref` 的 import 钉住版本，`replace` 把某个 import path 映射到本地目录便于开发，`module` 声明当前模块路径、使其子包可直接按路径导入。
+
+**相关开关**：`FAKECC_MODCACHE`（默认 `~/.fakecc/pkg/mod`）或 `--pkg-cache=DIR` 指定缓存根；`--offline` / `FAKECC_PKG_OFFLINE` 禁止联网；`--modfile=PATH` 指定模块文件。缓存布局为 `<cache>/<host>/<owner>/<repo>@<ref>/`，删除对应目录即可强制重新拉取。自举编译器（无 libc）只读缓存、不联网。
+
+> 注意：GitHub 上的仓库需按 FakeCC 的包格式组织（目录中 `.c` 文件以 `package <name>;` 开头）；普通 C 项目不能直接使用。
 
 ---
 

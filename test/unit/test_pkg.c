@@ -180,6 +180,21 @@ static void mkdir_pkg(const char *root, const char *name) {
     T_ASSERT(mkdir(dir, 0755) == 0);
 }
 
+/* Create a nested path (Go-style import paths are multi-level). */
+static void mkdir_nested(const char *root, const char *rel) {
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s/%s", root, rel);
+    size_t start = strlen(root) + 1;
+    for (size_t i = start; buf[i]; i++) {
+        if (buf[i] == '/') {
+            buf[i] = '\0';
+            mkdir(buf, 0755);
+            buf[i] = '/';
+        }
+    }
+    mkdir(buf, 0755);
+}
+
 static void test_pkg_die_at(void) {
     char *root = make_root();
     mkdir_pkg(root, "empty");
@@ -277,10 +292,109 @@ static void test_pkg_typedef_enum(void) {
     free(p2);
 }
 
+/* Go-style import paths: nested directories, package clause as the name,
+ * and explicit aliases. */
+static void test_go_style_imports(void) {
+    char *root = make_root();
+    mkdir_nested(root, "example.com/team/math");
+    mkdir_nested(root, "example.com/team/adddir");
+
+    char mathdir[256], adddir[256];
+    snprintf(mathdir, sizeof mathdir, "%s/example.com/team/math", root);
+    snprintf(adddir, sizeof adddir, "%s/example.com/team/adddir", root);
+    free(write_file(mathdir, "math.c",
+        "package math;\n"
+        "int add(int a, int b) { return a + b; }\n"));
+    free(write_file(adddir, "calc.c",
+        "package calc;\n"
+        "int twice(int x) { return x * 2; }\n"));
+
+    PkgContext ctx;
+    pkg_ctx_init(&ctx);
+    pkg_ctx_add_path(&ctx, root);
+    SourceLoc loc = {0};
+
+    Package *m = pkg_load_spec(&ctx, "example.com/team/math", NULL, NULL, loc);
+    T_ASSERT(m != NULL);
+    T_ASSERT_STR_EQ(m->name, "math");
+    T_ASSERT(m->path != NULL);
+    T_ASSERT_STR_EQ(m->path, "example.com/team/math");
+    T_ASSERT(pkg_find_func(m, "add") != NULL);
+    T_ASSERT(pkg_find_path(&ctx, "example.com/team/math") == m);
+
+    /* Go: the package clause, not the directory basename, is the name. */
+    Package *c = pkg_load_spec(&ctx, "example.com/team/adddir", NULL, NULL, loc);
+    T_ASSERT(c != NULL);
+    T_ASSERT_STR_EQ(c->name, "calc");
+    T_ASSERT(pkg_find(&ctx, "calc") == c);
+
+    /* An explicit alias resolves through pkg_find() as well. */
+    Package *a = pkg_load_spec(&ctx, "example.com/team/math", NULL, "m", loc);
+    T_ASSERT(a == m); /* cache hit by import path */
+    T_ASSERT(pkg_find(&ctx, "m") == m);
+
+    pkg_ctx_free(&ctx);
+}
+
+/* Module cache, --offline, and fakecc.mod replace/require. */
+static void test_module_cache_and_modfile(void) {
+    char *root = make_root();
+    char cache[256], modpath[256], lm[256];
+    snprintf(cache, sizeof cache, "%s/cache", root);
+    snprintf(modpath, sizeof modpath, "%s/fakecc.mod", root);
+    snprintf(lm, sizeof lm, "%s/localmath", root);
+    size_t v1n = strlen(cache) + sizeof("/github.com/acme/hello@v1.0") + 1;
+    char *v1dir = malloc(v1n);
+    T_ASSERT(v1dir != NULL);
+    snprintf(v1dir, v1n, "%s/github.com/acme/hello@v1.0", cache);
+
+    mkdir(cache, 0755);
+    mkdir_nested(cache, "github.com/acme/hello@v1.0");
+    free(write_file(v1dir, "hello.c",
+        "package hello;\n"
+        "int value(void) { return 7; }\n"));
+    mkdir_nested(root, "localmath");
+    free(write_file(lm, "math.c",
+        "package math;\n"
+        "int add(int a, int b) { return 99; }\n"));
+
+    FILE *f = fopen(modpath, "w");
+    T_ASSERT(f != NULL);
+    fputs("module example.com/me/app\n"
+          "replace example.com/team/math => localmath\n"
+          "require github.com/acme/hello v1.0\n", f);
+    fclose(f);
+
+    PkgContext ctx;
+    pkg_ctx_init(&ctx);
+    pkg_ctx_set_cache_dir(&ctx, cache);
+    pkg_ctx_set_offline(&ctx, 1); /* never reach the network */
+    T_ASSERT(pkg_ctx_load_modfile(&ctx, modpath) == 0);
+    SourceLoc loc = {0};
+
+    Package *r = pkg_load_spec(&ctx, "example.com/team/math", NULL, NULL, loc);
+    T_ASSERT(r != NULL);
+    T_ASSERT_STR_EQ(r->name, "math");
+    T_ASSERT(pkg_find_func(r, "add") != NULL);
+
+    /* require pins v1.0, so the cache key is hello@v1.0. */
+    Package *h = pkg_load_spec(&ctx, "github.com/acme/hello", NULL, NULL, loc);
+    T_ASSERT(h != NULL);
+    T_ASSERT_STR_EQ(h->name, "hello");
+    T_ASSERT(h->ref != NULL);
+    T_ASSERT_STR_EQ(h->ref, "v1.0");
+    T_ASSERT(pkg_find_func(h, "value") != NULL);
+
+    pkg_ctx_free(&ctx);
+    free(v1dir);
+}
+
 int main(void) {
     test_load_and_export();
     test_cycle_detected();
     test_pkg_die_at();
     test_pkg_typedef_enum();
+    test_go_style_imports();
+    test_module_cache_and_modfile();
     return t_finalize();
 }

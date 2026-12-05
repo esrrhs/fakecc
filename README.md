@@ -20,23 +20,44 @@ A C-family systems programming language and optimizing self-hosting compiler tha
 
 ## Key Design & Language Features
 
-### 1. Modern Package Module System (Replacing Preprocessor & Headers)
+### 1. Go-Style Package Module System (Replace Preprocessor & Headers; Import From GitHub)
 
-Traditional C relies on textual substitution (`#include`) and macro expansion (`#define`), which easily causes namespace pollution, symbol collisions, and slow compilation. FakeCC completely eliminates the preprocessor and introduces a structured package system:
+Traditional C relies on textual substitution (`#include`) and macro expansion (`#define`), which easily causes namespace pollution, symbol collisions, and slow compilation. FakeCC eliminates the preprocessor and uses a Go-style package system:
 
-- **Package Declarations**: Each source file begins with `package pkg_name;`.
-- **Automatic Same-Package Visibility**: All source files within the same package directory automatically share `typedef`, `struct`, `union`, `enum`, and global declarations without header files.
-- **Inter-Package Imports**: Cross-package symbols are accessed via `import other_pkg;` using qualified names:
-  ```c
-  package main;
-  import runtime;
+**Layout**: **one directory = one package**. All `.c` files in that directory automatically share `typedef`, `struct`, `union`, `enum` and global declarations without header files. Import paths may be nested. The **package name comes from `package X;`**, not the directory name (as in Go). `static` symbols stay package-private; non-static ones are exported.
 
-  int main(void) {
-      runtime.printf("hello %d\n", 42);
-      return 0;
-  }
-  ```
-- **Package-Level Scope**: `static` declarations restrict symbols to the package; non-static declarations are exported to importing packages.
+**Local imports** (both the legacy short name and Go-style paths work):
+```c
+package main;
+import runtime;                     // legacy simple name
+import "example.com/team/math";     // Go-style import path
+import m "example.com/team/calc";   // explicit alias
+
+int main(void) { return math.add(1, 2) + m.mul(3, 4); }
+```
+
+**Import a repository from GitHub** — no manual download step, it is a language-level feature:
+```c
+package main;
+import "github.com/someone/somelib";          // repository root
+import "github.com/someone/somelib/extra";    // a subdirectory is another package
+import "github.com/someone/somelib@v1.2.0";  // tag / branch / commit
+
+int main(void) { return somelib.run(); }
+```
+Resolution is **local search path -> module cache -> network**: if `FAKECC_PKG` (or the input's directory) already holds the nested path, it is compiled directly; otherwise `host/owner/repo` is fetched with `git clone --depth 1` into the module cache and linked into the executable. A cache hit works fully offline; `@ref` gets its own cache key.
+
+**`fakecc.mod`** (the go.mod equivalent, found by walking up from the working directory):
+```
+module example.com/me/app
+require github.com/someone/somelib v1.2.0
+replace example.com/team/math => ../local/math
+```
+`require` pins a version for imports without `@ref`, `replace` maps an import path to a local directory, and `module` declares the current module path so its subpackages resolve locally.
+
+**Switches**: `FAKECC_MODCACHE` (default `~/.fakecc/pkg/mod`) or `--pkg-cache=DIR` sets the cache root; `--offline` / `FAKECC_PKG_OFFLINE` forbids network access; `--modfile=PATH` picks a module file. Cache layout: `<cache>/<host>/<owner>/<repo>@<ref>/`. Delete a cache directory to force a refetch. The self-hosted compiler (no libc) reads the cache but never fetches.
+
+> Note: a GitHub repository must be laid out as FakeCC packages (`.c` files starting with `package <name>;`). Ordinary C projects cannot be imported directly.
 
 ---
 

@@ -468,7 +468,9 @@ typedef struct {
 } PackageDecl;
 
 typedef struct {
-    char *name;         /* strdup'd package name from `import IDENT;` */
+    char *name;         /* qualifier used in source (`name.symbol`) */
+    char *path;         /* import path from `import "path";`, else NULL */
+    char *ref;          /* @ref / version resolved for `path`, else NULL */
     SourceLoc loc;
 } ImportDecl;
 
@@ -480,6 +482,9 @@ typedef struct {
 
 void import_array_init(ImportArray *a);
 void import_array_push(ImportArray *a, const char *name, SourceLoc loc);
+/* Go-style path import: `name` is the qualifier, `path` the import path. */
+void import_array_push_path(ImportArray *a, const char *name, const char *path,
+                            const char *ref, SourceLoc loc);
 void import_array_free(ImportArray *a);
 
 /* Struct definition: tag + ordered member list.  Each member has a name,

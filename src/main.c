@@ -157,8 +157,15 @@ static void usage(void) {
             "                  Linux hosts), arm64-macos (default on Apple Silicon),\n"
             "                  or x86_64-windows (default on Windows; also\n"
             "                  x86_64-pc-windows-msvc, x86_64-w64-mingw32, ...)\n"
+            "  --pkg-cache=DIR Go-style module cache (default $FAKECC_MODCACHE or\n"
+            "                  ~/.fakecc/pkg/mod)\n"
+            "  --offline       never fetch remote packages (cache/local only)\n"
+            "  --modfile=PATH  read module/require/replace rules (default: find\n"
+            "                  fakecc.mod in this directory or a parent)\n"
             "  FAKECC_RT       override path to the runtime/ directory\n"
-            "  FAKECC_PKG      colon-separated package search path\n");
+            "  FAKECC_PKG      colon-separated package search path\n"
+            "  FAKECC_MODCACHE module cache root for remote imports\n"
+            "  FAKECC_PKG_OFFLINE  disable network fetching\n");
     exit(1);
 }
 
@@ -638,6 +645,26 @@ static void add_pkg_env_paths(PkgContext *ctx) {
     free(copy);
 }
 
+/* Walk up from the working directory looking for fakecc.mod, the same way
+ * Go locates go.mod.  Relative ".." segments keep this libc-free. */
+static char *find_modfile_upwards(void) {
+    char prefix[512] = ".";
+    for (int i = 0; i < 16; i++) {
+        size_t n = strlen(prefix);
+        char *cand = xmalloc(n + 16);
+        snprintf(cand, n + 16, "%s/fakecc.mod", prefix);
+        FILE *f = fopen(cand, "rb");
+        if (f) { fclose(f); return cand; }
+        free(cand);
+        if (n + 4 >= sizeof(prefix)) break;
+        prefix[n] = '/';
+        prefix[n + 1] = '.';
+        prefix[n + 2] = '.';
+        prefix[n + 3] = '\0';
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     int compile_only = 0;
     int nasm_fmt = -1; /* -1 unset, 0=bin, 1=elf64 */
@@ -657,6 +684,9 @@ int main(int argc, char **argv) {
     int num_lib_paths = 0;
     const char *target_arg = NULL;   /* explicit --target value, or host default */
     int x86_vec_enable = 0;          /* -mavx / -mavx512f explicitly requested */
+    const char *cli_cache = NULL;    /* --pkg-cache=DIR */
+    const char *cli_modfile = NULL;  /* --modfile=PATH */
+    int cli_offline = 0;             /* --offline */
 
     /* Pre-scan for --target so library name resolution (-l, .so/.dylib) can be
      * target-aware before the main argument parsing loop. */
@@ -694,6 +724,12 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-c") == 0) {
             compile_only = 1;
+        } else if (strncmp(argv[i], "--pkg-cache=", 12) == 0) {
+            cli_cache = argv[i] + 12;
+        } else if (strcmp(argv[i], "--offline") == 0) {
+            cli_offline = 1;
+        } else if (strncmp(argv[i], "--modfile=", 10) == 0) {
+            cli_modfile = argv[i] + 10;
         } else if (strcmp(argv[i], "-f") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "fakecc: -f needs an argument\n");
@@ -918,6 +954,18 @@ int main(int argc, char **argv) {
     PkgContext pkg;
     pkg_ctx_init(&pkg);
     add_pkg_env_paths(&pkg);
+    /* Go-style remote imports: module cache, offline switch, fakecc.mod. */
+    const char *cache_env = getenv("FAKECC_MODCACHE");
+    if (cache_env && cache_env[0]) pkg_ctx_set_cache_dir(&pkg, cache_env);
+    if (cli_cache) pkg_ctx_set_cache_dir(&pkg, cli_cache);
+    if (cli_offline || getenv("FAKECC_PKG_OFFLINE"))
+        pkg_ctx_set_offline(&pkg, 1);
+    char *modfile = cli_modfile ? xstrdup(cli_modfile) : find_modfile_upwards();
+    if (modfile) {
+        if (pkg_ctx_load_modfile(&pkg, modfile) != 0)
+            fprintf(stderr, "fakecc: warning: cannot read '%s'\n", modfile);
+        free(modfile);
+    }
 
     char *rt_dir = find_rt_dir(argv[0]);
     /* import runtime looks up a directory named runtime next to each search path. */
