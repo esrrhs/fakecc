@@ -554,6 +554,8 @@ struct PackageDecl {
 };typedef struct PackageDecl PackageDecl;
 struct ImportDecl {
     char *name;
+    char *path;
+    char *ref;
     SourceLoc loc;
 };typedef struct ImportDecl ImportDecl;
 struct ImportArray {
@@ -563,6 +565,8 @@ struct ImportArray {
 };typedef struct ImportArray ImportArray;
 void import_array_init(ImportArray *a);
 void import_array_push(ImportArray *a, const char *name, SourceLoc loc);
+void import_array_push_path(ImportArray *a, const char *name, const char *path,
+                            const char *ref, SourceLoc loc);
 void import_array_free(ImportArray *a);
 struct StructMember {
     char *name;
@@ -2367,18 +2371,27 @@ void import_array_init(ImportArray *a) {
     a->cap = 0;
 }
 void import_array_push(ImportArray *a, const char *name, SourceLoc loc) {
+    import_array_push_path(a, name, ((void*)0), ((void*)0), loc);
+}
+void import_array_push_path(ImportArray *a, const char *name, const char *path,
+                            const char *ref, SourceLoc loc) {
     if (a->len >= a->cap) {
         a->cap = a->cap ? a->cap * 2 : 4;
         a->data = runtime.realloc(a->data, a->cap * sizeof(ImportDecl));
         if (!a->data) { runtime.fprintf(runtime.stderr, "fakecc: out of memory\n"); runtime.exit(1); }
     }
     a->data[a->len].name = xstrdup(name);
+    a->data[a->len].path = path ? xstrdup(path) : ((void*)0);
+    a->data[a->len].ref = ref ? xstrdup(ref) : ((void*)0);
     a->data[a->len].loc = loc;
     a->len++;
 }
 void import_array_free(ImportArray *a) {
-    for (size_t i = 0; i < a->len; i++)
+    for (size_t i = 0; i < a->len; i++) {
         runtime.free(a->data[i].name);
+        runtime.free(a->data[i].path);
+        runtime.free(a->data[i].ref);
+    }
     runtime.free(a->data);
     a->data = ((void*)0);
     a->len = 0;
