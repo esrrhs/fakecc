@@ -106,6 +106,60 @@ echo 'package main; int add(int a, int b) { return a + b; }' > "$TMP/a.c"
 echo 'package main; int add(int a, int b); int main() { return add(10, 32); }' > "$TMP/b.c"
 run_multi 42 "$TMP/a.c" "$TMP/b.c"
 
+# C++-dialect class implementation consumed by a C translation unit.  The
+# direct type spelling and method-call lowering are front-end conveniences;
+# the resulting ABI remains an ordinary aggregate and C function symbols.
+cat > "$TMP/counter.cpp" <<'EOF'
+package main;
+class Counter {
+private:
+    int value;
+public:
+    int add(int n) { this->value = this->value + n; return this->value; }
+};
+EOF
+cat > "$TMP/counter_main.c" <<'EOF'
+package main;
+int main(void) { Counter c; return c.add(42); }
+EOF
+run_multi 42 "$TMP/counter.cpp" "$TMP/counter_main.c"
+
+# Package discovery must include C++ suffixes and export the class type,
+# layout/access metadata, and lowered method signature to C importers.
+mkdir -p "$TMP/pkgroot/cpppkg"
+cat > "$TMP/pkgroot/cpppkg/model.cpp" <<'EOF'
+package cpppkg;
+class Box {
+private:
+    int value;
+public:
+    int set(int n) { this->value = n; return this->value; }
+};
+EOF
+cat > "$TMP/cpppkg_main.c" <<'EOF'
+package main;
+import cpppkg;
+int main(void) { cpppkg.Box b; return b.set(37); }
+EOF
+FAKECC_PKG="$TMP/pkgroot${FAKECC_PKG:+:$FAKECC_PKG}"
+export FAKECC_PKG
+run_multi 37 "$TMP/cpppkg_main.c"
+
+# A pure-virtual class interface is an aggregate dispatch record. The record
+# and its concrete class may both live in a .cpp package imported by C code.
+mkdir -p "$TMP/pkgroot/ifacepkg"
+cat > "$TMP/pkgroot/ifacepkg/model.cpp" <<'EOF'
+package ifacepkg;
+class Value { public: virtual int get(void) = 0; };
+class Box { public: int get(void) { return 29; } };
+EOF
+cat > "$TMP/ifacepkg_main.c" <<'EOF'
+package main;
+import ifacepkg;
+int main(void) { ifacepkg.Box b; ifacepkg.Value *v = &b; return v->get(); }
+EOF
+run_multi 29 "$TMP/ifacepkg_main.c"
+
 # Cross-file global variable (extern declaration in the using TU).
 echo 'package main; int g = 7;' > "$TMP/g.c"
 echo 'package main; extern int g; int main() { return g + 3; }' > "$TMP/m.c"

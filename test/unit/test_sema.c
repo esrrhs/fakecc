@@ -39,6 +39,26 @@ static int lex_parse_sema_errors(const char *src) {
     return err;
 }
 
+static int lex_parse_sema_errors_file(const char *src, const char *filename) {
+    fakecc_clear_error();
+    TokenArray arr;
+    token_array_init(&arr);
+    if (lex(src, filename, &arr) != FAKECC_OK || fakecc_had_error()) {
+        token_array_free(&arr);
+        return 1;
+    }
+    TranslationUnit tu;
+    tu_init(&tu);
+    if (parse(&arr, &tu) != FAKECC_OK || fakecc_had_error()) {
+        token_array_free(&arr);
+        return 1;
+    }
+    token_array_free(&arr);
+    int rc = sema_check(&tu, 1);
+    int err = rc != FAKECC_OK || fakecc_had_error() || sema_has_errors();
+    if (!err) tu_free(&tu);
+    return err;
+}
 
 /* ---- helper: run in fork, expect non-zero exit ---- */
 static int fork_dies(const char *src) {
@@ -55,6 +75,24 @@ static int fork_ok(const char *src) {
     int pid = fork();
     if (pid == 0)
         _exit(lex_parse_sema_errors(src) ? 1 : 0);
+    int status;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int fork_cpp_dies(const char *src) {
+    int pid = fork();
+    if (pid == 0)
+        _exit(lex_parse_sema_errors_file(src, "test.cpp") ? 1 : 0);
+    int status;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) != 0;
+}
+
+static int fork_cpp_ok(const char *src) {
+    int pid = fork();
+    if (pid == 0)
+        _exit(lex_parse_sema_errors_file(src, "test.cpp") ? 1 : 0);
     int status;
     waitpid(pid, &status, 0);
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
@@ -137,6 +175,40 @@ static void test_valid_bitfield(void) {
         "int main() { struct F f; f.a = 1; f.b = 2; return f.a + f.b; }"));
 }
 
+static void test_class_access_control(void) {
+    T_ASSERT(fork_cpp_dies(
+        "package main; class C { private: int secret; public: int value() {"
+        " return this->secret; } };"
+        "int main() { C c; return c.secret; }"));
+    T_ASSERT(fork_cpp_dies(
+        "package main; class C { private: int hidden() { return 1; }"
+        " public: int value() { return this->hidden(); } };"
+        "int main() { C c; return c.hidden(); }"));
+    T_ASSERT(fork_cpp_ok(
+        "package main; class C { private: int secret;"
+        " public: int value() { return this->secret; } };"
+        "int main() { C c; return c.value(); }"));
+}
+
+static void test_interface_implementation(void) {
+    T_ASSERT(fork_cpp_ok(
+        "package main; class I { public: virtual int value() = 0; };"
+        "class C { public: int value() { return 7; } };"
+        "int main() { C c; I *i = &c; return i->value(); }"));
+    T_ASSERT(fork_cpp_dies(
+        "package main; class I { public: virtual int value() = 0; };"
+        "class C { public: int other() { return 7; } };"
+        "int main() { C c; I *i = &c; return 0; }"));
+    T_ASSERT(fork_cpp_dies(
+        "package main; class I { public: virtual int value() = 0; };"
+        "class C { private: int value() { return 7; } };"
+        "int main() { C c; I *i = &c; return 0; }"));
+    T_ASSERT(fork_cpp_dies(
+        "package main; class I { public: virtual int value(int) = 0; };"
+        "class C { public: int value() { return 7; } };"
+        "int main() { C c; I *i = &c; return 0; }"));
+}
+
 static void test_int128_const_ops(void) {
     /* Test int128 << 0 doesn't corrupt high bits and !0 folds correctly */
     T_ASSERT(fork_ok(
@@ -199,5 +271,7 @@ int main(void) {
     test_valid_bitfield();
     test_int128_const_ops();
     test_init_list_error_teardown();
+    test_class_access_control();
+    test_interface_implementation();
     return t_finalize();
 }

@@ -71,6 +71,10 @@ enum TokenKind {
     TK_KW_DO,
     TK_KW_ENUM,
     TK_KW_STRUCT,
+    TK_KW_CLASS,
+    TK_KW_PUBLIC,
+    TK_KW_PRIVATE,
+    TK_KW_THIS,
     TK_KW_TYPEDEF,
     TK_KW_STATIC,
     TK_KW_EXTERN,
@@ -567,6 +571,7 @@ void import_array_free(ImportArray *a);
 struct StructMember {
     char *name;
     Type type;
+    int is_private;
     long long offset;
     int bit_width;
     int bit_offset;
@@ -575,6 +580,8 @@ struct StructMember {
 struct StructDef {
     char *tag;
     int is_union;
+    int is_class;
+    int is_interface;
     int is_big_endian;
     StructMember *members;
     int num_members;
@@ -740,6 +747,7 @@ typedef long fpos_t;
 static const StructRegistry *g_sema_structs = ((void*)0);
 static PkgContext *g_sema_pkg = ((void*)0);
 static const TranslationUnit *g_sema_tu = ((void*)0);
+static const char *g_sema_class = ((void*)0);
 const StructRegistry *get_sema_structs(void) {
     if (g_sema_structs) return g_sema_structs;
     return g_sema_tu ? &g_sema_tu->structs : ((void*)0);
@@ -1422,6 +1430,12 @@ static void check_fnptr_arity(SourceLoc loc, int nparams, int is_variadic,
         return;
     }
 }
+static Type check_expr_inner(Expr *e);
+static const char *interface_concrete_class(const Type *declared,
+                                           const Type *initializer,
+                                           SourceLoc loc);
+static Expr *make_interface_pointer(Type declared, Expr *class_ptr,
+                                    const char *impl_tag, SourceLoc loc);
 static void coerce_arg_to_param(Expr **argp, const Type *ptype) {
     if (!argp || !*argp || !ptype) return;
     Expr *arg = *argp;
@@ -1495,7 +1509,6 @@ static void check_set_st(SymTable *st) {
     if (fakecc_had_error()) return;
     g_check_st = st;
 }
-static Type check_expr_inner(Expr *e);
 static Type apply_check_binop(Expr *e, Type lt, Type rt);
 static Type check_binop_tree(Expr *e);
 static Type check_ternary_expr(Expr *e) {
@@ -2449,6 +2462,15 @@ Type p2;
                    "void value not ignored as it ought to be");
                 do { g_check_expr_depth--; return (type_make_void()); } while(0);
             }
+        const char *concrete =
+            interface_concrete_class(&lt, &rt, e->loc);
+        if (concrete) {
+            type_free(&rt);
+            e->u.assign.rvalue =
+                make_interface_pointer(lt, e->u.assign.rvalue,
+                                       concrete, e->loc);
+            rt = check_expr_inner(e->u.assign.rvalue);
+        }
         int is_lt_cplx = (lt.kind == TY_STRUCT && lt.tag && runtime.strncmp(lt.tag, "__complex_", 10) == 0);
         int is_rt_cplx = (rt.kind == TY_STRUCT && rt.tag && runtime.strncmp(rt.tag, "__complex_", 10) == 0);
         if ((lt.kind == TY_STRUCT && !is_lt_cplx) ||
@@ -2524,6 +2546,111 @@ Type p2;
         do { g_check_expr_depth--; return (type_clone(e->type)); } while(0);
     }
     case EX_CALL: {
+        if (e->u.call.callee->kind == EX_MEMBER
+            && !(e->u.call.callee->u.member.obj->kind == EX_VAR
+                 && e->u.call.callee->u.member.obj->u.var.pkg == ((void*)0)
+                 && g_sema_tu
+                 && tu_imports(g_sema_tu,
+                               e->u.call.callee->u.member.obj->u.var.name))) {
+            Expr *member = e->u.call.callee;
+            Expr *receiver = member->u.member.obj;
+            Type rt = check_expr_inner(receiver);
+            const StructDef *sd = (rt.kind == TY_STRUCT && rt.tag)
+                ? struct_registry_find_c(g_sema_structs, rt.tag) : ((void*)0);
+            if (sd && sd->is_interface) {
+                char slot[512];
+                runtime.snprintf(slot, sizeof(slot), "__itf_%s", member->u.member.name);
+                if (!struct_lookup_member(g_sema_structs, sd, slot, ((void*)0))) {
+                    type_free(&rt);
+                    die_at(member->loc.file, member->loc.line, member->loc.col,
+                           "interface class '%s' has no method '%s'",
+                           sd->tag, member->u.member.name);
+                    do { g_check_expr_depth--; return (type_make_void()); } while(0);
+                }
+                member->u.member.obj = ((void*)0);
+                expr_free(member);
+                e->u.call.callee =
+                    expr_new_deref(expr_new_member(expr_clone(receiver),
+                                                  slot, e->loc), e->loc);
+                ExprArray *args = &e->u.call.args;
+                if (args->len >= args->cap) {
+                    args->cap = args->cap ? args->cap * 2 : 4;
+                    args->data = runtime.realloc(args->data, args->cap * sizeof(Expr *));
+                    if (!args->data) { runtime.fprintf(runtime.stderr, "fakecc: OOM\n"); runtime.exit(1); }
+                }
+                if (args->len > 0)
+                    runtime.memmove(args->data + 1, args->data,
+                            args->len * sizeof(Expr *));
+                args->data[0] =
+                    expr_new_member(receiver, "__data", e->loc);
+                args->len++;
+            } else if (sd && sd->is_class) {
+                const char *dispatch_tag = rt.tag;
+                char mangled_buf[512];
+                runtime.snprintf(mangled_buf, sizeof(mangled_buf), "%s__%s",
+                         dispatch_tag, member->u.member.name);
+                const FunctionDecl *method = ((void*)0);
+                if (g_sema_tu) {
+                    for (size_t i = 0; i < g_sema_tu->functions.len; i++) {
+                        const FunctionDecl *candidate = &g_sema_tu->functions.data[i];
+                        if (runtime.strcmp(candidate->name, mangled_buf) == 0) {
+                            method = candidate;
+                            break;
+                        }
+                    }
+                }
+                const char *method_pkg = ((void*)0);
+                if ((!method || method->is_extern) && g_sema_pkg && g_sema_tu) {
+                    Package *cur = pkg_find(g_sema_pkg,
+                                            g_sema_tu->package.name);
+                    if (cur && pkg_find_func(cur, mangled_buf)) method_pkg = cur->name;
+                    for (size_t i = 0; !method_pkg && i < g_sema_tu->imports.len; i++) {
+                        Package *pkg = pkg_find(g_sema_pkg,
+                                                g_sema_tu->imports.data[i].name);
+                        if (pkg && pkg_find_struct(pkg, dispatch_tag)
+                            && pkg_find_func(pkg, mangled_buf))
+                            method_pkg = pkg->name;
+                    }
+                }
+                if (!method && !method_pkg) {
+                    die_at(member->loc.file, member->loc.line, member->loc.col,
+                           "class '%s' has no method '%s'",
+                           dispatch_tag, member->u.member.name);
+                    type_free(&rt);
+                    do { g_check_expr_depth--; return (type_make_void()); } while(0);
+                }
+                if (method && method->is_static
+                    && (!g_sema_class
+                        || runtime.strcmp(g_sema_class, dispatch_tag) != 0)) {
+                    die_at(member->loc.file, member->loc.line, member->loc.col,
+                           "method '%s' is private in class '%s'",
+                           member->u.member.name, dispatch_tag);
+                    type_free(&rt);
+                    do { g_check_expr_depth--; return (type_make_void()); } while(0);
+                }
+                member->u.member.obj = ((void*)0);
+                expr_free(member);
+                if (method_pkg && g_sema_tu->package.name
+                    && runtime.strcmp(method_pkg, g_sema_tu->package.name) != 0) {
+                    e->u.call.callee = expr_new_var_qual(
+                        method_pkg, mangled_buf, e->loc);
+                } else {
+                    e->u.call.callee = expr_new_var(mangled_buf, e->loc);
+                }
+                ExprArray *args = &e->u.call.args;
+                if (args->len >= args->cap) {
+                    args->cap = args->cap ? args->cap * 2 : 4;
+                    args->data = runtime.realloc(args->data, args->cap * sizeof(Expr *));
+                    if (!args->data) { runtime.fprintf(runtime.stderr, "fakecc: OOM\n"); runtime.exit(1); }
+                }
+                if (args->len > 0)
+                    runtime.memmove(args->data + 1, args->data,
+                            args->len * sizeof(Expr *));
+                args->data[0] = expr_new_addr(receiver, e->loc);
+                args->len++;
+            }
+            type_free(&rt);
+        }
         if (e->u.call.callee->kind == EX_VAR
             && runtime.strcmp(e->u.call.callee->u.var.name, "__syscall") == 0) {
             if (e->u.call.args.len < 1 || e->u.call.args.len > 7) {
@@ -3288,6 +3415,14 @@ Type p2;
                    "struct '%s' has no member '%s'", ot.tag, e->u.member.name);
             do { g_check_expr_depth--; return (type_make_void()); } while(0);
         }
+        if (sd->is_class && m->is_private
+            && (!g_sema_class || runtime.strcmp(g_sema_class, sd->tag) != 0)) {
+            die_at(e->loc.file, e->loc.line, e->loc.col,
+                   "member '%s' is private in class '%s'",
+                   e->u.member.name, sd->tag);
+            type_free(&ot);
+            do { g_check_expr_depth--; return (type_make_void()); } while(0);
+        }
         type_free(&ot);
         Type mt = type_clone(m->type);
         if (m->bit_width > 0) {
@@ -3949,10 +4084,132 @@ static void try_fold_vla_type(Type *t) {
         t = t->elem_type;
     }
 }
+static void refresh_struct_type_width(Type *t) {
+    if (!t) return;
+    if (t->kind == TY_STRUCT && t->tag) {
+        const StructDef *sd = struct_registry_find_c(g_sema_structs, t->tag);
+        if (sd) t->width = sd->size;
+        return;
+    }
+    if (t->kind == TY_PTR) refresh_struct_type_width(t->pointee);
+    else if (t->kind == TY_ARRAY) refresh_struct_type_width(t->elem_type);
+    else if (t->kind == TY_FUNC) {
+        refresh_struct_type_width(t->func_ret);
+        for (int i = 0; i < t->func_nparams; i++)
+            refresh_struct_type_width(&t->func_params[i]);
+    }
+}
+static const char *interface_concrete_class(const Type *declared,
+                                           const Type *initializer,
+                                           SourceLoc loc) {
+    if (!declared || !initializer || declared->kind != TY_PTR
+        || !declared->pointee || declared->pointee->kind != TY_STRUCT
+        || !declared->pointee->tag
+        || initializer->kind != TY_PTR || !initializer->pointee
+        || initializer->pointee->kind != TY_STRUCT
+        || !initializer->pointee->tag)
+        return ((void*)0);
+    const StructDef *iface =
+        struct_registry_find_c(g_sema_structs, declared->pointee->tag);
+    const StructDef *impl =
+        struct_registry_find_c(g_sema_structs, initializer->pointee->tag);
+    if (!iface || !iface->is_interface || !impl || !impl->is_class
+        || impl->is_interface)
+        return ((void*)0);
+    if (g_sema_tu) {
+        for (size_t i = 0; i < g_sema_tu->functions.len; i++) {
+            const FunctionDecl *required = &g_sema_tu->functions.data[i];
+            size_t prefix = runtime.strlen(iface->tag);
+            if (runtime.strncmp(required->name, iface->tag, prefix) != 0
+                || required->name[prefix] != '_'
+                || required->name[prefix + 1] != '_')
+                continue;
+            const char *method = required->name + prefix + 2;
+            char name[512];
+            runtime.snprintf(name, sizeof(name), "%s__%s", impl->tag, method);
+            const FunctionDecl *actual = ((void*)0);
+            for (size_t j = 0; j < g_sema_tu->functions.len; j++) {
+                if (runtime.strcmp(g_sema_tu->functions.data[j].name, name) == 0) {
+                    actual = &g_sema_tu->functions.data[j];
+                    break;
+                }
+            }
+            int compatible = actual && !actual->is_static
+                && type_is_same(&required->ret_type, &actual->ret_type)
+                && required->params.len == actual->params.len
+                && required->is_variadic == actual->is_variadic;
+            if (compatible) {
+                for (size_t p = 1; p < required->params.len; p++) {
+                    if (!type_is_same(&required->params.data[p].type,
+                                      &actual->params.data[p].type)) {
+                        compatible = 0;
+                        break;
+                    }
+                }
+            }
+            if (!compatible) {
+                die_at(loc.file, loc.line, loc.col,
+                       "class '%s' does not implement interface method '%s'",
+                       impl->tag, method);
+                return ((void*)0);
+            }
+        }
+    }
+    return impl->tag;
+}
+static Expr *make_interface_pointer(Type declared, Expr *class_ptr,
+                                    const char *impl_tag, SourceLoc loc) {
+    if (declared.kind != TY_PTR || !declared.pointee
+        || declared.pointee->kind != TY_STRUCT)
+        return ((void*)0);
+    const StructDef *iface =
+        struct_registry_find_c(g_sema_structs, declared.pointee->tag);
+    if (!iface || !iface->is_interface || iface->num_members < 1)
+        return ((void*)0);
+    Expr **elems = runtime.calloc((size_t)iface->num_members, sizeof(Expr *));
+    if (!elems) { runtime.fprintf(runtime.stderr, "fakecc: OOM\n"); runtime.exit(1); }
+    elems[0] = class_ptr;
+    for (int i = 1; i < iface->num_members; i++) {
+        const char *method = iface->members[i].name;
+        if (runtime.strncmp(method, "__itf_", 6) != 0) {
+            die_at(loc.file, loc.line, loc.col,
+                   "invalid internal interface layout");
+            return ((void*)0);
+        }
+        method += 6;
+        char mangled[512];
+        runtime.snprintf(mangled, sizeof(mangled), "%s__%s", impl_tag, method);
+        const char *pkg_name = ((void*)0);
+        if (g_sema_pkg && g_sema_tu) {
+            Package *cur = pkg_find(g_sema_pkg, g_sema_tu->package.name);
+            if (!cur || !pkg_find_func(cur, mangled)) {
+                for (size_t p = 0; p < g_sema_tu->imports.len; p++) {
+                    Package *pkg = pkg_find(g_sema_pkg,
+                                            g_sema_tu->imports.data[p].name);
+                    if (pkg && pkg_find_struct(pkg, impl_tag)
+                        && pkg_find_func(pkg, mangled)) {
+                        pkg_name = pkg->name;
+                        break;
+                    }
+                }
+            }
+        }
+        Expr *fn = pkg_name
+            ? expr_new_var_qual(pkg_name, mangled, loc)
+            : expr_new_var(mangled, loc);
+        elems[i] = expr_new_addr(fn, loc);
+    }
+    Type iface_type = type_clone(*declared.pointee);
+    Expr *list = expr_new_init_list(elems, iface->num_members, loc);
+    Expr *value = expr_new_compound_literal(iface_type, list, loc);
+    type_free(&iface_type);
+    return expr_new_addr(value, loc);
+}
 static void check_decl_type(Stmt *s) {
     if (fakecc_had_error()) return;
     if (s->kind != ST_DECL) return;
     try_fold_vla_type(&s->u.decl.type);
+    refresh_struct_type_width(&s->u.decl.type);
     const Type *t = &s->u.decl.type;
     if (t->kind == TY_ARRAY) {
         const Type *elem = t;
@@ -4021,6 +4278,14 @@ static void check_stmt(Stmt *s, size_t scope_mark, int *has_return) {
             break;
         }
         try_fold_vla_type(&s->u.decl.type);
+        if (!s->u.decl.init && s->u.decl.storage_class == 0
+            && s->u.decl.type.kind == TY_STRUCT
+            && s->u.decl.type.tag) {
+            const StructDef *class_sd =
+                struct_registry_find_c(g_sema_structs, s->u.decl.type.tag);
+            if (class_sd && class_sd->is_class)
+                s->u.decl.init = expr_new_init_list(((void*)0), 0, s->loc);
+        }
         if (s->u.decl.init && s->u.decl.init->kind == EX_COMPOUND_LITERAL
             && s->u.decl.type.kind == TY_ARRAY) {
             if (s->u.decl.type.length < 0)
@@ -4072,6 +4337,15 @@ static void check_stmt(Stmt *s, size_t scope_mark, int *has_return) {
                 die_at(s->u.decl.init->loc.file, s->u.decl.init->loc.line, s->u.decl.init->loc.col,
                        "void value not ignored as it ought to be");
                 return;
+            }
+            const char *concrete =
+                interface_concrete_class(&s->u.decl.type, &discard, s->loc);
+            if (concrete) {
+                type_free(&discard);
+                s->u.decl.init =
+                    make_interface_pointer(s->u.decl.type, s->u.decl.init,
+                                           concrete, s->loc);
+                discard = check_expr_inner(s->u.decl.init);
             }
             type_free(&discard);
             if (s->u.decl.init->kind != EX_INIT_LIST)
@@ -4450,26 +4724,39 @@ static int sema_check_in_pkg_impl(const TranslationUnit *tu_const, int require_m
             normalize_init_list(&s->u.decl.type, s->u.decl.init, s->loc, 0);
         symtable_push(&globals, s->u.decl.name, s->u.decl.type, s->loc, s->u.decl.align, s->u.decl.storage_class == 3);
         if (s->u.decl.init) {
+            Type dt = check_expr_inner(s->u.decl.init);
+            const char *concrete =
+                interface_concrete_class(&s->u.decl.type, &dt, s->loc);
+            if (concrete) {
+                type_free(&dt);
+                s->u.decl.init =
+                    make_interface_pointer(s->u.decl.type, s->u.decl.init,
+                                           concrete, s->loc);
+                dt = check_expr_inner(s->u.decl.init);
+            }
+            type_free(&dt);
             if (!is_const_init(s->u.decl.init, &globals))
                 {
                     die_at(s->loc.file, s->loc.line, s->loc.col,
                        "global initializer must be a constant");
                     goto cleanup;
                 }
-            Type dt = check_expr_inner(s->u.decl.init);
-            type_free(&dt);
             if (s->u.decl.init->kind != EX_INIT_LIST)
                 coerce_arg_to_param(&s->u.decl.init, &s->u.decl.type);
         }
     }
     for (size_t i = 0; i < tu->functions.len; i++) {
         FunctionDecl *fn = &tu->functions.data[i];
+        refresh_struct_type_width(&fn->ret_type);
+        for (size_t j = 0; j < fn->params.len; j++)
+            refresh_struct_type_width(&fn->params.data[j].type);
         if (fn->is_extern && fn->body.len == 0) continue;
         SymTable st;
         symtable_init(&st);
         for (size_t g = 0; g < globals.len; g++) {
             symtable_push(&st, globals.data[g].name, globals.data[g].type,
-                          globals.data[g].loc, globals.data[g].align, globals.data[g].is_register);
+                          globals.data[g].loc, globals.data[g].align,
+                          globals.data[g].is_register);
         }
         size_t mark = symtable_enter_scope(&st);
         check_set_st(&st);
@@ -4523,8 +4810,25 @@ static int sema_check_in_pkg_impl(const TranslationUnit *tu_const, int require_m
         for (size_t j = 0; j < fn->body.len; j++)
             collect_labels(&ls, &fn->body.data[j]);
         g_sema_ret_type = fn->ret_type;
+        g_sema_class = ((void*)0);
+        for (size_t si = 0; si < g_sema_structs->len; si++) {
+            const StructDef *sd = &g_sema_structs->data[si];
+            size_t n = runtime.strlen(sd->tag);
+            if (sd->is_class && runtime.strncmp(fn->name, sd->tag, n) == 0
+                && fn->name[n] == '_' && fn->name[n + 1] == '_'
+                && fn->params.len > 0
+                && fn->params.data[0].type.kind == TY_PTR
+                && fn->params.data[0].type.pointee
+                && fn->params.data[0].type.pointee->kind == TY_STRUCT
+                && runtime.strcmp(fn->params.data[0].type.pointee->tag,
+                          sd->tag) == 0) {
+                g_sema_class = sd->tag;
+                break;
+            }
+        }
         int has_return = 0;
         check_stmt_list(&fn->body, &has_return);
+        g_sema_class = ((void*)0);
         symtable_leave_scope(&st, mark);
         symtable_free(&st);
         g_sema_labels = ((void*)0);
@@ -4537,6 +4841,7 @@ static int sema_check_in_pkg_impl(const TranslationUnit *tu_const, int require_m
         }
     }
 cleanup:
+    g_sema_class = ((void*)0);
     ftab_cur_free();
     symtable_free(&globals);
     if (fakecc_had_error() || g_sema_error_count > 0) return FAKECC_ERR;
@@ -4548,6 +4853,7 @@ int sema_check_in_pkg(const TranslationUnit *tu_const, int require_main,
     g_sema_pkg = ((void*)0);
     g_sema_tu = ((void*)0);
     g_sema_structs = ((void*)0);
+    g_sema_class = ((void*)0);
     return rc;
 }
 int sema_check(const TranslationUnit *tu, int require_main) {

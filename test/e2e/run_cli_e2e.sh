@@ -64,6 +64,11 @@ expect_ok "-c -fno-builtin" "$FAKECC" $CC_EXTRA -c -fno-builtin "$TMP/t.c" -o "$
 expect_ok "-c -fsanitize=undefined,address" "$FAKECC" $CC_EXTRA -c -fsanitize=undefined,address "$TMP/t.c" -o "$TMP/t.o"
 expect_ok "-c -g" "$FAKECC" $CC_EXTRA -c -g "$TMP/t.c" -o "$TMP/t.o"
 
+for ext in cpp cc cxx C; do
+    cp "$TMP/t.c" "$TMP/source.$ext"
+    expect_ok "C++ source suffix .$ext" "$FAKECC" $CC_EXTRA -c "$TMP/source.$ext" -o "$TMP/source-$ext.o"
+done
+
 # Duplicate -L should hit the paths_add already-present branch; compile-only
 # still rejects -L, so use a full link with a dummy unused search path.
 expect_ok "link -L twice" "$FAKECC" $CC_EXTRA "$TMP/t.c" -L/tmp -L/tmp -o "$TMP/out"

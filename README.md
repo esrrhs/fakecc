@@ -40,7 +40,44 @@ Traditional C relies on textual substitution (`#include`) and macro expansion (`
 
 ---
 
-### 2. Full C99 Core Language Support
+### 2. C++-Suffix Class Dialect
+
+`.cpp`, `.cc`, `.cxx`, and `.C` inputs retain the full FakeCC C language and
+package system, plus a deliberately small class extension:
+
+- `class Name` is an aggregate struct with zero-initialized objects.
+- `public:` / `private:` control field and method access.
+- Inline methods lower to ordinary C functions with an implicit `Name *this`.
+- A class made only of `public: virtual` method declarations ending in
+  `= 0;` is a structural interface. A compatible concrete class pointer can be
+  assigned directly to that interface-class pointer; the generated interface
+  record stores the concrete object and method function pointers.
+- There is no inheritance, template, virtual dispatch inheritance tree,
+  constructor/destructor, or operator overloading.
+
+```cpp
+package main;
+
+class Reader {
+public:
+    virtual int read(void) = 0;
+};
+
+class Buffer {
+public:
+    int read(void) { return 42; }
+};
+
+int main(void) {
+    Buffer buffer;
+    Reader *reader = &buffer;
+    return reader->read();
+}
+```
+
+---
+
+### 3. Full C99 Core Language Support
 
 FakeCC provides full implementation of the core C99 specification:
 
@@ -62,7 +99,7 @@ FakeCC provides full implementation of the core C99 specification:
 
 ---
 
-### 3. Mainstream GCC Language Extensions
+### 4. Mainstream GCC Language Extensions
 
 To seamlessly compile low-level systems software and open-source packages, FakeCC implements major GCC extensions:
 
