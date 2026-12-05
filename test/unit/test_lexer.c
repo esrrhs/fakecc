@@ -13,6 +13,13 @@ static TokenArray lex_str(const char *src) {
     return arr;
 }
 
+static TokenArray lex_file(const char *src, const char *filename) {
+    TokenArray arr;
+    token_array_init(&arr);
+    lex(src, filename, &arr);
+    return arr;
+}
+
 /* ---- tests ---- */
 
 static void test_keyword_package(void) {
@@ -531,6 +538,27 @@ static void test_question_colon_no_spaces(void) {
     token_array_free(&a);
 }
 
+static void test_cpp_class_keywords(void) {
+    TokenArray cpp = lex_file("class public private this", "test.cpp");
+    T_ASSERT_EQ_INT((int)cpp.data[0].kind, (int)TK_KW_CLASS);
+    T_ASSERT_EQ_INT((int)cpp.data[1].kind, (int)TK_KW_PUBLIC);
+    T_ASSERT_EQ_INT((int)cpp.data[2].kind, (int)TK_KW_PRIVATE);
+    T_ASSERT_EQ_INT((int)cpp.data[3].kind, (int)TK_KW_THIS);
+    token_array_free(&cpp);
+
+    TokenArray c = lex_file("class public private this", "test.c");
+    for (int i = 0; i < 4; i++)
+        T_ASSERT_EQ_INT((int)c.data[i].kind, (int)TK_IDENT);
+    token_array_free(&c);
+
+    const char *const suffixes[] = { "test.cpp", "test.cc", "test.cxx", "test.C" };
+    for (int i = 0; i < 4; i++) {
+        TokenArray ext = lex_file("class", suffixes[i]);
+        T_ASSERT_EQ_INT((int)ext.data[0].kind, (int)TK_KW_CLASS);
+        token_array_free(&ext);
+    }
+}
+
 /* ---- main ---- */
 
 int main(void) {
@@ -579,5 +607,6 @@ int main(void) {
     test_compound_not_confused();
     test_int_min_macro_tokens();
     test_long_identifier();
+    test_cpp_class_keywords();
     return t_finalize();
 }

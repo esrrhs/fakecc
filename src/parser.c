@@ -50,6 +50,10 @@ typedef struct {
     int scope_depth;
     int stmt_depth;
     int expr_depth;
+    const char *method_class;
+    int method_access;
+    int method_virtual;
+    int method_was_pure;
 } Parser;
 
 /* Recursive descent has no depth limit of its own: a few hundred nested
@@ -106,11 +110,15 @@ static void parse_enum_underlying_opt(Parser *p, EnumDef *ed);
 static int int_literal_value(const char *text);
 static Type parse_declarator(Parser *p, Type base, char **name_out);
 static FunctionDecl parse_function_decl(Parser *p);
+static int is_function_declaration_lookahead(Parser *p);
 static void parse_stmt_list(Parser *p, StmtArray *out);
 static Stmt parse_stmt(Parser *p);
 static Expr *parse_expr(Parser *p);
 static Expr *parse_ternary(Parser *p);
 static Type parse_type_abstract(Parser *p);
+static void parse_class_definition(Parser *p);
+static void class_add_interface_method(Parser *p, size_t sd_idx,
+                                       const FunctionDecl *fn);
 
 /* Skip a GCC-style `__attribute__((...))` annotation if present at the current
  * position.  Tokenizes as IDENT `__attribute__`, then `(`, then a balanced
@@ -576,7 +584,8 @@ static int is_type_start(const Parser *p, size_t pos) {
     if (k == TK_KW_VOID || k == TK_KW_INT || k == TK_KW_CHAR || k == TK_KW_SHORT
         || k == TK_KW_LONG || k == TK_KW_SIGNED || k == TK_KW_UNSIGNED
         || k == TK_KW_FLOAT || k == TK_KW_DOUBLE || k == TK_KW_BOOL
-        || k == TK_KW_STRUCT || k == TK_KW_ENUM || k == TK_KW_UNION
+        || k == TK_KW_STRUCT || k == TK_KW_CLASS
+        || k == TK_KW_ENUM || k == TK_KW_UNION
         || k == TK_KW_CONST || k == TK_KW_STATIC || k == TK_KW_EXTERN
         || k == TK_KW_VOLATILE || k == TK_KW_RESTRICT
         || k == TK_KW_COMPLEX)
@@ -621,6 +630,9 @@ static int is_type_start(const Parser *p, size_t pos) {
         if (strcmp(text, "typeof") == 0 || strcmp(text, "__typeof__") == 0 || strcmp(text, "__typeof") == 0)
             return 1;
         if (typedef_registry_find(&p->tu->typedefs, text))
+            return 1;
+        if (struct_registry_find(&p->tu->structs, text)
+            && struct_registry_find(&p->tu->structs, text)->is_class)
             return 1;
         /* pkg.Type — IDENT '.' IDENT where IDENT is an imported package. */
         if (pos + 2 < p->tokens->len
@@ -1112,6 +1124,27 @@ static Type parse_specifiers_full(Parser *p, int *storage_class) {
         Type t = type_make_void();
         return finish_specifiers(t, is_const, is_volatile, is_restrict, is_complex, attr_vec, p);
     }
+    if (peek(p)->kind == TK_KW_CLASS) {
+        advance(p);
+        const Token *tag = peek(p);
+        if (tag->kind != TK_IDENT) {
+            die_at(tag->loc.file, tag->loc.line, tag->loc.col,
+                   "expected class name but got '%s'", tag->text);
+            return type_make_void();
+        }
+        advance(p);
+        StructDef *sd = struct_registry_find(&p->tu->structs, tag->text);
+        if (!sd || !sd->is_class) {
+            die_at(tag->loc.file, tag->loc.line, tag->loc.col,
+                   "unknown class '%s'", tag->text);
+            return type_make_void();
+        }
+        Type t = type_make_struct(tag->text, sd->size);
+        parse_trailing_qualifiers(p, &is_const, &is_volatile, &is_restrict,
+                                  &is_complex, storage_class, &attr_vec);
+        return finish_specifiers(t, is_const, is_volatile, is_restrict,
+                                 is_complex, attr_vec, p);
+    }
     /* struct [Tag] — if Tag is present, it's a use of a (possibly forward)
      * struct; look it up in the registry.  If the next token is `{` (no tag),
      * it's an ANONYMOUS struct definition (`typedef struct { ... } Name;`):
@@ -1521,6 +1554,7 @@ static void parse_struct_body(Parser *p, StructDef *sd) {
                 sd = &p->tu->structs.data[sd_idx];
                 struct_def_push_member_aligned(sd, "", type_clone(base), -1, base_align);
             }
+
             advance(p);
             type_free(&base);
             continue;
@@ -1637,6 +1671,8 @@ static void parse_struct_body(Parser *p, StructDef *sd) {
         sd->bf_unit_offset = 0;
         for (int i = 0; i < n; i++) {
             struct_def_push_member_aligned(sd, old[i].name, old[i].type, old[i].bit_width, old[i].align);
+            if (sd->num_members > 0)
+                sd->members[sd->num_members - 1].is_private = old[i].is_private;
             free(old[i].name);
             type_free(&old[i].type);
         }
@@ -1653,6 +1689,251 @@ static void parse_struct_body(Parser *p, StructDef *sd) {
      * their pointee->width is stale.  Re-fetch sd and correct all widths. */
     sd = &p->tu->structs.data[sd_idx];
     if (sd) struct_def_fixup_self_types(sd);
+}
+
+static void push_function_param_front(FunctionDecl *fn, const char *name,
+                                      Type type, SourceLoc loc) {
+    size_t need = fn->params.len + 1;
+    if (need > fn->params.cap) {
+        size_t nc = fn->params.cap ? fn->params.cap * 2 : 4;
+        if (nc < need) nc = need;
+        fn->params.data = realloc(fn->params.data, nc * sizeof(Param));
+        if (!fn->params.data) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
+        fn->params.cap = nc;
+    }
+    if (fn->params.len > 0)
+        memmove(fn->params.data + 1, fn->params.data,
+                fn->params.len * sizeof(Param));
+    fn->params.data[0].name = xstrdup(name);
+    fn->params.data[0].type = type;
+    fn->params.data[0].loc = loc;
+    fn->params.len++;
+}
+
+static void prepare_method_function(Parser *p, FunctionDecl *fn) {
+    if (!p->method_class) return;
+    if (strcmp(fn->name, p->method_class) == 0) {
+        die_at(fn->loc.file, fn->loc.line, fn->loc.col,
+               "constructors are not supported in the fakecc class dialect");
+        return;
+    }
+    if (fn->is_static) {
+        die_at(fn->loc.file, fn->loc.line, fn->loc.col,
+               "static methods are not supported in the fakecc class dialect");
+        return;
+    }
+    char *source_name = fn->name;
+    size_t n = strlen(p->method_class) + 2 + strlen(source_name) + 1;
+    char *mangled = malloc(n);
+    if (!mangled) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
+    snprintf(mangled, n, "%s__%s", p->method_class, source_name);
+    free(source_name);
+    fn->name = mangled;
+    fn->is_static = p->method_access ? 1 : fn->is_static;
+    fn->is_unprototyped = 0;
+    Type cls = type_make_struct(p->method_class, 0);
+    const StructDef *sd = struct_registry_find_c(&p->tu->structs, p->method_class);
+    if (sd) cls.width = sd->size;
+    Type this_ty = type_make_ptr(cls);
+    type_free(&cls);
+    push_function_param_front(fn, "this", this_ty, fn->loc);
+}
+
+static void parse_class_definition(Parser *p) {
+    expect_kind(p, TK_KW_CLASS, "'class'");
+    const Token *name = peek(p);
+    if (name->kind != TK_IDENT) {
+        die_at(name->loc.file, name->loc.line, name->loc.col,
+               "expected class name but got '%s'", name->text);
+        return;
+    }
+    advance(p);
+    if (peek(p)->kind != TK_LBRACE) {
+        const Token *t = peek(p);
+        die_at(t->loc.file, t->loc.line, t->loc.col,
+               "class inheritance is not supported");
+        return;
+    }
+    if (struct_registry_find(&p->tu->structs, name->text)) {
+        die_at(name->loc.file, name->loc.line, name->loc.col,
+               "redefinition of class '%s'", name->text);
+        return;
+    }
+    if (typedef_registry_find(&p->tu->typedefs, name->text)) {
+        die_at(name->loc.file, name->loc.line, name->loc.col,
+               "class name '%s' conflicts with a typedef", name->text);
+        return;
+    }
+    StructDef *sd = struct_registry_add(&p->tu->structs, name->text, name->loc);
+    sd->is_class = 1;
+    typedef_registry_add(&p->tu->typedefs, name->text,
+                         type_make_struct(name->text, 0));
+    size_t sd_idx = (size_t)(sd - p->tu->structs.data);
+    advance(p);
+    int access = 1;
+    int saw_pure_method = 0;
+    int saw_concrete_member = 0;
+    while (!fakecc_had_error() && peek(p)->kind != TK_RBRACE) {
+        if (peek(p)->kind == TK_KW_PUBLIC || peek(p)->kind == TK_KW_PRIVATE) {
+            access = peek(p)->kind == TK_KW_PRIVATE ? 1 : 0;
+            advance(p);
+            expect_kind(p, TK_COLON, "':' after access section");
+            continue;
+        }
+        if (peek(p)->kind == TK_TILDE) {
+            const Token *t = peek(p);
+            die_at(t->loc.file, t->loc.line, t->loc.col,
+                   "destructors are not supported in the fakecc class dialect");
+            return;
+        }
+        if (peek(p)->kind == TK_IDENT && p->pos + 1 < p->tokens->len
+            && strcmp(peek(p)->text, name->text) == 0
+            && p->tokens->data[p->pos + 1].kind == TK_LPAREN) {
+            const Token *t = peek(p);
+            die_at(t->loc.file, t->loc.line, t->loc.col,
+                   "constructors are not supported in the fakecc class dialect");
+            return;
+        }
+        if (peek(p)->kind == TK_IDENT && strcmp(peek(p)->text, "operator") == 0) {
+            const Token *t = peek(p);
+            die_at(t->loc.file, t->loc.line, t->loc.col,
+                   "operator overloading is not supported in the fakecc class dialect");
+            return;
+        }
+        int is_virtual = 0;
+        if (peek(p)->kind == TK_IDENT && strcmp(peek(p)->text, "virtual") == 0) {
+            is_virtual = 1;
+            advance(p);
+        }
+        if (is_function_declaration_lookahead(p)) {
+            const char *saved_class = p->method_class;
+            int saved_access = p->method_access;
+            int saved_virtual = p->method_virtual;
+            int saved_pure = p->method_was_pure;
+            p->method_class = name->text;
+            p->method_access = access;
+            p->method_virtual = is_virtual;
+            p->method_was_pure = 0;
+            FunctionDecl fn = parse_function_decl(p);
+            p->method_class = saved_class;
+            p->method_access = saved_access;
+            int was_pure = p->method_was_pure;
+            p->method_virtual = saved_virtual;
+            p->method_was_pure = saved_pure;
+            if (fakecc_had_error()) return;
+            if (is_virtual && !was_pure) {
+                die_at(fn.loc.file, fn.loc.line, fn.loc.col,
+                       "virtual class methods must be pure declarations ending in '= 0;'");
+                return;
+            }
+            if (was_pure) {
+                if (access != 0) {
+                    die_at(fn.loc.file, fn.loc.line, fn.loc.col,
+                           "interface methods must be public");
+                    return;
+                }
+                sd = &p->tu->structs.data[sd_idx];
+                sd->is_interface = 1;
+                class_add_interface_method(p, sd_idx, &fn);
+                saw_pure_method = 1;
+            } else {
+                saw_concrete_member = 1;
+            }
+            if (p->tu->functions.len >= p->tu->functions.cap) {
+                size_t nc = p->tu->functions.cap ? p->tu->functions.cap * 2 : 4;
+                p->tu->functions.data =
+                    realloc(p->tu->functions.data, nc * sizeof(FunctionDecl));
+                if (!p->tu->functions.data) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
+                p->tu->functions.cap = nc;
+            }
+            p->tu->functions.data[p->tu->functions.len++] = fn;
+            continue;
+        }
+        if (is_virtual) {
+            const Token *t = peek(p);
+            die_at(t->loc.file, t->loc.line, t->loc.col,
+                   "'virtual' may only prefix a pure method declaration");
+            return;
+        }
+        saw_concrete_member = 1;
+        Type base = parse_specifiers(p);
+        for (;;) {
+            char *mname = NULL;
+            Type mty = parse_declarator(p, type_clone(base), &mname);
+            if (!mname) {
+                const Token *t = peek(p);
+                if (!is_name_token(t->kind)) {
+                    die_at(t->loc.file, t->loc.line, t->loc.col,
+                           "expected class member name but got '%s'", t->text);
+                    type_free(&mty);
+                    type_free(&base);
+                    return;
+                }
+                mname = xstrdup(t->text);
+                advance(p);
+            }
+            sd = &p->tu->structs.data[sd_idx];
+            struct_def_push_member(sd, mname, mty, -1);
+            if (sd->num_members > 0)
+                sd->members[sd->num_members - 1].is_private = access;
+            free(mname);
+            type_free(&mty);
+            if (peek(p)->kind != TK_COMMA) break;
+            advance(p);
+        }
+        type_free(&base);
+        expect_kind(p, TK_SEMICOLON, "';'");
+    }
+    expect_kind(p, TK_RBRACE, "'}'");
+    expect_kind(p, TK_SEMICOLON, "';'");
+    if (fakecc_had_error()) return;
+    if (saw_pure_method && saw_concrete_member) {
+        die_at(name->loc.file, name->loc.line, name->loc.col,
+               "an interface class may contain only pure virtual methods");
+        return;
+    }
+    sd = &p->tu->structs.data[sd_idx];
+    struct_def_finish(sd);
+    struct_def_fixup_self_types(sd);
+    TypedefEntry *te = typedef_registry_get(&p->tu->typedefs, name->text);
+    if (te && te->type.kind == TY_STRUCT)
+        te->type.width = sd->size;
+}
+
+static void class_add_interface_method(Parser *p, size_t sd_idx,
+                                       const FunctionDecl *fn) {
+    StructDef *sd = &p->tu->structs.data[sd_idx];
+    if (sd->num_members == 0)
+        struct_def_push_member(sd, "__data",
+                               type_make_ptr(type_make_void()), -1);
+    Type *param_types = NULL;
+    int nparams = (int)fn->params.len;
+    if (nparams > 0) {
+        param_types = malloc((size_t)nparams * sizeof(Type));
+        if (!param_types) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
+        param_types[0] = type_make_ptr(type_make_void());
+        for (int i = 1; i < nparams; i++)
+            param_types[i] = type_clone(fn->params.data[i].type);
+    }
+    Type **param_ptrs = NULL;
+    if (nparams > 0) {
+        param_ptrs = malloc((size_t)nparams * sizeof(Type *));
+        if (!param_ptrs) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
+        for (int i = 0; i < nparams; i++) param_ptrs[i] = &param_types[i];
+    }
+    Type func = type_make_func_var(fn->ret_type, param_ptrs,
+                                   nparams, fn->is_variadic);
+    Type func_ptr = type_make_ptr(func);
+    type_free(&func);
+    char member[512];
+    snprintf(member, sizeof(member), "__itf_%s",
+             fn->name + strlen(sd->tag) + 2);
+    sd = &p->tu->structs.data[sd_idx];
+    struct_def_push_member(sd, member, func_ptr, -1);
+    type_free(&func_ptr);
+    for (int i = 0; i < nparams; i++) type_free(&param_types[i]);
+    free(param_types);
+    free(param_ptrs);
 }
 
 static Type parse_enum_underlying_type(Parser *p) {
@@ -3468,6 +3749,10 @@ static Expr *parse_primary(Parser *p) {
         advance(p);
         return e;
     }
+    if (t->kind == TK_KW_THIS) {
+        advance(p);
+        return parse_postfix(p, expr_new_var("this", t->loc));
+    }
     if (t->kind == TK_IDENT) {
         const Token *ident = t;
         advance(p);
@@ -3819,7 +4104,8 @@ static int is_function_declaration_lookahead(Parser *p) {
             tk == TK_KW_SHORT || tk == TK_KW_LONG || tk == TK_KW_FLOAT ||
             tk == TK_KW_DOUBLE || tk == TK_KW_BOOL || tk == TK_KW_COMPLEX) {
             advance(p);
-        } else if (tk == TK_KW_STRUCT || tk == TK_KW_UNION || tk == TK_KW_ENUM) {
+        } else if (tk == TK_KW_STRUCT || tk == TK_KW_UNION
+                   || tk == TK_KW_ENUM || tk == TK_KW_CLASS) {
             advance(p);
             if (peek(p)->kind == TK_IDENT) advance(p);
             /* struct pkg.Tag — the dot is part of the type, not a member. */
@@ -3847,7 +4133,10 @@ static int is_function_declaration_lookahead(Parser *p) {
         } else if (peek_qualified_type(p)) {
             advance(p); advance(p); advance(p);
         } else if (tk == TK_IDENT
-                   && find_typedef_with_fallback(p, peek(p)->text)) {
+                   && (find_typedef_with_fallback(p, peek(p)->text)
+                       || (struct_registry_find(&p->tu->structs, peek(p)->text)
+                           && struct_registry_find(&p->tu->structs,
+                                                   peek(p)->text)->is_class))) {
             advance(p);
         } else if (tk == TK_IDENT
                    && (strcmp(peek(p)->text, "__int128") == 0
@@ -5410,6 +5699,25 @@ static FunctionDecl parse_function_decl(Parser *p) {
         }
     }
 
+    prepare_method_function(p, &fn);
+    if (fakecc_had_error()) return fn;
+
+    if (p->method_virtual && peek(p)->kind == TK_ASSIGN) {
+        SourceLoc pure_loc = peek(p)->loc;
+        advance(p);
+        const Token *zero = peek(p);
+        if (zero->kind != TK_INT_LITERAL || strcmp(zero->text, "0") != 0) {
+            die_at(pure_loc.file, pure_loc.line, pure_loc.col,
+                   "pure virtual method must end in '= 0;'");
+            return fn;
+        }
+        advance(p);
+        expect_kind(p, TK_SEMICOLON, "';'");
+        fn.is_extern = 1;
+        p->method_was_pure = 1;
+        return fn;
+    }
+
     if (peek(p)->kind == TK_SEMICOLON || peek(p)->kind == TK_COMMA) {
         /* Declaration only / forward declaration — no body. */
         fn.is_extern = 1;
@@ -5775,6 +6083,10 @@ static int parse_in_pkg_impl(const TokenArray *tokens, TranslationUnit *tu, PkgC
     p.scope_depth = 0;
     p.stmt_depth = 0;
     p.expr_depth = 0;
+    p.method_class = NULL;
+    p.method_access = 0;
+    p.method_virtual = 0;
+    p.method_was_pure = 0;
 
     g_parser_tu = tu;
     /* must start with package declaration */
@@ -5828,6 +6140,10 @@ static int parse_in_pkg_impl(const TokenArray *tokens, TranslationUnit *tu, PkgC
         for (size_t i = 0; i < p.prepend.len; i++)
             stmt_array_push(&tu->globals, p.prepend.data[i]);
         p.prepend.len = 0;
+        if (peek(&p)->kind == TK_KW_CLASS) {
+            parse_class_definition(&p);
+            continue;
+        }
         /* Struct definition: `struct TAG { type NAME [ [N] ]* ; ... };`
          * Distinguish from `struct TAG x;` global by lookahead — after
          * `struct TAG` we expect `{` for a definition. */

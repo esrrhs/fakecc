@@ -71,6 +71,10 @@ enum TokenKind {
     TK_KW_DO,
     TK_KW_ENUM,
     TK_KW_STRUCT,
+    TK_KW_CLASS,
+    TK_KW_PUBLIC,
+    TK_KW_PRIVATE,
+    TK_KW_THIS,
     TK_KW_TYPEDEF,
     TK_KW_STATIC,
     TK_KW_EXTERN,
@@ -567,6 +571,7 @@ void import_array_free(ImportArray *a);
 struct StructMember {
     char *name;
     Type type;
+    int is_private;
     long long offset;
     int bit_width;
     int bit_offset;
@@ -575,6 +580,8 @@ struct StructMember {
 struct StructDef {
     char *tag;
     int is_union;
+    int is_class;
+    int is_interface;
     int is_big_endian;
     StructMember *members;
     int num_members;
@@ -866,12 +873,16 @@ void pkg_clone_struct_into(StructRegistry *dst, const StructDef *src) {
     }
     StructDef *sd = struct_registry_add(dst, src->tag, src->loc);
     sd->is_union = src->is_union;
+    sd->is_class = src->is_class;
+    sd->is_interface = src->is_interface;
     sd->is_packed = src->is_packed;
     sd->is_big_endian = src->is_big_endian;
     for (int i = 0; i < src->num_members; i++) {
         struct_def_push_member(sd, src->members[i].name,
                                src->members[i].type,
                                src->members[i].bit_width);
+        sd->members[sd->num_members - 1].is_private =
+            src->members[i].is_private;
         if (src->members[i].bit_width > 0) {
             sd->members[sd->num_members - 1].offset = src->members[i].offset;
             sd->members[sd->num_members - 1].bit_offset = src->members[i].bit_offset;
@@ -932,9 +943,14 @@ static char *read_file(const char *path) {
 static void *pkg_dir_open(const char *path) { return runtime.__fakecc_dir_open(path); }
 static const char *pkg_dir_next(void *dir) { return runtime.__fakecc_dir_next(dir); }
 static void pkg_dir_close(void *dir) { (void)runtime.__fakecc_dir_close(dir); }
-static int ends_with_c(const char *name) {
+static int source_suffix_len(const char *name) {
     size_t n = runtime.strlen(name);
-    return n >= 2 && name[n - 2] == '.' && name[n - 1] == 'c';
+    if (n >= 4 && runtime.strcmp(name + n - 4, ".cpp") == 0) return 4;
+    if (n >= 4 && runtime.strcmp(name + n - 4, ".cxx") == 0) return 4;
+    if (n >= 3 && runtime.strcmp(name + n - 3, ".cc") == 0) return 3;
+    if (n >= 2 && runtime.strcmp(name + n - 2, ".C") == 0) return 2;
+    if (n >= 2 && runtime.strcmp(name + n - 2, ".c") == 0) return 2;
+    return 0;
 }
 char **pkg_list_sources(const char *dir, size_t *n_out) {
     *n_out = 0;
@@ -944,7 +960,7 @@ char **pkg_list_sources(const char *dir, size_t *n_out) {
     size_t n = 0, cap = 0;
     const char *e;
     while ((e = pkg_dir_next(d))) {
-        if (!ends_with_c(e)) continue;
+        if (!source_suffix_len(e)) continue;
         if (n == cap) {
             size_t ncap = cap ? cap * 2 : 8;
             char **t = runtime.realloc(names, ncap * sizeof *names);
@@ -982,7 +998,7 @@ static int dir_has_c(const char *dir) {
     int found = 0;
     const char *name;
     while ((name = pkg_dir_next(d)) != ((void*)0)) {
-        if (ends_with_c(name) && c_file_matches_target(name)) { found = 1; break; }
+        if (source_suffix_len(name) && c_file_matches_target(name)) { found = 1; break; }
     }
     pkg_dir_close(d);
     return found;
@@ -1021,11 +1037,12 @@ static void pkgs_push(PkgContext *ctx, Package *p) {
 }
 static int c_file_matches_target(const char *name) {
     size_t n = runtime.strlen(name);
-    if (n < 2 || runtime.strcmp(name + n - 2, ".c") != 0) return 0;
+    int suffix = source_suffix_len(name);
+    if (!suffix) return 0;
     const TargetDesc *t = target_current();
     static const char * os_tags[] = { "linux", "darwin", "windows" };
     static const char * arch_tags[] = { "amd64", "arm64" };
-    size_t end = n - 2;
+    size_t end = n - (size_t)suffix;
     int want_os = t->os == TOS_LINUX ? 0
                 : t->os == TOS_MACOS ? 1
                 : t->os == TOS_WINDOWS ? 2 : -1;
@@ -1072,7 +1089,7 @@ static char **list_c_files(const char *dir, size_t *nout) {
     }
     const char *name;
     while ((name = pkg_dir_next(d)) != ((void*)0)) {
-        if (ends_with_c(name) && c_file_matches_target(name)) {
+        if (source_suffix_len(name) && c_file_matches_target(name)) {
             if (n >= cap) {
                 cap = cap ? cap * 2 : 4;
                 names = xrealloc(names, cap * sizeof(char *));

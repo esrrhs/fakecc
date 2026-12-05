@@ -71,6 +71,10 @@ enum TokenKind {
     TK_KW_DO,
     TK_KW_ENUM,
     TK_KW_STRUCT,
+    TK_KW_CLASS,
+    TK_KW_PUBLIC,
+    TK_KW_PRIVATE,
+    TK_KW_THIS,
     TK_KW_TYPEDEF,
     TK_KW_STATIC,
     TK_KW_EXTERN,
@@ -568,6 +572,7 @@ void import_array_free(ImportArray *a);
 struct StructMember {
     char *name;
     Type type;
+    int is_private;
     long long offset;
     int bit_width;
     int bit_offset;
@@ -576,6 +581,8 @@ struct StructMember {
 struct StructDef {
     char *tag;
     int is_union;
+    int is_class;
+    int is_interface;
     int is_big_endian;
     StructMember *members;
     int num_members;
@@ -722,7 +729,15 @@ void token_array_push(TokenArray *a, Token t) {
     }
     a->data[a->len++] = t;
 }
-static TokenKind keyword_kind(const char *s, size_t len) {
+static int is_cpp_filename(const char *filename) {
+    if (!filename) return 0;
+    size_t n = runtime.strlen(filename);
+    return (n >= 4 && runtime.strcmp(filename + n - 4, ".cpp") == 0)
+        || (n >= 3 && runtime.strcmp(filename + n - 3, ".cc") == 0)
+        || (n >= 4 && runtime.strcmp(filename + n - 4, ".cxx") == 0)
+        || (n >= 2 && runtime.strcmp(filename + n - 2, ".C") == 0);
+}
+static TokenKind keyword_kind(const char *s, size_t len, int cpp_mode) {
     switch (len) {
     case 2:
         if (runtime.memcmp(s, "if", 2) == 0) return TK_KW_IF;
@@ -740,6 +755,7 @@ static TokenKind keyword_kind(const char *s, size_t len) {
         if (runtime.memcmp(s, "goto", 4) == 0) return TK_KW_GOTO;
         if (runtime.memcmp(s, "case", 4) == 0) return TK_KW_CASE;
         if (runtime.memcmp(s, "void", 4) == 0) return TK_KW_VOID;
+        if (cpp_mode && runtime.memcmp(s, "this", 4) == 0) return TK_KW_THIS;
         break;
     case 5:
         if (runtime.memcmp(s, "while", 5) == 0) return TK_KW_WHILE;
@@ -749,6 +765,7 @@ static TokenKind keyword_kind(const char *s, size_t len) {
         if (runtime.memcmp(s, "const", 5) == 0) return TK_KW_CONST;
         if (runtime.memcmp(s, "float", 5) == 0) return TK_KW_FLOAT;
         if (runtime.memcmp(s, "_Bool", 5) == 0) return TK_KW_BOOL;
+        if (cpp_mode && runtime.memcmp(s, "class", 5) == 0) return TK_KW_CLASS;
         break;
     case 6:
         if (runtime.memcmp(s, "double", 6) == 0) return TK_KW_DOUBLE;
@@ -763,6 +780,7 @@ static TokenKind keyword_kind(const char *s, size_t len) {
         if (runtime.memcmp(s, "inline", 6) == 0) return TK_KW_INLINE;
         if (runtime.memcmp(s, "__real", 6) == 0) return TK_KW_REAL;
         if (runtime.memcmp(s, "__imag", 6) == 0) return TK_KW_IMAG;
+        if (cpp_mode && runtime.memcmp(s, "public", 6) == 0) return TK_KW_PUBLIC;
         break;
     case 7:
         if (runtime.memcmp(s, "package", 7) == 0) return TK_KW_PACKAGE;
@@ -770,6 +788,7 @@ static TokenKind keyword_kind(const char *s, size_t len) {
         if (runtime.memcmp(s, "typedef", 7) == 0) return TK_KW_TYPEDEF;
         if (runtime.memcmp(s, "alignof", 7) == 0) return TK_KW_ALIGNOF;
         if (runtime.memcmp(s, "__const", 7) == 0) return TK_KW_CONST;
+        if (cpp_mode && runtime.memcmp(s, "private", 7) == 0) return TK_KW_PRIVATE;
         break;
     case 8:
         if (runtime.memcmp(s, "unsigned", 8) == 0) return TK_KW_UNSIGNED;
@@ -816,6 +835,7 @@ int lex(const char *source, const char *filename, TokenArray *out) {
     size_t pos = 0;
     int line = 1;
     int col = 1;
+    int cpp_mode = is_cpp_filename(filename);
     int line_start = 1;
     char c;
 lex_loop_head:
@@ -1120,7 +1140,7 @@ lex_loop_head:
             runtime.memcpy(text, source + start, len);
             text[len] = '\0';
             Token t;
-            t.kind = (len < 64) ? keyword_kind(text, len) : TK_IDENT;
+            t.kind = (len < 64) ? keyword_kind(text, len, cpp_mode) : TK_IDENT;
             t.text = text;
             t.loc.file = filename;
             t.loc.line = start_line;

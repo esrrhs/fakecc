@@ -598,6 +598,10 @@ enum TokenKind {
     TK_KW_DO,
     TK_KW_ENUM,
     TK_KW_STRUCT,
+    TK_KW_CLASS,
+    TK_KW_PUBLIC,
+    TK_KW_PRIVATE,
+    TK_KW_THIS,
     TK_KW_TYPEDEF,
     TK_KW_STATIC,
     TK_KW_EXTERN,
@@ -1094,6 +1098,7 @@ void import_array_free(ImportArray *a);
 struct StructMember {
     char *name;
     Type type;
+    int is_private;
     long long offset;
     int bit_width;
     int bit_offset;
@@ -1102,6 +1107,8 @@ struct StructMember {
 struct StructDef {
     char *tag;
     int is_union;
+    int is_class;
+    int is_interface;
     int is_big_endian;
     StructMember *members;
     int num_members;
@@ -1478,7 +1485,7 @@ static void usage(void) {
             "              [-mavx|-mno-avx] [-mavx512f|-mno-avx512f]\n"
             "              [-nostdlib] [-nodefaultlibs]\n"
             "              [-f bin|-f elf64] [-LDIR]... [-lLIB]...\n"
-            "              <input.c|.S|.asm|.o...> -o <output>\n"
+            "              <input.c|.cpp|.cc|.cxx|.C|.S|.asm|.o...> -o <output>\n"
             "  -f bin          NASM-syntax .asm → flat binary (ORG/BITS; ap_tramp)\n"
             "  -f elf64        NASM-syntax .asm → ET_REL (boot.asm mixed bits)\n"
             "  (default)       link builtin runtime/ (freestanding; no DT_NEEDED)\n"
@@ -2081,11 +2088,9 @@ int main(int argc, char **argv) {
         }
     }
     for (int i = 0; i < ninputs; i++) {
-        if (ends_with(inputs[i], ".cpp") || ends_with(inputs[i], ".cc")
-            || ends_with(inputs[i], ".cxx") || ends_with(inputs[i], ".cp")
-            || ends_with(inputs[i], ".C")) {
+        if (ends_with(inputs[i], ".cp")) {
             runtime.fprintf(runtime.stderr,
-                    "fakecc: unsupported source file '%s': C++ is not supported (fakecc is a C compiler)\n",
+                    "fakecc: unsupported source file '%s'\n",
                     inputs[i]);
             runtime.exit(1);
         }

@@ -34,6 +34,18 @@ static TranslationUnit lex_parse(const char *src) {
     return tu;
 }
 
+static TranslationUnit lex_parse_file(const char *src, const char *filename) {
+    fakecc_clear_error();
+    TokenArray arr;
+    token_array_init(&arr);
+    lex(src, filename, &arr);
+    TranslationUnit tu;
+    tu_init(&tu);
+    parse(&arr, &tu);
+    token_array_free(&arr);
+    return tu;
+}
+
 /* Run lex+parse; return 1 if an error was recorded. */
 static int lex_parse_errors(const char *src) {
     fakecc_clear_error();
@@ -391,6 +403,24 @@ static int parse_dies(const char *src) {
     return WIFEXITED(status) && WEXITSTATUS(status) != 0;
 }
 
+static int parse_cpp_dies(const char *src) {
+    int pid = fork();
+    if (pid == 0) {
+        fakecc_clear_error();
+        TokenArray arr;
+        token_array_init(&arr);
+        int rc = lex(src, "test.cpp", &arr);
+        TranslationUnit tu;
+        tu_init(&tu);
+        if (rc == FAKECC_OK) rc = parse(&arr, &tu);
+        token_array_free(&arr);
+        _exit(rc != FAKECC_OK || fakecc_had_error() ? 1 : 0);
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) != 0;
+}
+
 static void test_parse_error_paths(void) {
     T_ASSERT(parse_dies("package main; struct S { int x; }; struct S { int y; }; int main() { return 0; }"));
     T_ASSERT(parse_dies("package main; union U { int x; }; union U { int y; }; int main() { return 0; }"));
@@ -400,6 +430,60 @@ static void test_parse_error_paths(void) {
     T_ASSERT(parse_dies("package main; int main() { struct S { int x; } s; s. = 1; return 0; }"));
     T_ASSERT(parse_dies("package main; int main() { &&1; return 0; }"));
     T_ASSERT(parse_dies("package main; int main() { int a = { . = 1 }; return 0; }"));
+}
+
+static void test_class_lowers_fields_and_methods(void) {
+    TranslationUnit tu = lex_parse_file(
+        "package main;\n"
+        "class Counter {\n"
+        "private: int value;\n"
+        "public: int get() { return this->value; }\n"
+        "        void set(int n) { this->value = n; return; }\n"
+        "};\n"
+        "int main() { Counter c; return c.get(); }\n",
+        "test.cpp");
+    const StructDef *sd = struct_registry_find_c(&tu.structs, "Counter");
+    T_ASSERT(sd != NULL && sd->is_class);
+    T_ASSERT_EQ_INT(sd->num_members, 1);
+    T_ASSERT_EQ_INT(sd->members[0].is_private, 1);
+    const Type *alias = typedef_registry_find(&tu.typedefs, "Counter");
+    T_ASSERT(alias != NULL && alias->kind == TY_STRUCT);
+    T_ASSERT_EQ_INT((int)tu.functions.len, 3);
+    T_ASSERT_STR_EQ(tu.functions.data[0].name, "Counter__get");
+    T_ASSERT_STR_EQ(tu.functions.data[0].params.data[0].name, "this");
+    T_ASSERT_EQ_INT((int)tu.functions.data[0].params.data[0].type.kind,
+                    (int)TY_PTR);
+    T_ASSERT_STR_EQ(tu.functions.data[1].name, "Counter__set");
+    T_ASSERT_EQ_INT((int)tu.functions.data[1].params.len, 2);
+    tu_free(&tu);
+}
+
+static void test_unsupported_class_features_die(void) {
+    T_ASSERT(parse_cpp_dies(
+        "package main; class B {}; class D : public B {}; int main(){return 0;}"));
+    T_ASSERT(parse_cpp_dies(
+        "package main; class C { public: C() { return; } }; int main(){return 0;}"));
+    T_ASSERT(parse_cpp_dies(
+        "package main; class C { public: ~C() { return; } }; int main(){return 0;}"));
+    T_ASSERT(parse_cpp_dies(
+        "package main; class C { public: int operator+(C c) { return 0; } }; int main(){return 0;}"));
+    T_ASSERT(parse_cpp_dies(
+        "package main; class C { public: virtual int f() { return 0; } }; int main(){return 0;}"));
+    T_ASSERT(parse_cpp_dies(
+        "package main; template<class T> class C {}; int main(){return 0;}"));
+}
+
+static void test_interface_lowers_pure_methods(void) {
+    TranslationUnit tu = lex_parse_file(
+        "package main; class Accumulator { public: virtual int add(int n) = 0; };"
+        "int main() { return 0; }",
+        "test.cpp");
+    const StructDef *sd = struct_registry_find_c(&tu.structs, "Accumulator");
+    T_ASSERT(sd != NULL && sd->is_interface);
+    T_ASSERT_STR_EQ(tu.functions.data[0].name, "Accumulator__add");
+    T_ASSERT(tu.functions.data[0].is_extern);
+    T_ASSERT_EQ_INT((int)tu.functions.data[0].params.len, 2);
+    tu_free(&tu);
 }
 
 static void test_wide_string_escapes(void) {
@@ -502,5 +586,8 @@ int main(void) {
     test_typeof_expr();
     test_wide_string_escapes();
     test_parse_error_paths();
+    test_class_lowers_fields_and_methods();
+    test_unsupported_class_features_die();
+    test_interface_lowers_pure_methods();
     return t_finalize();
 }

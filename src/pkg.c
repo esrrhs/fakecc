@@ -143,12 +143,16 @@ void pkg_clone_struct_into(StructRegistry *dst, const StructDef *src) {
     }
     StructDef *sd = struct_registry_add(dst, src->tag, src->loc);
     sd->is_union = src->is_union;
+    sd->is_class = src->is_class;
+    sd->is_interface = src->is_interface;
     sd->is_packed = src->is_packed;
     sd->is_big_endian = src->is_big_endian;
     for (int i = 0; i < src->num_members; i++) {
         struct_def_push_member(sd, src->members[i].name,
                                src->members[i].type,
                                src->members[i].bit_width);
+        sd->members[sd->num_members - 1].is_private =
+            src->members[i].is_private;
         /* Preserve packed bitfield offsets from the source layout. */
         if (src->members[i].bit_width > 0) {
             sd->members[sd->num_members - 1].offset = src->members[i].offset;
@@ -281,12 +285,17 @@ static const char *pkg_dir_next(void *dir) {
 static void pkg_dir_close(void *dir) { closedir((DIR *)dir); }
 #endif
 
-static int ends_with_c(const char *name) {
+static int source_suffix_len(const char *name) {
     size_t n = strlen(name);
-    return n >= 2 && name[n - 2] == '.' && name[n - 1] == 'c';
+    if (n >= 4 && strcmp(name + n - 4, ".cpp") == 0) return 4;
+    if (n >= 4 && strcmp(name + n - 4, ".cxx") == 0) return 4;
+    if (n >= 3 && strcmp(name + n - 3, ".cc") == 0) return 3;
+    if (n >= 2 && strcmp(name + n - 2, ".C") == 0) return 2;
+    if (n >= 2 && strcmp(name + n - 2, ".c") == 0) return 2;
+    return 0;
 }
 
-/* Every .c in a package directory, sorted by name.  The compile cache needs a
+/* Every supported source in a package directory, sorted by name.  The compile cache needs a
  * stable list to fingerprint the package's bytes with; going through
  * pkg_dir_* keeps the selfhost build working, where opendir(3) does not
  * exist.  Returns a malloc'd array of malloc'd names, or NULL if the
@@ -301,7 +310,7 @@ char **pkg_list_sources(const char *dir, size_t *n_out) {
     size_t n = 0, cap = 0;
     const char *e;
     while ((e = pkg_dir_next(d))) {
-        if (!ends_with_c(e)) continue;
+        if (!source_suffix_len(e)) continue;
         if (n == cap) {
             size_t ncap = cap ? cap * 2 : 8;
             char **t = realloc(names, ncap * sizeof *names);
@@ -338,20 +347,20 @@ static int is_dir(const char *path) {
  * before it in this file. */
 static int c_file_matches_target(const char *name);
 
-/* True if dir contains at least one *.c file for the current target. */
+/* True if dir contains at least one supported source for the current target. */
 static int dir_has_c(const char *dir) {
     void *d = pkg_dir_open(dir);
     if (!d) return 0;
     int found = 0;
     const char *name;
     while ((name = pkg_dir_next(d)) != NULL) {
-        if (ends_with_c(name) && c_file_matches_target(name)) { found = 1; break; }
+        if (source_suffix_len(name) && c_file_matches_target(name)) { found = 1; break; }
     }
     pkg_dir_close(d);
     return found;
 }
 
-/* Find <search>/name/ that contains at least one .c file. Caller frees. */
+/* Find <search>/name/ that contains a supported source. Caller frees. */
 static char *find_pkg_dir(PkgContext *ctx, const char *name) {
     for (int i = 0; i < ctx->npaths; i++) {
         char *cand = path_join(ctx->search_paths[i], name);
@@ -389,7 +398,7 @@ static void pkgs_push(PkgContext *ctx, Package *p) {
     ctx->pkgs[ctx->npkgs++] = p;
 }
 
-/* Collect *.c basenames in dir, sorted. Caller frees names and the array. */
+/* Collect supported source basenames in dir, sorted. */
 /* Does this file name belong to the target being built?
  *
  * A package may hold per-target variants of the same unit, named with the
@@ -410,7 +419,8 @@ static void pkgs_push(PkgContext *ctx, Package *p) {
  * runtime expresses "the va_list here is 8 bytes, there it is 24". */
 static int c_file_matches_target(const char *name) {
     size_t n = strlen(name);
-    if (n < 2 || strcmp(name + n - 2, ".c") != 0) return 0;
+    int suffix = source_suffix_len(name);
+    if (!suffix) return 0;
 
     const TargetDesc *t = target_current();
     /* Strip the .c and split the remaining underscores.  The last two
@@ -419,7 +429,7 @@ static int c_file_matches_target(const char *name) {
     static const char *const os_tags[] = { "linux", "darwin", "windows" };
     static const char *const arch_tags[] = { "amd64", "arm64" };
 
-    size_t end = n - 2;                /* exclusive end of the stem */
+    size_t end = n - (size_t)suffix;   /* exclusive end of the stem */
     int want_os = t->os == TOS_LINUX ? 0
                 : t->os == TOS_MACOS ? 1
                 : t->os == TOS_WINDOWS ? 2 : -1;
@@ -473,7 +483,7 @@ static char **list_c_files(const char *dir, size_t *nout) {
     }
     const char *name;
     while ((name = pkg_dir_next(d)) != NULL) {
-        if (ends_with_c(name) && c_file_matches_target(name)) {
+        if (source_suffix_len(name) && c_file_matches_target(name)) {
             if (n >= cap) {
                 cap = cap ? cap * 2 : 4;
                 names = xrealloc(names, cap * sizeof(char *));

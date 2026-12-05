@@ -32,6 +32,10 @@ typedef enum {
     TK_KW_DO,            /* "do" */
     TK_KW_ENUM,          /* "enum" */
     TK_KW_STRUCT,        /* "struct" */
+    TK_KW_CLASS,         /* "class" — C++-suffix dialect only */
+    TK_KW_PUBLIC,        /* "public" — C++-suffix dialect only */
+    TK_KW_PRIVATE,       /* "private" — C++-suffix dialect only */
+    TK_KW_THIS,          /* "this" — C++-suffix dialect only */
     TK_KW_TYPEDEF,       /* "typedef" */
     TK_KW_STATIC,        /* "static" */
     TK_KW_EXTERN,        /* "extern" */
