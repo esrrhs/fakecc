@@ -7644,7 +7644,7 @@ static int opt_if_convert(IRFunction *fn, int allow_diamond) {
                         if (fn->insts.data[pt[p]].op != IR_CONST) real_ops++;
                     for (int p = 0; p < npf; p++)
                         if (fn->insts.data[pf[p]].op != IR_CONST) real_ops++;
-                    if (real_ops <= 3) {
+                    if (real_ops <= (g_opt_o2_mode ? 5 : 3)) {
                         IRValue matched_vf[2] = {-1, -1};
                         int all_match = 1;
                         for (int k = 0; k < nphit; k++) {

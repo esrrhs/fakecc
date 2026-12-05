@@ -6983,9 +6983,10 @@ static int opt_if_convert(IRFunction *fn, int allow_diamond) {
             IRValue pdt[2], pvt[2], pdf[2], pvf[2];
             int nphit = 0, nphif = 0;
 
-            /* Tiny diamond if-conversion (<= 3 non-const pure ops total across
-             * both arms): avoids converting heavier diamonds where speculative
-             * branches beat serial cmov dependency chains. */
+            /* Tiny diamond if-conversion.  Budget is 3 non-const pure ops at
+             * -O1; -O2 allows 5 so patterns like (a<b)?b+(i&7):a^(i&15) become
+             * cmov instead of a pair of rel32 branches.  Heavier diamonds still
+             * stay branched — speculative short paths can beat long cmov chains. */
             if (allow_diamond && bt != cfg.entry && bf != cfg.entry
                 && cfg.blocks[bt].num_preds == 1 && cfg.blocks[bf].num_preds == 1
                 && cfg.blocks[bt].num_succs == 1 && cfg.blocks[bf].num_succs == 1
@@ -7003,7 +7004,7 @@ static int opt_if_convert(IRFunction *fn, int allow_diamond) {
                         if (fn->insts.data[pt[p]].op != IR_CONST) real_ops++;
                     for (int p = 0; p < npf; p++)
                         if (fn->insts.data[pf[p]].op != IR_CONST) real_ops++;
-                    if (real_ops <= 3) {
+                    if (real_ops <= (g_opt_o2_mode ? 5 : 3)) {
                         IRValue matched_vf[2] = {-1, -1};
                         int all_match = 1;
                         for (int k = 0; k < nphit; k++) {
