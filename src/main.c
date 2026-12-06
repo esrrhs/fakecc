@@ -125,7 +125,7 @@ static void usage(void) {
             "              [-mavx|-mno-avx] [-mavx512f|-mno-avx512f]\n"
             "              [-nostdlib] [-nodefaultlibs]\n"
             "              [-f bin|-f elf64] [-LDIR]... [-lLIB]...\n"
-            "              <input.c|.S|.asm|.o...> -o <output>\n"
+            "              <input.c|.cpp|.cc|.cxx|.C|.S|.asm|.o...> -o <output>\n"
             "  -f bin          NASM-syntax .asm → flat binary (ORG/BITS; ap_tramp)\n"
             "  -f elf64        NASM-syntax .asm → ET_REL (boot.asm mixed bits)\n"
             "  (default)       link builtin runtime/ (freestanding; no DT_NEEDED)\n"
@@ -893,11 +893,9 @@ int main(int argc, char **argv) {
     }
 
     for (int i = 0; i < ninputs; i++) {
-        if (ends_with(inputs[i], ".cpp") || ends_with(inputs[i], ".cc")
-            || ends_with(inputs[i], ".cxx") || ends_with(inputs[i], ".cp")
-            || ends_with(inputs[i], ".C")) {
+        if (ends_with(inputs[i], ".cp")) {
             fprintf(stderr,
-                    "fakecc: unsupported source file '%s': C++ is not supported (fakecc is a C compiler)\n",
+                    "fakecc: unsupported source file '%s'\n",
                     inputs[i]);
             exit(1);
         }

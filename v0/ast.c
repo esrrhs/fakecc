@@ -71,6 +71,10 @@ enum TokenKind {
     TK_KW_DO,
     TK_KW_ENUM,
     TK_KW_STRUCT,
+    TK_KW_CLASS,
+    TK_KW_PUBLIC,
+    TK_KW_PRIVATE,
+    TK_KW_THIS,
     TK_KW_TYPEDEF,
     TK_KW_STATIC,
     TK_KW_EXTERN,
@@ -567,6 +571,7 @@ void import_array_free(ImportArray *a);
 struct StructMember {
     char *name;
     Type type;
+    int is_private;
     long long offset;
     int bit_width;
     int bit_offset;
@@ -575,6 +580,8 @@ struct StructMember {
 struct StructDef {
     char *tag;
     int is_union;
+    int is_class;
+    int is_interface;
     int is_big_endian;
     StructMember *members;
     int num_members;
@@ -1561,6 +1568,7 @@ void struct_def_push_member_aligned(StructDef *sd, const char *name, Type ty, in
             sd->members[sd->num_members].bit_width = 0;
             sd->members[sd->num_members].bit_offset = 0;
             sd->members[sd->num_members].align = align;
+            sd->members[sd->num_members].is_private = 0;
             sd->num_members++;
             return;
         }
@@ -1603,6 +1611,7 @@ void struct_def_push_member_aligned(StructDef *sd, const char *name, Type ty, in
         sd->members[sd->num_members].name = xstrdup(name);
         sd->members[sd->num_members].type = type_clone(ty);
         sd->members[sd->num_members].align = align;
+        sd->members[sd->num_members].is_private = 0;
         sd->num_members++;
         return;
     } else {
@@ -1615,6 +1624,7 @@ void struct_def_push_member_aligned(StructDef *sd, const char *name, Type ty, in
     sd->members[sd->num_members].bit_width = bit_width;
     sd->members[sd->num_members].bit_offset = 0;
     sd->members[sd->num_members].align = align;
+    sd->members[sd->num_members].is_private = 0;
     sd->num_members++;
     if (sd->is_union) {
         if (sz > sd->size) sd->size = sz;

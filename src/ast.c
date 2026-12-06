@@ -1057,6 +1057,7 @@ void struct_def_push_member_aligned(StructDef *sd, const char *name, Type ty, in
             sd->members[sd->num_members].bit_width = 0;
             sd->members[sd->num_members].bit_offset = 0;
             sd->members[sd->num_members].align = align;
+            sd->members[sd->num_members].is_private = 0;
             sd->num_members++;
             return;
         }
@@ -1105,6 +1106,7 @@ void struct_def_push_member_aligned(StructDef *sd, const char *name, Type ty, in
         sd->members[sd->num_members].name = xstrdup(name);
         sd->members[sd->num_members].type = type_clone(ty);
         sd->members[sd->num_members].align = align;
+        sd->members[sd->num_members].is_private = 0;
         sd->num_members++;
         return;
     } else {
@@ -1120,6 +1122,7 @@ void struct_def_push_member_aligned(StructDef *sd, const char *name, Type ty, in
     sd->members[sd->num_members].bit_width = bit_width;
     sd->members[sd->num_members].bit_offset = 0;
     sd->members[sd->num_members].align = align;
+    sd->members[sd->num_members].is_private = 0;
     sd->num_members++;
     if (sd->is_union) {
         /* Size grows to the largest member.  Final alignment is applied once

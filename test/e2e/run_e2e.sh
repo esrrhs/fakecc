@@ -54,10 +54,11 @@ export FAKECC CC_EXTRA CC_TIMEOUT RUN_TIMEOUT CASE_DIR WORK
 run_single_case() {
     local src="$1"
     local name=${src#"$CASE_DIR"/}
-    local out="$WORK/$(echo "${name%.c}" | tr / _)"
-    local cc_err="$WORK/$(echo "${name%.c}" | tr / _).cc_err"
-    local run_out="$WORK/$(echo "${name%.c}" | tr / _).run_out"
-    local run_want="$WORK/$(echo "${name%.c}" | tr / _).run_want"
+    local stem="${name%.*}"
+    local out="$WORK/$(echo "$stem" | tr / _)"
+    local cc_err="$WORK/$(echo "$stem" | tr / _).cc_err"
+    local run_out="$WORK/$(echo "$stem" | tr / _).run_out"
+    local run_want="$WORK/$(echo "$stem" | tr / _).run_want"
     local extra_flags
     extra_flags=$(sed -n 's|^//[[:space:]]*link:[[:space:]]*\(.*\)|\1|p; s|^//[[:space:]]*flags:[[:space:]]*\(.*\)|\1|p; s|^//[[:space:]]*libs:[[:space:]]*\(.*\)|\1|p' "$src" | head -1)
 
@@ -130,7 +131,7 @@ export -f run_single_case
 label="$CC_EXTRA"
 echo "--- e2e: $(basename "$CASE_DIR")/**  flags: ${label:-(default)} ---"
 
-find "$CASE_DIR" -name '*.c' | sort | xargs -P "$JOBS" -n 1 bash -c 'run_single_case "$@"' _ > "$WORK/results.log"
+find "$CASE_DIR" \( -name '*.c' -o -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.C' \) | sort | xargs -P "$JOBS" -n 1 bash -c 'run_single_case "$@"' _ > "$WORK/results.log"
 
 n_pass=$(grep -c '^PASS ' "$WORK/results.log" || true)
 n_fail=$(grep -c '^FAIL ' "$WORK/results.log" || true)

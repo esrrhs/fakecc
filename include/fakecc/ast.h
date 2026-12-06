@@ -490,6 +490,7 @@ void import_array_free(ImportArray *a);
 typedef struct {
     char *name;
     Type type;
+    int  is_private;    /* class access; ignored for ordinary struct fields */
     long long offset;
     int  bit_width;     /* -1 = normal member, 0 = zero-width bitfield, else bits */
     int  bit_offset;    /* bit position within the unit (0 = LSB); valid when
@@ -500,6 +501,8 @@ typedef struct {
 typedef struct {
     char *tag;            /* xstrdup'd */
     int   is_union;       /* 1 = union (members overlap at offset 0) */
+    int   is_class;       /* 1 = simple C++ class represented as an aggregate */
+    int   is_interface;   /* 1 = structural interface represented by method signatures */
     int   is_big_endian;  /* 1 = scalar_storage_order("big-endian") */
     StructMember *members;
     int num_members;
