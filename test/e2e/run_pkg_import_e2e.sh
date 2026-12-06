@@ -82,13 +82,20 @@ git -C "$TMP/fakerepo" -c user.email=test@example.com -c user.name=test \
     commit -qm init
 git -C "$TMP/fakerepo" tag v1.0
 
-REPO_PATH=$(cd "$TMP/fakerepo" && (pwd -W 2>/dev/null || pwd))
+# Git accepts a local path as a remote, so the insteadOf target is a plain
+# native path: file:// spellings differ between Git Bash, MSYS2 and POSIX.
+if REPO_PATH=$(cd "$TMP/fakerepo" && pwd -W 2>/dev/null); then
+    :
+elif command -v cygpath >/dev/null 2>&1; then
+    REPO_PATH=$(cd "$TMP/fakerepo" && cygpath -m "$(pwd)")
+else
+    REPO_PATH=$(cd "$TMP/fakerepo" && pwd)
+fi
 case "$REPO_PATH" in
-    /*) REPO_URL="file://$REPO_PATH" ;;
-    *)  REPO_URL="file:///$REPO_PATH" ;;
+    /[A-Za-z]:/*) REPO_PATH=${REPO_PATH#/} ;;
 esac
 export GIT_CONFIG_COUNT=1
-export GIT_CONFIG_KEY_0="url.${REPO_URL}.insteadOf"
+export GIT_CONFIG_KEY_0="url.${REPO_PATH}.insteadOf"
 export GIT_CONFIG_VALUE_0="https://fake.example.com/acme/hello"
 
 CACHE="$TMP/cache"

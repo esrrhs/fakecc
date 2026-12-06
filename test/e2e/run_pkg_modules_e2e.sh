@@ -65,13 +65,22 @@ git_init() {
     git -C "$1" -c user.email=test@example.com -c user.name=test commit -qm init
 }
 
+# Absolute native path of a repository, used as the insteadOf target.
+# Git accepts a local path as a remote, which avoids the file:// spelling
+# differences between Git Bash (/c/...), MSYS2 (D:/...) and POSIX hosts.
 url_of() {
     local p
-    p=$(cd "$1" && (pwd -W 2>/dev/null || pwd))
+    if p=$(cd "$1" && pwd -W 2>/dev/null); then
+        :
+    elif command -v cygpath >/dev/null 2>&1; then
+        p=$(cd "$1" && cygpath -m "$(pwd)")
+    else
+        p=$(cd "$1" && pwd)
+    fi
     case "$p" in
-        /*) printf 'file://%s' "$p" ;;
-        *)  printf 'file:///%s' "$p" ;;
+        /[A-Za-z]:/*) p=${p#/} ;;
     esac
+    printf '%s' "$p"
 }
 
 # --- one repository: root module, subdirectory module, branch ----------
