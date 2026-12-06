@@ -225,8 +225,9 @@ if ( cd "$GET" && "$FAKECC" get fake.example.com/acme/lib@v9.9.9 \
     --pkg-cache="$CACHE" --offline ) >"$TMP/get.log" 2>&1; then
     fail "get of an unreachable version must fail"
 fi
-cmp -s "$GET/fakecc.mod" "$TMP/get.before" \
-    || fail "failed get restores fakecc.mod"
+if [ "$(cat "$GET/fakecc.mod")" != "$(cat "$TMP/get.before")" ]; then
+    fail "failed get restores fakecc.mod"
+fi
 
 # --- strict semver rules ----------------------------------------------
 STRICT="$TMP/strict"
