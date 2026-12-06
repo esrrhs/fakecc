@@ -1085,6 +1085,8 @@ struct PackageDecl {
 };typedef struct PackageDecl PackageDecl;
 struct ImportDecl {
     char *name;
+    char *path;
+    char *ref;
     SourceLoc loc;
 };typedef struct ImportDecl ImportDecl;
 struct ImportArray {
@@ -1094,6 +1096,8 @@ struct ImportArray {
 };typedef struct ImportArray ImportArray;
 void import_array_init(ImportArray *a);
 void import_array_push(ImportArray *a, const char *name, SourceLoc loc);
+void import_array_push_path(ImportArray *a, const char *name, const char *path,
+                            const char *ref, SourceLoc loc);
 void import_array_free(ImportArray *a);
 struct StructMember {
     char *name;
@@ -1324,6 +1328,8 @@ struct PkgGlobalExport {
 };typedef struct PkgGlobalExport PkgGlobalExport;
 struct Package {
     char *name;
+    char *path;
+    char *ref;
     char *dir;
     TranslationUnit *files;
     size_t nfiles;
@@ -1336,6 +1342,40 @@ struct Package {
     StructRegistry structs;
     EnumRegistry enums;
 };
+struct PkgAlias {
+    char *qual;
+    Package *pkg;
+};typedef struct PkgAlias PkgAlias;
+struct ModRule {
+    char *path;
+    char *ref;
+    char *replace;
+    int is_exclude;
+    int is_retract;
+    int is_indirect;
+};typedef struct ModRule ModRule;
+struct PkgVersion {
+    unsigned long long major;
+    unsigned long long minor;
+    unsigned long long patch;
+    char *pre;
+    int incompatible;
+    int valid;
+};typedef struct PkgVersion PkgVersion;
+void pkg_version_free(PkgVersion *v);
+int pkg_version_parse(const char *s, PkgVersion *out);
+int pkg_version_cmp(const PkgVersion *a, const PkgVersion *b);
+char *pkg_version_string(const PkgVersion *v);
+char *pkg_version_normalize(const char *ref);
+int pkg_version_is_canonical(const char *ref);
+struct PkgModule {
+    char *path;
+    char *version;
+    char *dir;
+    char *sum;
+    int is_main;
+    int indirect;
+};typedef struct PkgModule PkgModule;
 struct PkgContext {
     char **search_paths;
     int npaths;
@@ -1345,14 +1385,51 @@ struct PkgContext {
     char **loading;
     size_t nloading;
     size_t cap_loading;
+    PkgAlias *aliases;
+    size_t naliases;
+    size_t cap_aliases;
+    char *cache_dir;
+    char *mod_dir;
+    char *module_path;
+    ModRule *rules;
+    size_t nrules;
+    size_t cap_rules;
+    int offline;
+    int allow_remote;
+    PkgModule *modules;
+    size_t nmodules;
+    size_t cap_modules;
+    char **seen_reqs;
+    size_t nseen;
+    size_t cap_seen;
+    char *sum_path;
+    int mod_readonly;
+    int mod_scan_dir;
+    int mod_resolved;
 };
 void pkg_ctx_init(PkgContext *ctx);
 void pkg_ctx_free(PkgContext *ctx);
 void pkg_ctx_add_path(PkgContext *ctx, const char *dir);
+void pkg_ctx_set_cache_dir(PkgContext *ctx, const char *dir);
+char *pkg_default_cache_dir(void);
+void pkg_ctx_set_offline(PkgContext *ctx, int offline);
+int pkg_ctx_load_modfile(PkgContext *ctx, const char *path);
+int pkg_ctx_resolve_modules(PkgContext *ctx, const char * *files,
+                            int nfiles);
+const PkgModule *pkg_find_module(const PkgContext *ctx, const char *mpath);
+int pkg_module_major(const char *mpath);
+char *pkg_module_repo_path(const char *mpath);
+int pkg_mod_command(PkgContext *ctx, int argc, char **argv);
+int pkg_get_command(PkgContext *ctx, int argc, char **argv);
 Package *pkg_load(PkgContext *ctx, const char *name, SourceLoc loc);
+Package *pkg_load_spec(PkgContext *ctx, const char *spec, const char *ref,
+                       const char *qualifier, SourceLoc loc);
 Package *pkg_register_tus(PkgContext *ctx, const char *name,
                           TranslationUnit **tus, size_t ntus);
 Package *pkg_find(const PkgContext *ctx, const char *name);
+Package *pkg_find_path(const PkgContext *ctx, const char *path);
+Package *pkg_find_path_ver(const PkgContext *ctx, const char *path,
+                           const char *version);
 const PkgFuncExport *pkg_find_func(const Package *pkg, const char *name);
 const PkgGlobalExport *pkg_find_global(const Package *pkg, const char *name);
 const Type *pkg_find_typedef(const Package *pkg, const char *name);
@@ -1517,8 +1594,21 @@ static void usage(void) {
             "                  Linux hosts), arm64-macos (default on Apple Silicon),\n"
             "                  or x86_64-windows (default on Windows; also\n"
             "                  x86_64-pc-windows-msvc, x86_64-w64-mingw32, ...)\n"
+            "  --pkg-cache=DIR Go-style module cache (default $FAKECC_MODCACHE or\n"
+            "                  ~/.fakecc/pkg/mod)\n"
+            "  --offline       never fetch remote packages (cache/local only)\n"
+            "  --modfile=PATH  read module/require/replace rules (default: find\n"
+            "                  fakecc.mod in this directory or a parent)\n"
+            "  --mod=MODE      readonly (never rewrite fakecc.mod/fakecc.sum)\n"
+            "                  or mod (the default: update them when needed)\n"
             "  FAKECC_RT       override path to the runtime/ directory\n"
-            "  FAKECC_PKG      colon-separated package search path\n");
+            "  FAKECC_PKG      colon-separated package search path\n"
+            "  FAKECC_MODCACHE module cache root for remote imports\n"
+            "  FAKECC_PKG_OFFLINE  disable network fetching\n"
+            "\n"
+            "module commands:\n"
+            "  fakecc mod <tidy|graph|list|verify|download>\n"
+            "  fakecc get <module>[@<version>|@latest] [-u]\n");
     runtime.exit(1);
 }
 static int ends_with(const char *s, const char *suf) {
@@ -1867,6 +1957,132 @@ static void add_pkg_env_paths(PkgContext *ctx) {
     }
     runtime.free(copy);
 }
+static char *find_modfile_upwards(void) {
+    char prefix[512] = ".";
+    for (int i = 0; i < 16; i++) {
+        size_t n = runtime.strlen(prefix);
+        char *cand = xmalloc(n + 16);
+        runtime.snprintf(cand, n + 16, "%s/fakecc.mod", prefix);
+        FILE *f = runtime.fopen(cand, "rb");
+        if (f) { runtime.fclose(f); return cand; }
+        runtime.free(cand);
+        if (n + 4 >= sizeof(prefix)) break;
+        prefix[n] = '/';
+        prefix[n + 1] = '.';
+        prefix[n + 2] = '.';
+        prefix[n + 3] = '\0';
+    }
+    return ((void*)0);
+}
+static int run_get_subcommand(int argc, char **argv) {
+    PkgContext pkg;
+    pkg_ctx_init(&pkg);
+    add_pkg_env_paths(&pkg);
+    const char *explicit_modfile = ((void*)0);
+    for (int i = 0; i < argc; i++) {
+        if (runtime.strncmp(argv[i], "--pkg-cache=", 12) == 0)
+            pkg_ctx_set_cache_dir(&pkg, argv[i] + 12);
+        else if (runtime.strncmp(argv[i], "--modfile=", 10) == 0)
+            explicit_modfile = argv[i] + 10;
+        else if (runtime.strcmp(argv[i], "--offline") == 0)
+            pkg_ctx_set_offline(&pkg, 1);
+        else if (runtime.strncmp(argv[i], "--mod=", 6) == 0
+                 && runtime.strcmp(argv[i] + 6, "readonly") == 0)
+            pkg.mod_readonly = 1;
+    }
+    const char *cache_env = runtime.getenv("FAKECC_MODCACHE");
+    if (cache_env && cache_env[0]) pkg_ctx_set_cache_dir(&pkg, cache_env);
+    if (runtime.getenv("FAKECC_PKG_OFFLINE")) pkg_ctx_set_offline(&pkg, 1);
+    char *modfile = explicit_modfile ? xstrdup(explicit_modfile)
+                                     : find_modfile_upwards();
+    if (!modfile) {
+        runtime.fprintf(runtime.stderr, "fakecc get: no fakecc.mod found\n");
+        pkg_ctx_free(&pkg);
+        return 1;
+    }
+    if (pkg_ctx_load_modfile(&pkg, modfile) != 0) {
+        runtime.fprintf(runtime.stderr, "fakecc get: cannot read '%s'\n", modfile);
+        runtime.free(modfile);
+        pkg_ctx_free(&pkg);
+        return 1;
+    }
+    char *mdir = dir_of(modfile);
+    size_t sn = runtime.strlen(mdir) + 16;
+    char *sum = xmalloc(sn);
+    runtime.snprintf(sum, sn, "%s/fakecc.sum", mdir);
+    runtime.free(mdir);
+    runtime.free(modfile);
+    pkg.sum_path = sum;
+    char *args[16];
+    int nargs = 0;
+    for (int i = 0; i < argc && nargs < 16; i++) {
+        if (runtime.strncmp(argv[i], "--", 2) == 0) continue;
+        args[nargs++] = argv[i];
+    }
+    int rc = pkg_get_command(&pkg, nargs, args);
+    pkg_ctx_free(&pkg);
+    return rc;
+}
+static int run_mod_subcommand(int argc, char **argv) {
+    PkgContext pkg;
+    pkg_ctx_init(&pkg);
+    add_pkg_env_paths(&pkg);
+    const char *explicit_modfile = ((void*)0);
+    for (int i = 0; i < argc; i++) {
+        if (runtime.strncmp(argv[i], "--pkg-cache=", 12) == 0)
+            pkg_ctx_set_cache_dir(&pkg, argv[i] + 12);
+        else if (runtime.strncmp(argv[i], "--modfile=", 10) == 0)
+            explicit_modfile = argv[i] + 10;
+        else if (runtime.strcmp(argv[i], "--offline") == 0)
+            pkg_ctx_set_offline(&pkg, 1);
+        else if (runtime.strncmp(argv[i], "--mod=", 6) == 0
+                 && runtime.strcmp(argv[i] + 6, "readonly") == 0)
+            pkg.mod_readonly = 1;
+    }
+    const char *cache_env = runtime.getenv("FAKECC_MODCACHE");
+    if (cache_env && cache_env[0]) pkg_ctx_set_cache_dir(&pkg, cache_env);
+    if (runtime.getenv("FAKECC_PKG_OFFLINE")) pkg_ctx_set_offline(&pkg, 1);
+    char *modfile = explicit_modfile ? xstrdup(explicit_modfile)
+                                     : find_modfile_upwards();
+    if (!modfile) {
+        runtime.fprintf(runtime.stderr, "fakecc mod: no fakecc.mod found\n");
+        pkg_ctx_free(&pkg);
+        return 1;
+    }
+    if (pkg_ctx_load_modfile(&pkg, modfile) != 0) {
+        runtime.fprintf(runtime.stderr, "fakecc mod: cannot read '%s'\n", modfile);
+        runtime.free(modfile);
+        pkg_ctx_free(&pkg);
+        return 1;
+    }
+    char *mdir = dir_of(modfile);
+    size_t sn = runtime.strlen(mdir) + 16;
+    char *sum = xmalloc(sn);
+    runtime.snprintf(sum, sn, "%s/fakecc.sum", mdir);
+    runtime.free(mdir);
+    runtime.free(modfile);
+    pkg.sum_path = sum;
+    pkg.mod_scan_dir = 1;
+    char *sub[8];
+    int nsub = 0;
+    for (int i = 0; i < argc && nsub < 8; i++) {
+        if (argv[i][0] == '-' && argv[i][1] == '-') continue;
+        sub[nsub++] = argv[i];
+    }
+    if (nsub == 0) {
+        runtime.fprintf(runtime.stderr,
+                "usage: fakecc mod <tidy|graph|list|verify|download>\n");
+        pkg_ctx_free(&pkg);
+        return 2;
+    }
+    if (pkg_ctx_resolve_modules(&pkg, ((void*)0), 0) != FAKECC_OK) {
+        pkg_ctx_free(&pkg);
+        return 1;
+    }
+    int rc = pkg_mod_command(&pkg, nsub, sub);
+    pkg_ctx_free(&pkg);
+    return rc;
+}
 int main(int argc, char **argv) {
     int compile_only = 0;
     int nasm_fmt = -1;
@@ -1886,6 +2102,14 @@ int main(int argc, char **argv) {
     int num_lib_paths = 0;
     const char *target_arg = ((void*)0);
     int x86_vec_enable = 0;
+    const char *cli_cache = ((void*)0);
+    const char *cli_modfile = ((void*)0);
+    const char *cli_mod = ((void*)0);
+    int cli_offline = 0;
+    if (argc >= 2 && runtime.strcmp(argv[1], "mod") == 0)
+        return run_mod_subcommand(argc - 2, argv + 2);
+    if (argc >= 2 && runtime.strcmp(argv[1], "get") == 0)
+        return run_get_subcommand(argc - 2, argv + 2);
     for (int i = 1; i < argc; i++) {
         if (runtime.strcmp(argv[i], "--target") == 0 ||
             runtime.strcmp(argv[i], "-target") == 0) {
@@ -1915,6 +2139,14 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (runtime.strcmp(argv[i], "-c") == 0) {
             compile_only = 1;
+        } else if (runtime.strncmp(argv[i], "--pkg-cache=", 12) == 0) {
+            cli_cache = argv[i] + 12;
+        } else if (runtime.strcmp(argv[i], "--offline") == 0) {
+            cli_offline = 1;
+        } else if (runtime.strncmp(argv[i], "--modfile=", 10) == 0) {
+            cli_modfile = argv[i] + 10;
+        } else if (runtime.strncmp(argv[i], "--mod=", 6) == 0) {
+            cli_mod = argv[i] + 6;
         } else if (runtime.strcmp(argv[i], "-f") == 0) {
             if (i + 1 >= argc) {
                 runtime.fprintf(runtime.stderr, "fakecc: -f needs an argument\n");
@@ -2112,6 +2344,27 @@ int main(int argc, char **argv) {
     PkgContext pkg;
     pkg_ctx_init(&pkg);
     add_pkg_env_paths(&pkg);
+    const char *cache_env = runtime.getenv("FAKECC_MODCACHE");
+    if (cache_env && cache_env[0]) pkg_ctx_set_cache_dir(&pkg, cache_env);
+    if (cli_cache) pkg_ctx_set_cache_dir(&pkg, cli_cache);
+    if (cli_offline || runtime.getenv("FAKECC_PKG_OFFLINE"))
+        pkg_ctx_set_offline(&pkg, 1);
+    if (cli_mod && runtime.strcmp(cli_mod, "readonly") == 0)
+        pkg.mod_readonly = 1;
+    char *modfile = cli_modfile ? xstrdup(cli_modfile) : find_modfile_upwards();
+    if (modfile) {
+        if (pkg_ctx_load_modfile(&pkg, modfile) != 0) {
+            runtime.fprintf(runtime.stderr, "fakecc: warning: cannot read '%s'\n", modfile);
+        } else {
+            char *mdir = dir_of(modfile);
+            size_t sn = runtime.strlen(mdir) + 16;
+            char *sum = xmalloc(sn);
+            runtime.snprintf(sum, sn, "%s/fakecc.sum", mdir);
+            runtime.free(mdir);
+            pkg.sum_path = sum;
+        }
+        runtime.free(modfile);
+    }
     char *rt_dir = find_rt_dir(argv[0]);
     if (rt_dir) {
         char *parent = dir_of(rt_dir);
@@ -2123,6 +2376,19 @@ int main(int argc, char **argv) {
         char *d = dir_of(inputs[i]);
         pkg_ctx_add_path(&pkg, d);
         runtime.free(d);
+    }
+    {
+        const char **files = runtime.malloc((size_t)(ninputs + 1) * sizeof(char *));
+        int nfiles = 0;
+        for (int i = 0; i < ninputs; i++) {
+            if (is_obj_input(inputs[i]) || is_asm_input(inputs[i])) continue;
+            files[nfiles++] = inputs[i];
+        }
+        if (pkg_ctx_resolve_modules(&pkg, files, nfiles) != FAKECC_OK) {
+            runtime.free(files);
+            runtime.exit(1);
+        }
+        runtime.free(files);
     }
     if (!compile_only && !is_shared
         && target_current()->objfmt == TARGET_OBJFMT_ELF)

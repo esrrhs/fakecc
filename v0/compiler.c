@@ -592,6 +592,8 @@ struct PackageDecl {
 };typedef struct PackageDecl PackageDecl;
 struct ImportDecl {
     char *name;
+    char *path;
+    char *ref;
     SourceLoc loc;
 };typedef struct ImportDecl ImportDecl;
 struct ImportArray {
@@ -601,6 +603,8 @@ struct ImportArray {
 };typedef struct ImportArray ImportArray;
 void import_array_init(ImportArray *a);
 void import_array_push(ImportArray *a, const char *name, SourceLoc loc);
+void import_array_push_path(ImportArray *a, const char *name, const char *path,
+                            const char *ref, SourceLoc loc);
 void import_array_free(ImportArray *a);
 struct StructMember {
     char *name;
@@ -1277,6 +1281,8 @@ struct PkgGlobalExport {
 };typedef struct PkgGlobalExport PkgGlobalExport;
 struct Package {
     char *name;
+    char *path;
+    char *ref;
     char *dir;
     TranslationUnit *files;
     size_t nfiles;
@@ -1289,6 +1295,40 @@ struct Package {
     StructRegistry structs;
     EnumRegistry enums;
 };
+struct PkgAlias {
+    char *qual;
+    Package *pkg;
+};typedef struct PkgAlias PkgAlias;
+struct ModRule {
+    char *path;
+    char *ref;
+    char *replace;
+    int is_exclude;
+    int is_retract;
+    int is_indirect;
+};typedef struct ModRule ModRule;
+struct PkgVersion {
+    unsigned long long major;
+    unsigned long long minor;
+    unsigned long long patch;
+    char *pre;
+    int incompatible;
+    int valid;
+};typedef struct PkgVersion PkgVersion;
+void pkg_version_free(PkgVersion *v);
+int pkg_version_parse(const char *s, PkgVersion *out);
+int pkg_version_cmp(const PkgVersion *a, const PkgVersion *b);
+char *pkg_version_string(const PkgVersion *v);
+char *pkg_version_normalize(const char *ref);
+int pkg_version_is_canonical(const char *ref);
+struct PkgModule {
+    char *path;
+    char *version;
+    char *dir;
+    char *sum;
+    int is_main;
+    int indirect;
+};typedef struct PkgModule PkgModule;
 struct PkgContext {
     char **search_paths;
     int npaths;
@@ -1298,14 +1338,51 @@ struct PkgContext {
     char **loading;
     size_t nloading;
     size_t cap_loading;
+    PkgAlias *aliases;
+    size_t naliases;
+    size_t cap_aliases;
+    char *cache_dir;
+    char *mod_dir;
+    char *module_path;
+    ModRule *rules;
+    size_t nrules;
+    size_t cap_rules;
+    int offline;
+    int allow_remote;
+    PkgModule *modules;
+    size_t nmodules;
+    size_t cap_modules;
+    char **seen_reqs;
+    size_t nseen;
+    size_t cap_seen;
+    char *sum_path;
+    int mod_readonly;
+    int mod_scan_dir;
+    int mod_resolved;
 };
 void pkg_ctx_init(PkgContext *ctx);
 void pkg_ctx_free(PkgContext *ctx);
 void pkg_ctx_add_path(PkgContext *ctx, const char *dir);
+void pkg_ctx_set_cache_dir(PkgContext *ctx, const char *dir);
+char *pkg_default_cache_dir(void);
+void pkg_ctx_set_offline(PkgContext *ctx, int offline);
+int pkg_ctx_load_modfile(PkgContext *ctx, const char *path);
+int pkg_ctx_resolve_modules(PkgContext *ctx, const char * *files,
+                            int nfiles);
+const PkgModule *pkg_find_module(const PkgContext *ctx, const char *mpath);
+int pkg_module_major(const char *mpath);
+char *pkg_module_repo_path(const char *mpath);
+int pkg_mod_command(PkgContext *ctx, int argc, char **argv);
+int pkg_get_command(PkgContext *ctx, int argc, char **argv);
 Package *pkg_load(PkgContext *ctx, const char *name, SourceLoc loc);
+Package *pkg_load_spec(PkgContext *ctx, const char *spec, const char *ref,
+                       const char *qualifier, SourceLoc loc);
 Package *pkg_register_tus(PkgContext *ctx, const char *name,
                           TranslationUnit **tus, size_t ntus);
 Package *pkg_find(const PkgContext *ctx, const char *name);
+Package *pkg_find_path(const PkgContext *ctx, const char *path);
+Package *pkg_find_path_ver(const PkgContext *ctx, const char *path,
+                           const char *version);
 const PkgFuncExport *pkg_find_func(const Package *pkg, const char *name);
 const PkgGlobalExport *pkg_find_global(const Package *pkg, const char *name);
 const Type *pkg_find_typedef(const Package *pkg, const char *name);

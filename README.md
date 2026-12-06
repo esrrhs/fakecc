@@ -20,23 +20,95 @@ A C-family systems programming language and optimizing self-hosting compiler tha
 
 ## Key Design & Language Features
 
-### 1. Modern Package Module System (Replacing Preprocessor & Headers)
+### 1. Go-Style Package Module System (Replace Preprocessor & Headers; Import From GitHub)
 
-Traditional C relies on textual substitution (`#include`) and macro expansion (`#define`), which easily causes namespace pollution, symbol collisions, and slow compilation. FakeCC completely eliminates the preprocessor and introduces a structured package system:
+Traditional C relies on textual substitution (`#include`) and macro expansion (`#define`), which easily causes namespace pollution, symbol collisions, and slow compilation. FakeCC eliminates the preprocessor and uses a Go-style package system:
 
-- **Package Declarations**: Each source file begins with `package pkg_name;`.
-- **Automatic Same-Package Visibility**: All source files within the same package directory automatically share `typedef`, `struct`, `union`, `enum`, and global declarations without header files.
-- **Inter-Package Imports**: Cross-package symbols are accessed via `import other_pkg;` using qualified names:
-  ```c
-  package main;
-  import runtime;
+**Layout**: **one directory = one package**. All `.c` files in that directory automatically share `typedef`, `struct`, `union`, `enum` and global declarations without header files. Import paths may be nested. The **package name comes from `package X;`**, not the directory name (as in Go). `static` symbols stay package-private; non-static ones are exported.
 
-  int main(void) {
-      runtime.printf("hello %d\n", 42);
-      return 0;
-  }
-  ```
-- **Package-Level Scope**: `static` declarations restrict symbols to the package; non-static declarations are exported to importing packages.
+**Local imports** (both the legacy short name and Go-style paths work):
+```c
+package main;
+import runtime;                     // legacy simple name
+import "example.com/team/math";     // Go-style import path
+import m "example.com/team/calc";   // explicit alias
+
+int main(void) { return math.add(1, 2) + m.mul(3, 4); }
+```
+
+**Import a repository from GitHub** — no manual download step, it is a language-level feature:
+```c
+package main;
+import "github.com/someone/somelib";          // repository root
+import "github.com/someone/somelib/extra";    // a subdirectory is another package
+import "github.com/someone/somelib@v1.2.0";   // a semantic version
+import "github.com/someone/somelib@main";     // a branch: pinned as a pseudo-version
+
+int main(void) { return somelib.run(); }
+```
+
+Versions are strict semver: `v1` and `v1.2` normalise to `v1.0.0` and `v1.2.0`, leading zeros are rejected (`v1.02.0`), and the only accepted build metadata is `+incompatible`. A `/vN` path must carry a `vN.x.y` version and a `v2+` version needs either a `/vN` path or `+incompatible`.
+
+A branch, tag or commit (`@main`, `@release-1`, `@<sha>`) is resolved through git into the **pseudo-version** that pins it: `v1.1.1-0.20261205161441-<12 hex>` (the patch after the newest release, so it outranks that release), or `v0.0.0-<stamp>-<sha>` when the repository has no tags yet. The resolved version is cached (`<cache>/.refs/...`), so later builds work offline; with `--offline` and no memo the import is an error.
+
+Resolution is **local search path -> module cache -> network**: if `FAKECC_PKG` (or the input's directory) already holds the nested path, it is compiled directly; otherwise `host/owner/repo` is fetched with `git clone --depth 1` into the module cache and linked into the executable. A cache hit works fully offline; each version gets its own cache key.
+
+**`fakecc.mod`** (the go.mod equivalent, found by walking up from the working directory):
+```
+module example.com/me/app
+
+require (
+	github.com/someone/somelib v1.2.0
+	github.com/other/util v0.9.0 // indirect
+)
+
+replace example.com/team/math => ../local/math
+exclude github.com/legacy/old v1.0.0
+retract v0.3.0
+```
+- `module` declares the current module path; its subpackages resolve locally
+- `require` states a **minimum** version (not an exact one); `require ( ... )` blocks and `// indirect` are supported
+- `replace` maps a module to a local directory and **only the main module's replace counts**; one inside a dependency is ignored, as in Go
+- `exclude` removes one exact version from the module graph
+- `retract` marks one of this module's own versions as withdrawn; FakeCC records it but does not use it for "latest" queries
+
+**Subdirectories are packages, not modules**: one repository can hold many packages — one per directory, named by the directory's `package` clause — and a single `require` for the repository covers all of them:
+```c
+import "github.com/esrrhs/fakecc/package/json";
+import "github.com/esrrhs/fakecc/internal/util";
+```
+The module path is the prefix; everything below it is looked up inside the selected module directory. Imports of the main module's own subpackages (`module example.com/me/app` + `import "example.com/me/app/util"`) need no `require` at all: they resolve below the module directory. A downloaded module whose `fakecc.mod` declares a different module path is rejected rather than silently compiled under the wrong import path.
+
+**`internal` visibility** follows Go: a path with an `internal` element (`.../internal/util`) may only be imported by code whose package path sits under that element's parent. Importing it from another module fails with `use of internal package ... not allowed`.
+
+**Modules in a subdirectory** are supported the way Go does it: a directory with its own `fakecc.mod` is a separate module, released under a tag prefixed with its path (`ext/v1.0.0`), fetched through the repository root, and added to the build list under its full path. Its parent module skips that subtree when scanning imports and when hashing its own contents, so the two modules do not leak into each other. A `require` names the full module path (`github.com/acme/lib/ext v1.0.0`); importing a package inside it uses the same path prefix.
+
+**Minimal version selection (MVS)**: starting from the main module's requires and its source imports, the compiler reads every dependency's own `fakecc.mod`, collects all `(module, version)` requirements, and keeps **the maximum** version required for each module path. A wanting C v1.2.0 and B wanting C v1.5.0 makes the whole build use C v1.5.0 — no conflict, no second copy, no backtracking solver. Ordering follows semver: pre-releases sort before the release and `+incompatible` after it.
+
+**Major versions**: a trailing `/v2` or `/v3` makes a **different module** (`example.com/c/v2` is not `example.com/c`), so two majors can coexist in one build list. FakeCC keeps ELF symbols unmangled for C interop, so if both versions export the same function name the linker still merges them: coexisting majors must not share export names.
+
+**Cache integrity and naming**: a module's content hash is also recorded next to the cache (`<cache>/.hash/<module>@<version>`), so a hand-edited or corrupted cache entry fails the build instead of being compiled. Cache directories escape uppercase letters the way Go does (`github.com/Acme/Lib` → `github.com/!acme/!lib`), so paths that differ only in case never collide.
+
+**Integrity: `fakecc.sum`**: downloaded modules get a content hash (`<module> <version> h1:<hex>`) that later builds verify, failing on any mismatch. Modules replaced by a local directory are not recorded (matching go.sum behaviour). `--mod=readonly` forbids writing `fakecc.mod` and `fakecc.sum`.
+
+**`fakecc mod` subcommands**:
+```
+fakecc mod tidy       # scan the main module and rewrite require lines (// indirect included)
+fakecc mod graph      # print module dependency edges
+fakecc mod list       # print the build list
+fakecc mod verify     # recompute and check fakecc.sum
+fakecc mod download   # resolve and download the build list
+
+fakecc get <module>@<version>   # pin a version (rewrites the require)
+fakecc get <module>@latest      # newest released tag (git ls-remote)
+fakecc get <module>             # same as @latest
+fakecc get -u                   # upgrade every require to its latest release
+```
+`fakecc get` edits `fakecc.mod`, then downloads and records the new module in `fakecc.sum`; a failed get restores the module file. `mod tidy` now also drops requires that no package imports, keeping only the modules the build actually needs (direct ones plus their `// indirect` requirements).
+
+**Switches**: `FAKECC_MODCACHE` (default `~/.fakecc/pkg/mod`) or `--pkg-cache=DIR` sets the cache root; `--offline` / `FAKECC_PKG_OFFLINE` forbids network access; `--modfile=PATH` picks a module file; `--mod=readonly` never writes module files. Cache layout: `<cache>/<escaped module path>@<version>/` (`@HEAD` when unversioned); a subdirectory module keeps the repository clone there and exposes only its subtree. Delete a cache directory to force a refetch. The self-hosted compiler (no libc) reads the cache but never fetches.
+
+> Note: a GitHub repository must be laid out as FakeCC packages (`.c` files starting with `package <name>;`). Ordinary C projects cannot be imported directly.
 
 ---
 

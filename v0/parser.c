@@ -558,6 +558,8 @@ struct PackageDecl {
 };typedef struct PackageDecl PackageDecl;
 struct ImportDecl {
     char *name;
+    char *path;
+    char *ref;
     SourceLoc loc;
 };typedef struct ImportDecl ImportDecl;
 struct ImportArray {
@@ -567,6 +569,8 @@ struct ImportArray {
 };typedef struct ImportArray ImportArray;
 void import_array_init(ImportArray *a);
 void import_array_push(ImportArray *a, const char *name, SourceLoc loc);
+void import_array_push_path(ImportArray *a, const char *name, const char *path,
+                            const char *ref, SourceLoc loc);
 void import_array_free(ImportArray *a);
 struct StructMember {
     char *name;
@@ -698,6 +702,8 @@ struct PkgGlobalExport {
 };typedef struct PkgGlobalExport PkgGlobalExport;
 struct Package {
     char *name;
+    char *path;
+    char *ref;
     char *dir;
     TranslationUnit *files;
     size_t nfiles;
@@ -710,6 +716,40 @@ struct Package {
     StructRegistry structs;
     EnumRegistry enums;
 };
+struct PkgAlias {
+    char *qual;
+    Package *pkg;
+};typedef struct PkgAlias PkgAlias;
+struct ModRule {
+    char *path;
+    char *ref;
+    char *replace;
+    int is_exclude;
+    int is_retract;
+    int is_indirect;
+};typedef struct ModRule ModRule;
+struct PkgVersion {
+    unsigned long long major;
+    unsigned long long minor;
+    unsigned long long patch;
+    char *pre;
+    int incompatible;
+    int valid;
+};typedef struct PkgVersion PkgVersion;
+void pkg_version_free(PkgVersion *v);
+int pkg_version_parse(const char *s, PkgVersion *out);
+int pkg_version_cmp(const PkgVersion *a, const PkgVersion *b);
+char *pkg_version_string(const PkgVersion *v);
+char *pkg_version_normalize(const char *ref);
+int pkg_version_is_canonical(const char *ref);
+struct PkgModule {
+    char *path;
+    char *version;
+    char *dir;
+    char *sum;
+    int is_main;
+    int indirect;
+};typedef struct PkgModule PkgModule;
 struct PkgContext {
     char **search_paths;
     int npaths;
@@ -719,14 +759,51 @@ struct PkgContext {
     char **loading;
     size_t nloading;
     size_t cap_loading;
+    PkgAlias *aliases;
+    size_t naliases;
+    size_t cap_aliases;
+    char *cache_dir;
+    char *mod_dir;
+    char *module_path;
+    ModRule *rules;
+    size_t nrules;
+    size_t cap_rules;
+    int offline;
+    int allow_remote;
+    PkgModule *modules;
+    size_t nmodules;
+    size_t cap_modules;
+    char **seen_reqs;
+    size_t nseen;
+    size_t cap_seen;
+    char *sum_path;
+    int mod_readonly;
+    int mod_scan_dir;
+    int mod_resolved;
 };
 void pkg_ctx_init(PkgContext *ctx);
 void pkg_ctx_free(PkgContext *ctx);
 void pkg_ctx_add_path(PkgContext *ctx, const char *dir);
+void pkg_ctx_set_cache_dir(PkgContext *ctx, const char *dir);
+char *pkg_default_cache_dir(void);
+void pkg_ctx_set_offline(PkgContext *ctx, int offline);
+int pkg_ctx_load_modfile(PkgContext *ctx, const char *path);
+int pkg_ctx_resolve_modules(PkgContext *ctx, const char * *files,
+                            int nfiles);
+const PkgModule *pkg_find_module(const PkgContext *ctx, const char *mpath);
+int pkg_module_major(const char *mpath);
+char *pkg_module_repo_path(const char *mpath);
+int pkg_mod_command(PkgContext *ctx, int argc, char **argv);
+int pkg_get_command(PkgContext *ctx, int argc, char **argv);
 Package *pkg_load(PkgContext *ctx, const char *name, SourceLoc loc);
+Package *pkg_load_spec(PkgContext *ctx, const char *spec, const char *ref,
+                       const char *qualifier, SourceLoc loc);
 Package *pkg_register_tus(PkgContext *ctx, const char *name,
                           TranslationUnit **tus, size_t ntus);
 Package *pkg_find(const PkgContext *ctx, const char *name);
+Package *pkg_find_path(const PkgContext *ctx, const char *path);
+Package *pkg_find_path_ver(const PkgContext *ctx, const char *path,
+                           const char *version);
 const PkgFuncExport *pkg_find_func(const Package *pkg, const char *name);
 const PkgGlobalExport *pkg_find_global(const Package *pkg, const char *name);
 const Type *pkg_find_typedef(const Package *pkg, const char *name);
@@ -6115,6 +6192,56 @@ static PackageDecl parse_package_decl(Parser *p) {
     pd.loc = kw->loc;
     return pd;
 }
+static char *import_string_value(const Token *t) {
+    const char *s = t->text;
+    size_t n = runtime.strlen(s);
+    if (n >= 1 && s[0] == '"') { s++; n--; }
+    if (n >= 1 && s[n - 1] == '"') n--;
+    char *out = xmalloc(n + 1);
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '\\' && i + 1 < n) {
+            i++;
+            char c = s[i];
+            if (c == 'n') out[k++] = '\n';
+            else if (c == 't') out[k++] = '\t';
+            else if (c == 'r') out[k++] = '\r';
+            else if (c == 'x' || c == 'X') {
+                unsigned v = 0;
+                int digits = 0;
+                while (i + 1 < n && runtime.isxdigit((unsigned char)s[i + 1]) && digits < 2) {
+                    i++;
+                    char h = s[i];
+                    unsigned d = (h >= '0' && h <= '9') ? (unsigned)(h - '0')
+                               : (h >= 'a' && h <= 'f') ? (unsigned)(h - 'a' + 10)
+                               : (unsigned)(h - 'A' + 10);
+                    v = v * 16 + d;
+                    digits++;
+                }
+                out[k++] = (char)v;
+            } else out[k++] = c;
+        } else out[k++] = s[i];
+    }
+    out[k] = '\0';
+    return out;
+}
+static void import_split_ref(const char *raw, char **path_out, char **ref_out) {
+    const char *at = runtime.strrchr(raw, '@');
+    if (at && at != raw && runtime.strchr(at, '/') == ((void*)0)) {
+        size_t plen = (size_t)(at - raw);
+        *path_out = xmalloc(plen + 1);
+        runtime.memcpy(*path_out, raw, plen);
+        (*path_out)[plen] = '\0';
+        *ref_out = xstrdup(at + 1);
+    } else {
+        *path_out = xstrdup(raw);
+        *ref_out = ((void*)0);
+    }
+}
+static char *import_default_qualifier(const char *path) {
+    const char *slash = runtime.strrchr(path, '/');
+    return xstrdup(slash ? slash + 1 : path);
+}
 static int is_definition_only_lookahead(const Parser *p) {
     if (p->tokens->data[p->pos].kind != TK_LBRACE) return 0;
     size_t pos = p->pos + 1;
@@ -6161,28 +6288,64 @@ static int parse_in_pkg_impl(const TokenArray *tokens, TranslationUnit *tu, PkgC
     while (!fakecc_had_error() && peek(&p)->kind == TK_KW_IMPORT) {
         const Token *kw = peek(&p);
         advance(&p);
-        const Token *ident = peek(&p);
-        if (ident->kind != TK_IDENT) {
-            die_at(ident->loc.file, ident->loc.line, ident->loc.col,
-                   "expected package name after 'import'");
+        char *path = ((void*)0), *ref = ((void*)0), *qual = ((void*)0);
+        int explicit_alias = 0;
+        if (peek(&p)->kind == TK_STRING_LITERAL) {
+            char *raw = import_string_value(peek(&p));
+            advance(&p);
+            import_split_ref(raw, &path, &ref);
+            runtime.free(raw);
+            qual = import_default_qualifier(path);
+        } else if (peek(&p)->kind == TK_IDENT) {
+            const Token *first = peek(&p);
+            advance(&p);
+            qual = xstrdup(first->text);
+            if (peek(&p)->kind == TK_STRING_LITERAL) {
+                explicit_alias = 1;
+                char *raw = import_string_value(peek(&p));
+                advance(&p);
+                import_split_ref(raw, &path, &ref);
+                runtime.free(raw);
+            }
+        } else {
+            const Token *bad = peek(&p);
+            die_at(bad->loc.file, bad->loc.line, bad->loc.col,
+                   "expected package name or import path after 'import'");
             goto cleanup;
         }
-        advance(&p);
         expect_kind(&p, TK_SEMICOLON, "';'");
         if (!ctx) {
             die_at(kw->loc.file, kw->loc.line, kw->loc.col,
                    "'import' requires a package search path (driver bug)");
             goto cleanup;
         }
+        if (!qual || !qual[0]) {
+            die_at(kw->loc.file, kw->loc.line, kw->loc.col,
+                   "empty import qualifier");
+            goto cleanup;
+        }
         for (size_t i = 0; i < tu->imports.len; i++) {
-            if (runtime.strcmp(tu->imports.data[i].name, ident->text) == 0) {
+            const char *prev = tu->imports.data[i].path
+                             ? tu->imports.data[i].path
+                             : tu->imports.data[i].name;
+            const char *cur = path ? path : qual;
+            if (runtime.strcmp(prev, cur) == 0) {
                 die_at(kw->loc.file, kw->loc.line, kw->loc.col,
-                       "duplicate import of package '%s'", ident->text);
+                       "duplicate import of package '%s'", cur);
                 goto cleanup;
             }
         }
-        import_array_push(&tu->imports, ident->text, kw->loc);
-        pkg_load(ctx, ident->text, kw->loc);
+        Package *loaded = pkg_load_spec(ctx, path ? path : qual, ref,
+                                        explicit_alias ? qual : ((void*)0),
+                                        kw->loc);
+        if (loaded && !explicit_alias && path) {
+            runtime.free(qual);
+            qual = xstrdup(loaded->name);
+        }
+        import_array_push_path(&tu->imports, qual, path, ref, kw->loc);
+        runtime.free(path);
+        runtime.free(ref);
+        runtime.free(qual);
     }
     while (!fakecc_had_error() && peek(&p)->kind != TK_EOF) {
         if (skip_attribute(&p)) continue;

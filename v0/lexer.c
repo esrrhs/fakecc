@@ -559,6 +559,8 @@ struct PackageDecl {
 };typedef struct PackageDecl PackageDecl;
 struct ImportDecl {
     char *name;
+    char *path;
+    char *ref;
     SourceLoc loc;
 };typedef struct ImportDecl ImportDecl;
 struct ImportArray {
@@ -568,6 +570,8 @@ struct ImportArray {
 };typedef struct ImportArray ImportArray;
 void import_array_init(ImportArray *a);
 void import_array_push(ImportArray *a, const char *name, SourceLoc loc);
+void import_array_push_path(ImportArray *a, const char *name, const char *path,
+                            const char *ref, SourceLoc loc);
 void import_array_free(ImportArray *a);
 struct StructMember {
     char *name;

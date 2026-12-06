@@ -1964,19 +1964,29 @@ void import_array_init(ImportArray *a) {
 }
 
 void import_array_push(ImportArray *a, const char *name, SourceLoc loc) {
+    import_array_push_path(a, name, NULL, NULL, loc);
+}
+
+void import_array_push_path(ImportArray *a, const char *name, const char *path,
+                            const char *ref, SourceLoc loc) {
     if (a->len >= a->cap) {
         a->cap = a->cap ? a->cap * 2 : 4;
         a->data = realloc(a->data, a->cap * sizeof(ImportDecl));
         if (!a->data) { fprintf(stderr, "fakecc: out of memory\n"); exit(1); }
     }
     a->data[a->len].name = xstrdup(name);
+    a->data[a->len].path = path ? xstrdup(path) : NULL;
+    a->data[a->len].ref = ref ? xstrdup(ref) : NULL;
     a->data[a->len].loc = loc;
     a->len++;
 }
 
 void import_array_free(ImportArray *a) {
-    for (size_t i = 0; i < a->len; i++)
+    for (size_t i = 0; i < a->len; i++) {
         free(a->data[i].name);
+        free(a->data[i].path);
+        free(a->data[i].ref);
+    }
     free(a->data);
     a->data = NULL;
     a->len = 0;

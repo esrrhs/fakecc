@@ -20,23 +20,95 @@
 
 ## 核心设计与语言特性
 
-### 1. 现代 Package 模块系统（替代宏与头文件）
+### 1. Go 风格 Package 模块系统（替代宏与头文件，可直接 import 网上仓库）
 
-传统 C 语言依赖预处理器进行文本级拼接（`#include`）与宏展开（`#define`），极易引发命名污染、符号冲突以及编译膨胀。FakeCC 彻底移除了预处理器，改用现代模块系统：
+传统 C 语言依赖预处理器进行文本级拼接（`#include`）与宏展开（`#define`），极易引发命名污染、符号冲突以及编译膨胀。FakeCC 彻底移除了预处理器，改用 Go 风格的包系统：
 
-- **文件声明包名**：每个源文件顶部通过 `package pkg_name;` 声明所属包；
-- **同包自动互见**：同一个 package 目录下的所有源文件自动共享 `typedef`、`struct`、`union`、`enum` 和全局声明，无需维护头文件；
-- **包间导入**：跨包调用使用 `import other_pkg;`，在代码中通过限定名访问：
-  ```c
-  package main;
-  import runtime;
+**组织形式**：**一个目录 = 一个 package**，目录里所有 `.c` 自动同包互见（`typedef`、`struct`、`union`、`enum` 与全局声明无需头文件）；不同 package 是搜索根下的不同目录，路径允许多级嵌套。**包名由文件里的 `package X;` 决定**，不要求等于目录名（与 Go 一致）。`static` 符号仅包内可见，非 `static` 导出。
 
-  int main(void) {
-      runtime.printf("hello %d\n", 42);
-      return 0;
-  }
-  ```
-- **包级作用域**：`static` 声明将符号限制在当前包内，外部不可见；非 static 符号导出供其他包使用。
+**本地导入**（旧式简单名与 Go 风格路径都支持）：
+```c
+package main;
+import runtime;                     // 旧式简单名
+import "example.com/team/math";     // Go 风格 import path（多级目录）
+import m "example.com/team/calc";   // 显式别名
+
+int main(void) { return math.add(1, 2) + m.mul(3, 4); }
+```
+未写别名时，限定名就是包声明里的名字；也可写 `import alias "path";` 自行指定。
+
+**导入 GitHub 上的仓库**（语言层面直接支持，无需预先手动下载）：
+```c
+package main;
+import "github.com/someone/somelib";          // 仓库根包
+import "github.com/someone/somelib/extra";    // 子目录也是一个包
+import "github.com/someone/somelib@v1.2.0";   // 语义化版本
+import "github.com/someone/somelib@main";     // 分支：会被钉成伪版本
+```
+
+版本按严格 semver 校验：`v1`、`v1.2` 规范化为 `v1.0.0`、`v1.2.0`；前导零（`v1.02.0`）被拒绝；build metadata 只接受 `+incompatible`。带 `/vN` 的路径必须写 `vN.x.y`，而 `v2+` 的版本要么配 `/vN` 路径，要么带 `+incompatible`。
+
+分支 / tag / 裸 commit（`@main`、`@release-1`、`@<sha>`）会通过 git 解析成钉住该提交的**伪版本**：`v1.1.1-0.20261205161441-<12位hash>`（比最近发布版高一个 patch，因此在 MVS 里能压过那个发布版）；仓库还没有任何 tag 时用 `v0.0.0-<时间>-<hash>`。解析结果记在 `<cache>/.refs/...`，之后离线也能复用；`--offline` 且无记录时直接报错。
+
+解析顺序是「本地搜索路径 → 模块缓存 → 网络」：`FAKECC_PKG`（及输入文件所在目录）下若已有对应的多级目录就直接编译；否则把 `host/owner/repo` 用 `git clone --depth 1` 拉取到模块缓存，再一起编译链接进最终可执行文件。缓存命中后完全离线可用；版本会生成独立的缓存键。
+
+**模块文件 `fakecc.mod`**（类似 go.mod，放在项目目录并自动向上查找）：
+```
+module example.com/me/app
+
+require (
+	github.com/someone/somelib v1.2.0
+	github.com/other/util v0.9.0 // indirect
+)
+
+replace example.com/team/math => ../local/math
+exclude github.com/legacy/old v1.0.0
+retract v0.3.0
+```
+- `module` 声明当前模块路径，其子包按路径在本地解析
+- `require` 声明**最低**版本要求（不是精确版本），支持 `require ( ... )` 块与 `// indirect`
+- `replace` 把模块映射到本地目录，**只对主模块生效**（依赖里的 replace 被忽略，与 Go 一致）
+- `exclude` 把某个精确版本从模块图中剔除
+- `retract` 声明本模块某版本已废弃；FakeCC 目前只记录，不用它做"最新版"查询
+
+**子目录是包，不是模块**：一个仓库可以有任意多个包——一个目录一个包，包名取该目录里的 `package` 子句——对仓库的一条 `require` 就覆盖它下面所有子包：
+```c
+import "github.com/esrrhs/fakecc/package/json";
+import "github.com/esrrhs/fakecc/internal/util";
+```
+模块路径是前缀，前缀之后的部分都在选定的模块目录里查找。主模块自己的子包（`module example.com/me/app` 加 `import "example.com/me/app/util"`）不需要 `require`，直接在模块目录下解析。下载来的模块如果 `fakecc.mod` 里声明的路径和导入路径不一致，会报错而不是悄悄按错误的路径编译。
+
+**`internal` 可见性**与 Go 一致：路径里含 `internal` 段（如 `.../internal/util`）时，只有包路径在该段父目录之下的代码能导入它；其它模块导入会报 `use of internal package ... not allowed`。
+
+**子目录模块**与 Go 一致：子目录自带 `fakecc.mod` 时它就是独立模块，用 `<subdir>/vX.Y.Z` 形式的 tag 发布，从仓库根拉取后只把该子目录当作模块根，并按完整路径进入构建列表。父模块在扫描 import 和计算自身哈希时会跳过这个子树，两个模块互不污染。`require` 写完整模块路径（`github.com/acme/lib/ext v1.0.0`），导入它里面的包也用同一前缀。
+
+**最小版本选择（MVS）**：从主模块的 `require` 和源文件的 import 出发，递归读取每个依赖自己的 `fakecc.mod`，收集所有 `(模块, 版本)` 需求；同一模块路径最终只保留被要求的**最大**版本，全局唯一。A 要 C v1.2.0、B 要 C v1.5.0 时，整个构建都用 C v1.5.0 —— 不报冲突、不装两份、不做回溯求解。比较遵循 semver：预发布版排在正式版之前，`+incompatible` 排在对应正式版之后。
+
+**major 版本**：路径末段为 `/v2`、`/v3` 的是**另一个模块**（`example.com/c/v2` 与 `example.com/c` 是两个模块），因此不同 major 可以同时出现在构建列表里。注意 FakeCC 为了 C 互操作不改写符号名，两个版本若导出同名函数，链接期仍会合并为一个符号，所以跨 major 并存要求导出名不冲突。
+
+**缓存校验与命名**：模块内容哈希同时记录在缓存旁（`<cache>/.hash/<module>@<version>`），缓存目录被手工改动或损坏时构建会失败，而不是照旧编译。缓存目录按 Go 的规则转义大写字母（`github.com/Acme/Lib` → `github.com/!acme/!lib`），仅大小写不同的路径不会撞到一起。
+
+**完整性校验 `fakecc.sum`**：下载的模块会记录内容哈希（`<module> <version> h1:<hex>`），后续构建逐一校验，内容不符直接报错。`replace` 到本地目录的模块不记录（与 go.sum 一致）；`--mod=readonly` 禁止写 `fakecc.mod` / `fakecc.sum`。
+
+**`fakecc mod` 子命令**：
+```
+fakecc mod tidy       # 扫描主模块源文件，重写 require 列表（含 // indirect）
+fakecc mod graph      # 打印模块依赖边
+fakecc mod list       # 打印构建列表
+fakecc mod verify     # 重新校验 fakecc.sum
+fakecc mod download   # 解析并下载构建列表
+
+fakecc get <module>@<version>   # 钉住某个版本（改写 require）
+fakecc get <module>@latest      # 查远端最新 tag（git ls-remote）
+fakecc get <module>             # 等价于 @latest
+fakecc get -u                   # 把所有 require 升到各自最新发布版
+```
+`fakecc get` 改写 `fakecc.mod` 后立即下载并把新模块写进 `fakecc.sum`；失败时会还原模块文件。`mod tidy` 现在还会删掉没人 import 的 require，只保留构建真正需要的模块（直接依赖及其 `// indirect` 需求）。
+```
+
+**相关开关**：`FAKECC_MODCACHE`（默认 `~/.fakecc/pkg/mod`）或 `--pkg-cache=DIR` 指定缓存根；`--offline` / `FAKECC_PKG_OFFLINE` 禁止联网；`--modfile=PATH` 指定模块文件；`--mod=readonly` 只读模式。缓存布局为 `<cache>/<转义后的模块路径>@<版本>/`（未指定版本时为 `@HEAD`；子目录模块在其下保留整仓克隆、只暴露自己的子树），删除对应目录即可强制重新拉取。自举编译器（无 libc）只读缓存、不联网。
+
+> 注意：GitHub 上的仓库需按 FakeCC 的包格式组织（目录中 `.c` 文件以 `package <name>;` 开头）；普通 C 项目不能直接使用。
 
 ---
 

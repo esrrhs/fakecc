@@ -354,6 +354,7 @@ jobs:
           pacboy: ${{ matrix.config.pacboy }}
           install: >-
             diffutils
+            git
             python
             ${{ matrix.config.install }}
 
@@ -364,6 +365,16 @@ jobs:
             exit 1
           fi
           gdb --version | head -1
+
+      - name: Require git
+        run: |
+          # The package-module e2e suites clone local repositories through
+          # git; without it they would fail deep inside a test instead.
+          if ! command -v git >/dev/null 2>&1; then
+            echo "::error::git is missing; e2e_pkg_import/e2e_pkg_modules cannot run"
+            exit 1
+          fi
+          git --version | head -1
 
       - name: Configure
         run: |

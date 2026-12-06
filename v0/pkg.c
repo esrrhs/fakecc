@@ -558,6 +558,8 @@ struct PackageDecl {
 };typedef struct PackageDecl PackageDecl;
 struct ImportDecl {
     char *name;
+    char *path;
+    char *ref;
     SourceLoc loc;
 };typedef struct ImportDecl ImportDecl;
 struct ImportArray {
@@ -567,6 +569,8 @@ struct ImportArray {
 };typedef struct ImportArray ImportArray;
 void import_array_init(ImportArray *a);
 void import_array_push(ImportArray *a, const char *name, SourceLoc loc);
+void import_array_push_path(ImportArray *a, const char *name, const char *path,
+                            const char *ref, SourceLoc loc);
 void import_array_free(ImportArray *a);
 struct StructMember {
     char *name;
@@ -694,6 +698,8 @@ struct PkgGlobalExport {
 };typedef struct PkgGlobalExport PkgGlobalExport;
 struct Package {
     char *name;
+    char *path;
+    char *ref;
     char *dir;
     TranslationUnit *files;
     size_t nfiles;
@@ -706,6 +712,40 @@ struct Package {
     StructRegistry structs;
     EnumRegistry enums;
 };
+struct PkgAlias {
+    char *qual;
+    Package *pkg;
+};typedef struct PkgAlias PkgAlias;
+struct ModRule {
+    char *path;
+    char *ref;
+    char *replace;
+    int is_exclude;
+    int is_retract;
+    int is_indirect;
+};typedef struct ModRule ModRule;
+struct PkgVersion {
+    unsigned long long major;
+    unsigned long long minor;
+    unsigned long long patch;
+    char *pre;
+    int incompatible;
+    int valid;
+};typedef struct PkgVersion PkgVersion;
+void pkg_version_free(PkgVersion *v);
+int pkg_version_parse(const char *s, PkgVersion *out);
+int pkg_version_cmp(const PkgVersion *a, const PkgVersion *b);
+char *pkg_version_string(const PkgVersion *v);
+char *pkg_version_normalize(const char *ref);
+int pkg_version_is_canonical(const char *ref);
+struct PkgModule {
+    char *path;
+    char *version;
+    char *dir;
+    char *sum;
+    int is_main;
+    int indirect;
+};typedef struct PkgModule PkgModule;
 struct PkgContext {
     char **search_paths;
     int npaths;
@@ -715,14 +755,51 @@ struct PkgContext {
     char **loading;
     size_t nloading;
     size_t cap_loading;
+    PkgAlias *aliases;
+    size_t naliases;
+    size_t cap_aliases;
+    char *cache_dir;
+    char *mod_dir;
+    char *module_path;
+    ModRule *rules;
+    size_t nrules;
+    size_t cap_rules;
+    int offline;
+    int allow_remote;
+    PkgModule *modules;
+    size_t nmodules;
+    size_t cap_modules;
+    char **seen_reqs;
+    size_t nseen;
+    size_t cap_seen;
+    char *sum_path;
+    int mod_readonly;
+    int mod_scan_dir;
+    int mod_resolved;
 };
 void pkg_ctx_init(PkgContext *ctx);
 void pkg_ctx_free(PkgContext *ctx);
 void pkg_ctx_add_path(PkgContext *ctx, const char *dir);
+void pkg_ctx_set_cache_dir(PkgContext *ctx, const char *dir);
+char *pkg_default_cache_dir(void);
+void pkg_ctx_set_offline(PkgContext *ctx, int offline);
+int pkg_ctx_load_modfile(PkgContext *ctx, const char *path);
+int pkg_ctx_resolve_modules(PkgContext *ctx, const char * *files,
+                            int nfiles);
+const PkgModule *pkg_find_module(const PkgContext *ctx, const char *mpath);
+int pkg_module_major(const char *mpath);
+char *pkg_module_repo_path(const char *mpath);
+int pkg_mod_command(PkgContext *ctx, int argc, char **argv);
+int pkg_get_command(PkgContext *ctx, int argc, char **argv);
 Package *pkg_load(PkgContext *ctx, const char *name, SourceLoc loc);
+Package *pkg_load_spec(PkgContext *ctx, const char *spec, const char *ref,
+                       const char *qualifier, SourceLoc loc);
 Package *pkg_register_tus(PkgContext *ctx, const char *name,
                           TranslationUnit **tus, size_t ntus);
 Package *pkg_find(const PkgContext *ctx, const char *name);
+Package *pkg_find_path(const PkgContext *ctx, const char *path);
+Package *pkg_find_path_ver(const PkgContext *ctx, const char *path,
+                           const char *version);
 const PkgFuncExport *pkg_find_func(const Package *pkg, const char *name);
 const PkgGlobalExport *pkg_find_global(const Package *pkg, const char *name);
 const Type *pkg_find_typedef(const Package *pkg, const char *name);
@@ -739,6 +816,26 @@ struct PkgContext;
 int parse(const TokenArray *tokens, TranslationUnit *tu);
 int parse_in_pkg(const TokenArray *tokens, TranslationUnit *tu,
                  struct PkgContext *ctx);
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
+struct SHA256Ctx {
+    uint32_t h[8];
+    uint64_t bit_len;
+    unsigned char block[64];
+    size_t used;
+};typedef struct SHA256Ctx SHA256Ctx;
+void sha256_init(SHA256Ctx *ctx);
+void sha256_update(SHA256Ctx *ctx, const void *data, size_t len);
+void sha256_final(SHA256Ctx *ctx, unsigned char out[32]);
+void sha256_buf(const void *data, size_t len,
+                unsigned char out[32]);
 enum TargetArch {
     TARGET_ARCH_UNKNOWN = 0,
     TARGET_ARCH_X86_64 = 1,
@@ -785,6 +882,8 @@ void pkg_ctx_free(PkgContext *ctx) {
     for (size_t i = 0; i < ctx->npkgs; i++) {
         Package *p = ctx->pkgs[i];
         runtime.free(p->name);
+        runtime.free(p->path);
+        runtime.free(p->ref);
         runtime.free(p->dir);
         if (p->owns_files) {
             for (size_t f = 0; f < p->nfiles; f++)
@@ -812,6 +911,27 @@ void pkg_ctx_free(PkgContext *ctx) {
     runtime.free(ctx->pkgs);
     for (size_t i = 0; i < ctx->nloading; i++) runtime.free(ctx->loading[i]);
     runtime.free(ctx->loading);
+    for (size_t i = 0; i < ctx->naliases; i++) runtime.free(ctx->aliases[i].qual);
+    runtime.free(ctx->aliases);
+    runtime.free(ctx->cache_dir);
+    runtime.free(ctx->mod_dir);
+    runtime.free(ctx->module_path);
+    for (size_t i = 0; i < ctx->nrules; i++) {
+        runtime.free(ctx->rules[i].path);
+        runtime.free(ctx->rules[i].ref);
+        runtime.free(ctx->rules[i].replace);
+    }
+    runtime.free(ctx->rules);
+    for (size_t i = 0; i < ctx->nmodules; i++) {
+        runtime.free(ctx->modules[i].path);
+        runtime.free(ctx->modules[i].version);
+        runtime.free(ctx->modules[i].dir);
+        runtime.free(ctx->modules[i].sum);
+    }
+    runtime.free(ctx->modules);
+    for (size_t i = 0; i < ctx->nseen; i++) runtime.free(ctx->seen_reqs[i]);
+    runtime.free(ctx->seen_reqs);
+    runtime.free(ctx->sum_path);
     runtime.memset(ctx, 0, sizeof(*ctx));
 }
 void pkg_ctx_add_path(PkgContext *ctx, const char *dir) {
@@ -823,9 +943,43 @@ void pkg_ctx_add_path(PkgContext *ctx, const char *dir) {
     ctx->search_paths[ctx->npaths++] = xstrdup(dir);
 }
 Package *pkg_find(const PkgContext *ctx, const char *name) {
+    if (!name) return ((void*)0);
+    for (size_t i = 0; i < ctx->naliases; i++)
+        if (runtime.strcmp(ctx->aliases[i].qual, name) == 0) return ctx->aliases[i].pkg;
     for (size_t i = 0; i < ctx->npkgs; i++)
-        if (runtime.strcmp(ctx->pkgs[i]->name, name) == 0) return ctx->pkgs[i];
+        if (ctx->pkgs[i]->name && runtime.strcmp(ctx->pkgs[i]->name, name) == 0)
+            return ctx->pkgs[i];
     return ((void*)0);
+}
+Package *pkg_find_path_ver(const PkgContext *ctx, const char *path,
+                           const char *version) {
+    if (!path) return ((void*)0);
+    for (size_t i = 0; i < ctx->npkgs; i++) {
+        Package *p = ctx->pkgs[i];
+        if (!p->path || runtime.strcmp(p->path, path) != 0) continue;
+        if (!version) return p;
+        if (p->ref && runtime.strcmp(p->ref, version) == 0) return p;
+    }
+    return ((void*)0);
+}
+Package *pkg_find_path(const PkgContext *ctx, const char *path) {
+    return pkg_find_path_ver(ctx, path, ((void*)0));
+}
+static void register_alias(PkgContext *ctx, const char *qual, Package *pkg) {
+    if (!qual || !pkg || !pkg->name || runtime.strcmp(qual, pkg->name) == 0) return;
+    for (size_t i = 0; i < ctx->naliases; i++)
+        if (runtime.strcmp(ctx->aliases[i].qual, qual) == 0) {
+            ctx->aliases[i].pkg = pkg;
+            return;
+        }
+    if (ctx->naliases >= ctx->cap_aliases) {
+        ctx->cap_aliases = ctx->cap_aliases ? ctx->cap_aliases * 2 : 4;
+        ctx->aliases = xrealloc(ctx->aliases,
+                                ctx->cap_aliases * sizeof(PkgAlias));
+    }
+    ctx->aliases[ctx->naliases].qual = xstrdup(qual);
+    ctx->aliases[ctx->naliases].pkg = pkg;
+    ctx->naliases++;
 }
 const PkgFuncExport *pkg_find_func(const Package *pkg, const char *name) {
     for (size_t i = 0; i < pkg->nfuncs; i++)
@@ -991,6 +1145,14 @@ static int is_dir(const char *path) {
     pkg_dir_close(d);
     return 1;
 }
+static int dir_has_modfile(const char *dir) {
+    char *p = path_join(dir, "fakecc.mod");
+    FILE *f = runtime.fopen(p, "rb");
+    runtime.free(p);
+    if (!f) return 0;
+    runtime.fclose(f);
+    return 1;
+}
 static int c_file_matches_target(const char *name);
 static int dir_has_c(const char *dir) {
     void *d = pkg_dir_open(dir);
@@ -1011,6 +1173,1345 @@ static char *find_pkg_dir(PkgContext *ctx, const char *name) {
         runtime.free(cand);
     }
     return ((void*)0);
+}
+static int safe_path_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '.' || c == '-' || c == '_' || c == '/' || c == '@';
+}
+static int valid_import_path(const char *p) {
+    size_t n;
+    if (!p || !p[0]) return 0;
+    n = runtime.strlen(p);
+    if (p[0] == '/' || p[n - 1] == '/') return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!safe_path_char(p[i])) return 0;
+        if (p[i] == '/' && p[i + 1] == '/') return 0;
+        if (p[i] == '.' && p[i + 1] == '.') return 0;
+    }
+    return 1;
+}
+static int valid_ref(const char *r) {
+    if (!r) return 1;
+    if (!r[0]) return 0;
+    for (size_t i = 0; r[i]; i++)
+        if (!((r[i] >= 'a' && r[i] <= 'z') || (r[i] >= 'A' && r[i] <= 'Z')
+              || (r[i] >= '0' && r[i] <= '9')
+              || r[i] == '.' || r[i] == '-' || r[i] == '_'))
+            return 0;
+    return 1;
+}
+static int is_remote_path(const char *p) {
+    const char *slash = runtime.strchr(p, '/');
+    if (!slash) return 0;
+    for (const char *q = p; q < slash; q++)
+        if (*q == '.') return 1;
+    return 0;
+}
+static char *substr_n(const char *s, size_t n) {
+    char *r = xmalloc(n + 1);
+    runtime.memcpy(r, s, n);
+    r[n] = '\0';
+    return r;
+}
+void pkg_version_free(PkgVersion *v) {
+    if (!v) return;
+    runtime.free(v->pre);
+    v->pre = ((void*)0);
+    v->valid = 0;
+}
+static const char *parse_uint(const char *p, unsigned long long *out) {
+    unsigned long long v = 0;
+    unsigned long long limit = ~(unsigned long long)0;
+    if (*p < '0' || *p > '9') return ((void*)0);
+    if (p[0] == '0' && p[1] >= '0' && p[1] <= '9') return ((void*)0);
+    while (*p >= '0' && *p <= '9') {
+        unsigned d = (unsigned)(*p - '0');
+        if (v > (limit - d) / 10) return ((void*)0);
+        v = v * 10 + d;
+        p++;
+    }
+    *out = v;
+    return p;
+}
+static int valid_pre_char(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z') || c == '.' || c == '-';
+}
+int pkg_version_parse(const char *s, PkgVersion *out) {
+    if (!out) return -1;
+    runtime.memset(out, 0, sizeof(*out));
+    if (!s || s[0] != 'v' || !s[1]) return -1;
+    const char *p = s + 1;
+    p = parse_uint(p, &out->major);
+    if (!p) return -1;
+    out->minor = 0;
+    out->patch = 0;
+    if (*p == '.') {
+        p = parse_uint(p + 1, &out->minor);
+        if (!p) return -1;
+        if (*p == '.') {
+            p = parse_uint(p + 1, &out->patch);
+            if (!p) return -1;
+        }
+    }
+    if (*p == '-') {
+        const char *ps = ++p;
+        while (*p && valid_pre_char(*p) && *p != '+') p++;
+        if (p == ps) return -1;
+        if (ps[0] == '.' || p[-1] == '.') return -1;
+        for (const char *q = ps; q + 1 < p; q++)
+            if (q[0] == '.' && q[1] == '.') return -1;
+        out->pre = xmalloc((size_t)(p - ps) + 1);
+        runtime.memcpy(out->pre, ps, (size_t)(p - ps));
+        out->pre[p - ps] = '\0';
+    }
+    if (*p == '+') {
+        const char *ms = ++p;
+        while (*p && ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z')
+                      || (*p >= 'A' && *p <= 'Z') || *p == '.' || *p == '-')) p++;
+        if (p == ms) return -1;
+        if (!((size_t)(p - ms) == 12 && runtime.memcmp(ms, "incompatible", 12) == 0))
+            return -1;
+        out->incompatible = 1;
+    }
+    if (*p) return -1;
+    out->valid = 1;
+    return 0;
+}
+static int cmp_pre(const char *a, const char *b) {
+    if (!a && !b) return 0;
+    if (!a) return 1;
+    if (!b) return -1;
+    while (1) {
+        const char *ae = a, *be = b;
+        int a_num = 1, b_num = 1;
+        while (*ae && *ae != '.') ae++;
+        while (*be && *be != '.') be++;
+        size_t an = (size_t)(ae - a), bn = (size_t)(be - b);
+        for (size_t i = 0; i < an; i++)
+            if (a[i] < '0' || a[i] > '9') a_num = 0;
+        for (size_t i = 0; i < bn; i++)
+            if (b[i] < '0' || b[i] > '9') b_num = 0;
+        if (a_num && b_num) {
+            const char *az = a, *bz = b;
+            while (az < ae && *az == '0') az++;
+            while (bz < be && *bz == '0') bz++;
+            size_t al = (size_t)(ae - az), bl = (size_t)(be - bz);
+            if (al != bl) return al < bl ? -1 : 1;
+            if (al) {
+                int c = runtime.strncmp(az, bz, al);
+                if (c) return c < 0 ? -1 : 1;
+            }
+        } else if (a_num != b_num) {
+            return a_num ? -1 : 1;
+        } else {
+            int c = runtime.strncmp(a, b, an < bn ? an : bn);
+            if (c) return c < 0 ? -1 : 1;
+            if (an != bn) return an < bn ? -1 : 1;
+        }
+        if (!*ae && !*be) return 0;
+        if (!*ae) return -1;
+        if (!*be) return 1;
+        a = ae + 1;
+        b = be + 1;
+    }
+}
+int pkg_version_cmp(const PkgVersion *a, const PkgVersion *b) {
+    if (a->major != b->major) return a->major < b->major ? -1 : 1;
+    if (a->minor != b->minor) return a->minor < b->minor ? -1 : 1;
+    if (a->patch != b->patch) return a->patch < b->patch ? -1 : 1;
+    int c = cmp_pre(a->pre, b->pre);
+    if (c) return c;
+    if (a->incompatible != b->incompatible)
+        return a->incompatible ? 1 : -1;
+    return 0;
+}
+static char *append_uint(char *dst, unsigned long long v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0) { *dst++ = '0'; return dst; }
+    while (v) { tmp[n++] = (char)('0' + (int)(v % 10)); v /= 10; }
+    while (n) *dst++ = tmp[--n];
+    return dst;
+}
+char *pkg_version_string(const PkgVersion *v) {
+    size_t n = 64 + (v->pre ? runtime.strlen(v->pre) : 0);
+    char *s = xmalloc(n);
+    char *p = s;
+    *p++ = 'v';
+    p = append_uint(p, v->major);
+    *p++ = '.';
+    p = append_uint(p, v->minor);
+    *p++ = '.';
+    p = append_uint(p, v->patch);
+    if (v->pre) { *p++ = '-'; runtime.memcpy(p, v->pre, runtime.strlen(v->pre)); p += runtime.strlen(v->pre); }
+    if (v->incompatible) { runtime.memcpy(p, "+incompatible", 13); p += 13; }
+    *p = '\0';
+    return s;
+}
+char *pkg_version_normalize(const char *ref) {
+    PkgVersion v;
+    if (!ref || pkg_version_parse(ref, &v) != 0) return ((void*)0);
+    char *s = pkg_version_string(&v);
+    pkg_version_free(&v);
+    return s;
+}
+int pkg_version_is_canonical(const char *ref) {
+    char *n = pkg_version_normalize(ref);
+    int ok = n && runtime.strcmp(n, ref) == 0;
+    runtime.free(n);
+    return ok;
+}
+int pkg_module_major(const char *mpath) {
+    if (!mpath) return 0;
+    const char *slash = runtime.strrchr(mpath, '/');
+    const char *seg = slash ? slash + 1 : mpath;
+    if (seg[0] != 'v' || !seg[1]) return 0;
+    int n = 0;
+    for (const char *q = seg + 1; *q; q++) {
+        if (*q < '0' || *q > '9') return 0;
+        n = n * 10 + (*q - '0');
+        if (n > 1000000) return 0;
+    }
+    return n >= 2 ? n : 0;
+}
+char *pkg_module_repo_path(const char *mpath) {
+    if (!mpath) return ((void*)0);
+    int major = pkg_module_major(mpath);
+    if (!major) return xstrdup(mpath);
+    const char *slash = runtime.strrchr(mpath, '/');
+    return substr_n(mpath, (size_t)(slash - mpath));
+}
+static char *module_repo_root(const char *mpath) {
+    char *base = pkg_module_repo_path(mpath);
+    int seg = 0;
+    size_t cut = runtime.strlen(base);
+    for (size_t i = 0; base[i]; i++) {
+        if (base[i] != '/') continue;
+        seg++;
+        if (seg == 3) { cut = i; break; }
+    }
+    if (seg < 3) return base;
+    char *root = substr_n(base, cut);
+    runtime.free(base);
+    return root;
+}
+static char *module_subdir(const char *mpath) {
+    char *root = module_repo_root(mpath);
+    size_t n = runtime.strlen(root);
+    char *rest = xstrdup(mpath + n + (mpath[n] == '/' ? 1 : 0));
+    runtime.free(root);
+    if (pkg_module_major(rest) >= 2) {
+        char *slash = runtime.strrchr(rest, '/');
+        char *trimmed = slash ? substr_n(rest, (size_t)(slash - rest))
+                              : xstrdup("");
+        runtime.free(rest);
+        rest = trimmed;
+    }
+    return rest;
+}
+static char *escape_module_path(const char *p) {
+    size_t extra = 0;
+    for (const char *q = p; *q; q++)
+        if (*q >= 'A' && *q <= 'Z') extra++;
+    char *out = xmalloc(runtime.strlen(p) + extra + 1);
+    size_t k = 0;
+    for (const char *q = p; *q; q++) {
+        if (*q >= 'A' && *q <= 'Z') {
+            out[k++] = '!';
+            out[k++] = (char)(*q + ('a' - 'A'));
+        } else {
+            out[k++] = *q;
+        }
+    }
+    out[k] = '\0';
+    return out;
+}
+static char *module_release_tag(const char *mpath, const char *version) {
+    char *sub = module_subdir(mpath);
+    char *tag;
+    if (!sub[0]) {
+        tag = xstrdup(version);
+    } else {
+        size_t need = runtime.strlen(sub) + runtime.strlen(version) + 2;
+        tag = xmalloc(need);
+        runtime.snprintf(tag, need, "%s/%s", sub, version);
+    }
+    runtime.free(sub);
+    return tag;
+}
+static int module_version_matches(const char *mpath, const char *version,
+                                  int *want_major) {
+    PkgVersion v;
+    *want_major = 0;
+    if (!version) return 1;
+    if (pkg_version_parse(version, &v) != 0) return 1;
+    int suffix = pkg_module_major(mpath);
+    int ok;
+    if (suffix == 0) {
+        ok = (v.major < 2) || v.incompatible;
+    } else {
+        ok = ((int)v.major == suffix);
+    }
+    if (!ok) *want_major = suffix ? suffix : (int)v.major;
+    pkg_version_free(&v);
+    return ok;
+}
+static void die_module_version(const char *mpath, const char *version,
+                               int want_major, SourceLoc loc) {
+    if (pkg_module_major(mpath) == 0) {
+        die_at(loc.file, loc.line, loc.col,
+               "module '%s' requires %s: a v%d module needs a '/v%d' path "
+               "(or a v%d.x.y+incompatible version)",
+               mpath, version, want_major, want_major, want_major);
+    } else {
+        int suffix = pkg_module_major(mpath);
+        die_at(loc.file, loc.line, loc.col,
+               "module path '%s' carries the /v%d suffix but requires %s "
+               "(expected v%d.x.y)", mpath, suffix, version, suffix);
+    }
+}
+static int check_module_requirement(const char *mpath, const char *version,
+                                    SourceLoc loc) {
+    int want = 0;
+    if (!version || module_version_matches(mpath, version, &want)) return 1;
+    die_module_version(mpath, version, want, loc);
+    return 0;
+}
+static char *dir_name_of(const char *path) {
+    const char *slash = runtime.strrchr(path, '/');
+    const char *back = runtime.strrchr(path, '\\');
+    if (back && (!slash || back > slash)) slash = back;
+    if (!slash) return xstrdup(".");
+    if (slash == path) return xstrdup("/");
+    return substr_n(path, (size_t)(slash - path));
+}
+char *pkg_default_cache_dir(void) {
+    const char *env = runtime.getenv("FAKECC_MODCACHE");
+    if (env && env[0]) return xstrdup(env);
+    const char *home = runtime.getenv("HOME");
+    if (!home || !home[0]) home = runtime.getenv("USERPROFILE");
+    if (!home || !home[0]) return xstrdup(".fakecc/pkg/mod");
+    return path_join(home, ".fakecc/pkg/mod");
+}
+static char *cache_root(PkgContext *ctx) {
+    if (ctx->cache_dir) return xstrdup(ctx->cache_dir);
+    return pkg_default_cache_dir();
+}
+void pkg_ctx_set_cache_dir(PkgContext *ctx, const char *dir) {
+    if (!dir || !dir[0]) return;
+    runtime.free(ctx->cache_dir);
+    ctx->cache_dir = xstrdup(dir);
+}
+void pkg_ctx_set_offline(PkgContext *ctx, int offline) {
+    ctx->offline = offline ? 1 : 0;
+}
+static void mod_add_rule(PkgContext *ctx, const char *path, const char *ref,
+                         const char *replace, int is_exclude, int is_retract,
+                         int is_indirect) {
+    ModRule *r = ((void*)0);
+    for (size_t i = 0; i < ctx->nrules; i++) {
+        ModRule *c = &ctx->rules[i];
+        if (runtime.strcmp(c->path, path) != 0) continue;
+        if (c->is_exclude != is_exclude || c->is_retract != is_retract) continue;
+        if ((is_exclude || is_retract) && (!ref || !c->ref
+                                           || runtime.strcmp(c->ref, ref) != 0))
+            continue;
+        r = c;
+        break;
+    }
+    if (!r) {
+        if (ctx->nrules >= ctx->cap_rules) {
+            ctx->cap_rules = ctx->cap_rules ? ctx->cap_rules * 2 : 4;
+            ctx->rules = xrealloc(ctx->rules,
+                                  ctx->cap_rules * sizeof(ModRule));
+        }
+        r = &ctx->rules[ctx->nrules++];
+        runtime.memset(r, 0, sizeof(*r));
+        r->path = xstrdup(path);
+        r->is_exclude = is_exclude;
+        r->is_retract = is_retract;
+    }
+    if (ref) { runtime.free(r->ref); r->ref = xstrdup(ref); }
+    if (replace) { runtime.free(r->replace); r->replace = xstrdup(replace); }
+    if (is_indirect) r->is_indirect = 1;
+}
+int pkg_ctx_load_modfile(PkgContext *ctx, const char *path) {
+    FILE *f = runtime.fopen(path, "rb");
+    if (!f) return -1;
+    runtime.fseek(f, 0, 2);
+    long sz = runtime.ftell(f);
+    runtime.fseek(f, 0, 0);
+    if (sz < 0) { runtime.fclose(f); return -1; }
+    char *buf = xmalloc((size_t)sz + 1);
+    size_t n = runtime.fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    runtime.fclose(f);
+    runtime.free(ctx->mod_dir);
+    ctx->mod_dir = dir_name_of(path);
+    char *p = buf;
+    int in_require = 0, in_retract = 0;
+    while (*p) {
+        char *line = p;
+        char *nl = runtime.strchr(p, '\n');
+        if (nl) { *nl = '\0'; p = nl + 1; }
+        else p += runtime.strlen(p);
+        int indirect = runtime.strstr(line, "indirect") != ((void*)0);
+        char *comment = runtime.strstr(line, "//");
+        if (comment) *comment = '\0';
+        char *words[8];
+        int nw = 0;
+        char *q = line;
+        while (*q && nw < 8) {
+            while (*q == ' ' || *q == '\t' || *q == '\r') q++;
+            if (!*q) break;
+            words[nw++] = q;
+            while (*q && *q != ' ' && *q != '\t' && *q != '\r') q++;
+            if (*q) *q++ = '\0';
+        }
+        if (nw == 0) continue;
+        if (in_require) {
+            if (runtime.strcmp(words[0], ")") == 0) { in_require = 0; continue; }
+            mod_add_rule(ctx, words[0], nw >= 2 ? words[1] : ((void*)0), ((void*)0),
+                         0, 0, indirect);
+            continue;
+        }
+        if (in_retract) {
+            if (runtime.strcmp(words[0], ")") == 0) { in_retract = 0; continue; }
+            mod_add_rule(ctx, ctx->module_path ? ctx->module_path : "",
+                         words[0], ((void*)0), 0, 1, 0);
+            continue;
+        }
+        if (runtime.strcmp(words[0], "module") == 0 && nw >= 2) {
+            runtime.free(ctx->module_path);
+            ctx->module_path = xstrdup(words[1]);
+        } else if (runtime.strcmp(words[0], "require") == 0) {
+            if (nw >= 2 && runtime.strcmp(words[1], "(") == 0) { in_require = 1; continue; }
+            if (nw >= 2)
+                mod_add_rule(ctx, words[1], nw >= 3 ? words[2] : ((void*)0), ((void*)0),
+                             0, 0, indirect);
+        } else if (runtime.strcmp(words[0], "exclude") == 0 && nw >= 3) {
+            mod_add_rule(ctx, words[1], words[2], ((void*)0), 1, 0, 0);
+        } else if (runtime.strcmp(words[0], "retract") == 0) {
+            if (nw >= 2 && runtime.strcmp(words[1], "(") == 0) { in_retract = 1; continue; }
+            mod_add_rule(ctx, ctx->module_path ? ctx->module_path : "",
+                         nw >= 2 ? words[1] : ((void*)0), ((void*)0), 0, 1, 0);
+        } else if (runtime.strcmp(words[0], "replace") == 0) {
+            int arrow = -1;
+            for (int i = 1; i < nw; i++)
+                if (runtime.strcmp(words[i], "=>") == 0) { arrow = i; break; }
+            if (arrow >= 1 && arrow + 1 < nw) {
+                const char *d = words[arrow + 1];
+                int absolute = d[0] == '/' || d[0] == '\\'
+                            || (d[1] == ':' && d[0] >= 'A' && d[0] <= 'z');
+                char *resolved;
+                if (absolute) resolved = xstrdup(d);
+                else resolved = path_join(ctx->mod_dir, d);
+                mod_add_rule(ctx, words[1], ((void*)0), resolved, 0, 0, 0);
+                runtime.free(resolved);
+            }
+        }
+    }
+    runtime.free(buf);
+    return 0;
+}
+static const ModRule *find_rule(const PkgContext *ctx, const char *path) {
+    const ModRule *best = ((void*)0);
+    size_t bestlen = 0;
+    for (size_t i = 0; i < ctx->nrules; i++) {
+        if (ctx->rules[i].is_exclude || ctx->rules[i].is_retract) continue;
+        const char *r = ctx->rules[i].path;
+        size_t n = runtime.strlen(r);
+        if (!n) continue;
+        if (n >= bestlen && runtime.strncmp(path, r, n) == 0
+            && (path[n] == '\0' || path[n] == '/')) {
+            best = &ctx->rules[i];
+            bestlen = n;
+        }
+    }
+    return best;
+}
+static int mod_version_excluded(const PkgContext *ctx, const char *path,
+                                const char *version) {
+    if (!version) return 0;
+    for (size_t i = 0; i < ctx->nrules; i++) {
+        const ModRule *r = &ctx->rules[i];
+        if (!r->is_exclude || !r->ref) continue;
+        if (runtime.strcmp(r->path, path) != 0) continue;
+        if (runtime.strcmp(r->ref, version) == 0) return 1;
+        char *n = pkg_version_normalize(r->ref);
+        int same = n && runtime.strcmp(n, version) == 0;
+        runtime.free(n);
+        if (same) return 1;
+    }
+    return 0;
+}
+static char *resolve_remote(PkgContext *ctx, const char *spec,
+                            const char *ref, SourceLoc loc) {
+    const char *s1 = runtime.strchr(spec, '/');
+    const char *s2 = s1 ? runtime.strchr(s1 + 1, '/') : ((void*)0);
+    const char *s3 = s2 ? runtime.strchr(s2 + 1, '/') : ((void*)0);
+    if (!s1 || !s2) {
+        die_at(loc.file, loc.line, loc.col,
+               "invalid remote import path '%s' (want host/owner/repo)", spec);
+        return ((void*)0);
+    }
+    char *host = substr_n(spec, (size_t)(s1 - spec));
+    const char *repo_end = s3 ? s3 : spec + runtime.strlen(spec);
+    char *repo = substr_n(s1 + 1, (size_t)(repo_end - (s1 + 1)));
+    const char *sub = s3 ? s3 + 1 : ((void*)0);
+    const char *tag = (ref && ref[0]) ? ref : "HEAD";
+    char *root = cache_root(ctx);
+    size_t need = runtime.strlen(root) + runtime.strlen(host) + runtime.strlen(repo)
+                + runtime.strlen(tag) + 8;
+    char *key = xmalloc(need);
+    runtime.snprintf(key, need, "%s/%s/%s@%s", root, host, repo, tag);
+    char *dir = sub ? path_join(key, sub) : xstrdup(key);
+    if (!is_dir(key)) {
+        die_at(loc.file, loc.line, loc.col,
+               "package '%s' is not in the module cache (%s); the self-hosted "
+               "compiler cannot fetch it - pre-populate FAKECC_MODCACHE",
+               spec, root);
+        runtime.free(dir);
+        dir = ((void*)0);
+    }
+    if (dir && (!is_dir(dir) || !dir_has_c(dir))) {
+        die_at(loc.file, loc.line, loc.col,
+               "package '%s' has no .c sources in '%s'", spec, dir);
+        runtime.free(dir);
+        dir = ((void*)0);
+    }
+    runtime.free(root);
+    runtime.free(host);
+    runtime.free(repo);
+    runtime.free(key);
+    return dir;
+}
+static char *find_pkg_dir_path(PkgContext *ctx, const char *path) {
+    for (int i = 0; i < ctx->npaths; i++) {
+        char *cand = path_join(ctx->search_paths[i], path);
+        if (is_dir(cand) && dir_has_c(cand)) return cand;
+        runtime.free(cand);
+    }
+    return ((void*)0);
+}
+struct StrVec {
+    char **items;
+    size_t n;
+    size_t cap;
+};typedef struct StrVec StrVec;
+static void strvec_push(StrVec *v, const char *s) {
+    if (v->n >= v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 8;
+        v->items = xrealloc(v->items, v->cap * sizeof(char *));
+    }
+    v->items[v->n++] = xstrdup(s);
+}
+static void strvec_free(StrVec *v) {
+    for (size_t i = 0; i < v->n; i++) runtime.free(v->items[i]);
+    runtime.free(v->items);
+    runtime.memset(v, 0, sizeof(*v));
+}
+struct ModReq {
+    char *mpath;
+    char *version;
+    char *raw_ref;
+    int done;
+};typedef struct ModReq ModReq;
+struct ReqVec {
+    ModReq *items;
+    size_t n;
+    size_t cap;
+};typedef struct ReqVec ReqVec;
+static void reqvec_push_ref(ReqVec *v, const char *mpath, const char *raw);
+static void reqvec_push(ReqVec *v, const char *mpath, const char *version) {
+    if (!mpath || !mpath[0]) return;
+    for (size_t i = 0; i < v->n; i++) {
+        if (runtime.strcmp(v->items[i].mpath, mpath) != 0) continue;
+        if ((!v->items[i].version && !version)
+            || (v->items[i].version && version
+                && runtime.strcmp(v->items[i].version, version) == 0))
+            return;
+    }
+    if (v->n >= v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 8;
+        v->items = xrealloc(v->items, v->cap * sizeof(ModReq));
+    }
+    v->items[v->n].mpath = xstrdup(mpath);
+    v->items[v->n].version = version ? xstrdup(version) : ((void*)0);
+    v->items[v->n].raw_ref = ((void*)0);
+    v->items[v->n].done = 0;
+    v->n++;
+}
+static void reqvec_push_ref(ReqVec *v, const char *mpath, const char *raw) {
+    if (!mpath || !mpath[0] || !raw || !raw[0]) return;
+    for (size_t i = 0; i < v->n; i++) {
+        if (runtime.strcmp(v->items[i].mpath, mpath) != 0) continue;
+        if (v->items[i].raw_ref && runtime.strcmp(v->items[i].raw_ref, raw) == 0)
+            return;
+    }
+    reqvec_push(v, mpath, ((void*)0));
+    if (v->n == 0) return;
+    ModReq *r = &v->items[v->n - 1];
+    if (runtime.strcmp(r->mpath, mpath) != 0) return;
+    runtime.free(r->version);
+    r->version = ((void*)0);
+    r->raw_ref = xstrdup(raw);
+}
+static void reqvec_free(ReqVec *v) {
+    for (size_t i = 0; i < v->n; i++) {
+        runtime.free(v->items[i].mpath);
+        runtime.free(v->items[i].version);
+        runtime.free(v->items[i].raw_ref);
+    }
+    runtime.free(v->items);
+    runtime.memset(v, 0, sizeof(*v));
+}
+static char *read_file_soft(const char *path, size_t *len_out) {
+    *len_out = 0;
+    FILE *f = runtime.fopen(path, "rb");
+    if (!f) return ((void*)0);
+    runtime.fseek(f, 0, 2);
+    long sz = runtime.ftell(f);
+    runtime.fseek(f, 0, 0);
+    if (sz < 0) { runtime.fclose(f); return ((void*)0); }
+    char *buf = xmalloc((size_t)sz + 1);
+    size_t n = runtime.fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    runtime.fclose(f);
+    *len_out = n;
+    return buf;
+}
+static void collect_module_files(const char *dir, const char *rel,
+                                 StrVec *out, int depth) {
+    if (depth > 24) return;
+    void *d = pkg_dir_open(dir);
+    if (!d) return;
+    const char *name;
+    while ((name = pkg_dir_next(d)) != ((void*)0)) {
+        if (!name[0] || runtime.strcmp(name, ".") == 0 || runtime.strcmp(name, "..") == 0)
+            continue;
+        if (runtime.strcmp(name, ".git") == 0 || runtime.strcmp(name, "fakecc.sum") == 0)
+            continue;
+        char *full = path_join(dir, name);
+        char *r = rel[0] ? path_join(rel, name) : xstrdup(name);
+        if (is_dir(full) && depth > 0 && dir_has_modfile(full)) {
+            runtime.free(full);
+            runtime.free(r);
+            continue;
+        }
+        if (is_dir(full)) collect_module_files(full, r, out, depth + 1);
+        else strvec_push(out, r);
+        runtime.free(full);
+        runtime.free(r);
+    }
+    pkg_dir_close(d);
+}
+static char *module_content_hash(const char *dir) {
+    static const char *hexd = "0123456789abcdef";
+    StrVec files;
+    runtime.memset(&files, 0, sizeof(files));
+    collect_module_files(dir, "", &files, 0);
+    for (size_t i = 1; i < files.n; i++) {
+        char *key = files.items[i];
+        size_t j = i;
+        while (j > 0 && runtime.strcmp(files.items[j - 1], key) > 0) {
+            files.items[j] = files.items[j - 1];
+            j--;
+        }
+        files.items[j] = key;
+    }
+    SHA256Ctx h;
+    sha256_init(&h);
+    for (size_t i = 0; i < files.n; i++) {
+        char *full = path_join(dir, files.items[i]);
+        size_t n = 0;
+        char *data = read_file_soft(full, &n);
+        if (data) {
+            sha256_update(&h, files.items[i], runtime.strlen(files.items[i]));
+            sha256_update(&h, "", 1);
+            sha256_update(&h, data, n);
+            runtime.free(data);
+        }
+        runtime.free(full);
+    }
+    unsigned char dg[32];
+    sha256_final(&h, dg);
+    char *out = xmalloc(3 + 32 * 2 + 1);
+    runtime.memcpy(out, "h1:", 3);
+    for (int i = 0; i < 32; i++) {
+        out[3 + (size_t)i * 2] = hexd[dg[i] >> 4];
+        out[3 + (size_t)i * 2 + 1] = hexd[dg[i] & 15];
+    }
+    out[3 + 32 * 2] = '\0';
+    strvec_free(&files);
+    return out;
+}
+struct SumEntry {
+    char *path;
+    char *version;
+    char *hash;
+};typedef struct SumEntry SumEntry;
+struct SumTable {
+    SumEntry *items;
+    size_t n;
+    size_t cap;
+};typedef struct SumTable SumTable;
+static void sum_table_free(SumTable *t) {
+    for (size_t i = 0; i < t->n; i++) {
+        runtime.free(t->items[i].path);
+        runtime.free(t->items[i].version);
+        runtime.free(t->items[i].hash);
+    }
+    runtime.free(t->items);
+    runtime.memset(t, 0, sizeof(*t));
+}
+static void sum_table_add(SumTable *t, const char *path, const char *version,
+                          const char *hash) {
+    if (t->n >= t->cap) {
+        t->cap = t->cap ? t->cap * 2 : 16;
+        t->items = xrealloc(t->items, t->cap * sizeof(SumEntry));
+    }
+    t->items[t->n].path = xstrdup(path);
+    t->items[t->n].version = xstrdup(version);
+    t->items[t->n].hash = xstrdup(hash);
+    t->n++;
+}
+static int sum_table_load(const char *path, SumTable *t) {
+    size_t n = 0;
+    char *buf = read_file_soft(path, &n);
+    if (!buf) return -1;
+    char *p = buf;
+    while (*p) {
+        char *line = p;
+        char *nl = runtime.strchr(p, '\n');
+        if (nl) { *nl = '\0'; p = nl + 1; }
+        else p += runtime.strlen(p);
+        while (*line == ' ' || *line == '\t' || *line == '\r') line++;
+        if (!*line || *line == '#') continue;
+        char *w[3];
+        int nw = 0;
+        char *q = line;
+        while (*q && nw < 3) {
+            while (*q == ' ' || *q == '\t' || *q == '\r') q++;
+            if (!*q) break;
+            w[nw++] = q;
+            while (*q && *q != ' ' && *q != '\t' && *q != '\r') q++;
+            if (*q) *q++ = '\0';
+        }
+        if (nw == 3) sum_table_add(t, w[0], w[1], w[2]);
+    }
+    runtime.free(buf);
+    return 0;
+}
+static const char *sum_table_find(const SumTable *t, const char *path,
+                                  const char *version) {
+    for (size_t i = 0; i < t->n; i++)
+        if (runtime.strcmp(t->items[i].path, path) == 0
+            && runtime.strcmp(t->items[i].version, version) == 0)
+            return t->items[i].hash;
+    return ((void*)0);
+}
+static char *module_path_of(const PkgContext *ctx, const char *ipath) {
+    const ModRule *r = find_rule(ctx, ipath);
+    if (r) return xstrdup(r->path);
+    const char *s1 = runtime.strchr(ipath, '/');
+    if (!s1) return ((void*)0);
+    const char *s2 = runtime.strchr(s1 + 1, '/');
+    if (!s2) {
+        return is_remote_path(ipath) ? xstrdup(ipath) : ((void*)0);
+    }
+    const char *s3 = runtime.strchr(s2 + 1, '/');
+    if (!s3) return xstrdup(ipath);
+    const char *s4 = runtime.strchr(s3 + 1, '/');
+    const char *four_end = s4 ? s4 : ipath + runtime.strlen(ipath);
+    char *four = substr_n(ipath, (size_t)(four_end - ipath));
+    if (pkg_module_major(four) >= 2) return four;
+    runtime.free(four);
+    return substr_n(ipath, (size_t)(s3 - ipath));
+}
+static char *decode_string_token(const char *text) {
+    size_t n = runtime.strlen(text);
+    const char *s = text;
+    if (n >= 1 && s[0] == '"') { s++; n--; }
+    if (n >= 1 && s[n - 1] == '"') n--;
+    char *out = xmalloc(n + 1);
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '\\' && i + 1 < n) {
+            i++;
+            if (s[i] == 'n') out[k++] = '\n';
+            else if (s[i] == 't') out[k++] = '\t';
+            else if (s[i] == 'r') out[k++] = '\r';
+            else out[k++] = s[i];
+        } else {
+            out[k++] = s[i];
+        }
+    }
+    out[k] = '\0';
+    return out;
+}
+static void split_import_ref(const char *raw, char **path, char **ref) {
+    const char *at = runtime.strrchr(raw, '@');
+    if (at && at != raw && runtime.strchr(at, '/') == ((void*)0)) {
+        *path = substr_n(raw, (size_t)(at - raw));
+        *ref = xstrdup(at + 1);
+    } else {
+        *path = xstrdup(raw);
+        *ref = ((void*)0);
+    }
+}
+static int in_main_module(const PkgContext *ctx, const char *ipath) {
+    if (!ctx->module_path || !ctx->mod_dir) return 0;
+    size_t n = runtime.strlen(ctx->module_path);
+    return runtime.strncmp(ipath, ctx->module_path, n) == 0
+        && (ipath[n] == '\0' || ipath[n] == '/');
+}
+static void scan_file_imports(PkgContext *ctx, const char *path, ReqVec *q) {
+    size_t n = 0;
+    char *src = read_file_soft(path, &n);
+    if (!src) return;
+    TokenArray toks;
+    token_array_init(&toks);
+    if (lex(src, path, &toks) == FAKECC_OK) {
+        for (size_t i = 0; i + 1 < toks.len; i++) {
+            if (toks.data[i].kind != TK_KW_IMPORT) continue;
+            size_t j = i + 1;
+            const char *lit = ((void*)0);
+            if (j < toks.len && toks.data[j].kind == TK_STRING_LITERAL)
+                lit = toks.data[j].text;
+            else if (j + 1 < toks.len && toks.data[j].kind == TK_IDENT
+                     && toks.data[j + 1].kind == TK_STRING_LITERAL)
+                lit = toks.data[j + 1].text;
+            if (!lit) continue;
+            char *raw = decode_string_token(lit);
+            char *ipath = ((void*)0), *ref = ((void*)0);
+            split_import_ref(raw, &ipath, &ref);
+            if (in_main_module(ctx, ipath)) {
+                if (ref) {
+                    char *v = pkg_version_normalize(ref);
+                    if (!v) {
+                        die_at(path, toks.data[i].loc.line,
+                               toks.data[i].loc.col,
+                               "import ref '%s' is not a semantic version",
+                               ref);
+                        runtime.free(ipath);
+                        runtime.free(ref);
+                        runtime.free(raw);
+                        break;
+                    }
+                    runtime.free(v);
+                }
+                runtime.free(ipath);
+                runtime.free(ref);
+                runtime.free(raw);
+                continue;
+            }
+            char *mpath = module_path_of(ctx, ipath);
+            if (mpath) {
+                char *ver = ((void*)0);
+                if (ref) {
+                    ver = pkg_version_normalize(ref);
+                    if (!ver && is_remote_path(mpath)) {
+                        reqvec_push_ref(q, mpath, ref);
+                        runtime.free(mpath);
+                        runtime.free(ipath);
+                        runtime.free(ref);
+                        runtime.free(raw);
+                        continue;
+                    }
+                    if (!ver) {
+                        die_at(path, toks.data[i].loc.line, toks.data[i].loc.col,
+                               "import ref '%s' is not a semantic version "
+                               "(module graph needs an orderable version)",
+                               ref);
+                    }
+                }
+                reqvec_push(q, mpath, ver);
+                runtime.free(ver);
+                runtime.free(mpath);
+            }
+            runtime.free(ipath);
+            runtime.free(ref);
+            runtime.free(raw);
+        }
+    }
+    token_array_free(&toks);
+    runtime.free(src);
+}
+static void scan_dir_imports(PkgContext *ctx, const char *dir, ReqVec *q,
+                             int depth, int max_depth) {
+    if (depth > max_depth) return;
+    size_t nsrc = 0;
+    char **names = pkg_list_sources(dir, &nsrc);
+    for (size_t i = 0; i < nsrc; i++) {
+        char *full = path_join(dir, names[i]);
+        scan_file_imports(ctx, full, q);
+        runtime.free(full);
+        runtime.free(names[i]);
+    }
+    runtime.free(names);
+    void *d = pkg_dir_open(dir);
+    if (!d) return;
+    const char *name;
+    while ((name = pkg_dir_next(d)) != ((void*)0)) {
+        if (!name[0] || runtime.strcmp(name, ".") == 0 || runtime.strcmp(name, "..") == 0)
+            continue;
+        if (runtime.strcmp(name, ".git") == 0) continue;
+        char *full = path_join(dir, name);
+        if (is_dir(full) && dir_has_modfile(full)) {
+            runtime.free(full);
+            continue;
+        }
+        if (is_dir(full)) scan_dir_imports(ctx, full, q, depth + 1, max_depth);
+        runtime.free(full);
+    }
+    pkg_dir_close(d);
+}
+static int read_dependency_mod(PkgContext *ctx, const char *dir,
+                               const char *expect_path, ReqVec *q) {
+    (void)ctx;
+    char *path = path_join(dir, "fakecc.mod");
+    size_t n = 0;
+    char *buf = read_file_soft(path, &n);
+    runtime.free(path);
+    if (!buf) return 0;
+    int bad = 0;
+    char *p = buf;
+    int in_require = 0;
+    while (*p) {
+        char *line = p;
+        char *nl = runtime.strchr(p, '\n');
+        if (nl) { *nl = '\0'; p = nl + 1; }
+        else p += runtime.strlen(p);
+        char *comment = runtime.strstr(line, "//");
+        if (comment) *comment = '\0';
+        char *w[4];
+        int nw = 0;
+        char *t = line;
+        while (*t && nw < 4) {
+            while (*t == ' ' || *t == '\t' || *t == '\r') t++;
+            if (!*t) break;
+            w[nw++] = t;
+            while (*t && *t != ' ' && *t != '\t' && *t != '\r') t++;
+            if (*t) *t++ = '\0';
+        }
+        if (nw == 0) continue;
+        if (runtime.strcmp(w[0], "module") == 0 && nw >= 2) {
+            if (expect_path && runtime.strcmp(w[1], expect_path) != 0) {
+                die_at(((void*)0), 0, 0,
+                       "module at '%s' declares its path as '%s', but it was "
+                       "required as '%s'", dir, w[1], expect_path);
+                bad = 1;
+                break;
+            }
+            continue;
+        }
+        int is_req = in_require;
+        if (in_require && runtime.strcmp(w[0], ")") == 0) { in_require = 0; continue; }
+        if (runtime.strcmp(w[0], "require") == 0) {
+            if (nw >= 2 && runtime.strcmp(w[1], "(") == 0) { in_require = 1; continue; }
+            is_req = 1;
+        }
+        if (!is_req) continue;
+        const char *rp = in_require ? w[0] : (nw >= 2 ? w[1] : ((void*)0));
+        const char *rv = in_require ? (nw >= 2 ? w[1] : ((void*)0))
+                                    : (nw >= 3 ? w[2] : ((void*)0));
+        if (!rp) continue;
+        char *ver = rv ? pkg_version_normalize(rv) : ((void*)0);
+        if (rv && !ver) {
+            die_at(((void*)0), 0, 0,
+                   "dependency '%s' requires '%s', which is not a semantic version",
+                   dir, rv);
+            bad = 1;
+            break;
+        }
+        reqvec_push(q, rp, ver);
+        runtime.free(ver);
+    }
+    runtime.free(buf);
+    return bad;
+}
+static char *cache_entry_dir(PkgContext *ctx, const char *mpath,
+                             const char *version) {
+    char *root = cache_root(ctx);
+    char *esc = escape_module_path(mpath);
+    const char *verkey = version ? version : "HEAD";
+    size_t need = runtime.strlen(root) + runtime.strlen(esc) + runtime.strlen(verkey) + 8;
+    char *p = xmalloc(need);
+    runtime.snprintf(p, need, "%s/%s@%s", root, esc, verkey);
+    runtime.free(root);
+    runtime.free(esc);
+    return p;
+}
+static char *find_latest_version(PkgContext *ctx, const char *mpath);
+static void epoch_to_utc(unsigned long long t, char out[32]) {
+    unsigned long long days = t / 86400ULL;
+    unsigned long long rem = t % 86400ULL;
+    int hh = (int)(rem / 3600ULL);
+    int mm = (int)((rem % 3600ULL) / 60ULL);
+    int ss = (int)(rem % 60ULL);
+    long long z = (long long)days + 719468LL;
+    long long era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+    unsigned long long doe = (unsigned long long)(z - era * 146097LL);
+    unsigned long long yoe = (doe - doe / 1460ULL + doe / 36524ULL
+                              - doe / 146096ULL) / 365ULL;
+    long long y = (long long)yoe + era * 400LL;
+    unsigned long long doy = doe - (365ULL * yoe + yoe / 4ULL - yoe / 100ULL);
+    unsigned long long mp = (5ULL * doy + 2ULL) / 153ULL;
+    unsigned long long d = doy - (153ULL * mp + 2ULL) / 5ULL + 1ULL;
+    unsigned long long m = mp < 10ULL ? mp + 3ULL : mp - 9ULL;
+    if (m <= 2ULL) y++;
+    runtime.snprintf(out, 32, "%04d%02d%02d%02d%02d%02d", (int)y, (int)m,
+             (int)d, hh, mm, ss);
+}
+static char *pseudo_version_of(const char *base, const char *sha,
+                               unsigned long long secs) {
+    char ts[32];
+    char shortsha[13];
+    epoch_to_utc(secs, ts);
+    for (int i = 0; i < 12; i++)
+        shortsha[i] = sha[i] ? sha[i] : '0';
+    shortsha[12] = '\0';
+    size_t need = runtime.strlen(ts) + sizeof(shortsha) + 64;
+    char *v = xmalloc(need);
+    PkgVersion b;
+    if (base && pkg_version_parse(base, &b) == 0 && !b.incompatible) {
+        runtime.snprintf(v, need, "v%llu.%llu.%llu-0.%s-%s", b.major, b.minor,
+                 b.patch + 1ULL, ts, shortsha);
+        pkg_version_free(&b);
+    } else {
+        runtime.snprintf(v, need, "v0.0.0-%s-%s", ts, shortsha);
+    }
+    return v;
+}
+static char *refs_map_path(PkgContext *ctx, const char *repo, const char *ref) {
+    char *root = cache_root(ctx);
+    char *esc_repo = escape_module_path(repo);
+    char *esc_ref = escape_module_path(ref);
+    size_t need = runtime.strlen(root) + runtime.strlen(esc_repo) + runtime.strlen(esc_ref) + 16;
+    char *p = xmalloc(need);
+    runtime.snprintf(p, need, "%s/.refs/%s@%s", root, esc_repo, esc_ref);
+    runtime.free(root);
+    runtime.free(esc_repo);
+    runtime.free(esc_ref);
+    return p;
+}
+static char *version_from_ref(PkgContext *ctx, const char *mpath,
+                              const char *ref, SourceLoc loc) {
+    char *repo = module_repo_root(mpath);
+    char *map = refs_map_path(ctx, repo, ref);
+    size_t n = 0;
+    char *known = read_file_soft(map, &n);
+    if (known) {
+        while (n > 0 && (known[n - 1] == '\n' || known[n - 1] == '\r'))
+            known[--n] = '\0';
+        PkgVersion v;
+        int ok = n > 0 && pkg_version_parse(known, &v) == 0;
+        if (ok) {
+            pkg_version_free(&v);
+            char *entry = cache_entry_dir(ctx, mpath, known);
+            int present = is_dir(entry);
+            runtime.free(entry);
+            if (present) { runtime.free(map); runtime.free(repo); return known; }
+        }
+        runtime.free(known);
+    }
+    runtime.free(map);
+    runtime.free(repo);
+    die_at(loc.file, loc.line, loc.col,
+           "cannot resolve ref '%s' for '%s': the self-hosted compiler never "
+           "fetches; pin a semantic version", ref, mpath);
+    return ((void*)0);
+}
+static char *locate_module_dir(PkgContext *ctx, const char *mpath,
+                               const char *version, SourceLoc loc,
+                               int *remote_out) {
+    *remote_out = 0;
+    const ModRule *rule = find_rule(ctx, mpath);
+    if (rule && rule->replace) {
+        const char *rest = mpath + runtime.strlen(rule->path);
+        if (*rest == '/') rest++;
+        char *d = *rest ? path_join(rule->replace, rest)
+                        : xstrdup(rule->replace);
+        if (is_dir(d)) return d;
+        runtime.free(d);
+        die_at(loc.file, loc.line, loc.col,
+               "replacement directory for '%s' does not exist", mpath);
+        return ((void*)0);
+    }
+    for (int i = 0; i < ctx->npaths; i++) {
+        char *cand = path_join(ctx->search_paths[i], mpath);
+        if (is_dir(cand)) return cand;
+        runtime.free(cand);
+    }
+    char *repo = module_repo_root(mpath);
+    char *sub = module_subdir(mpath);
+    const char *verkey = version ? version : "HEAD";
+    for (int i = 0; i < ctx->npaths; i++) {
+        size_t need = runtime.strlen(ctx->search_paths[i]) + runtime.strlen(repo)
+                    + runtime.strlen(sub) + runtime.strlen(verkey) + 8;
+        char *cand = xmalloc(need);
+        runtime.snprintf(cand, need, "%s/%s@%s%s%s", ctx->search_paths[i], repo, verkey,
+                 sub[0] ? "/" : "", sub);
+        if (is_dir(cand)) { runtime.free(repo); runtime.free(sub); return cand; }
+        runtime.free(cand);
+    }
+    if (!is_remote_path(repo)) {
+        runtime.free(repo);
+        runtime.free(sub);
+        return ((void*)0);
+    }
+    *remote_out = 1;
+    char *root = cache_root(ctx);
+    char *key = cache_entry_dir(ctx, mpath, version);
+    char *mod_dir = sub[0] ? path_join(key, sub) : xstrdup(key);
+    if (is_dir(key)) {
+        runtime.free(root);
+        runtime.free(repo);
+        runtime.free(sub);
+        runtime.free(key);
+        return mod_dir;
+    }
+    die_at(loc.file, loc.line, loc.col,
+           "module '%s@%s' is not in the module cache (%s); the self-hosted "
+           "compiler cannot fetch it", mpath, verkey, root);
+    runtime.free(root);
+    runtime.free(key);
+    runtime.free(mod_dir);
+    runtime.free(repo);
+    runtime.free(sub);
+    return ((void*)0);
+}
+struct Cand {
+    char *path;
+    char *version;
+    char *dir;
+    char *sum;
+};typedef struct Cand Cand;
+static int version_outranks(const char *a, const char *b) {
+    if (!a) return 0;
+    if (!b) return 1;
+PkgVersion va;
+PkgVersion vb;
+    if (pkg_version_parse(a, &va) != 0) return 0;
+    if (pkg_version_parse(b, &vb) != 0) return 0;
+    int c = pkg_version_cmp(&va, &vb);
+    pkg_version_free(&va);
+    pkg_version_free(&vb);
+    return c > 0;
+}
+static void cand_add(Cand **arr, size_t *n, size_t *cap, const char *path,
+                     const char *version, char *dir, char *sum) {
+    for (size_t i = 0; i < *n; i++) {
+        if (runtime.strcmp((*arr)[i].path, path) != 0) continue;
+        if (version_outranks(version, (*arr)[i].version)) {
+            runtime.free((*arr)[i].version);
+            runtime.free((*arr)[i].dir);
+            runtime.free((*arr)[i].sum);
+            (*arr)[i].version = version ? xstrdup(version) : ((void*)0);
+            (*arr)[i].dir = dir;
+            (*arr)[i].sum = sum;
+        } else {
+            runtime.free(dir);
+            runtime.free(sum);
+        }
+        return;
+    }
+    if (*n >= *cap) {
+        *cap = *cap ? *cap * 2 : 8;
+        *arr = xrealloc(*arr, *cap * sizeof(Cand));
+    }
+    (*arr)[*n].path = xstrdup(path);
+    (*arr)[*n].version = version ? xstrdup(version) : ((void*)0);
+    (*arr)[*n].dir = dir;
+    (*arr)[*n].sum = sum;
+    (*n)++;
+}
+static int cand_find(const Cand *arr, size_t n, const char *path) {
+    for (size_t i = 0; i < n; i++)
+        if (runtime.strcmp(arr[i].path, path) == 0) return 1;
+    return 0;
+}
+static int seen_has(const PkgContext *ctx, const char *key) {
+    for (size_t i = 0; i < ctx->nseen; i++)
+        if (runtime.strcmp(ctx->seen_reqs[i], key) == 0) return 1;
+    return 0;
+}
+static void seen_add(PkgContext *ctx, const char *key) {
+    if (ctx->nseen >= ctx->cap_seen) {
+        ctx->cap_seen = ctx->cap_seen ? ctx->cap_seen * 2 : 16;
+        ctx->seen_reqs = xrealloc(ctx->seen_reqs,
+                                  ctx->cap_seen * sizeof(char *));
+    }
+    ctx->seen_reqs[ctx->nseen++] = xstrdup(key);
+}
+int pkg_ctx_resolve_modules(PkgContext *ctx, const char * *files,
+                            int nfiles) {
+    if (!ctx || ctx->mod_resolved) return 0;
+    ReqVec q;
+    runtime.memset(&q, 0, sizeof(q));
+    for (size_t i = 0; i < ctx->nrules; i++) {
+        ModRule *r = &ctx->rules[i];
+        if (r->is_exclude || r->is_retract) continue;
+        char *v = ((void*)0);
+        if (r->ref) {
+            v = pkg_version_normalize(r->ref);
+            if (!v) {
+                die_at(((void*)0), 0, 0,
+                       "fakecc.mod requires '%s %s', which is not a semantic version",
+                       r->path, r->ref);
+                reqvec_free(&q);
+                return FAKECC_ERR;
+            }
+        }
+        reqvec_push(&q, r->path, v);
+        runtime.free(v);
+    }
+    for (int i = 0; i < nfiles; i++) scan_file_imports(ctx, files[i], &q);
+    if (ctx->mod_scan_dir && ctx->mod_dir)
+        scan_dir_imports(ctx, ctx->mod_dir, &q, 0, 24);
+    if (fakecc_had_error()) { reqvec_free(&q); return FAKECC_ERR; }
+    SumTable sums;
+    runtime.memset(&sums, 0, sizeof(sums));
+    if (ctx->sum_path) sum_table_load(ctx->sum_path, &sums);
+    SumTable pending;
+    runtime.memset(&pending, 0, sizeof(pending));
+    Cand *cands = ((void*)0);
+    size_t ncand = 0, capcand = 0;
+    int mod_err = 0;
+    while (!fakecc_had_error()) {
+        size_t pick = (size_t)-1;
+        size_t null_pick = (size_t)-1;
+        for (size_t qi = 0; qi < q.n; qi++) {
+            if (q.items[qi].done) continue;
+            if (q.items[qi].version) { pick = qi; break; }
+            if (null_pick == (size_t)-1) null_pick = qi;
+        }
+        if (pick == (size_t)-1) pick = null_pick;
+        if (pick == (size_t)-1) break;
+        q.items[pick].done = 1;
+        char *mpath = q.items[pick].mpath;
+        char *version = q.items[pick].version;
+        if (q.items[pick].raw_ref) {
+            SourceLoc rl = {0};
+            char *v = version_from_ref(ctx, mpath, q.items[pick].raw_ref, rl);
+            if (!v) { mod_err = 1; break; }
+            runtime.free(q.items[pick].raw_ref);
+            q.items[pick].raw_ref = ((void*)0);
+            runtime.free(q.items[pick].version);
+            q.items[pick].version = v;
+            version = v;
+        }
+        if (!version) {
+            const ModRule *r = find_rule(ctx, mpath);
+            if (r && r->ref) {
+                version = pkg_version_normalize(r->ref);
+                runtime.free(q.items[pick].version);
+                q.items[pick].version = version;
+            }
+        }
+        SourceLoc none = {0};
+        if (version && !check_module_requirement(mpath, version, none)) {
+            mod_err = 1;
+            break;
+        }
+        if (mod_version_excluded(ctx, mpath, version)) continue;
+        if (!version && cand_find(cands, ncand, mpath)) continue;
+        size_t keyn = runtime.strlen(mpath) + (version ? runtime.strlen(version) : 4) + 2;
+        char *key = xmalloc(keyn);
+        runtime.snprintf(key, keyn, "%s@%s", mpath, version ? version : "HEAD");
+        if (seen_has(ctx, key)) { runtime.free(key); continue; }
+        seen_add(ctx, key);
+        SourceLoc loc = {0};
+        int remote = 0;
+        char *dir = locate_module_dir(ctx, mpath, version, loc, &remote);
+        runtime.free(key);
+        if (!dir) {
+            if (!fakecc_had_error())
+                die_at(((void*)0), 0, 0, "module '%s' not found", mpath);
+            break;
+        }
+        char *hash = ((void*)0);
+        if (remote) {
+            hash = module_content_hash(dir);
+            if (fakecc_had_error()) { runtime.free(hash); runtime.free(dir); mod_err = 1; break; }
+            const char *verkey = version ? version : "HEAD";
+            const char *known = sum_table_find(&sums, mpath, verkey);
+            if (known) {
+                if (runtime.strcmp(known, hash) != 0) {
+                    die_at(((void*)0), 0, 0,
+                           "checksum mismatch for %s@%s: fakecc.sum records %s, "
+                           "downloaded content is %s", mpath, verkey, known, hash);
+                    runtime.free(hash);
+                    runtime.free(dir);
+                    break;
+                }
+            } else if (ctx->mod_readonly) {
+                die_at(((void*)0), 0, 0,
+                       "missing fakecc.sum entry for %s@%s; rerun without "
+                       "--mod=readonly to record it", mpath, verkey);
+                runtime.free(hash);
+                runtime.free(dir);
+                break;
+            } else {
+                sum_table_add(&pending, mpath, verkey, hash);
+            }
+        }
+        cand_add(&cands, &ncand, &capcand, mpath, version, dir, hash);
+        if (read_dependency_mod(ctx, dir, mpath, &q)) mod_err = 1;
+        if (mod_err) break;
+        scan_dir_imports(ctx, dir, &q, 0, 2);
+    }
+    if (!mod_err && !fakecc_had_error()) {
+        if (ctx->module_path && ctx->mod_dir)
+            cand_add(&cands, &ncand, &capcand, ctx->module_path, ((void*)0),
+                     xstrdup(ctx->mod_dir), ((void*)0));
+        ctx->modules = xmalloc((ncand ? ncand : 1) * sizeof(PkgModule));
+        for (size_t i = 0; i < ncand; i++) {
+            ctx->modules[i].path = cands[i].path;
+            ctx->modules[i].version = cands[i].version;
+            ctx->modules[i].dir = cands[i].dir;
+            ctx->modules[i].sum = cands[i].sum;
+            ctx->modules[i].is_main =
+                (ctx->module_path
+                 && runtime.strcmp(cands[i].path, ctx->module_path) == 0);
+            ctx->modules[i].indirect = 0;
+            cands[i].path = ((void*)0);
+            cands[i].version = ((void*)0);
+            cands[i].dir = ((void*)0);
+            cands[i].sum = ((void*)0);
+        }
+        ctx->nmodules = ncand;
+        ctx->cap_modules = ncand;
+        ctx->mod_resolved = 1;
+    }
+    for (size_t i = 0; i < ncand; i++) {
+        runtime.free(cands[i].path);
+        runtime.free(cands[i].version);
+        runtime.free(cands[i].dir);
+        runtime.free(cands[i].sum);
+    }
+    runtime.free(cands);
+    reqvec_free(&q);
+    sum_table_free(&sums);
+    sum_table_free(&pending);
+    return (mod_err || fakecc_had_error()) ? FAKECC_ERR : FAKECC_OK;
+}
+const PkgModule *pkg_find_module(const PkgContext *ctx, const char *mpath) {
+    const PkgModule *best = ((void*)0);
+    size_t bestlen = 0;
+    for (size_t i = 0; i < ctx->nmodules; i++) {
+        const char *p = ctx->modules[i].path;
+        size_t n = runtime.strlen(p);
+        if (n >= bestlen && runtime.strncmp(mpath, p, n) == 0
+            && (mpath[n] == '\0' || mpath[n] == '/')) {
+            best = &ctx->modules[i];
+            bestlen = n;
+        }
+    }
+    return best;
 }
 static void loading_push(PkgContext *ctx, const char *name) {
     if (ctx->nloading >= ctx->cap_loading) {
@@ -1208,55 +2709,193 @@ static void build_exports(Package *pkg) {
         add_tu_exports(pkg, &pkg->files[f]);
 }
 Package *pkg_load(PkgContext *ctx, const char *name, SourceLoc loc) {
+    return pkg_load_spec(ctx, name, ((void*)0), ((void*)0), loc);
+}
+static const char *importer_path_of(const PkgContext *ctx) {
+    if (ctx->nloading > 0) return ctx->loading[ctx->nloading - 1];
+    return ctx->module_path;
+}
+static int internal_permits(const PkgContext *ctx, const char *spec,
+                            char **parent_out) {
+    *parent_out = ((void*)0);
+    const char *mark = ((void*)0);
+    for (const char *p = spec; *p; p++) {
+        if (runtime.strncmp(p, "internal", 8) != 0) continue;
+        int at_seg = (p == spec || p[-1] == '/');
+        int end_seg = (p[8] == '\0' || p[8] == '/');
+        if (at_seg && end_seg) { mark = p; break; }
+    }
+    if (!mark) return 1;
+    size_t plen = (size_t)(mark - spec);
+    if (plen > 0 && spec[plen - 1] == '/') plen--;
+    if (plen == 0) return 1;
+    char *parent = substr_n(spec, plen);
+    const char *imp = importer_path_of(ctx);
+    int ok = 0;
+    if (imp) {
+        size_t n = runtime.strlen(parent);
+        ok = runtime.strncmp(imp, parent, n) == 0
+          && (imp[n] == '\0' || imp[n] == '/');
+    }
+    *parent_out = parent;
+    return ok;
+}
+Package *pkg_load_spec(PkgContext *ctx, const char *spec, const char *ref,
+                       const char *qualifier, SourceLoc loc) {
     if (fakecc_had_error()) return ((void*)0);
-    if (loading_contains(ctx, name)) {
+    if (!valid_import_path(spec) || !valid_ref(ref)) {
         die_at(loc.file, loc.line, loc.col,
-               "import cycle involving package '%s'", name);
+               "invalid import path '%s'", spec ? spec : "(null)");
         return ((void*)0);
     }
-    Package *cached = pkg_find(ctx, name);
-    if (cached) return cached;
-    char *dir = find_pkg_dir(ctx, name);
+    int is_path = runtime.strchr(spec, '/') != ((void*)0);
+    if (is_path) {
+        char *iparent = ((void*)0);
+        if (!internal_permits(ctx, spec, &iparent)) {
+            const char *imp = importer_path_of(ctx);
+            die_at(loc.file, loc.line, loc.col,
+                   "use of internal package '%s' not allowed (imported from "
+                   "'%s'; only code under '%s' may import it)",
+                   spec, imp ? imp : "(main module)",
+                   iparent ? iparent : spec);
+            runtime.free(iparent);
+            return ((void*)0);
+        }
+        runtime.free(iparent);
+    }
+    const char *use_ref = ref;
+    char *replaced = ((void*)0);
+    char *dir = ((void*)0);
+    int from_build_list = 0;
+    if (ctx->mod_resolved && is_path) {
+        const PkgModule *m = pkg_find_module(ctx, spec);
+        if (!m) {
+            die_at(loc.file, loc.line, loc.col,
+                   "package '%s' is not provided by any module in the build "
+                   "list; add it to fakecc.mod (fakecc mod tidy)", spec);
+            return ((void*)0);
+        }
+        const char *rest = spec + runtime.strlen(m->path);
+        if (*rest == '/') rest++;
+        dir = *rest ? path_join(m->dir, rest) : xstrdup(m->dir);
+        use_ref = m->version;
+        from_build_list = 1;
+    }
+    if (!from_build_list) {
+        const ModRule *rule = find_rule(ctx, spec);
+        if (rule) {
+            if (!use_ref && rule->ref) use_ref = rule->ref;
+            if (rule->replace) {
+                const char *rest = spec + runtime.strlen(rule->path);
+                if (*rest == '/') rest++;
+                replaced = *rest ? path_join(rule->replace, rest)
+                                 : xstrdup(rule->replace);
+            }
+        }
+        if (!replaced && ctx->module_path && ctx->mod_dir) {
+            size_t n = runtime.strlen(ctx->module_path);
+            if (runtime.strncmp(spec, ctx->module_path, n) == 0
+                && (spec[n] == '\0' || spec[n] == '/')) {
+                const char *rest = spec[n] == '/' ? spec + n + 1 : "";
+                replaced = *rest ? path_join(ctx->mod_dir, rest)
+                                 : xstrdup(ctx->mod_dir);
+            }
+        }
+    }
+    if (loading_contains(ctx, spec)) {
+        die_at(loc.file, loc.line, loc.col,
+               "import cycle involving package '%s'", spec);
+        runtime.free(replaced);
+        return ((void*)0);
+    }
+    Package *cached = is_path ? pkg_find_path_ver(ctx, spec, use_ref)
+                              : pkg_find(ctx, spec);
+    if (cached) {
+        runtime.free(replaced);
+        runtime.free(dir);
+        register_alias(ctx, qualifier, cached);
+        return cached;
+    }
+    if (!from_build_list) {
+        if (replaced) {
+            if (is_dir(replaced) && dir_has_c(replaced)) {
+                dir = replaced;
+            } else {
+                die_at(loc.file, loc.line, loc.col,
+                       "replacement directory '%s' for '%s' has no .c sources",
+                       replaced, spec);
+                runtime.free(replaced);
+                return ((void*)0);
+            }
+        } else if (is_path) {
+            dir = find_pkg_dir_path(ctx, spec);
+            if (!dir && is_remote_path(spec))
+                dir = resolve_remote(ctx, spec, use_ref, loc);
+        } else {
+            dir = find_pkg_dir(ctx, spec);
+        }
+    }
     if (!dir) {
         die_at(loc.file, loc.line, loc.col,
-               "package '%s' not found (search path has %d entries)",
-               name, ctx->npaths);
+               "package '%s' not found (search path has %d entries; "
+               "module cache: %s)", spec, ctx->npaths,
+               ctx->cache_dir ? ctx->cache_dir : "(default)");
         return ((void*)0);
     }
-    loading_push(ctx, name);
+    loading_push(ctx, spec);
     size_t nnames = 0;
     char **names = list_c_files(dir, &nnames);
+    TokenArray *all_tokens = xmalloc(nnames * sizeof(TokenArray));
+    for (size_t i = 0; i < nnames; i++) {
+        char *fpath = path_join(dir, names[i]);
+        char *src = read_file(fpath);
+        token_array_init(&all_tokens[i]);
+        lex(src, fpath, &all_tokens[i]);
+        runtime.free(src);
+    }
+    char *decl_name = ((void*)0);
+    if (nnames > 0 && all_tokens[0].len >= 2
+        && all_tokens[0].data[0].kind == TK_KW_PACKAGE
+        && all_tokens[0].data[1].kind == TK_IDENT)
+        decl_name = xstrdup(all_tokens[0].data[1].text);
+    if (!decl_name) {
+        const char *slash = runtime.strrchr(spec, '/');
+        decl_name = xstrdup(slash ? slash + 1 : spec);
+    }
     Package *pkg = xmalloc(sizeof(Package));
     runtime.memset(pkg, 0, sizeof(*pkg));
-    pkg->name = xstrdup(name);
+    pkg->name = decl_name;
+    pkg->path = is_path ? xstrdup(spec) : ((void*)0);
+    pkg->ref = use_ref ? xstrdup(use_ref) : ((void*)0);
     pkg->dir = dir;
     pkg->files = xmalloc(nnames * sizeof(TranslationUnit));
     runtime.memset(pkg->files, 0, nnames * sizeof(TranslationUnit));
     pkg->nfiles = nnames;
     pkg->owns_files = 1;
+    for (size_t i = 0; i < nnames; i++) tu_init(&pkg->files[i]);
     pkgs_push(ctx, pkg);
-    TokenArray *all_tokens = xmalloc(nnames * sizeof(TokenArray));
-    for (size_t i = 0; i < nnames; i++) {
-        char *path = path_join(dir, names[i]);
-        char *src = read_file(path);
-        token_array_init(&all_tokens[i]);
-        lex(src, path, &all_tokens[i]);
-        tu_init(&pkg->files[i]);
-        runtime.free(src);
-        (void)path;
-    }
+    register_alias(ctx, qualifier, pkg);
     for (size_t i = 0; i < nnames; i++) {
         parse_in_pkg(&all_tokens[i], &pkg->files[i], ctx);
+        if (fakecc_had_error()) break;
         if (!pkg->files[i].package.name
-            || runtime.strcmp(pkg->files[i].package.name, name) != 0) {
+            || runtime.strcmp(pkg->files[i].package.name, decl_name) != 0) {
+            die_at(pkg->files[i].package.loc.file,
+                   pkg->files[i].package.loc.line,
+                   pkg->files[i].package.loc.col,
+                   "package name '%s' does not match package '%s'",
+                   pkg->files[i].package.name
+                       ? pkg->files[i].package.name : "(none)",
+                   decl_name);
+            break;
+        }
+        if (!is_path && runtime.strcmp(decl_name, spec) != 0) {
             die_at(pkg->files[i].package.loc.file,
                    pkg->files[i].package.loc.line,
                    pkg->files[i].package.loc.col,
                    "package name '%s' does not match directory '%s'",
-                   pkg->files[i].package.name
-                       ? pkg->files[i].package.name : "(none)",
-                   name);
-            return ((void*)0);
+                   decl_name, spec);
+            break;
         }
         token_array_free(&all_tokens[i]);
         runtime.free(names[i]);
@@ -1291,4 +2930,192 @@ Package *pkg_register_tus(PkgContext *ctx, const char *name,
     pkg->files = ((void*)0);
     pkg->nfiles = 0;
     return pkg;
+}
+static int mod_cmd_list(const PkgContext *ctx) {
+    for (size_t i = 0; i < ctx->nmodules; i++) {
+        const PkgModule *m = &ctx->modules[i];
+        if (m->is_main) runtime.printf("%s (main)\n", m->path);
+        else if (m->version) runtime.printf("%s %s\n", m->path, m->version);
+        else runtime.printf("%s\n", m->path);
+    }
+    return 0;
+}
+static int mod_cmd_graph(PkgContext *ctx) {
+    int rc = 0;
+    for (size_t i = 0; i < ctx->nmodules; i++) {
+        const PkgModule *m = &ctx->modules[i];
+        ReqVec q;
+        runtime.memset(&q, 0, sizeof(q));
+        if (read_dependency_mod(ctx, m->dir, m->path, &q)) rc = 1;
+        for (size_t k = 0; k < q.n; k++)
+            runtime.printf("%s %s@%s\n", m->path, q.items[k].mpath,
+                   q.items[k].version ? q.items[k].version : "HEAD");
+        reqvec_free(&q);
+    }
+    return rc;
+}
+static int mod_cmd_verify(PkgContext *ctx) {
+    SumTable sums;
+    runtime.memset(&sums, 0, sizeof(sums));
+    if (!ctx->sum_path) {
+        runtime.fprintf(runtime.stderr, "fakecc mod verify: no module file\n");
+        return 1;
+    }
+    sum_table_load(ctx->sum_path, &sums);
+    int bad = 0;
+    for (size_t i = 0; i < ctx->nmodules; i++) {
+        const PkgModule *m = &ctx->modules[i];
+        if (!m->sum) continue;
+        char *h = module_content_hash(m->dir);
+        const char *k = sum_table_find(&sums, m->path,
+                                       m->version ? m->version : "HEAD");
+        if (!k) {
+            runtime.printf("%s %s: missing from fakecc.sum\n", m->path,
+                   m->version ? m->version : "HEAD");
+            bad = 1;
+        } else if (runtime.strcmp(k, h) != 0) {
+            runtime.printf("%s %s: checksum mismatch\n", m->path,
+                   m->version ? m->version : "HEAD");
+            bad = 1;
+        }
+        runtime.free(h);
+    }
+    sum_table_free(&sums);
+    if (!bad) runtime.printf("all modules verified\n");
+    return bad;
+}
+static void collect_direct(PkgContext *ctx, StrVec *out) {
+    ReqVec q;
+    runtime.memset(&q, 0, sizeof(q));
+    if (ctx->mod_dir) scan_dir_imports(ctx, ctx->mod_dir, &q, 0, 24);
+    for (size_t i = 0; i < q.n; i++) {
+        int dup = 0;
+        for (size_t k = 0; k < out->n; k++)
+            if (runtime.strcmp(out->items[k], q.items[i].mpath) == 0) { dup = 1; break; }
+        if (!dup) strvec_push(out, q.items[i].mpath);
+    }
+    reqvec_free(&q);
+}
+static void collect_used(PkgContext *ctx, StrVec *used) {
+    size_t head = 0;
+    while (head < used->n) {
+        const char *mpath = used->items[head++];
+        const PkgModule *m = pkg_find_module(ctx, mpath);
+        if (!m || !m->dir) continue;
+        ReqVec q;
+        runtime.memset(&q, 0, sizeof(q));
+        scan_dir_imports(ctx, m->dir, &q, 0, 2);
+        read_dependency_mod(ctx, m->dir, m->path, &q);
+        for (size_t i = 0; i < q.n; i++) {
+            int dup = 0;
+            for (size_t k = 0; k < used->n; k++)
+                if (runtime.strcmp(used->items[k], q.items[i].mpath) == 0) { dup = 1; break; }
+            if (!dup) strvec_push(used, q.items[i].mpath);
+        }
+        reqvec_free(&q);
+    }
+}
+static int mod_cmd_tidy(PkgContext *ctx) {
+    if (!ctx->mod_dir || !ctx->module_path) {
+        runtime.fprintf(runtime.stderr, "fakecc mod tidy: no module file to rewrite\n");
+        return 1;
+    }
+    if (ctx->mod_readonly) {
+        runtime.fprintf(runtime.stderr,
+                "fakecc mod tidy: -mod=readonly forbids updating fakecc.mod\n");
+        return 1;
+    }
+    StrVec direct;
+    runtime.memset(&direct, 0, sizeof(direct));
+    collect_direct(ctx, &direct);
+    StrVec used;
+    runtime.memset(&used, 0, sizeof(used));
+    for (size_t i = 0; i < direct.n; i++) strvec_push(&used, direct.items[i]);
+    collect_used(ctx, &used);
+    size_t cap = 4096;
+    for (size_t i = 0; i < ctx->nmodules; i++)
+        cap += runtime.strlen(ctx->modules[i].path) + 64;
+    for (size_t i = 0; i < ctx->nrules; i++)
+        cap += runtime.strlen(ctx->rules[i].path) + 64;
+    char *buf = xmalloc(cap);
+    size_t off = 0;
+    int n = runtime.snprintf(buf, cap, "module %s\n\nrequire (\n", ctx->module_path);
+    if (n > 0) off = (size_t)n;
+    int written = 0;
+    for (size_t i = 0; i < ctx->nmodules; i++) {
+        const PkgModule *m = &ctx->modules[i];
+        if (m->is_main || !m->version) continue;
+        int needed = 0;
+        for (size_t k = 0; k < used.n; k++)
+            if (runtime.strcmp(used.items[k], m->path) == 0) { needed = 1; break; }
+        if (!needed) continue;
+        int is_direct = 0;
+        for (size_t k = 0; k < direct.n; k++)
+            if (runtime.strcmp(direct.items[k], m->path) == 0) { is_direct = 1; break; }
+        n = runtime.snprintf(buf + off, cap - off, "\t%s %s%s\n", m->path, m->version,
+                     is_direct ? "" : " // indirect");
+        if (n > 0) off += (size_t)n;
+        written++;
+    }
+    n = runtime.snprintf(buf + off, cap - off, ")\n");
+    if (n > 0) off += (size_t)n;
+    for (size_t i = 0; i < ctx->nrules; i++) {
+        const ModRule *r = &ctx->rules[i];
+        n = 0;
+        if (r->is_exclude && r->ref)
+            n = runtime.snprintf(buf + off, cap - off, "\nexclude %s %s\n", r->path, r->ref);
+        else if (r->is_retract && r->ref)
+            n = runtime.snprintf(buf + off, cap - off, "\nretract %s\n", r->ref);
+        else if (r->replace)
+            n = runtime.snprintf(buf + off, cap - off, "\nreplace %s => %s\n",
+                         r->path, r->replace);
+        if (n > 0) off += (size_t)n;
+    }
+    runtime.printf("fakecc mod tidy: the self-hosted compiler cannot rewrite fakecc.mod\n");
+    runtime.free(buf);
+    strvec_free(&direct);
+    strvec_free(&used);
+    return 0;
+}
+static char *find_latest_version(PkgContext *ctx, const char *mpath) {
+    char *repo = module_repo_root(mpath);
+    char *sub = module_subdir(mpath);
+    runtime.free(repo);
+    runtime.free(sub);
+    return ((void*)0);
+}
+static char *latest_version_of(PkgContext *ctx, const char *mpath,
+                               SourceLoc loc) {
+    char *best = find_latest_version(ctx, mpath);
+    if (!best)
+        die_at(loc.file, loc.line, loc.col,
+               "no released version found for module '%s' (or network access "
+               "is disabled)", mpath);
+    return best;
+}
+int pkg_get_command(PkgContext *ctx, int argc, char **argv) {
+    (void)ctx;
+    (void)argc;
+    (void)argv;
+    runtime.fprintf(runtime.stderr, "fakecc get: the self-hosted compiler cannot rewrite "
+                    "fakecc.mod\n");
+    return 1;
+}
+int pkg_mod_command(PkgContext *ctx, int argc, char **argv) {
+    if (argc < 1 || !argv || !argv[0]) {
+        runtime.fprintf(runtime.stderr,
+                "usage: fakecc mod <tidy|graph|list|verify|download>\n");
+        return 2;
+    }
+    const char *cmd = argv[0];
+    if (runtime.strcmp(cmd, "tidy") == 0) return mod_cmd_tidy(ctx);
+    if (runtime.strcmp(cmd, "graph") == 0) return mod_cmd_graph(ctx);
+    if (runtime.strcmp(cmd, "list") == 0) return mod_cmd_list(ctx);
+    if (runtime.strcmp(cmd, "verify") == 0) return mod_cmd_verify(ctx);
+    if (runtime.strcmp(cmd, "download") == 0) {
+        runtime.printf("downloaded %d modules\n", (int)ctx->nmodules);
+        return 0;
+    }
+    runtime.fprintf(runtime.stderr, "fakecc mod: unknown subcommand '%s'\n", cmd);
+    return 2;
 }
