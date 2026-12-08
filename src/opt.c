@@ -6964,11 +6964,9 @@ static int opt_if_convert(IRFunction *fn, int allow_diamond) {
              * MULO + CBR directly into jo/jc, which is much faster than seto+cmov. */
             if (is_ovf_val[cbr->a]) continue;
             /* A masked-zero test such as (i & 1023) == 0 is a predictable,
-             * infrequent side path. Preserve its branch at O2 instead of
-             * forcing a cmov on every iteration. */
-            if (g_opt_o2_mode
-                && opt_ifconv_rare_mask_condition(fn, udef, is_const, cval,
-                                                  cbr->a))
+             * infrequent side path. Preserve its branch instead of forcing a
+             * cmov on every iteration (matches gcc; same policy at -O1/-O2). */
+            if (opt_ifconv_rare_mask_condition(fn, udef, is_const, cval, cbr->a))
                 continue;
 
             int bt = cfg_find_label(&cfg, cbr->imm);
@@ -10151,7 +10149,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             ch = 1;
         }
         if (has_loop) {
-            int promote_rounds = g_opt_o2_mode ? 8 : 1;
+            /* Enough rounds to lift several loop-carried scalars (e.g. tls
+             * promotes three TLS globals).  Each call only lifts one candidate,
+             * so -O1 needs the same budget as -O2 here; stopping early is fine
+             * when a round finds nothing. */
+            int promote_rounds = 8;
             for (int pr = 0; pr < promote_rounds; pr++) {
                 if (!opt_loop_scalar_promote(ir, fn)) break;
                 opt_mem2reg(fn, want_debug);

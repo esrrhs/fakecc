@@ -7624,9 +7624,7 @@ static int opt_if_convert(IRFunction *fn, int allow_diamond) {
             if (cbr->op != IR_CBR || cbr->a < 0 || cbr->a >= nv) continue;
             if (opt_val_float(fn, cbr->a)) continue;
             if (is_ovf_val[cbr->a]) continue;
-            if (g_opt_o2_mode
-                && opt_ifconv_rare_mask_condition(fn, udef, is_const, cval,
-                                                  cbr->a))
+            if (opt_ifconv_rare_mask_condition(fn, udef, is_const, cval, cbr->a))
                 continue;
             int bt = cfg_find_label(&cfg, cbr->imm);
             int bf = cfg_find_label(&cfg, cbr->b);
@@ -10562,7 +10560,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             ch = 1;
         }
         if (has_loop) {
-            int promote_rounds = g_opt_o2_mode ? 8 : 1;
+            int promote_rounds = 8;
             for (int pr = 0; pr < promote_rounds; pr++) {
                 if (!opt_loop_scalar_promote(ir, fn)) break;
                 opt_mem2reg(fn, want_debug);
