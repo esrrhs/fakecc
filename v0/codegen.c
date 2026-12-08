@@ -2526,6 +2526,9 @@ static int emit_lea_sib(Buffer *b, int dst, int base, int index, int scale2,
     if (index == REG_RSP || scale2 < 0 || scale2 > 3) return 0;
     if (base == REG_RSP) return 0;
     int w64 = alu_w64(width);
+    int addr32 = (width == 4);
+    if (addr32)
+        emit_byte(b, 0x67);
     emit_rex_if(b, w64, dst, index, base);
     emit_byte(b, 0x8D);
     emit_modrm_sib_disp(b, dst, base, index, scale2, (int)disp);
@@ -10268,6 +10271,27 @@ int cop;
                 int64_t ignore = 0;
                 if (ssa_const_imm(fn, ssa_def, inner->a, &ignore)) continue;
                 if (ssa_const_imm(fn, ssa_def, inner->b, &ignore)) continue;
+            }
+            {
+                int band_ok = 0;
+                for (int side = 0; side < 2 && !band_ok; side++) {
+                    IRValue v = side ? inner->b : inner->a;
+                    int di;
+                    const IRInst *bi;
+                    int64_t mask = 0;
+                    if (v < 0 || v >= nvals_f || ssa_def[v] < 0) continue;
+                    di = ssa_def[v];
+                    if (skip_body[di] || fused_skip[di]) continue;
+                    if (cg_real_delta(fn, di, ii) != 0) continue;
+                    bi = &fn->insts.data[di];
+                    if (bi->op != IR_BAND || bi->is_float || bi->width != 4)
+                        continue;
+                    if (ssa_const_imm(fn, ssa_def, bi->b, &mask) && mask == 0xff)
+                        band_ok = 1;
+                    else if (ssa_const_imm(fn, ssa_def, bi->a, &mask) && mask == 0xff)
+                        band_ok = 1;
+                }
+                if (!band_ok) continue;
             }
             fused_skip[ii] = 1;
             arith_lea_base[uj] = inner->a;
