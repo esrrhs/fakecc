@@ -1470,10 +1470,28 @@ static int x87_can_keep_st0(const IRFunction *fn, const char *skip_body,
             return raw_uses && raw_uses[dst] >= 1;
         }
         if (x87_inst_uses_v(sk, dst))
-            return x87_is_st0_consumer(sk, dst);
+            /* Multi-use values must hit a home: later FCMP flushes and
+             * reloads, and in-place FMUL/FADD would clobber st0. */
+            return raw_uses && raw_uses[dst] == 1
+                && x87_is_st0_consumer(sk, dst);
         k++;
     }
     return 0;
+}
+
+/* If `v` is resident and still has other uses, write ld_off[v] without
+ * changing the x87 stack.  Needed before an in-place op renames/clobbers
+ * the slot (fmuls / fadd st(i)) while a later reload still needs the value. */
+static void x87_mirror_if_multiuse(Buffer *b, X87State *st, const int *ld_off,
+                                   const int *raw_uses, int v) {
+    if (v < 0 || !raw_uses || raw_uses[v] <= 1) return;
+    if (!ld_off || ld_off[v] == 0) return;
+    int i = x87_find(st, v);
+    if (i < 0) return;
+    emit_x87_fld_sti(b, i);
+    x87_note_push(st, v);
+    emit_x87_fstpt_disp(b, REG_RBP, ld_off[v]);
+    x87_note_pop(st);
 }
 
 /* Upcoming sole use of `dst` is commutative FADD/FMUL with `other` as the
@@ -11469,17 +11487,21 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         idx = 0;
                     }
                     /* Rename src → dst on the stack (phi writeback / move). */
-                    x87_rename(&x87, src, inst->dst);
                     /* Preheader → loop-phi COPY: write dst home when the COPY
                      * is not a backedge keep and dst has multiple uses.  Pure
                      * backedge renames keep residency for ldouble; strtofp's
-                     * entry COPY is not followed by BR and needs the home. */
+                     * entry COPY is not followed by BR and needs the home.
+                     * Also: if src stays live past this COPY (diamond
+                     * if (neg) fval=-fval), write src's home before rename —
+                     * but skip that on a true loop backedge so ldouble stays
+                     * near 1.00x. */
                     {
                         /* Phi writebacks are often several IR_COPY then BR.
                          * Treat that run as a backedge keep so we do not
                          * fld+fstpt every iteration of ldouble-style loops. */
                         size_t k = j + 1;
                         int backedge = 0;
+                        int true_backedge = 0;
                         while (k < fn->insts.len) {
                             const IRInst *sk = &fn->insts.data[k];
                             if (sk->op == IR_DBG_VALUE) { k++; continue; }
@@ -11494,10 +11516,29 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                 || sk->op == IR_GE || sk->op == IR_ADD
                                 || sk->op == IR_SUB || sk->op == IR_CONST)
                                 { k++; continue; }
-                            if (sk->op == IR_BR || sk->op == IR_CBR)
+                            if (sk->op == IR_BR || sk->op == IR_CBR) {
                                 backedge = 1;
+                                if (sk->op == IR_BR) {
+                                    int lab = (int)sk->imm;
+                                    if (lab >= 0 && lab < nlabels
+                                        && label_off[lab] != (size_t)-1)
+                                        true_backedge = 1;
+                                } else {
+                                    int t = (int)sk->imm, f = (int)sk->b;
+                                    if ((t >= 0 && t < nlabels
+                                         && label_off[t] != (size_t)-1)
+                                        || (f >= 0 && f < nlabels
+                                            && label_off[f] != (size_t)-1))
+                                        true_backedge = 1;
+                                }
+                            }
                             break;
                         }
+                        /* Live src past a forward COPY (not loop latch). */
+                        if (!true_backedge)
+                            x87_mirror_if_multiuse(&out->text, &x87, ld_off,
+                                                   raw_uses, src);
+                        x87_rename(&x87, src, inst->dst);
                         if (!backedge
                             && raw_uses && raw_uses[inst->dst] > 1
                             && x87_find(&x87, inst->dst) >= 0
@@ -15071,6 +15112,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             emit_ld_load_op(&out->text, out, fn, ssa_def, left, ld_off);
                             x87_note_push(&x87, left);
                         }
+                        /* fmuls/fadds rename st0 — spill if left is still live. */
+                        x87_mirror_if_multiuse(&out->text, &x87, ld_off, raw_uses, left);
                         int fsym = emit_rodata_f32_sym(out, rf32);
                         emit_byte(&out->text, 0xD8);
                         emit_modrm(&out->text, 0, inst->op == IR_FMUL ? 1 : 0, 5);
@@ -15116,6 +15159,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             /* Keep right; replace left in st0: fadd st(ir). */
                             if (il != 0) x87_fxch_state(&out->text, &x87, il);
                             ir = x87_find(&x87, right);
+                            x87_mirror_if_multiuse(&out->text, &x87, ld_off, raw_uses, left);
                             if (ir > 0) {
                                 emit_x87_arith_sti(&out->text, op_base, ir);
                                 x87.v[0] = inst->dst;
@@ -15129,6 +15173,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                              * push right + reverse-pop op into st1 slot. */
                             if (il != 0) x87_fxch_state(&out->text, &x87, il);
                             ir = x87_find(&x87, right);
+                            x87_mirror_if_multiuse(&out->text, &x87, ld_off, raw_uses, left);
                             if (ir > 0) {
                                 emit_x87_fld_sti(&out->text, ir);
                                 x87_note_push(&x87, right);
@@ -15173,6 +15218,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         }
                     } else if (il >= 0 && ir < 0) {
                         if (il != 0) x87_fxch_state(&out->text, &x87, il);
+                        x87_mirror_if_multiuse(&out->text, &x87, ld_off, raw_uses, left);
                         while (x87.depth >= X87_MAX_DEPTH)
                             x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
                         emit_ld_load_op(&out->text, out, fn, ssa_def, right, ld_off);
