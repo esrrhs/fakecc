@@ -1552,6 +1552,19 @@ static int emit_lea_reg_reg(Buffer *b, int dst, int r1, int r2, int width) {
     return 1;
 }
 
+/* lea dst, disp(base, index, 2^scale2).  Index must not be RSP.  dst may
+ * alias base or index (x86 LEA reads both before the write). */
+static int emit_lea_sib(Buffer *b, int dst, int base, int index, int scale2,
+                        int32_t disp, int width) {
+    if (index == REG_RSP || scale2 < 0 || scale2 > 3) return 0;
+    if (base == REG_RSP) return 0; /* keep callers on the simple forms */
+    int w64 = alu_w64(width);
+    emit_rex_if(b, w64, dst, index, base);
+    emit_byte(b, 0x8D);
+    emit_modrm_sib_disp(b, dst, base, index, scale2, (int)disp);
+    return 1;
+}
+
 
 /* lea dst_reg, [rip + disp32]  →  REX.W 8D [ModRM: mod=00 reg=dst rm=5] disp32.
  * Returns the file offset of the rel32 slot (caller records for later patch). */
@@ -2677,6 +2690,25 @@ static void emit_movzx_rr(Buffer *b, int dst, int src, int src_w) {
     }
 }
 
+/* movzbl/movzwl without REX.W (gcc style).  Byte forms need REX (W=0) for
+ * sil/dil/bpl/spl so ModRM does not encode AH/CH/DH/BH. */
+static void emit_movzbl_rr(Buffer *b, int dst, int src, int src_w) {
+    if (src_w == 2) {
+        emit_rex_if(b, 0, dst, 0, src);
+        emit_byte(b, 0x0F);
+        emit_byte(b, 0xB7);
+        emit_modrm(b, 3, dst, src);
+    } else {
+        int R = (dst >> 3) & 1;
+        int B = (src >> 3) & 1;
+        if (R || B || src >= 4)
+            emit_byte(b, (uint8_t)(0x40 | (R << 2) | B));
+        emit_byte(b, 0x0F);
+        emit_byte(b, 0xB6);
+        emit_modrm(b, 3, dst, src);
+    }
+}
+
 /* Mask (extend) a register's low `width` bytes to 64 bits.
  * For unsigned values this is zero-extension; for signed values it is
  * sign-extension so that subsequent 64-bit comparisons (CBR) see the
@@ -3306,6 +3338,20 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
         else if (inst->op == IR_BXOR) { rr_op = 0x31; imm_ext = 6; }
     }
     if (fb) {
+        /* BAND x, 0xff/0xffff -> movzbl/movzwl (gcc-style; avoids and+mov).
+         * O1+ only: O0 keeps locals in memory and a broad movzbl rewrite
+         * has miscompiled tls there. */
+        if (g_codegen_o1_mode && !is_mul && !need_flags && inst->op == IR_BAND
+            && (imm_b == 0xff || imm_b == 0xffff)
+            && (width == 4 || width == 8)) {
+            int sh = gp_home(ra, inst->a);
+            int dst = dr >= 0 ? dr : REG_RAX;
+            if (sh >= 0) {
+                emit_movzbl_rr(b, dst, sh, imm_b == 0xff ? 1 : 2);
+                spill_if_needed(b, inst->dst, dst, ra);
+                return;
+            }
+        }
         /* ADD/SUB r, imm -> lea dst, +/-imm(src) when homes differ. */
         if (!is_mul && !need_flags && inst->op == IR_ADD && imm_fits_i32(imm_b)) {
             int sh = gp_home(ra, inst->a);
@@ -3356,6 +3402,17 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
             emit_arith_imm_w(b, imm_ext, acc, enc, ew);
         }
     } else if (fa) {
+        if (g_codegen_o1_mode && !is_mul && !need_flags && inst->op == IR_BAND
+            && (imm_a == 0xff || imm_a == 0xffff)
+            && (width == 4 || width == 8)) {
+            int sh = gp_home(ra, inst->b);
+            int dst = dr >= 0 ? dr : REG_RAX;
+            if (sh >= 0) {
+                emit_movzbl_rr(b, dst, sh, imm_a == 0xff ? 1 : 2);
+                spill_if_needed(b, inst->dst, dst, ra);
+                return;
+            }
+        }
         if (!is_mul && !need_flags && inst->op == IR_ADD && imm_fits_i32(imm_a)) {
             int sh = gp_home(ra, inst->b);
             int dst = dr >= 0 ? dr : REG_RAX;
@@ -8308,6 +8365,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
         char *fused_skip = xmalloc(ninst_f);
         char *mask_nop = xmalloc(ninst_f);
+        /* Arithmetic LEA: ADD -> lea disp(base,index,scale).  -1 = inactive. */
+        IRValue *arith_lea_base = xmalloc(ninst_f * sizeof(IRValue));
+        IRValue *arith_lea_idx = xmalloc(ninst_f * sizeof(IRValue));
+        int *arith_lea_sc = xmalloc(ninst_f * sizeof(int));
+        int32_t *arith_lea_disp = xmalloc(ninst_f * sizeof(int32_t));
         int *fused_cmp_at = xmalloc(ninst_f * sizeof(int));
         int *fused_test_at = xmalloc(ninst_f * sizeof(int));
         char *fused_inv_at = xmalloc(ninst_f);
@@ -8351,6 +8413,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             divmod_at[uj] = -1;
             alu_ld_at[uj] = -1;
             ptr_rmw_val[uj] = -1;
+            arith_lea_base[uj] = -1;
+            arith_lea_idx[uj] = -1;
+            arith_lea_sc[uj] = -1;
+            arith_lea_disp[uj] = 0;
         }
         memset(fused_inv_at, 0, ninst_f);
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
@@ -10559,6 +10625,51 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             fused_skip[ci] = 1;
         }
 
+        /* Arithmetic LEA fusion (gcc -O1 style for tls / address-free adds):
+         *   ADD(ADD(x,y), K) with sole-use adjacent inner -> lea K(x,y,1)
+         * Width-4 only (pointer GEPs are width 8).  O1+ only.
+         * Scaled ADD(x, SHL/MUL) LEA is intentionally not fused here yet:
+         * it miscompiled several gcc torture cases. */
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
+            const IRInst *add = &fn->insts.data[uj];
+            int64_t kimm = 0;
+            IRValue other = -1;
+            int ii;
+            const IRInst *inner;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (add->op != IR_ADD || add->is_float) continue;
+            /* Width 4 only: width-8 ADDs are often pointer GEPs; folding those
+             * as GPR lea skips the SHL/MUL that address isel still expects. */
+            if (add->width != 4) continue;
+            if (ssa_const_imm(fn, ssa_def, add->b, &kimm) && imm_fits_i32(kimm))
+                other = add->a;
+            else if (ssa_const_imm(fn, ssa_def, add->a, &kimm) && imm_fits_i32(kimm))
+                other = add->b;
+            else
+                continue;
+            if (other < 0 || other >= nvals_f || raw_uses[other] != 1)
+                continue;
+            if (!value_unique_def(fn, other) || ssa_def[other] < 0) continue;
+            ii = ssa_def[other];
+            if (skip_body[ii] || fused_skip[ii]) continue;
+            /* Only fuse when the inner ADD is adjacent: otherwise a home of
+             * x/y may be overwritten before the outer lea re-reads it. */
+            if (cg_real_delta(fn, ii, uj) != 0) continue;
+            inner = &fn->insts.data[ii];
+            if (inner->op != IR_ADD || inner->is_float) continue;
+            if (inner->width != 4) continue;
+            /* Inner must be a plain reg+reg add (no folded imm). */
+            {
+                int64_t ignore = 0;
+                if (ssa_const_imm(fn, ssa_def, inner->a, &ignore)) continue;
+                if (ssa_const_imm(fn, ssa_def, inner->b, &ignore)) continue;
+            }
+            fused_skip[ii] = 1;
+            arith_lea_base[uj] = inner->a;
+            arith_lea_idx[uj] = inner->b;
+            arith_lea_sc[uj] = 0; /* *1 */
+            arith_lea_disp[uj] = (int32_t)kimm;
+        }
         /* ---- Instruction loop ---- */
         int vec16_live_off = 0;
         for (size_t j = 0; j < fn->insts.len; j++) {
@@ -10768,6 +10879,29 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 break;
 
             case IR_ADD: {
+                if (j < ninst_f && arith_lea_sc[j] >= 0) {
+                    int width = inst->width > 0 ? inst->width : 8;
+                    int dst_gp = dr >= 0 ? dr : REG_RAX;
+                    IRValue bv = arith_lea_base[j];
+                    IRValue iv = arith_lea_idx[j];
+                    int br = gp_home(ra, bv);
+                    int idxr = gp_home(ra, iv);
+                    int sc = arith_lea_sc[j];
+                    int32_t disp = arith_lea_disp[j];
+                    if (br < 0) {
+                        br = pick_gp_scratch(ra, dst_gp, idxr, -1);
+                        ensure_reg(&out->text, bv, br, ra);
+                    }
+                    if (idxr < 0) {
+                        idxr = pick_gp_scratch(ra, dst_gp, br, -1);
+                        ensure_reg(&out->text, iv, idxr, ra);
+                    }
+                    if (emit_lea_sib(&out->text, dst_gp, br, idxr, sc, disp, width)) {
+                        spill_if_needed(&out->text, inst->dst, dst_gp, ra);
+                        break;
+                    }
+                    /* Fall through to ordinary ADD if lea encoding refused. */
+                }
                 IRValue li = -1;
                 int lsc = 0;
                 const char *ln = NULL;
@@ -15531,6 +15665,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         sib_remat_alloca = NULL;
         sib_remat_skip = NULL;
         free(gep_last);
+        free(arith_lea_base);
+        free(arith_lea_idx);
+        free(arith_lea_sc);
+        free(arith_lea_disp);
         free(fused_skip);
         free(carry_hi_at);
         free(carry_is_sub);

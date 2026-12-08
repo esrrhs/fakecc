@@ -2521,6 +2521,16 @@ static int emit_lea_reg_reg(Buffer *b, int dst, int r1, int r2, int width) {
     }
     return 1;
 }
+static int emit_lea_sib(Buffer *b, int dst, int base, int index, int scale2,
+                        int32_t disp, int width) {
+    if (index == REG_RSP || scale2 < 0 || scale2 > 3) return 0;
+    if (base == REG_RSP) return 0;
+    int w64 = alu_w64(width);
+    emit_rex_if(b, w64, dst, index, base);
+    emit_byte(b, 0x8D);
+    emit_modrm_sib_disp(b, dst, base, index, scale2, (int)disp);
+    return 1;
+}
 static size_t emit_lea_rip(Buffer *b, int dst) {
     emit_rex_wrb(b, 1, dst, 0 );
     emit_byte(b, 0x8D);
@@ -3501,6 +3511,22 @@ static void emit_movzx_rr(Buffer *b, int dst, int src, int src_w) {
         if (dst != src) emit_mov_rr(b, dst, src);
     }
 }
+static void emit_movzbl_rr(Buffer *b, int dst, int src, int src_w) {
+    if (src_w == 2) {
+        emit_rex_if(b, 0, dst, 0, src);
+        emit_byte(b, 0x0F);
+        emit_byte(b, 0xB7);
+        emit_modrm(b, 3, dst, src);
+    } else {
+        int R = (dst >> 3) & 1;
+        int B = (src >> 3) & 1;
+        if (R || B || src >= 4)
+            emit_byte(b, (uint8_t)(0x40 | (R << 2) | B));
+        emit_byte(b, 0x0F);
+        emit_byte(b, 0xB6);
+        emit_modrm(b, 3, dst, src);
+    }
+}
 static void mask_to_width(Buffer *b, int reg, int width, int is_unsigned) {
     if (width >= 8 || width <= 0) return;
     if (is_unsigned)
@@ -4001,6 +4027,17 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
         else if (inst->op == IR_BXOR) { rr_op = 0x31; imm_ext = 6; }
     }
     if (fb) {
+        if (g_codegen_o1_mode && !is_mul && !need_flags && inst->op == IR_BAND
+            && (imm_b == 0xff || imm_b == 0xffff)
+            && (width == 4 || width == 8)) {
+            int sh = gp_home(ra, inst->a);
+            int dst = dr >= 0 ? dr : REG_RAX;
+            if (sh >= 0) {
+                emit_movzbl_rr(b, dst, sh, imm_b == 0xff ? 1 : 2);
+                spill_if_needed(b, inst->dst, dst, ra);
+                return;
+            }
+        }
         if (!is_mul && !need_flags && inst->op == IR_ADD && imm_fits_i32(imm_b)) {
             int sh = gp_home(ra, inst->a);
             int dst = dr >= 0 ? dr : REG_RAX;
@@ -4046,6 +4083,17 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
             emit_arith_imm_w(b, imm_ext, acc, enc, ew);
         }
     } else if (fa) {
+        if (g_codegen_o1_mode && !is_mul && !need_flags && inst->op == IR_BAND
+            && (imm_a == 0xff || imm_a == 0xffff)
+            && (width == 4 || width == 8)) {
+            int sh = gp_home(ra, inst->b);
+            int dst = dr >= 0 ? dr : REG_RAX;
+            if (sh >= 0) {
+                emit_movzbl_rr(b, dst, sh, imm_a == 0xff ? 1 : 2);
+                spill_if_needed(b, inst->dst, dst, ra);
+                return;
+            }
+        }
         if (!is_mul && !need_flags && inst->op == IR_ADD && imm_fits_i32(imm_a)) {
             int sh = gp_home(ra, inst->b);
             int dst = dr >= 0 ? dr : REG_RAX;
@@ -8203,6 +8251,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
         char *fused_skip = xmalloc(ninst_f);
         char *mask_nop = xmalloc(ninst_f);
+        IRValue *arith_lea_base = xmalloc(ninst_f * sizeof(IRValue));
+        IRValue *arith_lea_idx = xmalloc(ninst_f * sizeof(IRValue));
+        int *arith_lea_sc = xmalloc(ninst_f * sizeof(int));
+        int32_t *arith_lea_disp = xmalloc(ninst_f * sizeof(int32_t));
         int *fused_cmp_at = xmalloc(ninst_f * sizeof(int));
         int *fused_test_at = xmalloc(ninst_f * sizeof(int));
         char *fused_inv_at = xmalloc(ninst_f);
@@ -8245,6 +8297,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             divmod_at[uj] = -1;
             alu_ld_at[uj] = -1;
             ptr_rmw_val[uj] = -1;
+            arith_lea_base[uj] = -1;
+            arith_lea_idx[uj] = -1;
+            arith_lea_sc[uj] = -1;
+            arith_lea_disp[uj] = 0;
         }
         runtime.memset(fused_inv_at, 0, ninst_f);
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
@@ -10184,6 +10240,41 @@ int cop;
             fused_cmp_at[uj] = ci;
             fused_skip[ci] = 1;
         }
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
+            const IRInst *add = &fn->insts.data[uj];
+            int64_t kimm = 0;
+            IRValue other = -1;
+            int ii;
+            const IRInst *inner;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (add->op != IR_ADD || add->is_float) continue;
+            if (add->width != 4) continue;
+            if (ssa_const_imm(fn, ssa_def, add->b, &kimm) && imm_fits_i32(kimm))
+                other = add->a;
+            else if (ssa_const_imm(fn, ssa_def, add->a, &kimm) && imm_fits_i32(kimm))
+                other = add->b;
+            else
+                continue;
+            if (other < 0 || other >= nvals_f || raw_uses[other] != 1)
+                continue;
+            if (!value_unique_def(fn, other) || ssa_def[other] < 0) continue;
+            ii = ssa_def[other];
+            if (skip_body[ii] || fused_skip[ii]) continue;
+            if (cg_real_delta(fn, ii, uj) != 0) continue;
+            inner = &fn->insts.data[ii];
+            if (inner->op != IR_ADD || inner->is_float) continue;
+            if (inner->width != 4) continue;
+            {
+                int64_t ignore = 0;
+                if (ssa_const_imm(fn, ssa_def, inner->a, &ignore)) continue;
+                if (ssa_const_imm(fn, ssa_def, inner->b, &ignore)) continue;
+            }
+            fused_skip[ii] = 1;
+            arith_lea_base[uj] = inner->a;
+            arith_lea_idx[uj] = inner->b;
+            arith_lea_sc[uj] = 0;
+            arith_lea_disp[uj] = (int32_t)kimm;
+        }
         int vec16_live_off = 0;
         for (size_t j = 0; j < fn->insts.len; j++) {
             const IRInst *inst = &fn->insts.data[j];
@@ -10352,6 +10443,28 @@ int cop;
                          ovf_keep_flags[j], ovf_wrap_off[j], ovf_wrap_w[j]);
                 break;
             case IR_ADD: {
+                if (j < ninst_f && arith_lea_sc[j] >= 0) {
+                    int width = inst->width > 0 ? inst->width : 8;
+                    int dst_gp = dr >= 0 ? dr : REG_RAX;
+                    IRValue bv = arith_lea_base[j];
+                    IRValue iv = arith_lea_idx[j];
+                    int br = gp_home(ra, bv);
+                    int idxr = gp_home(ra, iv);
+                    int sc = arith_lea_sc[j];
+                    int32_t disp = arith_lea_disp[j];
+                    if (br < 0) {
+                        br = pick_gp_scratch(ra, dst_gp, idxr, -1);
+                        ensure_reg(&out->text, bv, br, ra);
+                    }
+                    if (idxr < 0) {
+                        idxr = pick_gp_scratch(ra, dst_gp, br, -1);
+                        ensure_reg(&out->text, iv, idxr, ra);
+                    }
+                    if (emit_lea_sib(&out->text, dst_gp, br, idxr, sc, disp, width)) {
+                        spill_if_needed(&out->text, inst->dst, dst_gp, ra);
+                        break;
+                    }
+                }
                 IRValue li = -1;
                 int lsc = 0;
                 const char *ln = ((void*)0);
@@ -14573,6 +14686,10 @@ int dreg;
         sib_remat_alloca = ((void*)0);
         sib_remat_skip = ((void*)0);
         runtime.free(gep_last);
+        runtime.free(arith_lea_base);
+        runtime.free(arith_lea_idx);
+        runtime.free(arith_lea_sc);
+        runtime.free(arith_lea_disp);
         runtime.free(fused_skip);
         runtime.free(carry_hi_at);
         runtime.free(carry_is_sub);
