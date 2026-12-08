@@ -2420,6 +2420,20 @@ static int x87_later_consumer(const IRFunction *fn, const char *skip_body,
     }
     return 0;
 }
+static int x87_later_fptosi_uses(const IRFunction *fn, const char *skip_body,
+                                 const char *fused_skip, size_t j, int v) {
+    if (v < 0 || !fn) return 0;
+    size_t k = j + 1;
+    while (k < fn->insts.len) {
+        const IRInst *sk = &fn->insts.data[k];
+        if (sk->op == IR_DBG_VALUE) { k++; continue; }
+        if (skip_body && skip_body[k]) { k++; continue; }
+        if (fused_skip && fused_skip[k]) { k++; continue; }
+        if (sk->op == IR_FPTOSI && sk->a == v) return 1;
+        k++;
+    }
+    return 0;
+}
 static int x87_can_keep_st0(const IRFunction *fn, const char *skip_body,
                             const char *fused_skip, const int *raw_uses,
                             size_t j, int dst) {
@@ -10966,6 +10980,38 @@ int cop;
                         idx = 0;
                     }
                     x87_rename(&x87, src, inst->dst);
+                    {
+                        size_t k = j + 1;
+                        int backedge = 0;
+                        while (k < fn->insts.len) {
+                            const IRInst *sk = &fn->insts.data[k];
+                            if (sk->op == IR_DBG_VALUE) { k++; continue; }
+                            if (skip_body && skip_body[k]) { k++; continue; }
+                            if (fused_skip && fused_skip[k]) { k++; continue; }
+                            if (sk->op == IR_COPY && value_is_ld(fn, sk->dst))
+                                { k++; continue; }
+                            if (sk->op == IR_FCMP || sk->op == IR_EQ
+                                || sk->op == IR_NE || sk->op == IR_LT
+                                || sk->op == IR_LE || sk->op == IR_GT
+                                || sk->op == IR_GE || sk->op == IR_ADD
+                                || sk->op == IR_SUB || sk->op == IR_CONST)
+                                { k++; continue; }
+                            if (sk->op == IR_BR || sk->op == IR_CBR)
+                                backedge = 1;
+                            break;
+                        }
+                        if (!backedge
+                            && raw_uses && raw_uses[inst->dst] > 1
+                            && x87_find(&x87, inst->dst) >= 0
+                            && !ld_is_const(fn, ssa_def, inst->dst)) {
+                            int dix = x87_find(&x87, inst->dst);
+                            if (dix > 0) x87_fxch_state(&out->text, &x87, dix);
+                            emit_x87_fld_sti(&out->text, 0);
+                            x87_note_push(&x87, inst->dst);
+                            emit_ld_store(&out->text, inst->dst, ld_off);
+                            x87_note_pop(&x87);
+                        }
+                    }
                     if (!x87_can_keep_st0(fn, skip_body, fused_skip, raw_uses,
                                           j, inst->dst)
                         && x87_find(&x87, inst->dst) >= 0
@@ -11334,6 +11380,15 @@ int cop;
         x87_note_push(&x87, inst->b);
     }
 }
+                    if (inst->b >= 0 && raw_uses && raw_uses[inst->b] > 1
+                        && !ld_is_const(fn, ssa_def, inst->b)
+                        && x87_later_fptosi_uses(fn, skip_body, fused_skip, j,
+                                                 inst->b)) {
+                        emit_x87_fld_sti(&out->text, 0);
+                        x87_note_push(&x87, inst->b);
+                        emit_ld_store(&out->text, inst->b, ld_off);
+                        x87_note_pop(&x87);
+                    }
                     emit_ld_store(&out->text, inst->a, ld_off);
                     x87_note_pop(&x87);
                     break;
@@ -11953,6 +12008,15 @@ int cop;
         x87_note_push(&x87, inst->b);
     }
 }
+                    if (inst->b >= 0 && raw_uses && raw_uses[inst->b] > 1
+                        && !ld_is_const(fn, ssa_def, inst->b)
+                        && x87_later_fptosi_uses(fn, skip_body, fused_skip, j,
+                                                 inst->b)) {
+                        emit_x87_fld_sti(&out->text, 0);
+                        x87_note_push(&x87, inst->b);
+                        emit_ld_store(&out->text, inst->b, ld_off);
+                        x87_note_pop(&x87);
+                    }
                     if (folded)
                         emit_x87_fstpt_disp(&out->text, REG_RBP, ptr_off);
                     else {
@@ -13943,22 +14007,10 @@ int cop;
                     }
                 }
                 if (inst->dst >= 0 && value_is_ld(fn, inst->dst)) {
-                    if (x87_can_keep_st0(fn, skip_body, fused_skip, raw_uses,
-                                         j, inst->dst)) {
-    if (x87.depth > 0) x87.v[0] = inst->dst;
-    else x87_note_push(&x87, inst->dst);
-} else {
-    if (x87.depth > 0 && x87.v[0] != inst->dst)
-        x87_note_push(&x87, inst->dst);
-    if (!(raw_uses && raw_uses[inst->dst] > 0)) {
-        if (x87.depth > 0 && x87.v[0] == inst->dst)
-            x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
-        else
-            emit_ld_store(&out->text, inst->dst, ld_off);
-    } else if (x87.depth > 0) {
-        x87.v[0] = inst->dst;
-    }
-}
+                    x87_clear(&x87);
+                    x87_note_push(&x87, inst->dst);
+                    emit_ld_store(&out->text, inst->dst, ld_off);
+                    x87_note_pop(&x87);
                 } else if (inst->dst >= 0 && value_is_float_class(fn, inst->dst)) {
                     if (dr >= 0 && dr != 0)
                         emit_xmm_copy(&out->text, dr, 0, value_vec_bytes(fn, inst->dst));

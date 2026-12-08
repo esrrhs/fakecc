@@ -1426,6 +1426,24 @@ static int x87_later_consumer(const IRFunction *fn, const char *skip_body,
     return 0;
 }
 
+
+/* True if a later insn in this function consumes `v` via IR_FPTOSI (needs a
+ * valid ld_off[v] after STORE_PTR/STORE pops st0). */
+static int x87_later_fptosi_uses(const IRFunction *fn, const char *skip_body,
+                                 const char *fused_skip, size_t j, int v) {
+    if (v < 0 || !fn) return 0;
+    size_t k = j + 1;
+    while (k < fn->insts.len) {
+        const IRInst *sk = &fn->insts.data[k];
+        if (sk->op == IR_DBG_VALUE) { k++; continue; }
+        if (skip_body && skip_body[k]) { k++; continue; }
+        if (fused_skip && fused_skip[k]) { k++; continue; }
+        if (sk->op == IR_FPTOSI && sk->a == v) return 1;
+        k++;
+    }
+    return 0;
+}
+
 /* Keep in st0 when the sole use is a later ld consumer in this BB,
  * OR when the next real use is an IR_COPY of dst (phi writeback) that we
  * can rename on the stack and carry across a backedge. */
@@ -11452,12 +11470,50 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                     /* Rename src → dst on the stack (phi writeback / move). */
                     x87_rename(&x87, src, inst->dst);
-                    /* Keep resident whenever possible; mirror happens at edges. */
+                    /* Preheader → loop-phi COPY: write dst home when the COPY
+                     * is not a backedge keep and dst has multiple uses.  Pure
+                     * backedge renames keep residency for ldouble; strtofp's
+                     * entry COPY is not followed by BR and needs the home. */
+                    {
+                        /* Phi writebacks are often several IR_COPY then BR.
+                         * Treat that run as a backedge keep so we do not
+                         * fld+fstpt every iteration of ldouble-style loops. */
+                        size_t k = j + 1;
+                        int backedge = 0;
+                        while (k < fn->insts.len) {
+                            const IRInst *sk = &fn->insts.data[k];
+                            if (sk->op == IR_DBG_VALUE) { k++; continue; }
+                            if (skip_body && skip_body[k]) { k++; continue; }
+                            if (fused_skip && fused_skip[k]) { k++; continue; }
+                            if (sk->op == IR_COPY && value_is_ld(fn, sk->dst))
+                                { k++; continue; }
+                            /* Induction/compare that feed the loop CBR. */
+                            if (sk->op == IR_FCMP || sk->op == IR_EQ
+                                || sk->op == IR_NE || sk->op == IR_LT
+                                || sk->op == IR_LE || sk->op == IR_GT
+                                || sk->op == IR_GE || sk->op == IR_ADD
+                                || sk->op == IR_SUB || sk->op == IR_CONST)
+                                { k++; continue; }
+                            if (sk->op == IR_BR || sk->op == IR_CBR)
+                                backedge = 1;
+                            break;
+                        }
+                        if (!backedge
+                            && raw_uses && raw_uses[inst->dst] > 1
+                            && x87_find(&x87, inst->dst) >= 0
+                            && !ld_is_const(fn, ssa_def, inst->dst)) {
+                            int dix = x87_find(&x87, inst->dst);
+                            if (dix > 0) x87_fxch_state(&out->text, &x87, dix);
+                            emit_x87_fld_sti(&out->text, 0);
+                            x87_note_push(&x87, inst->dst);
+                            emit_ld_store(&out->text, inst->dst, ld_off);
+                            x87_note_pop(&x87);
+                        }
+                    }
                     if (!x87_can_keep_st0(fn, skip_body, fused_skip, raw_uses,
                                           j, inst->dst)
                         && x87_find(&x87, inst->dst) >= 0
                         && !(raw_uses && raw_uses[inst->dst] >= 1)) {
-                        /* Dead — pop if top. */
                         if (x87.depth > 0 && x87.v[0] == inst->dst)
                             x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
                     }
@@ -11866,6 +11922,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         x87_note_push(&x87, inst->b);
     }
 }
+                    if (inst->b >= 0 && raw_uses && raw_uses[inst->b] > 1
+                        && !ld_is_const(fn, ssa_def, inst->b)
+                        && x87_later_fptosi_uses(fn, skip_body, fused_skip, j,
+                                                 inst->b)) {
+                        emit_x87_fld_sti(&out->text, 0);
+                        x87_note_push(&x87, inst->b);
+                        emit_ld_store(&out->text, inst->b, ld_off);
+                        x87_note_pop(&x87);
+                    }
                     emit_ld_store(&out->text, inst->a, ld_off);
                     x87_note_pop(&x87);
                     break;
@@ -12586,6 +12651,17 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         x87_note_push(&x87, inst->b);
     }
 }
+                    /* STORE_PTR pops st0 into *ptr.  If a later FPTOSI still
+                     * needs src, mirror ld_off[src] first (printf/strtod). */
+                    if (inst->b >= 0 && raw_uses && raw_uses[inst->b] > 1
+                        && !ld_is_const(fn, ssa_def, inst->b)
+                        && x87_later_fptosi_uses(fn, skip_body, fused_skip, j,
+                                                 inst->b)) {
+                        emit_x87_fld_sti(&out->text, 0);
+                        x87_note_push(&x87, inst->b);
+                        emit_ld_store(&out->text, inst->b, ld_off);
+                        x87_note_pop(&x87);
+                    }
                     if (folded)
                         emit_x87_fstpt_disp(&out->text, REG_RBP, ptr_off);
                     else {
@@ -14800,24 +14876,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
 
                 if (inst->dst >= 0 && value_is_ld(fn, inst->dst)) {
-                    /* long double result comes back in st0 (SysV ld ABI). */
-                    if (x87_can_keep_st0(fn, skip_body, fused_skip, raw_uses,
-                                         j, inst->dst)) {
-    if (x87.depth > 0) x87.v[0] = inst->dst;
-    else x87_note_push(&x87, inst->dst);
-} else {
-    if (x87.depth > 0 && x87.v[0] != inst->dst)
-        x87_note_push(&x87, inst->dst);
-    /* Prefer residency when live; only force home if clearly dead. */
-    if (!(raw_uses && raw_uses[inst->dst] > 0)) {
-        if (x87.depth > 0 && x87.v[0] == inst->dst)
-            x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
-        else
-            emit_ld_store(&out->text, inst->dst, ld_off);
-    } else if (x87.depth > 0) {
-        x87.v[0] = inst->dst;
-    }
-}
+                    /* long double result comes back in st0 (SysV ld ABI).
+                     * Always capture into ld_off — keeping a call result
+                     * resident races with FPEXT/FPTOSI and with the next
+                     * call's flush (strtod = (double)strtofp_body(...)). */
+                    x87_clear(&x87);
+                    x87_note_push(&x87, inst->dst);
+                    emit_ld_store(&out->text, inst->dst, ld_off);
+                    x87_note_pop(&x87);
                 } else if (inst->dst >= 0 && value_is_float_class(fn, inst->dst)) {
                     /* Float result comes back in XMM0 (SysV float ABI).  Move
                      * it to dst's XMM home, or spill.  Void: dst == -1. */
