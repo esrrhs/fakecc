@@ -5515,12 +5515,29 @@ static int opt_loop_unroll2(IRFunction *fn) {
                                               && n_phis_blk <= 1 && blen <= 52))) {
                     runtime.free(def_in_blk); continue;
                 }
-                if (ld_memops > 0 && gp_memops == 0 && n_phis_blk <= 1 && blen <= 40) {
-                    if (!limit_is_const || cval[limit] >= 8 * step)
-                        factor = 8;
-                    else if (!limit_is_const || cval[limit] >= 4 * step)
-                        factor = 4;
-                } else if (blen <= 24 && n_phis_blk <= 2 && body_memops <= 3) {
+                if (ld_memops > 0 && gp_memops == 0) {
+                    runtime.free(def_in_blk); continue;
+                }
+                {
+                    int ld_arith = 0, other = 0;
+                    for (size_t ii = blk->start + 1; ii < body_end; ii++) {
+                        const IRInst *bi = &fn->insts.data[ii];
+                        if (bi->op == IR_FADD || bi->op == IR_FSUB
+                            || bi->op == IR_FMUL || bi->op == IR_FDIV
+                            || bi->op == IR_SITOFP || bi->op == IR_FPTOSI) {
+                            if ((bi->dst >= 0 && opt_val_is_ld(fn, bi->dst))
+                                || (bi->a >= 0 && opt_val_is_ld(fn, bi->a))
+                                || (bi->b >= 0 && opt_val_is_ld(fn, bi->b)))
+                                ld_arith++;
+                            else
+                                other++;
+                        }
+                    }
+                    if (ld_arith > 0 && ld_arith >= other && n_phis_blk <= 4) {
+                        runtime.free(def_in_blk); continue;
+                    }
+                }
+                if (blen <= 24 && n_phis_blk <= 2 && body_memops <= 3) {
                     if (!limit_is_const || cval[limit] >= (g_opt_o2_mode ? 8 : 4) * step)
                         factor = g_opt_o2_mode ? 8 : 4;
                 }

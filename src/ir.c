@@ -7391,6 +7391,8 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
         emit_inst_w(fn, IR_LOAD, v, entry->slot, -1, 0,
                     e->type.width, e->type.is_unsigned, e->loc);
         mark_last_volatile(fn, entry->ty.is_volatile || e->type.is_volatile);
+        if (entry->ty.kind == TY_FLOAT)
+            set_value_float(fn, v, entry->ty.is_decimal ? 2 : 1);
         return v;
     }
     case EX_ASSIGN: {
@@ -11103,11 +11105,14 @@ static void lower_stmt(IRFunction *fn, IRSymTable *st, const Stmt *s,
          * mem2reg promotes them and the store/load chain breaks. */
         if (dty.kind == TY_PTR && dty.pointee && dty.pointee->kind == TY_FUNC)
             pinned = 1;
-        /* Float variables are always pinned too: their SSA values live in the
-         * XMM register file (separate from the GP file the scalar regalloc
-         * targets), so mem2reg must not promote them.  Codegen loads/stores
-         * through the pinned slot on every use. */
-        if (dty.kind == TY_FLOAT || dty.is_vector)
+        /* Float/double/vector locals stay pinned: XMM RA colors the loads.
+         * x87 long double (TY_FLOAT width 16, not decimal/vector) is left
+         * unpinned so mem2reg can build SSA + loop-carried COPYs; codegen
+         * then keeps them on the multi-slot x87 stack across the backedge. */
+        if (dty.is_vector)
+            pinned = 1;
+        else if (dty.kind == TY_FLOAT
+                 && !(dty.width == 16 && !dty.is_decimal && !dty.is_vector))
             pinned = 1;
         if (dty.kind == TY_INT && dty.width == 16)
             pinned = 1;
@@ -11128,6 +11133,8 @@ static void lower_stmt(IRFunction *fn, IRSymTable *st, const Stmt *s,
         } else {
             v = new_value(fn);
             emit_inst_w(fn, IR_ALLOCA, v, -1, -1, 0, dw, du, s->loc);
+            if (dty.kind == TY_FLOAT)
+                set_value_float(fn, v, dty.is_decimal ? 2 : 1);
         }
         irsymtable_push(st, s->u.decl.name, v, pinned, dty);
         ir_add_dbg_var(fn, s->u.decl.name, s->loc, IR_DBG_LOCAL, dty, v, -1);

@@ -1060,17 +1060,32 @@ static void emit_indirect_call(Buffer *b, int reg) {
 /* ================================================================== */
 /* x87 FPU emission — long double (80-bit extended, width 16)          */
 /*                                                                      */
-/* Long doubles never occupy XMM registers.  Each lives in a dedicated
- * 16-byte stack slot (ld_off[v]) and moves through x87 st0: we `fldt` a
- * slot to load into st0, `fstpt` to store st0 back and pop.  Every ld
- * operation ends with st0 empty (the `*p` pop instructions + fstpt clear
- * the x87 stack).                                                      */
+/* Long doubles never occupy XMM registers.  Each SSA ld value has a
+ * 16-byte home (ld_off[v]) and may also live in the x87 register stack.
+ * Codegen tracks a multi-depth stack (up to 8) of SSA ids so loop-carried
+ * values and hot constants can stay in st(i) across a backedge — matching
+ * gcc's fxch-based shape.  Homes are synced before edges that leave the
+ * residency region; exit paths discard the register stack with fstp.     */
 /*                                                                      */
 /* x87 memory operands use the `/r` encoding: opcode DB (low) with the
  * reg field of ModRM selecting the operation (0=fild, 1=fisttp, 5=fldt,
  * 7=fstpt).  To keep ModRM simple we materialize each slot's address
  * into a GP scratch register first, then encode mod=00 rm=scratch.      */
 /* ================================================================== */
+
+#define X87_MAX_DEPTH 8
+
+typedef struct {
+    int v[X87_MAX_DEPTH]; /* v[0] = st(0) top; v[depth-1] = deepest */
+    int depth;
+} X87State;
+
+typedef struct {
+    size_t patch_at;
+    size_t after;
+    int target_lab;
+    X87State st;
+} X87FlushStub;
 
 /* fldt m80real  →  DB /5 [mod=00 reg=5 rm=scratch].  Load 10-byte
  * extended from [scratch] into st0 (pushes the x87 stack).  `scratch` must
@@ -1094,6 +1109,18 @@ static void emit_x87_arith_pop(Buffer *b, int op) {
     emit_byte(b, (uint8_t)op);
 }
 
+/* fadd/fmul/fsub/fdiv st0, st(i)  →  D8 C0+i / C8+i / E0+i / F0+i (no pop). */
+static void emit_x87_arith_sti(Buffer *b, int op_base, int i) {
+    emit_byte(b, 0xD8);
+    emit_byte(b, (uint8_t)(op_base + (i & 7)));
+}
+
+/* faddp/fmulp/fsubp/fdivp st(i), st0  →  DE C0+i / C8+i / E0+i / F0+i. */
+static void emit_x87_arith_pop_sti(Buffer *b, int op_base, int i) {
+    emit_byte(b, 0xDE);
+    emit_byte(b, (uint8_t)(op_base + (i & 7)));
+}
+
 /* fstpt [rsp]  →  DB /7 [mod=00 reg=7 rm=4 SIB=0x24].  Store st0 to a 16-byte
  * slot at [rsp] and pop.  Used to push long-double call args. */
 static void emit_x87_fstpt_rsp(Buffer *b) {
@@ -1107,6 +1134,24 @@ static void emit_x87_fstpt_rsp(Buffer *b) {
 static void emit_x87_fcomip(Buffer *b) {
     emit_byte(b, 0xDF);
     emit_byte(b, 0xF1);
+}
+
+/* fxch st(i) → D9 C8+i */
+static void emit_x87_fxch(Buffer *b, int i) {
+    emit_byte(b, 0xD9);
+    emit_byte(b, (uint8_t)(0xC8 + (i & 7)));
+}
+
+/* fld st(i) → D9 C0+i (duplicate st(i) onto top) */
+static void emit_x87_fld_sti(Buffer *b, int i) {
+    emit_byte(b, 0xD9);
+    emit_byte(b, (uint8_t)(0xC0 + (i & 7)));
+}
+
+/* fstp st(0) → DD D8 */
+static void emit_x87_fstp_st0(Buffer *b) {
+    emit_byte(b, 0xDD);
+    emit_byte(b, 0xD8);
 }
 
 /* Forward declarations: these helpers live later in the file (with the other
@@ -1240,6 +1285,83 @@ static void emit_ld_load_op(Buffer *b, EmitModule *out, const IRFunction *fn,
         emit_ld_load(b, v, ld_off);
 }
 
+
+/* ---- Multi-slot x87 register stack -------------------------------- */
+
+static void x87_clear(X87State *st) {
+    st->depth = 0;
+    for (int i = 0; i < X87_MAX_DEPTH; i++) st->v[i] = -1;
+}
+
+static int x87_find(const X87State *st, int val) {
+    if (val < 0) return -1;
+    for (int i = 0; i < st->depth; i++)
+        if (st->v[i] == val) return i;
+    return -1;
+}
+
+static void x87_fxch_state(Buffer *b, X87State *st, int i) {
+    if (i <= 0 || i >= st->depth) return;
+    emit_x87_fxch(b, i);
+    int t = st->v[0];
+    st->v[0] = st->v[i];
+    st->v[i] = t;
+}
+
+/* Pop st0: store non-const to home (or discard const). */
+static void x87_pop(Buffer *b, X87State *st, const int *ld_off,
+                    const IRFunction *fn, const int *ssa_def) {
+    if (st->depth <= 0) return;
+    int top = st->v[0];
+    if (top >= 0 && ld_is_const(fn, ssa_def, top))
+        emit_x87_fstp_st0(b);
+    else if (top >= 0 && ld_off && ld_off[top] != 0)
+        emit_x87_fstpt_disp(b, REG_RBP, ld_off[top]);
+    else if (top >= 0)
+        emit_x87_fstp_st0(b);
+    else
+        emit_x87_fstp_st0(b);
+    for (int i = 0; i < st->depth - 1; i++) st->v[i] = st->v[i + 1];
+    st->depth--;
+    st->v[st->depth] = -1;
+}
+
+static void x87_flush_all(Buffer *b, X87State *st, const int *ld_off,
+                          const IRFunction *fn, const int *ssa_def) {
+    while (st->depth > 0)
+        x87_pop(b, st, ld_off, fn, ssa_def);
+}
+
+/* Record that an fld/fild/const just pushed `val` as the new st0. */
+static void x87_note_push(X87State *st, int val) {
+    if (st->depth >= X87_MAX_DEPTH) {
+        /* Should have flushed before overflowing; drop deepest tracking. */
+        st->depth = X87_MAX_DEPTH - 1;
+    }
+    for (int i = st->depth; i > 0; i--) st->v[i] = st->v[i - 1];
+    st->v[0] = val;
+    st->depth++;
+}
+
+
+/* st0 was popped by an instruction (faddp / fisttp / fstpt). */
+static void x87_note_pop(X87State *st) {
+    if (st->depth <= 0) return;
+    for (int i = 0; i < st->depth - 1; i++) st->v[i] = st->v[i + 1];
+    st->depth--;
+    st->v[st->depth] = -1;
+}
+
+
+
+
+
+static void x87_rename(X87State *st, int from, int to) {
+    if (from < 0 || to < 0) return;
+    for (int i = 0; i < st->depth; i++)
+        if (st->v[i] == from) st->v[i] = to;
+}
+
 /* True when inst references SSA value v as an operand. */
 static int x87_inst_uses_v(const IRInst *n, int v) {
     if (n->a == v || n->b == v) return 1;
@@ -1279,28 +1401,12 @@ static int x87_is_st0_consumer(const IRInst *n, int dst) {
     }
 }
 
-/* Flush st0 (and optional st1 underneath) to home slots. */
-static void x87_flush_stack(Buffer *b, int *st0_v, int *st1_v, const int *ld_off,
+/* Compat: flush entire stack (old st0/st1 API). */
+static void x87_flush_stack(Buffer *b, X87State *st, const int *ld_off,
                             const IRFunction *fn, const int *ssa_def) {
-    if (*st0_v >= 0) {
-        if (ld_is_const(fn, ssa_def, *st0_v)) {
-            emit_byte(b, 0xDD); emit_byte(b, 0xD8); /* fstp %st(0) */
-        } else {
-            emit_ld_store(b, *st0_v, ld_off);
-        }
-        *st0_v = -1;
-    }
-    if (st1_v && *st1_v >= 0) {
-        if (ld_is_const(fn, ssa_def, *st1_v)) {
-            emit_byte(b, 0xDD); emit_byte(b, 0xD8);
-        } else {
-            emit_ld_store(b, *st1_v, ld_off);
-        }
-        *st1_v = -1;
-    }
+    x87_flush_all(b, st, ld_off, fn, ssa_def);
 }
 
-/* Compat wrapper: most call sites only track st0. */
 /* True when a later instruction in this block consumes `dst` from st0.
  * Intervening GP arithmetic is fine (x87 is independent of the integer unit). */
 static int x87_later_consumer(const IRFunction *fn, const char *skip_body,
@@ -1320,12 +1426,36 @@ static int x87_later_consumer(const IRFunction *fn, const char *skip_body,
     return 0;
 }
 
-/* Keep in st0 when the sole use is a later ld consumer in this BB. */
+/* Keep in st0 when the sole use is a later ld consumer in this BB,
+ * OR when the next real use is an IR_COPY of dst (phi writeback) that we
+ * can rename on the stack and carry across a backedge. */
 static int x87_can_keep_st0(const IRFunction *fn, const char *skip_body,
                             const char *fused_skip, const int *raw_uses,
                             size_t j, int dst) {
-    if (!raw_uses || dst < 0 || raw_uses[dst] != 1) return 0;
-    return x87_later_consumer(fn, skip_body, fused_skip, j, dst);
+    if (dst < 0) return 0;
+    if (raw_uses && raw_uses[dst] == 1
+        && x87_later_consumer(fn, skip_body, fused_skip, j, dst))
+        return 1;
+    /* Look for COPY dst' = dst before a BR/CBR — keep for residency. */
+    size_t k = j + 1;
+    while (k < fn->insts.len) {
+        const IRInst *sk = &fn->insts.data[k];
+        if (sk->op == IR_DBG_VALUE) { k++; continue; }
+        if (skip_body && skip_body[k]) { k++; continue; }
+        if (fused_skip && fused_skip[k]) { k++; continue; }
+        if (sk->op == IR_COPY && sk->a == dst && value_is_ld(fn, sk->dst))
+            return 1;
+        if (x87_is_barrier(sk)) {
+            /* BR/CBR: keep if this value is still on a live path into a COPY
+             * in this block before the branch (already handled) or if uses
+             * remain — prefer keep and let branch logic mirror homes. */
+            return raw_uses && raw_uses[dst] >= 1;
+        }
+        if (x87_inst_uses_v(sk, dst))
+            return x87_is_st0_consumer(sk, dst);
+        k++;
+    }
+    return 0;
 }
 
 /* Upcoming sole use of `dst` is commutative FADD/FMUL with `other` as the
@@ -10462,11 +10592,46 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             num_patches++; \
         } while (0)
 
-        /* SSA values live in st0 / st1 within this basic block, or -1.
-         * st1 is only set when we push on top of a kept st0 (fild/fldt).
-         * Flushed at every block boundary / call so predecessors agree. */
-        int x87_st0_v = -1;
-        int x87_st1_v = -1;
+        /* Multi-slot x87 stack: SSA ids in st(0)..st(depth-1).  Kept across
+         * loop backedges; mirrored to ld_off homes before exit edges. */
+        X87State x87;
+        x87_clear(&x87);
+        X87FlushStub *x87_stubs = NULL;
+        int nx87_stubs = 0, cap_x87_stubs = 0;
+        /* Labels that have a textual backedge (branch after the LABEL). */
+        char *x87_loop_hdr = NULL;
+        if (nlabels > 0) {
+            int *lab_at = xmalloc((size_t)nlabels * sizeof(int));
+            x87_loop_hdr = xmalloc((size_t)nlabels);
+            for (int L = 0; L < nlabels; L++) {
+                lab_at[L] = -1;
+                x87_loop_hdr[L] = 0;
+            }
+            for (size_t ji = 0; ji < fn->insts.len; ji++) {
+                const IRInst *in = &fn->insts.data[ji];
+                if (in->op == IR_LABEL && in->imm >= 0 && in->imm < nlabels)
+                    lab_at[in->imm] = (int)ji;
+            }
+            for (size_t ji = 0; ji < fn->insts.len; ji++) {
+                const IRInst *in = &fn->insts.data[ji];
+                if (in->op == IR_BR) {
+                    int lab = (int)in->imm;
+                    if (lab >= 0 && lab < nlabels && lab_at[lab] >= 0
+                        && (int)ji > lab_at[lab])
+                        x87_loop_hdr[lab] = 1;
+                } else if (in->op == IR_CBR) {
+                    int t = (int)in->imm, f = (int)in->b;
+                    if (t >= 0 && t < nlabels && lab_at[t] >= 0
+                        && (int)ji > lab_at[t])
+                        x87_loop_hdr[t] = 1;
+                    if (f >= 0 && f < nlabels && lab_at[f] >= 0
+                        && (int)ji > lab_at[f])
+                        x87_loop_hdr[f] = 1;
+                }
+            }
+            free(lab_at);
+        }
+
         /* SSA value left in RAX for a ret_only def (no home shuttle). */
         int rax_holder = -1;
 
@@ -11276,17 +11441,25 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
 
             case IR_COPY: {
                 if (value_is_ld(fn, inst->dst) || (inst->a >= 0 && value_is_ld(fn, inst->a))) {
-                    if (x87_st0_v != inst->a) {
-                        if (x87_st0_v >= 0)
-                            x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v, ld_off, fn, ssa_def);
-                        emit_ld_load_op(&out->text, out, fn, ssa_def, inst->a, ld_off);
+                    int src = inst->a;
+                    int idx = x87_find(&x87, src);
+                    if (idx < 0) {
+                        if (x87.depth >= X87_MAX_DEPTH)
+                            x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
+                        emit_ld_load_op(&out->text, out, fn, ssa_def, src, ld_off);
+                        x87_note_push(&x87, src);
+                        idx = 0;
                     }
-                    if (x87_can_keep_st0(fn, skip_body, fused_skip, raw_uses,
-                                         j, inst->dst)) {
-                        x87_st0_v = inst->dst;
-                    } else {
-                        emit_ld_store(&out->text, inst->dst, ld_off);
-                        x87_st0_v = -1;
+                    /* Rename src → dst on the stack (phi writeback / move). */
+                    x87_rename(&x87, src, inst->dst);
+                    /* Keep resident whenever possible; mirror happens at edges. */
+                    if (!x87_can_keep_st0(fn, skip_body, fused_skip, raw_uses,
+                                          j, inst->dst)
+                        && x87_find(&x87, inst->dst) >= 0
+                        && !(raw_uses && raw_uses[inst->dst] >= 1)) {
+                        /* Dead — pop if top. */
+                        if (x87.depth > 0 && x87.v[0] == inst->dst)
+                            x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
                     }
                     break;
                 }
@@ -11617,18 +11790,33 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
 
             case IR_LOAD: {
                 if (value_is_ld(fn, inst->dst) || (inst->a >= 0 && value_is_ld(fn, inst->a))) {
-                    if (x87_st0_v != inst->a) {
-                        if (x87_st0_v >= 0)
-                            x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v, ld_off, fn, ssa_def);
-                        emit_ld_load_op(&out->text, out, fn, ssa_def, inst->a, ld_off);
-                    }
+                    {
+    int __ix = x87_find(&x87, inst->a);
+    if (__ix > 0) x87_fxch_state(&out->text, &x87, __ix);
+    else if (__ix < 0) {
+        if (x87.depth >= X87_MAX_DEPTH)
+            x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
+        emit_ld_load_op(&out->text, out, fn, ssa_def, inst->a, ld_off);
+        x87_note_push(&x87, inst->a);
+    }
+}
                     if (x87_can_keep_st0(fn, skip_body, fused_skip, raw_uses,
                                          j, inst->dst)) {
-                        x87_st0_v = inst->dst;
-                    } else {
-                        emit_ld_store(&out->text, inst->dst, ld_off);
-                        x87_st0_v = -1;
-                    }
+    if (x87.depth > 0) x87.v[0] = inst->dst;
+    else x87_note_push(&x87, inst->dst);
+} else {
+    if (x87.depth > 0 && x87.v[0] != inst->dst)
+        x87_note_push(&x87, inst->dst);
+    /* Prefer residency when live; only force home if clearly dead. */
+    if (!(raw_uses && raw_uses[inst->dst] > 0)) {
+        if (x87.depth > 0 && x87.v[0] == inst->dst)
+            x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
+        else
+            emit_ld_store(&out->text, inst->dst, ld_off);
+    } else if (x87.depth > 0) {
+        x87.v[0] = inst->dst;
+    }
+}
                     break;
                 }
                 /* Pinned alloca (address-taken / asm output): always reload
@@ -11668,13 +11856,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
 
             case IR_STORE: {
                 if ((inst->a >= 0 && value_is_ld(fn, inst->a)) || (inst->b >= 0 && value_is_ld(fn, inst->b))) {
-                    if (x87_st0_v != inst->b) {
-                        if (x87_st0_v >= 0)
-                            x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v, ld_off, fn, ssa_def);
-                        emit_ld_load_op(&out->text, out, fn, ssa_def, inst->b, ld_off);
-                    }
+                    {
+    int __ix = x87_find(&x87, inst->b);
+    if (__ix > 0) x87_fxch_state(&out->text, &x87, __ix);
+    else if (__ix < 0) {
+        if (x87.depth >= X87_MAX_DEPTH)
+            x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
+        emit_ld_load_op(&out->text, out, fn, ssa_def, inst->b, ld_off);
+        x87_note_push(&x87, inst->b);
+    }
+}
                     emit_ld_store(&out->text, inst->a, ld_off);
-                    x87_st0_v = -1;
+                    x87_note_pop(&x87);
                     break;
                 }
                 if ((inst->a >= 0 && value_is_float_class(fn, inst->a)) || (inst->b >= 0 && value_is_float_class(fn, inst->b))) {
@@ -11876,7 +12069,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_JMP_PTR: {
-                x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v, ld_off, fn, ssa_def);
+                x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 /* goto *ptr — emit `jmp *r11` (FF /4 with ModRM 0xE3).
                  * We load the pointer into R11 first. */
                 ensure_reg(&out->text, inst->a, REG_R11, ra);
@@ -11888,7 +12081,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_BR_TABLE: {
-                x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v, ld_off, fn, ssa_def);
+                x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 /* Dense switch: bounds already checked.  Emit
                  *   lea rdx, table(%rip)
                  *   movsxd rax, [rdx+rax*4]
@@ -12133,13 +12326,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     ptr_r = ensure_ptr(&out->text, inst->a, ra,
                                        inst->width <= 8 && !value_is_ld(fn, inst->dst));
                 if (value_is_ld(fn, inst->dst)) {
-                    int push = (x87_st0_v >= 0 && x87_st1_v < 0
+                    int push = (x87.depth == 1
                                 && x87_push_on_other(fn, skip_body, fused_skip,
                                                     raw_uses, j, inst->dst,
-                                                    x87_st0_v));
-                    if (x87_st0_v >= 0 && !push)
-                        x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v,
-                                        ld_off, fn, ssa_def);
+                                                    x87.v[0]));
+                    if (x87.depth > 0 && !push)
+                        x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                     if (folded)
                         emit_x87_fldt_disp(&out->text, REG_RBP, ptr_off);
                     else {
@@ -12147,16 +12339,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         emit_modrm(&out->text, 0, 5, ptr_r & 7);
                     }
                     if (push) {
-                        x87_st1_v = x87_st0_v;
-                        x87_st0_v = inst->dst;
+                        x87_note_push(&x87, inst->dst);
                     } else if (x87_can_keep_st0(fn, skip_body, fused_skip, raw_uses,
                                                 j, inst->dst)) {
-                        x87_st0_v = inst->dst;
-                        x87_st1_v = -1;
+                        x87_note_push(&x87, inst->dst);
                     } else {
-                        emit_ld_store(&out->text, inst->dst, ld_off);
-                        x87_st0_v = -1;
-                        x87_st1_v = -1;
+                        x87_note_push(&x87, inst->dst);
+                        if (!(raw_uses && raw_uses[inst->dst] > 0))
+                            x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
                     }
                 } else if (value_is_float_class(fn, inst->dst)) {
                     int dst_xmm = dr >= 0 ? dr : XMM_SCRATCH0;
@@ -12386,11 +12576,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     break;
                 }
                 if (value_is_ld(fn, inst->b)) {
-                    if (x87_st0_v != inst->b) {
-                        if (x87_st0_v >= 0)
-                            x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v, ld_off, fn, ssa_def);
-                        emit_ld_load_op(&out->text, out, fn, ssa_def, inst->b, ld_off);
-                    }
+                    {
+    int __ix = x87_find(&x87, inst->b);
+    if (__ix > 0) x87_fxch_state(&out->text, &x87, __ix);
+    else if (__ix < 0) {
+        if (x87.depth >= X87_MAX_DEPTH)
+            x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
+        emit_ld_load_op(&out->text, out, fn, ssa_def, inst->b, ld_off);
+        x87_note_push(&x87, inst->b);
+    }
+}
                     if (folded)
                         emit_x87_fstpt_disp(&out->text, REG_RBP, ptr_off);
                     else {
@@ -12398,7 +12593,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         emit_byte(&out->text, 0xDB);
                         emit_modrm(&out->text, 0, 7, REG_RCX & 7);
                     }
-                    x87_st0_v = -1; /* fstpt popped */
+                    x87_note_pop(&x87); /* fstpt popped */
                 } else if (value_is_float_class(fn, inst->b)) {
                     ensure_reg_xmm(&out->text, inst->b, XMM_SCRATCH0, ra_xmm,
                                    gp_spill_area);
@@ -13169,14 +13364,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_LABEL: {
-                x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v,
-                                ld_off, fn, ssa_def);
-                /* A label is a join: a back-edge may arrive without
-                 * having just stored the forwarded spill.  Clearing here
-                 * forces the next emit_load_spill to reload from the frame
-                 * instead of emitting `mov %src, %dst` that would be wrong
-                 * on the back-edge (cfg_rpo's inner loop over already-
-                 * visited successors). */
+                /* Keep residency only at loop headers (backedge targets).
+                 * Other joins flush so diamond/abs paths stay in sync. */
+                int keep_lbl = (inst->imm >= 0 && inst->imm < nlabels
+                                && x87_loop_hdr && x87_loop_hdr[inst->imm]
+                                && x87.depth > 0);
+                if (!keep_lbl)
+                    x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 spill_fwd_hold = 0;
                 last_mov_hold = 0;
                 spill_fwd_clear();
@@ -13187,8 +13381,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_BR: {
-                x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v,
-                                ld_off, fn, ssa_def);
+                if (x87.depth > 0) {
+                    int br_lab = (int)inst->imm;
+                    int br_back = (br_lab >= 0 && br_lab < nlabels
+                                  && label_off[br_lab] != (size_t)-1);
+                    if (!br_back)
+                        x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
+                    /* else keep stack across backedge */
+                }
+
                 /* Fall-through: next real insn is the target label.
                  * Skip IR_DBG_VALUE — markers emit no bytes, so -g must
                  * not force a jmp that plain builds omit. */
@@ -13211,9 +13412,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_CBR: {
-                x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v,
-                                ld_off, fn, ssa_def);
                 /* CBR: a = cond, imm = true_label, b = false_label.
+                 * LD residency: keep x87 across backedge / header fall-through;
+                 * flush only on the exit edge (inline or out-of-line stub).
                  * Fused compare: `cmp a,b; j<cc> true; jmp false`.
                  * Fused overflow: CF/OF still live from ADDO/SUBO/MULO —
                  * jc/jo directly (no setcc+test).  Else test 0/1 cond.
@@ -13351,45 +13552,111 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 int false_fall = (ncbr < fn->insts.len
                                   && fn->insts.data[ncbr].op == IR_LABEL
                                   && (int)fn->insts.data[ncbr].imm == inst->b);
-                if (true_fall) {
-                    /* j<inv> false; fall into true. */
-                    int tlab = (int)inst->b;
-                    if (tlab >= 0 && tlab < nlabels
-                        && label_off[tlab] != (size_t)-1
-                        && emit_jcc_short_to(&out->text, (uint8_t)(cc ^ 1),
-                                             label_off[tlab]))
-                        break;
+                int tlab_c = (int)inst->imm;
+                int flab_c = (int)inst->b;
+                int true_back = (tlab_c >= 0 && tlab_c < nlabels
+                                 && label_off[tlab_c] != (size_t)-1);
+                int false_back = (flab_c >= 0 && flab_c < nlabels
+                                  && label_off[flab_c] != (size_t)-1);
+                int keep = (x87.depth > 0);
+                int true_hdr = (tlab_c >= 0 && tlab_c < nlabels
+                                && x87_loop_hdr && x87_loop_hdr[tlab_c]);
+
+                if (keep && true_fall && true_hdr && !false_back) {
+                    /* Header entry: fall through with live stack; exit via
+                     * out-of-line flush stub to false. */
                     size_t p1 = emit_jcc_rel32(&out->text, (uint8_t)(cc ^ 1));
                     size_t a1 = out->text.len;
-                    ADD_PATCH(p1, inst->b, a1);
-                } else if (false_fall) {
-                    /* j<cc> true; fall into false. */
-                    int tlab = (int)inst->imm;
-                    if (tlab >= 0 && tlab < nlabels
-                        && label_off[tlab] != (size_t)-1
-                        && emit_jcc_short_to(&out->text, cc, label_off[tlab]))
-                        break;
-                    size_t p1 = emit_jcc_rel32(&out->text, cc);
-                    size_t a1 = out->text.len;
-                    ADD_PATCH(p1, inst->imm, a1);
-                } else {
-                    int tlab = (int)inst->imm;
-                    if (!(tlab >= 0 && tlab < nlabels
-                          && label_off[tlab] != (size_t)-1
-                          && emit_jcc_short_to(&out->text, cc,
-                                               label_off[tlab]))) {
+                    if (nx87_stubs >= cap_x87_stubs) {
+                        cap_x87_stubs = cap_x87_stubs ? cap_x87_stubs * 2 : 4;
+                        x87_stubs = xrealloc(x87_stubs,
+                                             (size_t)cap_x87_stubs * sizeof(*x87_stubs));
+                    }
+                    x87_stubs[nx87_stubs].patch_at = p1;
+                    x87_stubs[nx87_stubs].after = a1;
+                    x87_stubs[nx87_stubs].target_lab = flab_c;
+                    x87_stubs[nx87_stubs].st = x87;
+                    nx87_stubs++;
+                } else if (keep && false_fall && true_back && true_hdr) {
+                    /* Latch: jcc keep to header; flush then fall to exit. */
+                    if (!emit_jcc_short_to(&out->text, cc, label_off[tlab_c])) {
                         size_t p1 = emit_jcc_rel32(&out->text, cc);
                         size_t a1 = out->text.len;
                         ADD_PATCH(p1, inst->imm, a1);
                     }
-                    int flab = (int)inst->b;
-                    if (flab >= 0 && flab < nlabels
-                        && label_off[flab] != (size_t)-1
-                        && emit_jmp_short_to(&out->text, label_off[flab]))
-                        break;
-                    size_t p2 = emit_jmp_rel32(&out->text);
-                    size_t a2 = out->text.len;
-                    ADD_PATCH(p2, inst->b, a2);
+                    x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
+                } else if (keep && true_back && true_hdr && !false_back && !true_fall && !false_fall) {
+                    if (!emit_jcc_short_to(&out->text, cc, label_off[tlab_c])) {
+                        size_t p1 = emit_jcc_rel32(&out->text, cc);
+                        size_t a1 = out->text.len;
+                        ADD_PATCH(p1, inst->imm, a1);
+                    }
+                    x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
+                    if (!(flab_c >= 0 && flab_c < nlabels
+                          && label_off[flab_c] != (size_t)-1
+                          && emit_jmp_short_to(&out->text, label_off[flab_c]))) {
+                        size_t p2 = emit_jmp_rel32(&out->text);
+                        size_t a2 = out->text.len;
+                        ADD_PATCH(p2, inst->b, a2);
+                    }
+                } else if (keep && false_back && !true_back && !true_fall && !false_fall
+                           && flab_c >= 0 && flab_c < nlabels
+                           && x87_loop_hdr && x87_loop_hdr[flab_c]) {
+                    if (!emit_jcc_short_to(&out->text, (uint8_t)(cc ^ 1),
+                                           label_off[flab_c])) {
+                        size_t p1 = emit_jcc_rel32(&out->text, (uint8_t)(cc ^ 1));
+                        size_t a1 = out->text.len;
+                        ADD_PATCH(p1, inst->b, a1);
+                    }
+                    x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
+                    if (!(tlab_c >= 0 && tlab_c < nlabels
+                          && label_off[tlab_c] != (size_t)-1
+                          && emit_jmp_short_to(&out->text, label_off[tlab_c]))) {
+                        size_t p2 = emit_jmp_rel32(&out->text);
+                        size_t a2 = out->text.len;
+                        ADD_PATCH(p2, inst->imm, a2);
+                    }
+                } else {
+                    if (x87.depth > 0)
+                        x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
+                    if (true_fall) {
+                        int tlab = (int)inst->b;
+                        if (tlab >= 0 && tlab < nlabels
+                            && label_off[tlab] != (size_t)-1
+                            && emit_jcc_short_to(&out->text, (uint8_t)(cc ^ 1),
+                                                 label_off[tlab]))
+                            break;
+                        size_t p1 = emit_jcc_rel32(&out->text, (uint8_t)(cc ^ 1));
+                        size_t a1 = out->text.len;
+                        ADD_PATCH(p1, inst->b, a1);
+                    } else if (false_fall) {
+                        int tlab = (int)inst->imm;
+                        if (tlab >= 0 && tlab < nlabels
+                            && label_off[tlab] != (size_t)-1
+                            && emit_jcc_short_to(&out->text, cc, label_off[tlab]))
+                            break;
+                        size_t p1 = emit_jcc_rel32(&out->text, cc);
+                        size_t a1 = out->text.len;
+                        ADD_PATCH(p1, inst->imm, a1);
+                    } else {
+                        int tlab = (int)inst->imm;
+                        if (!(tlab >= 0 && tlab < nlabels
+                              && label_off[tlab] != (size_t)-1
+                              && emit_jcc_short_to(&out->text, cc,
+                                                   label_off[tlab]))) {
+                            size_t p1 = emit_jcc_rel32(&out->text, cc);
+                            size_t a1 = out->text.len;
+                            ADD_PATCH(p1, inst->imm, a1);
+                        }
+                        int flab = (int)inst->b;
+                        if (flab >= 0 && flab < nlabels
+                            && label_off[flab] != (size_t)-1
+                            && emit_jmp_short_to(&out->text, label_off[flab]))
+                            break;
+                        size_t p2 = emit_jmp_rel32(&out->text);
+                        size_t a2 = out->text.len;
+                        ADD_PATCH(p2, inst->b, a2);
+                    }
                 }
                 break;
             }
@@ -13400,7 +13667,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 break;
 
             case IR_CALL: {
-                x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v, ld_off, fn, ssa_def);
+                x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 /* Arm64 memory barrier.  x86 keeps the historical no-op. */
                 if (inst->call_name && strcmp(inst->call_name, "__fakecc_dmb") == 0)
                     break;
@@ -14103,7 +14370,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             emit_ld_load_op(&out->text, out, fn, ssa_def,
                                             inst->call_args[k], ld_off);
                             emit_x87_fstpt_disp(&out->text, REG_RSP, off);
-                            x87_st0_v = -1;
+                            x87_note_pop(&x87);
                         } else if (call_arg_blob_bytes(inst, k)) {
                             emit_memcpy_to_addr(&out->text, REG_RSP, off,
                                                 inst->call_args[k], ra,
@@ -14165,7 +14432,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                         inst->call_args[found], ld_off);
                         emit_sub_rsp_imm32(&out->text, 16);
                         emit_x87_fstpt_rsp(&out->text);
-                        x87_st0_v = -1;
+                        x87_note_pop(&x87);
                         slot -= 2;
                     } else if (call_arg_blob_bytes(inst, found)) {
                         int bn = call_arg_blob_bytes(inst, found);
@@ -14536,11 +14803,21 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     /* long double result comes back in st0 (SysV ld ABI). */
                     if (x87_can_keep_st0(fn, skip_body, fused_skip, raw_uses,
                                          j, inst->dst)) {
-                        x87_st0_v = inst->dst;
-                    } else {
-                        emit_ld_store(&out->text, inst->dst, ld_off);
-                        x87_st0_v = -1;
-                    }
+    if (x87.depth > 0) x87.v[0] = inst->dst;
+    else x87_note_push(&x87, inst->dst);
+} else {
+    if (x87.depth > 0 && x87.v[0] != inst->dst)
+        x87_note_push(&x87, inst->dst);
+    /* Prefer residency when live; only force home if clearly dead. */
+    if (!(raw_uses && raw_uses[inst->dst] > 0)) {
+        if (x87.depth > 0 && x87.v[0] == inst->dst)
+            x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
+        else
+            emit_ld_store(&out->text, inst->dst, ld_off);
+    } else if (x87.depth > 0) {
+        x87.v[0] = inst->dst;
+    }
+}
                 } else if (inst->dst >= 0 && value_is_float_class(fn, inst->dst)) {
                     /* Float result comes back in XMM0 (SysV float ABI).  Move
                      * it to dst's XMM home, or spill.  Void: dst == -1. */
@@ -14610,9 +14887,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                  * owns control flow (jmp/iretq/sysretq/ret). */
                 if (fn->is_naked) break;
                 /* x87_pair / scalar ld paths reload into st0 below. */
-                if (x87_st0_v >= 0 && !(inst->a >= 0 && x87_st0_v == inst->a
+                if (x87.depth > 0 && !(inst->a >= 0 && x87.v[0] == inst->a
                                        && value_is_ld(fn, inst->a) && !inst->x87_pair))
-                    x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v, ld_off, fn, ssa_def);
+                    x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 /* Void function: bare `return;` — no value in a.
                  * SysV multi-eightbyte returns: INTEGER eightbytes go to
                  * RAX then RDX; SSE eightbytes go to XMM0 then XMM1. */
@@ -14659,14 +14936,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                 } else if (inst->a != -1) {
                     if (value_is_ld(fn, inst->a)) {
-                        if (x87_st0_v != inst->a) {
-                            if (x87_st0_v >= 0)
-                                x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v, ld_off,
-                                              fn, ssa_def);
+                        int __ix = x87_find(&x87, inst->a);
+                        if (__ix > 0) x87_fxch_state(&out->text, &x87, __ix);
+                        else if (__ix < 0) {
+                            if (x87.depth >= X87_MAX_DEPTH)
+                                x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                             emit_ld_load_op(&out->text, out, fn, ssa_def,
                                             inst->a, ld_off);
+                            x87_note_push(&x87, inst->a);
                         }
-                        x87_st0_v = -1; /* ownership transferred to ABI */
+                        x87_note_pop(&x87); /* ownership transferred to ABI */
                     } else if (value_is_float_class(fn, inst->a))
                         ensure_reg_xmm(&out->text, inst->a, 0, ra_xmm,
                                        gp_spill_area); /* XMM0 */
@@ -14698,77 +14977,179 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             case IR_FMUL:
             case IR_FDIV: {
                 if (value_is_ld(fn, inst->dst)) {
-                    /* long double: fldt + faddp/fmulp (no m80 mem arith).
-                     * If both operands already sit in st0/st1 (push-on-top
-                     * from a prior keep across GP ops), just faddp. */
-                    int pop;
-                    switch (inst->op) {
-                    case IR_FADD: pop = 0xC1; break; /* faddp */
-                    case IR_FSUB: pop = 0xE9; break; /* fsubrp */
-                    case IR_FMUL: pop = 0xC9; break; /* fmulp */
-                    default:      pop = 0xF9; break; /* fdivp */
-                    }
+                    /* Multi-slot x87: prefer st(i) forms so a resident operand
+                     * is never duplicated with fld st(i)+faddp. */
                     int commutative = (inst->op == IR_FADD || inst->op == IR_FMUL);
-                    int both_on_stack = 0;
-                    if (x87_st0_v >= 0 && x87_st1_v >= 0
-                        && ((x87_st0_v == inst->a && x87_st1_v == inst->b)
-                            || (x87_st0_v == inst->b && x87_st1_v == inst->a))) {
-                        /* st0=one op, st1=other.  faddp/fmulp: st1 = st1 op st0.
-                         * Historical fsubrp: st1 = st0 - st1 (load a then b).
-                         * Match: want st0=b, st1=a for FSUB/FDIV. */
+                    int left = inst->a, right = inst->b;
+                    int op_base; /* low opcode nibble family for st(i) forms */
+                    switch (inst->op) {
+                    case IR_FADD: op_base = 0xC0; break;
+                    case IR_FMUL: op_base = 0xC8; break;
+                    case IR_FSUB: op_base = 0xE0; break;
+                    default:     op_base = 0xF0; break; /* FDIV */
+                    }
+                    uint32_t rf32 = 0; int rspec = 0;
+                    int right_f32 = commutative && ld_is_const(fn, ssa_def, right)
+                        && ld_const_as_f32(out, ld_const_name(fn, ssa_def, right), &rf32, &rspec);
+                    if (!right_f32 && commutative && ld_is_const(fn, ssa_def, left)
+                        && ld_const_as_f32(out, ld_const_name(fn, ssa_def, left), &rf32, &rspec)) {
+                        int tmp = left; left = right; right = tmp; right_f32 = 1;
+                    }
+
+                    if (right_f32) {
+                        int il = x87_find(&x87, left);
+                        if (il > 0) x87_fxch_state(&out->text, &x87, il);
+                        else if (il < 0) {
+                            while (x87.depth >= X87_MAX_DEPTH)
+                                x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
+                            emit_ld_load_op(&out->text, out, fn, ssa_def, left, ld_off);
+                            x87_note_push(&x87, left);
+                        }
+                        int fsym = emit_rodata_f32_sym(out, rf32);
+                        emit_byte(&out->text, 0xD8);
+                        emit_modrm(&out->text, 0, inst->op == IR_FMUL ? 1 : 0, 5);
+                        size_t patch = out->text.len;
+                        emit_int32(&out->text, 0);
+                        emit_module_add_reloc(out, patch, R_X86_64_PC32, fsym, -4);
+                        if (x87.depth > 0) x87.v[0] = inst->dst;
+                        break;
+                    }
+
+                    int il = x87_find(&x87, left);
+                    int ir = x87_find(&x87, right);
+                    int right_dying = raw_uses && right >= 0 && raw_uses[right] == 1;
+
+                    if (il >= 0 && ir >= 0) {
+                        if (commutative && right_dying) {
+                            /* st(k) = st(k) op st0; pop — consume right at st0. */
+                            if (ir != 0) x87_fxch_state(&out->text, &x87, ir);
+                            il = x87_find(&x87, left);
+                            if (il <= 0) {
+                                /* left became st0 somehow; swap back. */
+                                if (il == 0 && x87.depth >= 2)
+                                    x87_fxch_state(&out->text, &x87, 1);
+                                il = x87_find(&x87, left);
+                            }
+                            if (il > 0) {
+                                emit_x87_arith_pop_sti(&out->text, op_base, il);
+                                x87.v[il] = inst->dst;
+                                x87_note_pop(&x87);
+                            } else {
+                                /* Fallback: faddp st1 form after forcing order. */
+                                emit_x87_arith_pop(&out->text, op_base == 0xC0 ? 0xC1
+                                                   : op_base == 0xC8 ? 0xC9
+                                                   : op_base == 0xE0 ? 0xE1 : 0xF1);
+                                if (x87.depth >= 2) {
+                                    x87.v[1] = inst->dst;
+                                    x87_note_pop(&x87);
+                                } else if (x87.depth == 1) {
+                                    x87.v[0] = inst->dst;
+                                }
+                            }
+                        } else if (commutative) {
+                            /* Keep right; replace left in st0: fadd st(ir). */
+                            if (il != 0) x87_fxch_state(&out->text, &x87, il);
+                            ir = x87_find(&x87, right);
+                            if (ir > 0) {
+                                emit_x87_arith_sti(&out->text, op_base, ir);
+                                x87.v[0] = inst->dst;
+                            } else if (ir == 0) {
+                                /* same value both sides — rare. */
+                                emit_x87_arith_sti(&out->text, op_base, 0);
+                                x87.v[0] = inst->dst;
+                            }
+                        } else {
+                            /* Non-comm: st0=left, then need right. Prefer
+                             * push right + reverse-pop op into st1 slot. */
+                            if (il != 0) x87_fxch_state(&out->text, &x87, il);
+                            ir = x87_find(&x87, right);
+                            if (ir > 0) {
+                                emit_x87_fld_sti(&out->text, ir);
+                                x87_note_push(&x87, right);
+                            } else if (ir < 0) {
+                                emit_ld_load_op(&out->text, out, fn, ssa_def, right, ld_off);
+                                x87_note_push(&x87, right);
+                            }
+                            /* st0=right, st1=left: use reverse pop (fsubrp/fdivrp). */
+                            {
+                                int rpop = (inst->op == IR_FSUB) ? 0xE9
+                                         : (inst->op == IR_FDIV) ? 0xF9
+                                         : (op_base == 0xC0 ? 0xC1 : 0xC9);
+                                emit_x87_arith_pop(&out->text, rpop);
+                                if (x87.depth >= 2) {
+                                    x87.v[1] = inst->dst;
+                                    x87_note_pop(&x87);
+                                } else if (x87.depth == 1) {
+                                    x87.v[0] = inst->dst;
+                                }
+                            }
+                        }
+                        break;
+                    }
+
+                    /* One or both not resident: materialize without duplicating
+                     * a resident peer via fld st(i) when avoidable. */
+                    if (il < 0 && ir < 0) {
+                        while (x87.depth >= X87_MAX_DEPTH - 1)
+                            x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
+                        emit_ld_load_op(&out->text, out, fn, ssa_def, left, ld_off);
+                        x87_note_push(&x87, left);
+                        emit_ld_load_op(&out->text, out, fn, ssa_def, right, ld_off);
+                        x87_note_push(&x87, right);
+                        {
+                            int rpop = commutative ? (op_base == 0xC0 ? 0xC1 : 0xC9)
+                                     : (inst->op == IR_FSUB ? 0xE9 : 0xF9);
+                            emit_x87_arith_pop(&out->text, rpop);
+                            if (x87.depth >= 2) {
+                                x87.v[1] = inst->dst;
+                                x87_note_pop(&x87);
+                            }
+                        }
+                    } else if (il >= 0 && ir < 0) {
+                        if (il != 0) x87_fxch_state(&out->text, &x87, il);
+                        while (x87.depth >= X87_MAX_DEPTH)
+                            x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
+                        emit_ld_load_op(&out->text, out, fn, ssa_def, right, ld_off);
+                        x87_note_push(&x87, right);
+                        {
+                            int rpop = commutative ? (op_base == 0xC0 ? 0xC1 : 0xC9)
+                                     : (inst->op == IR_FSUB ? 0xE9 : 0xF9);
+                            emit_x87_arith_pop(&out->text, rpop);
+                            if (x87.depth >= 2) {
+                                x87.v[1] = inst->dst;
+                                x87_note_pop(&x87);
+                            }
+                        }
+                    } else { /* il < 0 && ir >= 0 */
                         if (commutative) {
-                            both_on_stack = 1;
-                        } else if (x87_st0_v == inst->b && x87_st1_v == inst->a) {
-                            both_on_stack = 1;
+                            if (ir != 0) x87_fxch_state(&out->text, &x87, ir);
+                            while (x87.depth >= X87_MAX_DEPTH)
+                                x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
+                            emit_ld_load_op(&out->text, out, fn, ssa_def, left, ld_off);
+                            x87_note_push(&x87, left);
+                            /* st0=left, st1=right: faddp -> right slot */
+                            emit_x87_arith_pop(&out->text, op_base == 0xC0 ? 0xC1 : 0xC9);
+                            if (x87.depth >= 2) {
+                                x87.v[1] = inst->dst;
+                                x87_note_pop(&x87);
+                            }
                         } else {
-                            /* wrong order for sub/div — spill and reload. */
-                            x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v,
-                                            ld_off, fn, ssa_def);
+                            while (x87.depth >= X87_MAX_DEPTH - 1)
+                                x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
+                            emit_ld_load_op(&out->text, out, fn, ssa_def, left, ld_off);
+                            x87_note_push(&x87, left);
+                            ir = x87_find(&x87, right);
+                            if (ir > 0) {
+                                emit_x87_fld_sti(&out->text, ir);
+                                x87_note_push(&x87, right);
+                            }
+                            emit_x87_arith_pop(&out->text,
+                                inst->op == IR_FSUB ? 0xE9 : 0xF9);
+                            if (x87.depth >= 2) {
+                                x87.v[1] = inst->dst;
+                                x87_note_pop(&x87);
+                            }
                         }
-                    }
-                    if (both_on_stack) {
-                        emit_x87_arith_pop(&out->text, pop);
-                        x87_st1_v = -1;
-                    } else {
-                        int left = inst->a, right = inst->b;
-                        if (commutative && x87_st0_v == inst->b
-                            && x87_st0_v != inst->a && x87_st1_v < 0) {
-                            left = inst->b;
-                            right = inst->a;
-                        }
-                        if (x87_st0_v == left && x87_st1_v < 0) {
-                            /* left already in st0 */
-                        } else {
-                            if (x87_st0_v >= 0 || x87_st1_v >= 0)
-                                x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v,
-                                                ld_off, fn, ssa_def);
-                            emit_ld_load_op(&out->text, out, fn, ssa_def, left,
-                                            ld_off);
-                        }
-                        uint32_t rf32 = 0;
-                        int rspec = 0;
-                        if (commutative && ld_is_const(fn, ssa_def, right)
-                            && ld_const_as_f32(out, ld_const_name(fn, ssa_def, right),
-                                               &rf32, &rspec)) {
-                            /* Direct m32 memory op onto st(0): fadds/fmuls [rip+disp32]. */
-                            int fsym = emit_rodata_f32_sym(out, rf32);
-                            emit_byte(&out->text, 0xD8);
-                            emit_modrm(&out->text, 0, inst->op == IR_FADD ? 0 : 1, 5);
-                            size_t patch = out->text.len;
-                            emit_int32(&out->text, 0);
-                            emit_module_add_reloc(out, patch, R_X86_64_PC32, fsym, -4);
-                        } else {
-                            emit_ld_load_op(&out->text, out, fn, ssa_def, right, ld_off);
-                            emit_x87_arith_pop(&out->text, pop);
-                        }
-                    }
-                    x87_st1_v = -1;
-                    if (x87_can_keep_st0(fn, skip_body, fused_skip, raw_uses,
-                                         j, inst->dst)) {
-                        x87_st0_v = inst->dst;
-                    } else {
-                        emit_ld_store(&out->text, inst->dst, ld_off);
-                        x87_st0_v = -1;
                     }
                     break;
                 }
@@ -14913,8 +15294,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * load order (LT/LE load a first; GT/GE load b first): see
                      * GCC cmplt/cmpgt.  Zero RDX before (xor clobbers flags). */
                     int is_lt_le = (inst->is_unsigned == 0 || inst->is_unsigned == 1);
-                    if (x87_st0_v >= 0)
-                        x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v, ld_off, fn, ssa_def);
+                    if (x87.depth > 0)
+                        x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                     emit_xor_rr(&out->text, REG_RDX);
                     if (is_lt_le) {
                         emit_ld_load_op(&out->text, out, fn, ssa_def, inst->a, ld_off);
@@ -14926,7 +15307,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     if (inst->is_unsigned >= 4) emit_xor_rr(&out->text, REG_RAX);
                     emit_x87_fcomip(&out->text);
                     emit_byte(&out->text, 0xDD); emit_byte(&out->text, 0xD8); /* fstp %st(0) */
-                    x87_st0_v = -1;
+                    x87_note_pop(&x87);
                     uint8_t cc;
                     switch (inst->is_unsigned) {
                     case 0: cc = 0x97; break; /* LT: a<b ↔ b>a → seta */
@@ -15021,30 +15402,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * of an upcoming commutative FADD/FMUL with this result,
                      * push on top (gcc: fild; fldt x; faddp — we do the
                      * reverse order which is fine for add/mul). */
-                    int push = (x87_st0_v >= 0 && x87_st1_v < 0
-                                && x87_push_on_other(fn, skip_body, fused_skip,
-                                                    raw_uses, j, inst->dst,
-                                                    x87_st0_v));
-                    if (x87_st0_v >= 0 && !push)
-                        x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v,
-                                        ld_off, fn, ssa_def);
+                    if (x87.depth >= X87_MAX_DEPTH)
+                        x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
                     int ah = gp_home(ra, inst->a);
                     int sr = (ah >= 0 && ah != REG_RSP) ? ah : REG_RAX;
                     if (sr != ah) ensure_reg(&out->text, inst->a, sr, ra);
                     emit_ld_from_gp_int_st0(&out->text, sr, inst->dst, ld_off,
                                             src_w, src_u);
-                    if (push) {
-                        x87_st1_v = x87_st0_v;
-                        x87_st0_v = inst->dst;
-                    } else if (x87_can_keep_st0(fn, skip_body, fused_skip, raw_uses,
-                                                j, inst->dst)) {
-                        x87_st0_v = inst->dst;
-                        x87_st1_v = -1;
-                    } else {
-                        emit_ld_store(&out->text, inst->dst, ld_off);
-                        x87_st0_v = -1;
-                        x87_st1_v = -1;
-                    }
+                    x87_note_push(&x87, inst->dst);
+                                        if (!(raw_uses && raw_uses[inst->dst] > 0)
+                        && !x87_can_keep_st0(fn, skip_body, fused_skip, raw_uses,
+                                             j, inst->dst))
+                        x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
                     break;
                 }
                 /* dst (float) = (float)a.  Load a into a GP scratch. */
@@ -15093,8 +15462,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     emit_mov_imm64(&out->text, REG_RAX,
                                    (int64_t)0x4000000000000000LL);
                     emit_store_rsp_off(&out->text, REG_RAX, 0);
-                    if (x87_st0_v >= 0)
-                        x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v, ld_off, fn, ssa_def);
+                    if (x87.depth > 0)
+                        x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                     emit_lea_rsp0(&out->text, REG_RCX);
                     emit_byte(&out->text, 0xDF);
                     emit_modrm(&out->text, 0, 5, REG_RCX & 7); /* fild qword */
@@ -15129,12 +15498,17 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * on the stack, fisttp dword to it, read into a GP reg.  Uses
                      * 8 bytes below rsp (SysV red zone is safe here).  Clobbers
                      * RAX/RCX/RDX. */
-                    if (x87_st0_v != inst->a) {
-                        if (x87_st0_v >= 0)
-                            x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v, ld_off, fn, ssa_def);
-                        emit_ld_load_op(&out->text, out, fn, ssa_def, inst->a, ld_off);
-                    }
-                    x87_st0_v = -1; /* fisttp will pop */
+                    {
+    int __ix = x87_find(&x87, inst->a);
+    if (__ix > 0) x87_fxch_state(&out->text, &x87, __ix);
+    else if (__ix < 0) {
+        if (x87.depth >= X87_MAX_DEPTH)
+            x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
+        emit_ld_load_op(&out->text, out, fn, ssa_def, inst->a, ld_off);
+        x87_note_push(&x87, inst->a);
+    }
+}
+                    x87_note_pop(&x87); /* fisttp will pop */
                     emit_sub_rsp_imm32(&out->text, 8);
                     /* lea rcx, [rsp] */
                     emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x8D);
@@ -15257,12 +15631,17 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * source is consumed, so reusing it as scratch is safe),
                      * load into XMM scratch → dst home. */
                     int dst_is_f32 = inst->width == 4;
-                    if (x87_st0_v != inst->a) {
-                        if (x87_st0_v >= 0)
-                            x87_flush_stack(&out->text, &x87_st0_v, &x87_st1_v, ld_off, fn, ssa_def);
-                        emit_ld_load_op(&out->text, out, fn, ssa_def, inst->a, ld_off);
-                    }
-                    x87_st0_v = -1; /* narrowing store pops */
+                    {
+    int __ix = x87_find(&x87, inst->a);
+    if (__ix > 0) x87_fxch_state(&out->text, &x87, __ix);
+    else if (__ix < 0) {
+        if (x87.depth >= X87_MAX_DEPTH)
+            x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
+        emit_ld_load_op(&out->text, out, fn, ssa_def, inst->a, ld_off);
+        x87_note_push(&x87, inst->a);
+    }
+}
+                    x87_note_pop(&x87); /* narrowing store pops */
                     emit_ld_addr(&out->text, REG_RCX, ld_off[inst->a]);
                     /* fstp dword/qword [rcx] — narrowing happens here, so the
                      * store size must match the destination's float width. */
@@ -15295,6 +15674,29 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (leave_in_rax)
                 rax_holder = inst->dst;
         } /* for insts */
+
+        /* Out-of-line x87 flush stubs for CBR exit edges that must not
+         * disturb header fall-through residency. */
+        for (int si = 0; si < nx87_stubs; si++) {
+            X87FlushStub *st = &x87_stubs[si];
+            size_t stub_off = out->text.len;
+            patch_rel32(&out->text, st->patch_at, stub_off);
+            X87State tmp = st->st;
+            x87_flush_stack(&out->text, &tmp, ld_off, fn, ssa_def);
+            int lab = st->target_lab;
+            if (lab >= 0 && lab < nlabels
+                && label_off[lab] != (size_t)-1
+                && emit_jmp_short_to(&out->text, label_off[lab])) {
+                /* short ok */
+            } else {
+                size_t p = emit_jmp_rel32(&out->text);
+                size_t a = out->text.len;
+                ADD_PATCH(p, lab, a);
+            }
+        }
+        free(x87_stubs);
+        x87_stubs = NULL;
+        nx87_stubs = 0;
 
         /* Fallthrough guard: if the function body can fall off the end without
          * hitting a terminator (return or branch), append an epilogue + ret so
@@ -15485,6 +15887,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             memcpy(out->text.data + p->patch_off, &rel32, 4);
         }
         free(patches);
+        free(x87_stubs);
+        free(x87_loop_hdr);
         free(label_off);
         free(alloca_off);
         free(ld_off);
