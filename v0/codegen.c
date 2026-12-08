@@ -2420,8 +2420,8 @@ static int x87_later_consumer(const IRFunction *fn, const char *skip_body,
     }
     return 0;
 }
-static int x87_later_fptosi_uses(const IRFunction *fn, const char *skip_body,
-                                 const char *fused_skip, size_t j, int v) {
+static int x87_later_home_uses(const IRFunction *fn, const char *skip_body,
+                               const char *fused_skip, size_t j, int v) {
     if (v < 0 || !fn) return 0;
     size_t k = j + 1;
     while (k < fn->insts.len) {
@@ -2430,6 +2430,11 @@ static int x87_later_fptosi_uses(const IRFunction *fn, const char *skip_body,
         if (skip_body && skip_body[k]) { k++; continue; }
         if (fused_skip && fused_skip[k]) { k++; continue; }
         if (sk->op == IR_FPTOSI && sk->a == v) return 1;
+        if (sk->op == IR_FCMP && (sk->a == v || sk->b == v)) return 1;
+        if (sk->op == IR_CALL && sk->call_args) {
+            for (int i = 0; i < sk->call_nargs; i++)
+                if (sk->call_args[i] == v) return 1;
+        }
         k++;
     }
     return 0;
@@ -11366,6 +11371,8 @@ int cop;
         x87.v[0] = inst->dst;
     }
 }
+                    x87_mirror_if_multiuse(&out->text, &x87, ld_off, raw_uses,
+                                           inst->dst);
                     break;
                 }
                 if (inst->a >= 0 && inst->a < fn->next_value_id
@@ -11412,8 +11419,7 @@ int cop;
 }
                     if (inst->b >= 0 && raw_uses && raw_uses[inst->b] > 1
                         && !ld_is_const(fn, ssa_def, inst->b)
-                        && x87_later_fptosi_uses(fn, skip_body, fused_skip, j,
-                                                 inst->b)) {
+                        && ld_off[inst->b] != 0) {
                         emit_x87_fld_sti(&out->text, 0);
                         x87_note_push(&x87, inst->b);
                         emit_ld_store(&out->text, inst->b, ld_off);
@@ -11801,6 +11807,8 @@ int cop;
                         if (!(raw_uses && raw_uses[inst->dst] > 0))
                             x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
                     }
+                    x87_mirror_if_multiuse(&out->text, &x87, ld_off, raw_uses,
+                                           inst->dst);
                 } else if (value_is_float_class(fn, inst->dst)) {
                     int dst_xmm = dr >= 0 ? dr : 14;
                     int vw = inst->width;
@@ -12040,8 +12048,7 @@ int cop;
 }
                     if (inst->b >= 0 && raw_uses && raw_uses[inst->b] > 1
                         && !ld_is_const(fn, ssa_def, inst->b)
-                        && x87_later_fptosi_uses(fn, skip_body, fused_skip, j,
-                                                 inst->b)) {
+                        && ld_off[inst->b] != 0) {
                         emit_x87_fld_sti(&out->text, 0);
                         x87_note_push(&x87, inst->b);
                         emit_ld_store(&out->text, inst->b, ld_off);
@@ -14207,6 +14214,17 @@ int cop;
                         emit_int32(&out->text, 0);
                         emit_module_add_reloc(out, patch, 2, fsym, -4);
                         if (x87.depth > 0) x87.v[0] = inst->dst;
+                        if (inst->dst >= 0 && ld_off && ld_off[inst->dst] != 0
+                            && x87_find(&x87, inst->dst) >= 0
+                            && x87_later_home_uses(fn, skip_body, fused_skip, j,
+                                                   inst->dst)) {
+                            int di = x87_find(&x87, inst->dst);
+                            emit_x87_fld_sti(&out->text, di);
+                            x87_note_push(&x87, inst->dst);
+                            emit_x87_fstpt_disp(&out->text, REG_RBP,
+                                                ld_off[inst->dst]);
+                            x87_note_pop(&x87);
+                        }
                         break;
                     }
                     int il = x87_find(&x87, left);

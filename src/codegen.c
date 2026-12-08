@@ -1427,10 +1427,10 @@ static int x87_later_consumer(const IRFunction *fn, const char *skip_body,
 }
 
 
-/* True if a later insn in this function consumes `v` via IR_FPTOSI (needs a
- * valid ld_off[v] after STORE_PTR/STORE pops st0). */
-static int x87_later_fptosi_uses(const IRFunction *fn, const char *skip_body,
-                                 const char *fused_skip, size_t j, int v) {
+/* True if a later insn reloads `v` from ld_off (CALL args always fldt the
+ * home; FCMP flushes then reloads; FPTOSI may reload after STORE pops). */
+static int x87_later_home_uses(const IRFunction *fn, const char *skip_body,
+                               const char *fused_skip, size_t j, int v) {
     if (v < 0 || !fn) return 0;
     size_t k = j + 1;
     while (k < fn->insts.len) {
@@ -1439,10 +1439,17 @@ static int x87_later_fptosi_uses(const IRFunction *fn, const char *skip_body,
         if (skip_body && skip_body[k]) { k++; continue; }
         if (fused_skip && fused_skip[k]) { k++; continue; }
         if (sk->op == IR_FPTOSI && sk->a == v) return 1;
+        if (sk->op == IR_FCMP && (sk->a == v || sk->b == v)) return 1;
+        if (sk->op == IR_CALL && sk->call_args) {
+            for (int i = 0; i < sk->call_nargs; i++)
+                if (sk->call_args[i] == v) return 1;
+        }
+        /* STORE of a different slot still leaves this SSA live for later. */
         k++;
     }
     return 0;
 }
+
 
 /* Keep in st0 when the sole use is a later ld consumer in this BB,
  * OR when the next real use is an IR_COPY of dst (phi writeback) that we
@@ -11914,6 +11921,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         x87.v[0] = inst->dst;
     }
 }
+                    /* Multi-use loads must hit ld_off: later uses fldt home
+                     * after the first consumer takes the register copy. */
+                    x87_mirror_if_multiuse(&out->text, &x87, ld_off, raw_uses,
+                                           inst->dst);
                     break;
                 }
                 /* Pinned alloca (address-taken / asm output): always reload
@@ -11963,10 +11974,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         x87_note_push(&x87, inst->b);
     }
 }
+                    /* Popping st0 for the store; any other use reloads ld_off. */
                     if (inst->b >= 0 && raw_uses && raw_uses[inst->b] > 1
                         && !ld_is_const(fn, ssa_def, inst->b)
-                        && x87_later_fptosi_uses(fn, skip_body, fused_skip, j,
-                                                 inst->b)) {
+                        && ld_off[inst->b] != 0) {
                         emit_x87_fld_sti(&out->text, 0);
                         x87_note_push(&x87, inst->b);
                         emit_ld_store(&out->text, inst->b, ld_off);
@@ -12454,6 +12465,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         if (!(raw_uses && raw_uses[inst->dst] > 0))
                             x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
                     }
+                    x87_mirror_if_multiuse(&out->text, &x87, ld_off, raw_uses,
+                                           inst->dst);
                 } else if (value_is_float_class(fn, inst->dst)) {
                     int dst_xmm = dr >= 0 ? dr : XMM_SCRATCH0;
                     int vw = inst->width;
@@ -12694,10 +12707,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
 }
                     /* STORE_PTR pops st0 into *ptr.  If a later FPTOSI still
                      * needs src, mirror ld_off[src] first (printf/strtod). */
+                    /* Popping st0 for the store; any other use reloads ld_off. */
                     if (inst->b >= 0 && raw_uses && raw_uses[inst->b] > 1
                         && !ld_is_const(fn, ssa_def, inst->b)
-                        && x87_later_fptosi_uses(fn, skip_body, fused_skip, j,
-                                                 inst->b)) {
+                        && ld_off[inst->b] != 0) {
                         emit_x87_fld_sti(&out->text, 0);
                         x87_note_push(&x87, inst->b);
                         emit_ld_store(&out->text, inst->b, ld_off);
@@ -15121,6 +15134,19 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         emit_int32(&out->text, 0);
                         emit_module_add_reloc(out, patch, R_X86_64_PC32, fsym, -4);
                         if (x87.depth > 0) x87.v[0] = inst->dst;
+                        /* Homes are reloaded by CALL/FCMP; keep them valid even
+                         * when the sole use is such a reload (raw_uses==1). */
+                        if (inst->dst >= 0 && ld_off && ld_off[inst->dst] != 0
+                            && x87_find(&x87, inst->dst) >= 0
+                            && x87_later_home_uses(fn, skip_body, fused_skip, j,
+                                                   inst->dst)) {
+                            int di = x87_find(&x87, inst->dst);
+                            emit_x87_fld_sti(&out->text, di);
+                            x87_note_push(&x87, inst->dst);
+                            emit_x87_fstpt_disp(&out->text, REG_RBP,
+                                                ld_off[inst->dst]);
+                            x87_note_pop(&x87);
+                        }
                         break;
                     }
 
