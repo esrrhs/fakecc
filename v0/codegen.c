@@ -10075,6 +10075,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (ssa_def[r->a] < 0 || !value_unique_def(fn, r->a)) continue;
             int def_i = ssa_def[r->a];
             if (def_i >= (int)uj) continue;
+            int dop = fn->insts.data[def_i].op;
+            if (dop == IR_CONST && !fn->insts.data[def_i].is_float) {
+                ret_only[r->a] = 1;
+                needed[r->a] = 0;
+                continue;
+            }
             int adj = 1;
             for (int k = def_i + 1; k < (int)uj; k++) {
                 if (skip_body[k] || fused_skip[k]) continue;
@@ -10087,7 +10093,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 ret_only[r->a] = 1;
                 continue;
             }
-            int dop = fn->insts.data[def_i].op;
             if (dop == IR_EQ || dop == IR_NE || dop == IR_LT || dop == IR_LE
                 || dop == IR_GT || dop == IR_GE
                 || dop == IR_BAND || dop == IR_BOR || dop == IR_BXOR
@@ -11155,6 +11160,9 @@ int cop;
                         spill_if_needed_xmm(&out->text, inst->dst, 14,
                                             ra_xmm, gp_spill_area);
                     }
+                } else if (inst->dst >= 0 && inst->dst < nvals_f
+                           && ret_only[inst->dst]) {
+                    break;
                 } else if (dr >= 0) {
                     if (inst->width > 0 && inst->width <= 4)
                         emit_mov_imm32(&out->text, dr, (int32_t)inst->imm);
@@ -14880,7 +14888,10 @@ int cop;
                         spill_if_needed_xmm(&out->text, inst->dst, 0,
                                             ra_xmm, gp_spill_area);
                 } else if (inst->dst >= 0) {
-                    if (inst->dst < nvals_f && call_store_off[inst->dst] != 0) {
+                    if (inst->dst < nvals_f && raw_uses[inst->dst] == 0
+                        && !ret_only[inst->dst]) {
+                        rax_holder = -1;
+                    } else if (inst->dst < nvals_f && call_store_off[inst->dst] != 0) {
                         int sw = call_store_w[inst->dst] > 0
                                  ? call_store_w[inst->dst] : 4;
                         emit_store_disp(&out->text, REG_RBP, REG_RAX,
@@ -14983,6 +14994,18 @@ int cop;
                         ensure_reg_xmm(&out->text, inst->a, 0, ra_xmm,
                                        gp_spill_area);
                     else if (rax_holder == inst->a) {
+                    } else if (inst->a >= 0 && inst->a < nvals_f
+                               && ret_only[inst->a]
+                               && ssa_def[inst->a] >= 0) {
+                        const IRInst *cd = &fn->insts.data[ssa_def[inst->a]];
+                        if (cd->op == IR_CONST && !cd->is_float) {
+                            if (cd->width > 0 && cd->width <= 4)
+                                emit_mov_imm32(&out->text, REG_RAX,
+                                               (int32_t)cd->imm);
+                            else
+                                emit_mov_imm64(&out->text, REG_RAX, cd->imm);
+                        } else
+                            ensure_reg(&out->text, inst->a, REG_RAX, ra);
                     } else
                         ensure_reg(&out->text, inst->a, REG_RAX, ra);
                 }

@@ -9919,7 +9919,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     /* Only skip spilled temps.  Register-homed ADD(param,imm)
                      * stay emitted — rematting them at every call site while
                      * skipping the def miscompiled stage2 (param home still
-                     * live in RA but never written). */
+                     * live in RA but never written).  Call-site remat still
+                     * fires when the home was spilled or overwritten. */
                     if (gp_home(ra, av) >= 0) continue;
                     int di = ssa_def[av];
                     if (skip_body[di] || fused_skip[di]) continue;
@@ -10448,6 +10449,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (ssa_def[r->a] < 0 || !value_unique_def(fn, r->a)) continue;
             int def_i = ssa_def[r->a];
             if (def_i >= (int)uj) continue;
+            int dop = fn->insts.data[def_i].op;
+            /* IR_CONST rematerializes at RETURN (mov imm,eax) — no need for
+             * adjacency across printf (strength/fre return 0). */
+            if (dop == IR_CONST && !fn->insts.data[def_i].is_float) {
+                ret_only[r->a] = 1;
+                needed[r->a] = 0;
+                continue;
+            }
             int adj = 1;
             for (int k = def_i + 1; k < (int)uj; k++) {
                 if (skip_body[k] || fused_skip[k]) continue;
@@ -10460,7 +10469,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 ret_only[r->a] = 1;
                 continue;
             }
-            int dop = fn->insts.data[def_i].op;
             /* Leaf binops returning their ALU (fptr op_*): leave in RAX.
              * Prior "broader ALU" regression was without ret_only gate.
              * Sole-use CALL→RETURN (combine_stack caller): keep ABI RAX
@@ -11710,6 +11718,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         spill_if_needed_xmm(&out->text, inst->dst, XMM_SCRATCH0,
                                             ra_xmm, gp_spill_area);
                     }
+                } else if (inst->dst >= 0 && inst->dst < nvals_f
+                           && ret_only[inst->dst]) {
+                    /* Rematerialize at RETURN (after printf may clobber). */
+                    break;
                 } else if (dr >= 0) {
                     if (inst->width > 0 && inst->width <= 4)
                         emit_mov_imm32(&out->text, dr, (int32_t)inst->imm);
@@ -15875,7 +15887,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     /* Result is in RAX; move to dst home (or spill).  A void
                      * call has dst == -1 (no result) — leave RAX alone.
                      * Sole CBR use: keep RAX (sieve if (is_prime())). */
-                    if (inst->dst < nvals_f && call_store_off[inst->dst] != 0) {
+                    if (inst->dst < nvals_f && raw_uses[inst->dst] == 0
+                        && !ret_only[inst->dst]) {
+                        /* Unused result (printf return discarded): do not
+                         * shuttle RAX into a GP home (avoids mov %rax,%rsi
+                         * before rematerialized `return 0`). */
+                        rax_holder = -1;
+                    } else if (inst->dst < nvals_f && call_store_off[inst->dst] != 0) {
                         /* Sole STORE to frame — movl %eax, off(%rbp). */
                         int sw = call_store_w[inst->dst] > 0
                                  ? call_store_w[inst->dst] : 4;
@@ -15999,6 +16017,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                        gp_spill_area); /* XMM0 */
                     else if (rax_holder == inst->a) {
                         /* Already in RAX from a ret_only def. */
+                    } else if (inst->a >= 0 && inst->a < nvals_f
+                               && ret_only[inst->a]
+                               && ssa_def[inst->a] >= 0) {
+                        const IRInst *cd = &fn->insts.data[ssa_def[inst->a]];
+                        if (cd->op == IR_CONST && !cd->is_float) {
+                            if (cd->width > 0 && cd->width <= 4)
+                                emit_mov_imm32(&out->text, REG_RAX,
+                                               (int32_t)cd->imm);
+                            else
+                                emit_mov_imm64(&out->text, REG_RAX, cd->imm);
+                        } else
+                            ensure_reg(&out->text, inst->a, REG_RAX, ra);
                     } else
                         ensure_reg(&out->text, inst->a, REG_RAX, ra);
                 }
