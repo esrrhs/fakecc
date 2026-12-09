@@ -3037,6 +3037,11 @@ static void greedy_color(const InterfGraph *g, const int *order,
                     if (liv[av].live_end != (int)i) continue;
                     if (forbid_mask[av] & cls->caller_saved) continue;
                     {
+                        if (def_at[av] >= 0) {
+                            IROpcode dop = fn->insts.data[def_at[av]].op;
+                            if (dop == IR_GADDR || dop == IR_GADDR_TLS)
+                                continue;
+                        }
                         int confined = 0;
                         if (inst_blk && cfg && (size_t)i < fn->insts.len) {
                             int cb = inst_blk[i];
@@ -3052,9 +3057,8 @@ static void greedy_color(const InterfGraph *g, const int *order,
                             int ok_remat = 0;
                             if (def_at[av] >= 0 && liv[av].num_uses == 1) {
                                 IROpcode dop = fn->insts.data[def_at[av]].op;
-                                if (dop == IR_GADDR || dop == IR_GADDR_TLS
-                                    || (dop == IR_CONST
-                                        && !fn->insts.data[def_at[av]].is_float))
+                                if (dop == IR_CONST
+                                    && !fn->insts.data[def_at[av]].is_float)
                                     ok_remat = 1;
                             }
                             if (!ok_remat) continue;

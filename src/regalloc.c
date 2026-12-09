@@ -2346,11 +2346,19 @@ static void greedy_color(const InterfGraph *g, const int *order,
                      * post-loop printf can find them there: that forces a
                      * copy every iteration.  Prefer only when the live
                      * range stays inside the call's block (combine_stack
-                     * lea→arg), or the arg is a rematerializable
-                     * CONST/GADDR whose sole use is this call (gated(0)).
-                     * An exit-block mov into the ABI reg is cheaper than a
-                     * per-trip shuffle. */
+                     * lea→arg), or the arg is a rematerializable CONST
+                     * whose sole use is this call (gated(0) → mov $0,%edi).
+                     * Never prefer GADDR/GADDR_TLS: codegen remats sole-use
+                     * format strings into the ABI reg at the call; giving
+                     * them a pref lets ABI-first + reserved park rdi for the
+                     * whole function and pushes loop code into rbx/rax
+                     * staging (strength/store_motion regressions). */
                     {
+                        if (def_at[av] >= 0) {
+                            IROpcode dop = fn->insts.data[def_at[av]].op;
+                            if (dop == IR_GADDR || dop == IR_GADDR_TLS)
+                                continue;
+                        }
                         int confined = 0;
                         if (inst_blk && cfg && (size_t)i < fn->insts.len) {
                             int cb = inst_blk[i];
@@ -2366,9 +2374,8 @@ static void greedy_color(const InterfGraph *g, const int *order,
                             int ok_remat = 0;
                             if (def_at[av] >= 0 && liv[av].num_uses == 1) {
                                 IROpcode dop = fn->insts.data[def_at[av]].op;
-                                if (dop == IR_GADDR || dop == IR_GADDR_TLS
-                                    || (dop == IR_CONST
-                                        && !fn->insts.data[def_at[av]].is_float))
+                                if (dop == IR_CONST
+                                    && !fn->insts.data[def_at[av]].is_float)
                                     ok_remat = 1;
                             }
                             if (!ok_remat) continue;
@@ -2384,10 +2391,8 @@ static void greedy_color(const InterfGraph *g, const int *order,
                     pref_color[av] = col;
                 }
             }
-            /* Rematerializable GADDR/CONST keep their die-at-call ABI
-             * prefs so CONST 0 colors into edi for gated(0) rather than
-             * first-free rsi + mov.  Cross-call pulls are already stopped
-             * by live_end/forbid checks above. */
+            /* CONST sole-use call args may still prefer (gated(0)); GADDR
+             * prefs are rejected above so format strings do not claim rdi. */
         }
     }
 
