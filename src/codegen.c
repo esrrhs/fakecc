@@ -1162,6 +1162,7 @@ static void emit_load_base_off(Buffer *b, int dst, int base, int off);
 static void emit_x87_fldt_disp(Buffer *b, int base, int off);
 static void emit_x87_fstpt_disp(Buffer *b, int base, int off);
 static int value_is_ld(const IRFunction *fn, int v);
+static int value_is_float_class(const IRFunction *fn, int v);
 
 /* fldt m80 from [rip+disp].  Prefer over lea+fldtRCX so constants match
  * gcc -O0's fldt .LC(%rip).  Slot loads use emit_x87_fldt_disp. */
@@ -5043,33 +5044,75 @@ static int *codegen_build_defs(const IRFunction *fn);
 typedef struct {
     int active; int early_lbl; int cbr_idx; int cmp_idx; int ret_idx;
     int skip_lo, skip_hi;
+    /* Early-return materialization for the pre-prologue stub.
+     * ret_kind: 0 = void (just ret), 1 = integer CONST in ret_imm,
+     *          -1 = cannot materialize (do not enable gate). */
+    int ret_kind;
+    int64_t ret_imm;
+    int ret_width; /* bytes of the returned CONST, or 0 for void */
 } ShrinkWrap;
 
-static int sw_is_imm_return(const IRFunction *fn, int lbl) {
+/* If lbl is an early-exit block that returns void or a single IR_CONST,
+ * fill kind/imm/width out-params and return 1.  kind -1 means the block
+ * looks like a return but the stub cannot rebuild it. */
+static int sw_early_return_info(const IRFunction *fn, int lbl,
+                                int *kind, int64_t *imm, int *width) {
+    *kind = -1; *imm = 0; *width = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *ins = &fn->insts.data[i];
         if (ins->op != IR_LABEL || (int)ins->imm != lbl) continue;
         size_t j = i + 1;
+        int const_idx = -1;
         while (j < fn->insts.len) {
             IROpcode op = fn->insts.data[j].op;
-            if (op == IR_DBG_VALUE || op == IR_CONST) { j++; continue; }
+            if (op == IR_DBG_VALUE) { j++; continue; }
+            if (op == IR_CONST) {
+                if (const_idx >= 0) return 0; /* more than one const */
+                const_idx = (int)j;
+                j++; continue;
+            }
             break;
         }
         if (j >= fn->insts.len || fn->insts.data[j].op != IR_RETURN) return 0;
         const IRInst *ret = &fn->insts.data[j];
-        if (ret->a < 0) return 1;
-        if (ret->a >= fn->next_value_id) return 0;
-        for (size_t k = 0; k < fn->insts.len; k++) {
-            const IRInst *d = &fn->insts.data[k];
-            if (d->dst == ret->a && d->op == IR_CONST) return 1;
+        if (ret->a < 0) {
+            *kind = 0; /* void */
+            return 1;
         }
-        return 0;
+        if (ret->a >= fn->next_value_id) return 0;
+        /* Must be an IR_CONST defined in this block (or uniquely elsewhere). */
+        int def = -1;
+        if (const_idx >= 0 && fn->insts.data[const_idx].dst == ret->a)
+            def = const_idx;
+        else {
+            for (size_t k = 0; k < fn->insts.len; k++) {
+                const IRInst *d = &fn->insts.data[k];
+                if (d->dst == ret->a && d->op == IR_CONST) {
+                    if (def >= 0) { *kind = -1; return 1; } /* ambiguous */
+                    def = (int)k;
+                }
+            }
+        }
+        if (def < 0) { *kind = -1; return 1; }
+        {
+            const IRInst *c = &fn->insts.data[def];
+            /* Only GP integer immediates for the stub. */
+            if (c->is_float || value_is_float_class(fn, c->dst)
+                || value_is_ld(fn, c->dst)) {
+                *kind = -1; return 1;
+            }
+            *kind = 1;
+            *imm = c->imm;
+            *width = c->width > 0 ? c->width : 4;
+            return 1;
+        }
     }
     return 0;
 }
 
 static ShrinkWrap detect_shrink_wrap(const IRFunction *fn) {
     ShrinkWrap sw; memset(&sw, 0, sizeof sw);
+    sw.ret_kind = -1;
     if (!fn || fn->is_naked || fn->is_variadic || fn->has_dyn_alloca) return sw;
     size_t i = 0;
     while (i < fn->insts.len) {
@@ -5096,9 +5139,16 @@ static ShrinkWrap detect_shrink_wrap(const IRFunction *fn) {
     const IRInst *cbr = &fn->insts.data[cbr_idx];
     if (cbr->a != fn->insts.data[cmp_idx].dst) return sw;
     int t_lbl = (int)cbr->imm, f_lbl = cbr->b, early = -1;
-    if (sw_is_imm_return(fn, t_lbl) && !sw_is_imm_return(fn, f_lbl)) early = t_lbl;
-    else if (sw_is_imm_return(fn, f_lbl) && !sw_is_imm_return(fn, t_lbl)) early = f_lbl;
-    else return sw;
+    int tk, fk; int64_t ti, fi; int tw, fw;
+    int t_ok = sw_early_return_info(fn, t_lbl, &tk, &ti, &tw);
+    int f_ok = sw_early_return_info(fn, f_lbl, &fk, &fi, &fw);
+    if (t_ok && tk >= 0 && !(f_ok && fk >= 0)) {
+        early = t_lbl; sw.ret_kind = tk; sw.ret_imm = ti; sw.ret_width = tw;
+    } else if (f_ok && fk >= 0 && !(t_ok && tk >= 0)) {
+        early = f_lbl; sw.ret_kind = fk; sw.ret_imm = fi; sw.ret_width = fw;
+    } else return sw;
+    /* Refuse the gate when the early value cannot be rebuilt in the stub. */
+    if (sw.ret_kind < 0) return sw;
     sw.active = 1; sw.early_lbl = early; sw.cbr_idx = cbr_idx; sw.cmp_idx = cmp_idx;
     sw.skip_lo = cmp_idx; sw.skip_hi = cbr_idx;
     return sw;
@@ -10474,13 +10524,37 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
             }
             if (!naked && sw.active) {
-                /* Insert entry gate only; leave IR as-is so cold early-return
-                 * IR remains reachable for patch/label bookkeeping. The gate
-                 * jumps to a CS-free stub; the duplicated test in the body is
-                 * unreachable when the stub is taken. */
                 sw_gate_ok = emit_shrink_wrap_gate(&out->text, fn, &sw, ra,
                                                    &sw_jcc_patch);
-                if (!sw_gate_ok) sw.active = 0;
+                if (!sw_gate_ok) {
+                    sw.active = 0;
+                } else {
+                    /* Gate owns the entry compare.  Skip cmp/cbr and the
+                     * early LABEL..RETURN so the slow path falls into the
+                     * body label without a duplicate test.  Do not retarget
+                     * label_off[early] (stub is private to the gate jcc). */
+                    for (int si = sw.skip_lo; si <= sw.skip_hi; si++)
+                        if (si >= 0 && (size_t)si < fn->insts.len)
+                            skip_body[si] = 1;
+                    for (size_t si = 0; si < fn->insts.len; si++) {
+                        if (fn->insts.data[si].op == IR_LABEL
+                            && (int)fn->insts.data[si].imm == sw.early_lbl) {
+                            skip_body[si] = 1;
+                            size_t j = si + 1;
+                            while (j < fn->insts.len) {
+                                IROpcode op = fn->insts.data[j].op;
+                                if (op == IR_DBG_VALUE || op == IR_CONST) {
+                                    skip_body[j] = 1; j++; continue;
+                                }
+                                break;
+                            }
+                            if (j < fn->insts.len
+                                && fn->insts.data[j].op == IR_RETURN)
+                                skip_body[j] = 1;
+                            break;
+                        }
+                    }
+                }
             }
             if (!naked) {
                 if (cs_used[0]) emit_push_r(&out->text, REG_RBX);
@@ -16199,11 +16273,27 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         if (sw.active && sw_gate_ok) {
             /* Private stub for the pre-prologue gate only.  Do NOT retarget
              * label_off[early]: post-prologue jumps to the early label must
-             * still use the full epilogue (pop CS). */
+             * still use the full epilogue (pop CS).  Materialize the same
+             * early-return constant the IR would have returned. */
             size_t early_off = out->text.len;
-            emit_byte(&out->text, 0x31);
-            emit_byte(&out->text, 0xC0);
-            emit_byte(&out->text, 0xC3);
+            if (sw.ret_kind == 0) {
+                /* void */
+            } else if (sw.ret_kind == 1) {
+                if (sw.ret_imm == 0 && sw.ret_width <= 4) {
+                    emit_byte(&out->text, 0x31); /* xor %eax,%eax */
+                    emit_byte(&out->text, 0xC0);
+                } else if (sw.ret_width <= 4
+                           && sw.ret_imm == (int64_t)(int32_t)sw.ret_imm) {
+                    emit_mov_imm32(&out->text, REG_RAX, (int32_t)sw.ret_imm);
+                } else {
+                    emit_mov_imm64(&out->text, REG_RAX, sw.ret_imm);
+                }
+            } else {
+                /* Should not reach: detect refuses ret_kind < 0. */
+                emit_byte(&out->text, 0x31);
+                emit_byte(&out->text, 0xC0);
+            }
+            emit_byte(&out->text, 0xC3); /* ret */
             patch_rel32(&out->text, sw_jcc_patch, early_off);
         }
         /* naked: never inject a trailing ret; asm owns the exit. */

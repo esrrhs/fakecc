@@ -2208,6 +2208,7 @@ static void emit_load_base_off(Buffer *b, int dst, int base, int off);
 static void emit_x87_fldt_disp(Buffer *b, int base, int off);
 static void emit_x87_fstpt_disp(Buffer *b, int base, int off);
 static int value_is_ld(const IRFunction *fn, int v);
+static int value_is_float_class(const IRFunction *fn, int v);
 static size_t emit_x87_fldt_rip(Buffer *b) {
     emit_byte(b, 0xDB);
     emit_modrm(b, 0, 5, 5);
@@ -5374,31 +5375,65 @@ struct ShrinkWrap {
     int active; int early_lbl; int cbr_idx; int cmp_idx; int ret_idx;
     int skip_lo;
     int skip_hi;
+    int ret_kind;
+    int64_t ret_imm;
+    int ret_width;
 };typedef struct ShrinkWrap ShrinkWrap;
-static int sw_is_imm_return(const IRFunction *fn, int lbl) {
+static int sw_early_return_info(const IRFunction *fn, int lbl,
+                                int *kind, int64_t *imm, int *width) {
+    *kind = -1; *imm = 0; *width = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *ins = &fn->insts.data[i];
         if (ins->op != IR_LABEL || (int)ins->imm != lbl) continue;
         size_t j = i + 1;
+        int const_idx = -1;
         while (j < fn->insts.len) {
             IROpcode op = fn->insts.data[j].op;
-            if (op == IR_DBG_VALUE || op == IR_CONST) { j++; continue; }
+            if (op == IR_DBG_VALUE) { j++; continue; }
+            if (op == IR_CONST) {
+                if (const_idx >= 0) return 0;
+                const_idx = (int)j;
+                j++; continue;
+            }
             break;
         }
         if (j >= fn->insts.len || fn->insts.data[j].op != IR_RETURN) return 0;
         const IRInst *ret = &fn->insts.data[j];
-        if (ret->a < 0) return 1;
-        if (ret->a >= fn->next_value_id) return 0;
-        for (size_t k = 0; k < fn->insts.len; k++) {
-            const IRInst *d = &fn->insts.data[k];
-            if (d->dst == ret->a && d->op == IR_CONST) return 1;
+        if (ret->a < 0) {
+            *kind = 0;
+            return 1;
         }
-        return 0;
+        if (ret->a >= fn->next_value_id) return 0;
+        int def = -1;
+        if (const_idx >= 0 && fn->insts.data[const_idx].dst == ret->a)
+            def = const_idx;
+        else {
+            for (size_t k = 0; k < fn->insts.len; k++) {
+                const IRInst *d = &fn->insts.data[k];
+                if (d->dst == ret->a && d->op == IR_CONST) {
+                    if (def >= 0) { *kind = -1; return 1; }
+                    def = (int)k;
+                }
+            }
+        }
+        if (def < 0) { *kind = -1; return 1; }
+        {
+            const IRInst *c = &fn->insts.data[def];
+            if (c->is_float || value_is_float_class(fn, c->dst)
+                || value_is_ld(fn, c->dst)) {
+                *kind = -1; return 1;
+            }
+            *kind = 1;
+            *imm = c->imm;
+            *width = c->width > 0 ? c->width : 4;
+            return 1;
+        }
     }
     return 0;
 }
 static ShrinkWrap detect_shrink_wrap(const IRFunction *fn) {
     ShrinkWrap sw; runtime.memset(&sw, 0, sizeof sw);
+    sw.ret_kind = -1;
     if (!fn || fn->is_naked || fn->is_variadic || fn->has_dyn_alloca) return sw;
     size_t i = 0;
     while (i < fn->insts.len) {
@@ -5425,9 +5460,15 @@ static ShrinkWrap detect_shrink_wrap(const IRFunction *fn) {
     const IRInst *cbr = &fn->insts.data[cbr_idx];
     if (cbr->a != fn->insts.data[cmp_idx].dst) return sw;
     int t_lbl = (int)cbr->imm, f_lbl = cbr->b, early = -1;
-    if (sw_is_imm_return(fn, t_lbl) && !sw_is_imm_return(fn, f_lbl)) early = t_lbl;
-    else if (sw_is_imm_return(fn, f_lbl) && !sw_is_imm_return(fn, t_lbl)) early = f_lbl;
-    else return sw;
+    int tk, fk; int64_t ti, fi; int tw, fw;
+    int t_ok = sw_early_return_info(fn, t_lbl, &tk, &ti, &tw);
+    int f_ok = sw_early_return_info(fn, f_lbl, &fk, &fi, &fw);
+    if (t_ok && tk >= 0 && !(f_ok && fk >= 0)) {
+        early = t_lbl; sw.ret_kind = tk; sw.ret_imm = ti; sw.ret_width = tw;
+    } else if (f_ok && fk >= 0 && !(t_ok && tk >= 0)) {
+        early = f_lbl; sw.ret_kind = fk; sw.ret_imm = fi; sw.ret_width = fw;
+    } else return sw;
+    if (sw.ret_kind < 0) return sw;
     sw.active = 1; sw.early_lbl = early; sw.cbr_idx = cbr_idx; sw.cmp_idx = cmp_idx;
     sw.skip_lo = cmp_idx; sw.skip_hi = cbr_idx;
     return sw;
@@ -10101,7 +10142,31 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (!naked && sw.active) {
                 sw_gate_ok = emit_shrink_wrap_gate(&out->text, fn, &sw, ra,
                                                    &sw_jcc_patch);
-                if (!sw_gate_ok) sw.active = 0;
+                if (!sw_gate_ok) {
+                    sw.active = 0;
+                } else {
+                    for (int si = sw.skip_lo; si <= sw.skip_hi; si++)
+                        if (si >= 0 && (size_t)si < fn->insts.len)
+                            skip_body[si] = 1;
+                    for (size_t si = 0; si < fn->insts.len; si++) {
+                        if (fn->insts.data[si].op == IR_LABEL
+                            && (int)fn->insts.data[si].imm == sw.early_lbl) {
+                            skip_body[si] = 1;
+                            size_t j = si + 1;
+                            while (j < fn->insts.len) {
+                                IROpcode op = fn->insts.data[j].op;
+                                if (op == IR_DBG_VALUE || op == IR_CONST) {
+                                    skip_body[j] = 1; j++; continue;
+                                }
+                                break;
+                            }
+                            if (j < fn->insts.len
+                                && fn->insts.data[j].op == IR_RETURN)
+                                skip_body[j] = 1;
+                            break;
+                        }
+                    }
+                }
             }
             if (!naked) {
                 if (cs_used[0]) emit_push_r(&out->text, REG_RBX);
@@ -15119,8 +15184,21 @@ int cop;
         runtime.free(epi_jmps);
         if (sw.active && sw_gate_ok) {
             size_t early_off = out->text.len;
-            emit_byte(&out->text, 0x31);
-            emit_byte(&out->text, 0xC0);
+            if (sw.ret_kind == 0) {
+            } else if (sw.ret_kind == 1) {
+                if (sw.ret_imm == 0 && sw.ret_width <= 4) {
+                    emit_byte(&out->text, 0x31);
+                    emit_byte(&out->text, 0xC0);
+                } else if (sw.ret_width <= 4
+                           && sw.ret_imm == (int64_t)(int32_t)sw.ret_imm) {
+                    emit_mov_imm32(&out->text, REG_RAX, (int32_t)sw.ret_imm);
+                } else {
+                    emit_mov_imm64(&out->text, REG_RAX, sw.ret_imm);
+                }
+            } else {
+                emit_byte(&out->text, 0x31);
+                emit_byte(&out->text, 0xC0);
+            }
             emit_byte(&out->text, 0xC3);
             patch_rel32(&out->text, sw_jcc_patch, early_off);
         }
