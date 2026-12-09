@@ -11494,6 +11494,214 @@ static int opt_scev_cprop(IRFunction *fn) {
 
 
 
+/* SCEV exit-store: STORE of a loop value that is BXOR(sec, K) (or ADD)
+ * of a secondary IV (init 0, const step) locked to primary iv < lim.
+ * At exit the last body saw sec=(lim-1)*step → fold store to that const. */
+static int opt_scev_exit_store(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+
+    int changed = 0;
+    for (size_t latch = 0; latch < cfg.num && !changed; latch++) {
+        for (size_t s = 0; s < cfg.blocks[latch].num_succs; s++) {
+            int header = cfg.blocks[latch].succs[s];
+            if (!domtree_dominates(&dt, header, (int)latch)) continue;
+            if (cfg.blocks[header].num_preds != 2) continue;
+
+            /* Primary IV step +1 */
+            IRValue iv = -1;
+            for (size_t i = cfg.blocks[latch].start; i < cfg.blocks[latch].end; i++) {
+                IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_ADD || in->is_float) continue;
+                if (in->b < 0 || in->b >= nv || !is_const[in->b] || cval[in->b] != 1)
+                    continue;
+                if (in->a < 0 || def_cnt[in->a] < 2) continue;
+                int is_iv = 0;
+                if (in->dst == in->a) is_iv = 1;
+                else {
+                    for (size_t k = i + 1; k < cfg.blocks[latch].end; k++) {
+                        IRInst *c = &fn->insts.data[k];
+                        if (c->op == IR_COPY && c->dst == in->a && c->a == in->dst)
+                            is_iv = 1;
+                    }
+                }
+                if (is_iv) { iv = in->a; break; }
+            }
+            if (iv < 0) continue;
+
+            int pre = -1;
+            for (size_t p = 0; p < cfg.blocks[header].num_preds; p++) {
+                int pb = cfg.blocks[header].preds[p];
+                if (pb != (int)latch) { pre = pb; break; }
+            }
+            if (pre < 0) continue;
+            int init0 = 0;
+            for (size_t i = cfg.blocks[pre].start; i < cfg.blocks[pre].end; i++) {
+                IRInst *in = &fn->insts.data[i];
+                if (in->op == IR_COPY && in->dst == iv && in->a >= 0 && in->a < nv
+                    && is_const[in->a] && cval[in->a] == 0) init0 = 1;
+                if (in->op == IR_CONST && in->dst == iv && in->imm == 0) init0 = 1;
+            }
+            if (!init0) continue;
+
+            /* Limit from latch or header CBR: iv < lim */
+            int64_t lim = -1;
+            for (size_t bi2 = 0; bi2 < cfg.num; bi2++) {
+                if (bi2 != (size_t)header && bi2 != latch) continue;
+                const CFGBlock *b = &cfg.blocks[bi2];
+                if (b->end == 0) continue;
+                IRInst *cbr = &fn->insts.data[b->end - 1];
+                if (cbr->op != IR_CBR || cbr->a < 0 || cbr->a >= nv || udef[cbr->a] < 0)
+                    continue;
+                IRInst *cmp = &fn->insts.data[udef[cbr->a]];
+                if (cmp->op != IR_LT || cmp->a != iv) continue;
+                if (cmp->b < 0 || cmp->b >= nv || !is_const[cmp->b]) continue;
+                lim = cval[cmp->b];
+                break;
+            }
+            if (lim <= 0 || lim > 100000000) continue;
+
+            /* Secondary IV: ADD sec, stepS with stepS const > 1, init 0. */
+            IRValue sec = -1;
+            int64_t stepS = 0;
+            for (size_t i = cfg.blocks[latch].start; i < cfg.blocks[latch].end; i++) {
+                IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_ADD || in->is_float) continue;
+                if (in->b < 0 || in->b >= nv || !is_const[in->b] || cval[in->b] <= 1)
+                    continue;
+                if (in->a < 0 || def_cnt[in->a] < 2) continue;
+                int is_sec = 0;
+                if (in->dst == in->a) is_sec = 1;
+                else {
+                    for (size_t k = i + 1; k < cfg.blocks[latch].end; k++) {
+                        IRInst *c = &fn->insts.data[k];
+                        if (c->op == IR_COPY && c->dst == in->a && c->a == in->dst)
+                            is_sec = 1;
+                    }
+                }
+                if (!is_sec || in->a == iv) continue;
+                /* init 0 in preheader */
+                int s0 = 0;
+                for (size_t j = cfg.blocks[pre].start; j < cfg.blocks[pre].end; j++) {
+                    IRInst *in2 = &fn->insts.data[j];
+                    if (in2->op == IR_COPY && in2->dst == in->a && in2->a >= 0
+                        && in2->a < nv && is_const[in2->a] && cval[in2->a] == 0)
+                        s0 = 1;
+                    if (in2->op == IR_CONST && in2->dst == in->a && in2->imm == 0)
+                        s0 = 1;
+                }
+                if (!s0) continue;
+                sec = in->a;
+                stepS = cval[in->b];
+                break;
+            }
+            if (sec < 0 || stepS <= 1) continue;
+
+            /* Loop set + unique exit */
+            char *in_loop = xmalloc(cfg.num ? cfg.num : 1);
+            memset(in_loop, 0, cfg.num ? cfg.num : 1);
+            in_loop[header] = 1;
+            in_loop[latch] = 1;
+            int grew = 1;
+            while (grew) {
+                grew = 0;
+                for (size_t x = 0; x < cfg.num; x++) {
+                    if (in_loop[x] || !domtree_dominates(&dt, header, (int)x))
+                        continue;
+                    for (size_t ps = 0; ps < cfg.blocks[x].num_succs; ps++)
+                        if (in_loop[cfg.blocks[x].succs[ps]]) {
+                            in_loop[x] = 1; grew = 1; break;
+                        }
+                }
+            }
+            int exit_b = -1, nexit = 0;
+            for (size_t b = 0; b < cfg.num; b++) {
+                if (!in_loop[b]) continue;
+                for (size_t su = 0; su < cfg.blocks[b].num_succs; su++) {
+                    int s2 = cfg.blocks[b].succs[su];
+                    if (!in_loop[s2]) { exit_b = s2; nexit++; }
+                }
+            }
+            if (nexit != 1 || exit_b < 0) { free(in_loop); continue; }
+
+            /* Exit STORE_PTR of phi v, where loop assigns v = BXOR(sec, K)
+             * (possibly via COPY). Last body uses sec before step → (lim-1)*stepS. */
+            for (size_t i = cfg.blocks[exit_b].start; i < cfg.blocks[exit_b].end; i++) {
+                IRInst *st = &fn->insts.data[i];
+                if (st->op != IR_STORE_PTR || st->is_volatile) continue;
+                IRValue v = st->b;
+                if (v < 0 || v >= nv || def_cnt[v] < 2) continue;
+                /* Find BXOR(sec, K) feeding COPY v = xor_dst in loop */
+                int64_t K = 0;
+                int found = 0;
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    IRInst *c = &fn->insts.data[j];
+                    if (c->op != IR_COPY || c->dst != v) continue;
+                    int blk = -1;
+                    for (size_t b = 0; b < cfg.num; b++)
+                        if (j >= cfg.blocks[b].start && j < cfg.blocks[b].end) {
+                            blk = (int)b; break;
+                        }
+                    if (blk < 0 || !in_loop[blk]) continue;
+                    IRValue x = c->a;
+                    if (x < 0 || x >= nv || udef[x] < 0) continue;
+                    IRInst *xr = &fn->insts.data[udef[x]];
+                    if (xr->op != IR_BXOR || xr->is_float) continue;
+                    int64_t kc = 0; IRValue so = -1;
+                    if (xr->b >= 0 && xr->b < nv && is_const[xr->b]) {
+                        so = xr->a; kc = cval[xr->b];
+                    } else if (xr->a >= 0 && xr->a < nv && is_const[xr->a]) {
+                        so = xr->b; kc = cval[xr->a];
+                    } else continue;
+                    if (so != sec) continue;
+                    K = kc;
+                    found = 1;
+                    break;
+                }
+                if (!found) continue;
+                int64_t last = ((lim - 1) * stepS) ^ K;
+                int w = opt_val_width(fn, v);
+                size_t ins = i;
+                IRValue kc = o1_insert_const(fn, last, w, 1, fn->loc, ins);
+                /* store may have shifted */
+                size_t si = i + (i >= ins ? 1 : 0);
+                /* After insert at ins=i, store is at i+1 */
+                si = i + 1;
+                if (si < fn->insts.len && fn->insts.data[si].op == IR_STORE_PTR)
+                    fn->insts.data[si].b = kc;
+                else if (o1_replace_use_val(&fn->insts.data[i], v, kc))
+                    { /* fallback */ }
+                else {
+                    /* find store again */
+                    for (size_t k = 0; k < fn->insts.len; k++) {
+                        IRInst *s2 = &fn->insts.data[k];
+                        if (s2->op == IR_STORE_PTR && s2->b == v) {
+                            s2->b = kc;
+                            break;
+                        }
+                    }
+                }
+                changed = 1;
+                break;
+            }
+            free(in_loop);
+            if (changed) break;
+        }
+    }
+    free(def_cnt); free(udef); free(is_const); free(cval);
+    domtree_free(&dt); cfg_free(&cfg);
+    return changed;
+}
+
 /* IV bias (gcc ivopts subset): if a counted IV is only used for
  * `t = iv + C`, the step, and `iv < Bound` (possibly duplicated at
  * preheader/header), rewrite the IV to start at init+C and compare
@@ -11973,6 +12181,8 @@ static int o1_block_empty_br(const IRFunction *fn, const CFGBlock *b, int *br_la
     return 1; /* empty fallthrough */
 }
 
+
+
 /* Remove CBR whose true and false targets are the same label, or whose
  * both arms are empty and branch to the same join (phiprop leftover), or
  * one arm is empty and transfers into the other (fallthrough or BR). */
@@ -12046,6 +12256,176 @@ static int opt_cbr_same_target(IRFunction *fn) {
         cbr->imm = join;
         changed = 1;
     }
+    cfg_free(&cfg);
+    return changed;
+}
+
+/* Tail-duplicate a short loop latch into the predecessor that ends with
+ * BR join, leaving the fallthrough pred to keep the original join.
+ * Eliminates the cross-arm jmp (gcc -O1 reorder-blocks diamond shape). */
+static int latch_join_op_ok(IROpcode op) {
+    switch (op) {
+    case IR_CONST: case IR_COPY:
+    case IR_ADD: case IR_SUB: case IR_BAND: case IR_BOR: case IR_BXOR:
+    case IR_SHL: case IR_SHR: case IR_SEXT: case IR_ZEXT: case IR_TRUNC:
+    case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+    case IR_CBR: case IR_BR: case IR_LABEL: case IR_DBG_VALUE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int opt_dup_latch_br(IRFunction *fn) {
+    if (fn_has_nonlocal_cf(fn) || fn->insts.len == 0) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int nv = fn->next_value_id;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    opt_build_def_counts(fn, def_cnt, udef, NULL, NULL);
+
+    int changed = 0;
+    for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
+        const CFGBlock *jb = &cfg.blocks[bi];
+        if (jb->num_preds != 2) continue;
+        if (fn->insts.data[jb->start].op != IR_LABEL) continue;
+        int jlbl = (int)fn->insts.data[jb->start].imm;
+        if (fn->insts.data[jb->end - 1].op != IR_CBR) continue;
+
+        size_t nreal = 0;
+        int ok = 1;
+        char *join_def = xmalloc((size_t)nv);
+        memset(join_def, 0, (size_t)nv);
+        for (size_t i = jb->start; i < jb->end; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_DBG_VALUE) continue;
+            if (!latch_join_op_ok(in->op)) { ok = 0; break; }
+            nreal++;
+            if (in->dst >= 0 && in->dst < nv && in->op != IR_COPY)
+                join_def[in->dst] = 1;
+        }
+        if (!ok || nreal < 3 || nreal > 12) { free(join_def); continue; }
+
+        /* Temps defined in join (non-COPY) must not be used outside join. */
+        for (size_t i = 0; i < fn->insts.len && ok; i++) {
+            if (i >= jb->start && i < jb->end) continue;
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+                continue;
+            if (in->op == IR_CBR) {
+                if (in->a >= 0 && in->a < nv && join_def[in->a]) ok = 0;
+                continue;
+            }
+            if (in->a >= 0 && in->a < nv && join_def[in->a]) ok = 0;
+            if (in->b >= 0 && in->b < nv && join_def[in->b]) ok = 0;
+        }
+        free(join_def);
+        if (!ok) continue;
+
+        /* COPY dsts in join should be multi-def phi slots. */
+        for (size_t i = jb->start + 1; i < jb->end - 1; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_COPY && in->dst >= 0 && in->dst < nv
+                && def_cnt[in->dst] < 2) {
+                ok = 0; break;
+            }
+        }
+        if (!ok) continue;
+
+        /* Find BR-pred and fallthrough-pred. */
+        int br_pred = -1, fall_pred = -1;
+        size_t br_idx = (size_t)-1;
+        for (size_t pi = 0; pi < 2; pi++) {
+            int p = jb->preds[pi];
+            if (p < 0 || (size_t)p >= cfg.num) { ok = 0; break; }
+            const CFGBlock *pb = &cfg.blocks[p];
+            if (pb->end <= pb->start) { ok = 0; break; }
+            IRInst *last = &fn->insts.data[pb->end - 1];
+            if (last->op == IR_BR && (int)last->imm == jlbl) {
+                br_pred = p;
+                br_idx = pb->end - 1;
+            } else if (pb->end == jb->start) {
+                fall_pred = p;
+            } else {
+                ok = 0; break;
+            }
+        }
+        if (!ok || br_pred < 0 || fall_pred < 0 || br_idx == (size_t)-1)
+            continue;
+
+        /* CBR true edge should be a backedge into the loop (header has a
+         * path to this diamond). Require true label != join. */
+        IRInst *jcbr = &fn->insts.data[jb->end - 1];
+        if ((int)jcbr->imm == jlbl) continue;
+
+        /* Rebuild: at br_idx, drop BR and splice a clone of join body. */
+        IRInstArray out;
+        out.cap = fn->insts.len + (jb->end - jb->start) + 4;
+        out.len = 0;
+        out.data = xmalloc(out.cap * sizeof(IRInst));
+
+        IRValue *vmap = xmalloc((size_t)(fn->next_value_id
+                                         + (int)(jb->end - jb->start) + 8)
+                                * sizeof(IRValue));
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            if (i == br_idx) {
+                /* Drop BR join; emit clone. */
+                int nv0 = fn->next_value_id;
+                for (int v = 0; v < nv0; v++) vmap[v] = v;
+                for (size_t hi = jb->start + 1; hi < jb->end; hi++) {
+                    const IRInst *hin = &fn->insts.data[hi];
+                    if (hin->op == IR_DBG_VALUE || hin->op == IR_CBR
+                        || hin->op == IR_BR)
+                        continue;
+                    if (hin->dst >= 0 && hin->op != IR_COPY) {
+                        IRValue nd = fn->next_value_id++;
+                        if (fn->next_value_id > nv0) {
+                            vmap = xrealloc(vmap,
+                                (size_t)fn->next_value_id * sizeof(IRValue));
+                            nv0 = fn->next_value_id;
+                        }
+                        vmap[hin->dst] = nd;
+                        opt_set_value_meta(fn, nd,
+                                           opt_val_width(fn, hin->dst),
+                                           opt_val_unsigned(fn, hin->dst),
+                                           opt_val_float(fn, hin->dst));
+                    }
+                }
+                int nvc = fn->next_value_id;
+                for (size_t hi = jb->start + 1; hi < jb->end; hi++) {
+                    IRInst hin = fn->insts.data[hi];
+                    if (hin.op == IR_DBG_VALUE) continue;
+                    if (hin.op == IR_CBR) {
+                        if (hin.a >= 0 && hin.a < nvc) hin.a = vmap[hin.a];
+                        /* imm and b are labels — leave alone */
+                    } else if (hin.op == IR_BR) {
+                        /* imm is label */
+                    } else {
+                        if (hin.op != IR_COPY && hin.dst >= 0 && hin.dst < nvc)
+                            hin.dst = vmap[hin.dst];
+                        if (hin.a >= 0 && hin.a < nvc) hin.a = vmap[hin.a];
+                        if (hin.b >= 0 && hin.b < nvc) hin.b = vmap[hin.b];
+                    }
+                    hin.call_name = NULL;
+                    hin.call_args = NULL;
+                    hin.call_arg_on_stack = NULL;
+                    hin.call_arg_nbytes = NULL;
+                    hin.asm_constraints = NULL;
+                    hin.asm_clobbers = NULL;
+                    opt_push_inst(&out, hin);
+                }
+                continue; /* skip original BR */
+            }
+            opt_push_inst(&out, fn->insts.data[i]);
+        }
+        free(vmap);
+        free(fn->insts.data);
+        fn->insts = out;
+        changed = 1;
+    }
+    free(def_cnt);
+    free(udef);
     cfg_free(&cfg);
     return changed;
 }
@@ -12230,6 +12610,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         /* SCEV before unroll while the IV step is still +1. */
         if (has_loop && opt_scev_cprop(fn))
             scalar_opt_o1(fn);
+        if (has_loop && opt_scev_exit_store(fn))
+            scalar_opt_o1(fn);
         if (g_opt_o2_mode && has_loop && opt_loop_vectorize_narrow(fn)) {
             /* The narrow kernel is already a complete target operation.
              * Do not let later scalar cleanup/unrolling treat it as an
@@ -12329,9 +12711,13 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (has_loop && opt_scev_cprop(fn))
             scalar_opt_o1(fn);
+        if (has_loop && opt_scev_exit_store(fn))
+            scalar_opt_o1(fn);
         if (opt_lifetime_dse(fn))
             scalar_opt_o1(fn);
         if (opt_allocation_dce(fn))
+            scalar_opt_o1(fn);
+        if (opt_dup_latch_br(fn))
             scalar_opt_o1(fn);
         if (opt_reorder_blocks(fn))
             scalar_opt_o1(fn);
