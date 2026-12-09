@@ -1,4 +1,7 @@
-/* Loop-invariant store should move out of the loop. */
+/* Loop store motion (gcc -fstore-motion / move-loop-stores):
+ * hoist a loop-invariant STORE that dominates the latch to the unique
+ * exit.  Addr may be GADDR/GADDR_TLS/ALLOCA/ADDR(alloca).  Still requires
+ * no other mem/call in the loop and a single exit (correctness). */
 package main;
 import runtime;
 

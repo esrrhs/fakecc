@@ -4640,7 +4640,7 @@ static void emit_load_base_off32(Buffer *b, int dst, int base, int off) {
         emit_int32(b, off);
     }
 }
-static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7], int has_dyn_alloca);
+static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7], int has_dyn_alloca, int omit_fp);
 static void emit_sse_movaps_base_off(Buffer *b, int xmm, int base, int off, int store) {
     emit_rex_wrb(b, 0, xmm, base);
     emit_byte(b, 0x0F);
@@ -4776,7 +4776,8 @@ static void emit_builtin_apply(Buffer *b, const IRInst *inst, const RAResult *ra
         spill_if_needed(b, inst->dst, REG_RAX, ra);
 }
 static void emit_builtin_return(Buffer *b, const IRInst *inst, const RAResult *ra,
-                                int stack_size, const int cs_used[7], int has_dyn_alloca) {
+                                int stack_size, const int cs_used[7], int has_dyn_alloca,
+                                int omit_fp) {
     ensure_reg(b, inst->call_args[0], REG_R10, ra);
     emit_load_base_off(b, REG_RAX, REG_R10, 0);
     emit_load_base_off(b, REG_RDX, REG_R10, 8);
@@ -4784,7 +4785,7 @@ static void emit_builtin_return(Buffer *b, const IRInst *inst, const RAResult *r
     emit_load_base_off(b, REG_RDI, REG_R10, 24);
     emit_sse_movaps_base_off(b, 0, REG_R10, 32, 0);
     emit_sse_movaps_base_off(b, 1, REG_R10, 48, 0);
-    emit_epilogue(b, stack_size, cs_used, has_dyn_alloca);
+    emit_epilogue(b, stack_size, cs_used, has_dyn_alloca, omit_fp);
 }
 static int va_field_base(int ap_reg, int ap_frame_off) {
     return ap_frame_off ? REG_RBP : ap_reg;
@@ -5366,7 +5367,8 @@ DebugTypeTag ir_type_tag(int type_kind, int is_bool) {
     default: return DBG_TY_INT;
     }
 }
-static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7], int has_dyn_alloca) {
+static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7],
+                            int has_dyn_alloca, int omit_fp) {
     if (has_dyn_alloca) {
         int cs_count = (cs_used[0]?1:0) + (cs_used[1]?1:0) + (cs_used[2]?1:0)
                      + (cs_used[3]?1:0) + (cs_used[4]?1:0)
@@ -5392,7 +5394,8 @@ static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7], int h
     if (cs_used[2]) emit_pop_r(b, REG_R13);
     if (cs_used[1]) emit_pop_r(b, REG_R12);
     if (cs_used[0]) emit_pop_r(b, REG_RBX);
-    emit_byte(b, 0x5D);
+    if (!omit_fp)
+        emit_byte(b, 0x5D);
     emit_byte(b, 0xC3);
 }
 static int *codegen_build_defs(const IRFunction *fn) {
@@ -8092,7 +8095,51 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         stack_size += bottom_extra;
         if (stack_size % 16 != 0) stack_size += 16 - (stack_size % 16);
         curr_cs_count = cs_count;
-        if (((cs_count) & 1) != 0) stack_size += 8;
+        int omit_fp = 0;
+        int stack_params = 0;
+        int needs_frame_addr = 0;
+        if (target_current()->os == TOS_WINDOWS) {
+            if (nparams > 4) stack_params = 1;
+        } else {
+            int gi = 0, xi = 0;
+            for (int p = 0; p < nparams; p++) {
+                const IRInst *pi = &fn->insts.data[p];
+                int is_ld = (pi->dst >= 0 && pi->dst < fn->next_value_id &&
+                             value_is_ld(fn, pi->dst));
+                if (pi->force_stack || is_ld || param_is_mem_blob(pi)) {
+                    stack_params = 1;
+                    break;
+                }
+                int is_f = !is_ld && (pi->dst >= 0 && pi->dst < fn->next_value_id &&
+                            value_is_float_class(fn, pi->dst));
+                if (is_f) {
+                    if (xi < 8) xi++; else { stack_params = 1; break; }
+                } else {
+                    if (gi < 6) gi++; else { stack_params = 1; break; }
+                }
+            }
+        }
+        for (size_t ji = 0; ji < fn->insts.len; ji++) {
+            const IRInst *ci = &fn->insts.data[ji];
+            if (ci->op == IR_FRAME_ADDR || ci->op == IR_RETURN_ADDR
+                || ci->op == IR_STACK_SAVE) {
+                needs_frame_addr = 1;
+                break;
+            }
+        }
+        if (!fn->is_naked && !want_debug && !fn->has_dyn_alloca && !fn->is_variadic
+            && !fn->needs_apply && !fn->needs_apply_args
+            && gp_spill_area == 0 && xmm_spill_area == 0
+            && pinned_area == 0 && ld_area == 0
+            && bottom_extra == 0 && !stack_params && !needs_frame_addr
+            && target_current()->arch == TARGET_ARCH_X86_64) {
+            omit_fp = 1;
+        }
+        if (omit_fp) {
+            if ((cs_count & 1) == 0) stack_size += 8;
+        } else {
+            if ((cs_count & 1) != 0) stack_size += 8;
+        }
         int frame_down = cs_save_area + stack_size;
         int apply_args_rbp_off = (apply_args_rsp_off >= 0)
             ? -(frame_down - apply_args_rsp_off) : 0;
@@ -8107,7 +8154,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         if (naked) prologue_stack = 0;
         size_t after_push_rbp_pc = out->text.len;
         size_t after_mov_rbp_pc = out->text.len;
-        if (!naked) {
+        if (!naked && !omit_fp) {
         emit_byte(&out->text, 0x55);
         after_push_rbp_pc = out->text.len;
         emit_rex_w(&out->text);
@@ -13585,7 +13632,7 @@ int cop;
                 }
                 if (inst->call_name && runtime.strcmp(inst->call_name, "__builtin_return") == 0) {
                     emit_builtin_return(&out->text, inst, ra, prologue_stack, cs_used,
-                                        fn->has_dyn_alloca);
+                                        fn->has_dyn_alloca, omit_fp);
                     break;
                 }
                 if (inst->call_name && runtime.strcmp(inst->call_name, "__fcc_va_gp_base") == 0) {
@@ -14309,7 +14356,7 @@ int cop;
                     if (share_epi && epi_off == (size_t)-1)
                         epi_off = out->text.len;
                     emit_epilogue(&out->text, prologue_stack, cs_used,
-                                  fn->has_dyn_alloca);
+                                  fn->has_dyn_alloca, omit_fp);
                 }
                 break;
             }
@@ -14950,7 +14997,7 @@ int cop;
         if (needs_ret && !fn->is_naked) {
             if (share_epi && epi_off == (size_t)-1)
                 epi_off = out->text.len;
-            emit_epilogue(&out->text, prologue_stack, cs_used, fn->has_dyn_alloca);
+            emit_epilogue(&out->text, prologue_stack, cs_used, fn->has_dyn_alloca, omit_fp);
         }
         if (share_epi && n_epi_jmps > 0 && epi_off != (size_t)-1) {
             for (int k = 0; k < n_epi_jmps; k++)
