@@ -7044,6 +7044,15 @@ static int cg_real_delta(const IRFunction *fn, int earlier, size_t later) {
         if (fn->insts.data[k].op != IR_DBG_VALUE) n++;
     return n;
 }
+static int cg_lea_gap_ok(const IRFunction *fn, int earlier, size_t later) {
+    if (!fn || earlier < 0 || (size_t)earlier >= later) return 0;
+    for (size_t k = (size_t)earlier + 1; k < later; k++) {
+        IROpcode op = fn->insts.data[k].op;
+        if (op == IR_DBG_VALUE || op == IR_CONST) continue;
+        return 0;
+    }
+    return 1;
+}
 static IRValue memop_folded_sib_idx(const IRModule *ir, const IRFunction *fn,
                                     const int *def, const int *alloca_off,
                                     const int *raw_uses, const IRInst *inst,
@@ -10643,6 +10652,16 @@ int cop;
             fused_cmp_at[uj] = ci;
             fused_skip[ci] = 1;
         }
+        int fn_no_ptr_mem = 1;
+        for (size_t pj = 0; pj < fn->insts.len && fn_no_ptr_mem; pj++) {
+            const IRInst *pi = &fn->insts.data[pj];
+            IROpcode pop = pi->op;
+            if (pop == IR_LOAD_PTR || pop == IR_STORE_PTR || pop == IR_GADDR_TLS
+                || pop == IR_ADDR || pop == IR_FADDR || pop == IR_LADDR)
+                fn_no_ptr_mem = 0;
+            else if (pop == IR_ADD && !pi->is_float && pi->width == 8)
+                fn_no_ptr_mem = 0;
+        }
         for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
             const IRInst *add = &fn->insts.data[uj];
             int64_t kimm = 0;
@@ -10663,7 +10682,11 @@ int cop;
             if (!value_unique_def(fn, other) || ssa_def[other] < 0) continue;
             ii = ssa_def[other];
             if (skip_body[ii] || fused_skip[ii]) continue;
-            if (cg_real_delta(fn, ii, uj) != 0) continue;
+            if (fn_no_ptr_mem) {
+                if (!cg_lea_gap_ok(fn, ii, uj)) continue;
+            } else if (cg_real_delta(fn, ii, uj) != 0) {
+                continue;
+            }
             inner = &fn->insts.data[ii];
             if (inner->op != IR_ADD || inner->is_float) continue;
             if (inner->width != 4) continue;
@@ -10672,7 +10695,7 @@ int cop;
                 if (ssa_const_imm(fn, ssa_def, inner->a, &ignore)) continue;
                 if (ssa_const_imm(fn, ssa_def, inner->b, &ignore)) continue;
             }
-            {
+            if (!fn_no_ptr_mem) {
                 int band_ok = 0;
                 for (int side = 0; side < 2 && !band_ok; side++) {
                     IRValue v = side ? inner->b : inner->a;
@@ -10698,6 +10721,54 @@ int cop;
             arith_lea_idx[uj] = inner->b;
             arith_lea_sc[uj] = 0;
             arith_lea_disp[uj] = (int32_t)kimm;
+        }
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
+            const IRInst *add;
+            IRValue other = -1, base = -1, idx = -1;
+            int ii = -1;
+            const IRInst *inner;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (arith_lea_sc[uj] >= 0) continue;
+            add = &fn->insts.data[uj];
+            if (add->op != IR_ADD || add->is_float || add->width != 4) continue;
+            {
+                int64_t ignore = 0;
+                if (ssa_const_imm(fn, ssa_def, add->a, &ignore)) continue;
+                if (ssa_const_imm(fn, ssa_def, add->b, &ignore)) continue;
+            }
+            for (int side = 0; side < 2; side++) {
+                IRValue cand = side ? add->b : add->a;
+                IRValue oth = side ? add->a : add->b;
+                if (cand < 0 || cand >= nvals_f || raw_uses[cand] != 1) continue;
+                if (!value_unique_def(fn, cand) || ssa_def[cand] < 0) continue;
+                ii = ssa_def[cand];
+                if (skip_body[ii] || fused_skip[ii]) continue;
+                if (!cg_lea_gap_ok(fn, ii, uj)) continue;
+                inner = &fn->insts.data[ii];
+                if (inner->is_float || inner->width != 4) continue;
+                if (inner->op == IR_ADD && inner->a == inner->b
+                    && inner->a >= 0) {
+                    base = oth;
+                    idx = inner->a;
+                    other = cand;
+                    break;
+                }
+                if (inner->op == IR_SHL && inner->a >= 0) {
+                    int64_t sh = 0;
+                    if (ssa_const_imm(fn, ssa_def, inner->b, &sh) && sh == 1) {
+                        base = oth;
+                        idx = inner->a;
+                        other = cand;
+                        break;
+                    }
+                }
+            }
+            if (other < 0 || base < 0 || idx < 0 || ii < 0) continue;
+            fused_skip[ii] = 1;
+            arith_lea_base[uj] = base;
+            arith_lea_idx[uj] = idx;
+            arith_lea_sc[uj] = 1;
+            arith_lea_disp[uj] = 0;
         }
         int vec16_live_off = 0;
         for (size_t j = 0; j < fn->insts.len; j++) {

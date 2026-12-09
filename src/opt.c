@@ -12657,6 +12657,113 @@ static int opt_ivopts(IRFunction *fn) {
     return changed;
 }
 
+
+/* LFTR: when a counted IV is known to hit Bound exactly, rewrite
+ * `iv < Bound` to `iv != Bound` so codegen can emit jne (gcc -O1). */
+static int opt_lftr(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
+
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+
+    int changed = 0;
+    for (size_t latch = 0; latch < cfg.num && !changed; latch++) {
+        for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
+            int header = cfg.blocks[latch].succs[s];
+            if (!domtree_dominates(&dt, header, (int)latch)) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
+
+            int pre = -1;
+            for (size_t p = 0; p < cfg.blocks[header].num_preds; p++) {
+                int pb = cfg.blocks[header].preds[p];
+                if (pb != (int)latch) { pre = pb; break; }
+            }
+            if (pre < 0) continue;
+
+            /* Try every latch IV until one owns an exact-trip LT. */
+            for (size_t i = cfg.blocks[latch].start;
+                 i < cfg.blocks[latch].end && !changed; i++) {
+                IRInst *cp = &fn->insts.data[i];
+                if (cp->op != IR_COPY || cp->dst < 0 || cp->dst >= nv) continue;
+                if (def_cnt[cp->dst] < 2 || opt_val_float(fn, cp->dst)) continue;
+                if (opt_val_width(fn, cp->dst) != 4) continue;
+                IRValue iv = cp->dst;
+                IRValue nxt = cp->a;
+                if (nxt < 0 || nxt >= nv || udef[nxt] < 0) continue;
+                IRInst *ad = &fn->insts.data[udef[nxt]];
+                if (ad->op != IR_ADD || ad->is_float) continue;
+                int64_t step = 0;
+                if (ad->a == iv && ad->b >= 0 && ad->b < nv && is_const[ad->b]
+                    && cval[ad->b] > 0 && cval[ad->b] <= 65536)
+                    step = cval[ad->b];
+                else if (ad->b == iv && ad->a >= 0 && ad->a < nv && is_const[ad->a]
+                         && cval[ad->a] > 0 && cval[ad->a] <= 65536)
+                    step = cval[ad->a];
+                else
+                    continue;
+                if (step < 1) continue;
+
+                int64_t init = -1;
+                for (size_t j = cfg.blocks[pre].start; j < cfg.blocks[pre].end; j++) {
+                    IRInst *in = &fn->insts.data[j];
+                    if (in->op == IR_COPY && in->dst == iv && in->a >= 0
+                        && in->a < nv && is_const[in->a])
+                        init = cval[in->a];
+                    else if (in->op == IR_CONST && in->dst == iv)
+                        init = in->imm;
+                }
+                if (init < 0) continue;
+
+                int uns = opt_val_unsigned(fn, iv);
+                for (size_t ci = 0; ci < fn->insts.len; ci++) {
+                    IRInst *in = &fn->insts.data[ci];
+                    if (in->op != IR_LT || in->is_float) continue;
+                    IRValue lhs = in->a;
+                    int peel = 0;
+                    while (lhs >= 0 && lhs < nv && lhs != iv && peel++ < 4
+                           && udef[lhs] >= 0 && def_cnt[lhs] == 1) {
+                        const IRInst *d = &fn->insts.data[udef[lhs]];
+                        if (d->op != IR_COPY) break;
+                        lhs = d->a;
+                    }
+                    if (lhs != iv) continue;
+                    if (in->b < 0 || in->b >= nv || !is_const[in->b]) continue;
+                    int64_t bound = cval[in->b];
+                    if (bound <= init) continue;
+                    if ((bound - init) % step != 0) continue;
+                    if (uns) {
+                        if ((uint64_t)bound > 0xffffffffULL) continue;
+                    } else if (bound > 0x7fffffffLL) {
+                        continue;
+                    }
+                    int linked = 0;
+                    for (size_t j = ci + 1; j < fn->insts.len && j < ci + 6; j++) {
+                        IRInst *cbr = &fn->insts.data[j];
+                        if (cbr->op != IR_CBR || cbr->a != in->dst) continue;
+                        linked = 1;
+                        break;
+                    }
+                    if (!linked) continue;
+                    in->op = IR_NE;
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+    }
+    free(def_cnt); free(udef); free(is_const); free(cval);
+    domtree_free(&dt); cfg_free(&cfg);
+    return changed;
+}
+
 /* IV bias (gcc ivopts subset): if a counted IV is only used for
  * `t = iv + C`, the step, and `iv < Bound` (possibly duplicated at
  * preheader/header), rewrite the IV to start at init+C and compare
@@ -13650,6 +13757,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         for (int ivp = 0; ivp < 6 && has_loop && opt_ivopts(fn); ivp++)
             scalar_opt_o1(fn);
+        if (has_loop && opt_lftr(fn))
+            scalar_opt_o1(fn);
         if (opt_compare_elim(fn))
             scalar_opt_o1(fn);
         for (int sk = 0; sk < 4 && opt_sink(fn); sk++)
@@ -13690,6 +13799,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         for (int st = 0; st < 8 && opt_sched_mask_test(fn); st++)
             ;
     }
+
+
 
 
 
