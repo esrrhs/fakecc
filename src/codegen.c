@@ -8378,13 +8378,42 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
         }
         int has_calls = 0;
+        int has_even_stack_call = 0; /* n_stack even (incl. 0): needs rsp≡8 */
         for (size_t ji = 0; ji < fn->insts.len; ji++) {
             const IRInst *ci = &fn->insts.data[ji];
             if (ci->op == IR_FRAME_ADDR || ci->op == IR_RETURN_ADDR
                 || ci->op == IR_STACK_SAVE)
                 needs_frame_addr = 1;
-            if (ci->op == IR_CALL || ci->op == IR_ASM)
+            if (ci->op == IR_CALL || ci->op == IR_ASM) {
                 has_calls = 1;
+                /* Estimate SysV/Win stack slots; even count (0 included)
+                 * cannot self-align from rsp≡0 via odd pushes. */
+                int ng = 0, nx = 0, ns = 0;
+                int is_win = (target_current()->os == TOS_WINDOWS);
+                for (int k = 0; k < ci->call_nargs; k++) {
+                    IRValue av = ci->call_args[k];
+                    int is_ld = (av >= 0 && av < fn->next_value_id
+                                 && value_is_ld(fn, av));
+                    int is_f = !is_ld && av >= 0 && av < fn->next_value_id
+                               && value_is_float_class(fn, av);
+                    unsigned char flags = (ci->call_arg_on_stack
+                                           && ci->call_arg_on_stack[k])
+                                          ? ci->call_arg_on_stack[k] : 0;
+                    if (flags & CALL_ARG_STACK) { ns++; continue; }
+                    if (is_win) {
+                        if (k >= 4 || is_ld) ns++;
+                        else if (is_f) { /* xmm home */ }
+                        else { /* gp home */ }
+                    } else if (is_ld || is_f) {
+                        if (is_f && nx < 8) nx++;
+                        else ns++;
+                    } else {
+                        if (ng < 6) ng++;
+                        else ns++;
+                    }
+                }
+                if ((ns & 1) == 0) has_even_stack_call = 1;
+            }
         }
         /* Spills and pinned allocas OK: all frame emits go through
          * frame_base_off.  ld_area still needs rbp (x87). */
@@ -8395,9 +8424,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             && target_current()->arch == TARGET_ARCH_X86_64) {
             omit_fp = 1;
         }
-        (void)has_calls;
         if (omit_fp) {
-            /* Even-CS +8 folded into call outgoing (combine-stack). */
+            /* Fold the 8-byte call-align pad into the prologue when the
+             * frame would otherwise leave rsp≡0 and some call has an even
+             * stack-arg count (incl. 0).  Odd-only stack-arg calls (e.g.
+             * combine-stack's 3 pushes) self-align without a prologue sub. */
+            if (has_calls && has_even_stack_call
+                && ((cs_count * 8 + stack_size) & 15) == 0)
+                stack_size += 8;
         } else {
             if ((cs_count & 1) != 0) stack_size += 8;
         }
