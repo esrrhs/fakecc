@@ -10093,7 +10093,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 || dop == IR_BAND || dop == IR_BOR || dop == IR_BXOR
                 || dop == IR_ADD || dop == IR_SUB || dop == IR_MUL
                 || dop == IR_SHL || dop == IR_SHR || dop == IR_NEG
-                || dop == IR_BNOT)
+                || dop == IR_BNOT || dop == IR_CALL)
                 ret_only[r->a] = 1;
         }
         for (size_t uj = 0; uj + 3 < fn->insts.len; uj++) {
@@ -14887,6 +14887,8 @@ int cop;
                                         call_store_off[inst->dst], sw);
                         rax_holder = -1;
                     } else if (inst->dst < nvals_f && call_cbr_rax[inst->dst]) {
+                        rax_holder = inst->dst;
+                    } else if (inst->dst < nvals_f && ret_only[inst->dst]) {
                         rax_holder = inst->dst;
                     } else if (dr >= 0) {
                         if (dr != REG_RAX) emit_mov_rr(&out->text, dr, REG_RAX);

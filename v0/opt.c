@@ -13744,6 +13744,176 @@ static int opt_dup_latch_br(IRFunction *fn) {
     cfg_free(&cfg);
     return changed;
 }
+static int opt_diamond_elide_impossible_exit(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn_has_nonlocal_cf(fn) || fn->insts.len < 8) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int changed = 0;
+    for (size_t hi = 0; hi < cfg.num && !changed; hi++) {
+        const CFGBlock *hb = &cfg.blocks[hi];
+        if (hb->end == 0 || hb->label < 0) continue;
+        const IRInst *hcbr = &fn->insts.data[hb->end - 1];
+        if (hcbr->op != IR_CBR) continue;
+        int tlab = (int)hcbr->imm, flab = hcbr->b;
+        int ti = cfg_find_label(&cfg, tlab);
+        int fi = cfg_find_label(&cfg, flab);
+        if (ti < 0 || fi < 0 || ti == (int)hi || fi == (int)hi) continue;
+        const CFGBlock *tb = &cfg.blocks[ti];
+        const CFGBlock *fb = &cfg.blocks[fi];
+        if (tb->end == 0 || fb->end == 0) continue;
+        const IRInst *tcbr = &fn->insts.data[tb->end - 1];
+        const IRInst *fcbr = &fn->insts.data[fb->end - 1];
+        if (tcbr->op != IR_CBR || fcbr->op != IR_CBR) continue;
+        int hlab = hb->label;
+        int t_to_h = ((int)tcbr->imm == hlab) || (tcbr->b == hlab);
+        int f_to_h = ((int)fcbr->imm == hlab) || (fcbr->b == hlab);
+        if (!t_to_h || !f_to_h) continue;
+        int t_exit = ((int)tcbr->imm == hlab) ? tcbr->b : (int)tcbr->imm;
+        int f_exit = ((int)fcbr->imm == hlab) ? fcbr->b : (int)fcbr->imm;
+        if (t_exit < 0 || t_exit != f_exit) continue;
+        IRValue cond = hcbr->a;
+        if (cond < 0 || cond >= nv || udef[cond] < 0) continue;
+        const IRInst *cd = &fn->insts.data[udef[cond]];
+        IRValue band_v = -1;
+        int64_t kbit = 0;
+        if (cd->op == IR_BAND) {
+            band_v = cond;
+            kbit = 0;
+        } else if ((cd->op == IR_EQ || cd->op == IR_NE) && def_cnt[cond] == 1) {
+            IRValue a = cd->a, b = cd->b;
+            int64_t imm = 0;
+            IRValue other = -1;
+            if (b >= 0 && b < nv && is_const[b]) { imm = cval[b]; other = a; }
+            else if (a >= 0 && a < nv && is_const[a]) { imm = cval[a]; other = b; }
+            else continue;
+            if (other < 0 || other >= nv || udef[other] < 0) continue;
+            const IRInst *bd = &fn->insts.data[udef[other]];
+            if (bd->op != IR_BAND || def_cnt[other] != 1) continue;
+            band_v = other;
+            if (cd->op == IR_EQ) {
+                    kbit = imm;
+            } else {
+                if (imm != 0) continue;
+                    kbit = 0;
+            }
+        } else
+            continue;
+        const IRInst *band = &fn->insts.data[udef[band_v]];
+        int64_t mask = 0;
+        IRValue iv = -1;
+        if (band->b >= 0 && band->b < nv && is_const[band->b]) {
+            mask = cval[band->b]; iv = band->a;
+        } else if (band->a >= 0 && band->a < nv && is_const[band->a]) {
+            mask = cval[band->a]; iv = band->b;
+        } else
+            continue;
+        if (mask <= 0 || mask > 0xffffffffLL || iv < 0 || iv >= nv) continue;
+        {
+            int peel = 0;
+            while (iv >= 0 && iv < nv && peel++ < 4 && udef[iv] >= 0
+                   && def_cnt[iv] == 1) {
+                const IRInst *d = &fn->insts.data[udef[iv]];
+                if (d->op != IR_COPY) break;
+                iv = d->a;
+            }
+        }
+        if (iv < 0 || iv >= nv || def_cnt[iv] < 2) continue;
+        int64_t step = -1;
+        for (int ai = 0; ai < 2 && step < 0; ai++) {
+            const CFGBlock *ab = ai ? fb : tb;
+            for (size_t j = ab->start; j < ab->end; j++) {
+                const IRInst *in = &fn->insts.data[j];
+                if (in->op != IR_ADD || in->is_float) continue;
+                int64_t s = 0;
+                if (in->a == iv && in->b >= 0 && in->b < nv && is_const[in->b])
+                    s = cval[in->b];
+                else if (in->b == iv && in->a >= 0 && in->a < nv && is_const[in->a])
+                    s = cval[in->a];
+                else
+                    continue;
+                if (s > 0 && s <= 65536) { step = s; break; }
+            }
+        }
+        if (step < 1) continue;
+        int64_t bound = -1;
+        for (int ai = 0; ai < 2 && bound < 0; ai++) {
+            const IRInst *acbr = ai ? fcbr : tcbr;
+            IRValue cv = acbr->a;
+            if (cv < 0 || cv >= nv || udef[cv] < 0) continue;
+            const IRInst *cmp = &fn->insts.data[udef[cv]];
+            if (cmp->op != IR_NE && cmp->op != IR_EQ && cmp->op != IR_LT
+                && cmp->op != IR_GE && cmp->op != IR_LE && cmp->op != IR_GT)
+                continue;
+            IRValue lhs = cmp->a, rhs = cmp->b;
+            int64_t imm = 0;
+            if (rhs >= 0 && rhs < nv && is_const[rhs]) imm = cval[rhs];
+            else if (lhs >= 0 && lhs < nv && is_const[lhs]) {
+                imm = cval[lhs]; lhs = rhs;
+            } else
+                continue;
+            IRValue cur = lhs;
+            int peel = 0;
+            while (cur >= 0 && cur < nv && peel++ < 6) {
+                if (cur == iv) { bound = imm; break; }
+                if (udef[cur] < 0) break;
+                const IRInst *d = &fn->insts.data[udef[cur]];
+                if (d->op == IR_COPY) { cur = d->a; continue; }
+                if (d->op == IR_ADD) {
+                    if (d->a == iv || d->b == iv) { bound = imm; break; }
+                }
+                break;
+            }
+        }
+        if (bound < 0) continue;
+        int64_t init = -1;
+        int init_ok = 0;
+        for (size_t j = 0; j < fn->insts.len; j++) {
+            const IRInst *in = &fn->insts.data[j];
+            if (in->dst != iv) continue;
+            if (j >= hb->start && j < hb->end) continue;
+            if (j >= tb->start && j < tb->end) continue;
+            if (j >= fb->start && j < fb->end) continue;
+            if (in->op == IR_CONST && !in->is_float) {
+                init = in->imm; init_ok = 1;
+            } else if (in->op == IR_COPY && in->a >= 0 && in->a < nv
+                       && is_const[in->a]) {
+                init = cval[in->a]; init_ok = 1;
+            }
+        }
+        if (!init_ok || init < 0) continue;
+        if (bound <= init) continue;
+        if ((bound - init) % step != 0) continue;
+        int64_t last_iv = bound - step;
+        if (last_iv < init) continue;
+        int64_t last_bits = last_iv & mask;
+        int last_takes_true;
+        if (cd->op == IR_BAND)
+            last_takes_true = (last_bits != 0);
+        else if (cd->op == IR_EQ)
+            last_takes_true = (last_bits == kbit);
+        else
+            last_takes_true = (last_bits != 0);
+        int exit_arm = last_takes_true ? ti : fi;
+        int other_arm = last_takes_true ? fi : ti;
+        IRInst *ocbr = &fn->insts.data[cfg.blocks[other_arm].end - 1];
+        if (ocbr->op != IR_CBR) continue;
+        ocbr->op = IR_BR;
+        ocbr->a = -1;
+        ocbr->b = -1;
+        ocbr->imm = hlab;
+        changed = 1;
+        (void)exit_arm;
+    }
+    runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+    cfg_free(&cfg);
+    return changed;
+}
 static int opt_layout_diamond_cross_jmp(IRFunction *fn) {
     if (fn_has_nonlocal_cf(fn) || fn->insts.len == 0) return 0;
     CFG cfg;
@@ -14075,6 +14245,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_dup_latch_br(fn))
             scalar_opt_o1(fn);
         if (opt_layout_diamond_cross_jmp(fn))
+            scalar_opt_o1(fn);
+        if (opt_diamond_elide_impossible_exit(fn))
             scalar_opt_o1(fn);
         if (opt_reorder_blocks(fn))
             scalar_opt_o1(fn);

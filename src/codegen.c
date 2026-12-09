@@ -10462,13 +10462,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
             int dop = fn->insts.data[def_i].op;
             /* Leaf binops returning their ALU (fptr op_*): leave in RAX.
-             * Prior "broader ALU" regression was without ret_only gate. */
+             * Prior "broader ALU" regression was without ret_only gate.
+             * Sole-use CALL→RETURN (combine_stack caller): keep ABI RAX
+             * instead of shuttling through a GP home. */
             if (dop == IR_EQ || dop == IR_NE || dop == IR_LT || dop == IR_LE
                 || dop == IR_GT || dop == IR_GE
                 || dop == IR_BAND || dop == IR_BOR || dop == IR_BXOR
                 || dop == IR_ADD || dop == IR_SUB || dop == IR_MUL
                 || dop == IR_SHL || dop == IR_SHR || dop == IR_NEG
-                || dop == IR_BNOT)
+                || dop == IR_BNOT || dop == IR_CALL)
                 ret_only[r->a] = 1;
         }
         for (size_t uj = 0; uj + 3 < fn->insts.len; uj++) {
@@ -15881,6 +15883,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                         call_store_off[inst->dst], sw);
                         rax_holder = -1;
                     } else if (inst->dst < nvals_f && call_cbr_rax[inst->dst]) {
+                        rax_holder = inst->dst;
+                    } else if (inst->dst < nvals_f && ret_only[inst->dst]) {
+                        /* Sole RETURN use: leave in RAX (no home shuttle). */
                         rax_holder = inst->dst;
                     } else if (dr >= 0) {
                         if (dr != REG_RAX) emit_mov_rr(&out->text, dr, REG_RAX);

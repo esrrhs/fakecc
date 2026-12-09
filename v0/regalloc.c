@@ -2947,6 +2947,50 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 }
             }
         }
+        if (is_x86 && !float_class) {
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_CALL || !in->call_args) continue;
+                int ng = 0, nf = 0;
+                for (int k = 0; k < in->call_nargs; k++) {
+                    IRValue av = in->call_args[k];
+                    if (av < 0 || av >= n) continue;
+                    unsigned char flags = (in->call_arg_on_stack
+                                           && in->call_arg_on_stack[k])
+                                          ? in->call_arg_on_stack[k] : 0;
+                    int is_f = value_is_float_class(fn, av);
+                    int is_ldv = value_is_ld(fn, av);
+                    int on_stack = 0;
+                    if (flags || is_ldv)
+                        on_stack = 1;
+                    else if (is_win) {
+                        int slot = ng + nf;
+                        if (is_f) {
+                            if (slot >= 4) on_stack = 1;
+                            else nf++;
+                        } else {
+                            if (slot >= 4) on_stack = 1;
+                            else ng++;
+                        }
+                    } else if (is_f) {
+                        if (nf >= 8) on_stack = 1;
+                        else nf++;
+                    } else {
+                        if (ng >= 6) on_stack = 1;
+                        else ng++;
+                    }
+                    if (on_stack || is_f || is_ldv) continue;
+                    int slot = ng - 1;
+                    if (pref_color[av] >= 0) continue;
+                    int reg = is_win
+                        ? (slot < 4 ? win_gp_regs[slot] : -1)
+                        : (slot < 6 ? sysv_gp_regs[slot] : -1);
+                    if (reg < 0) continue;
+                    int col = find_color_for_reg(cls, reg);
+                    if (col >= 0) pref_color[av] = col;
+                }
+            }
+        }
     }
     for (int v = 0; v < n; v++) colors[v] = -1;
     int next_spill = 0;
