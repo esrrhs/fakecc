@@ -1257,6 +1257,72 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                                       cls->exclude_16byte_ld))
                     forbid_mask[in->dst] |= cs_only;
             }
+            /* ADD(param, imm) used only as call args: keep out of CS so
+             * prologue does not push rbx/r12/… for 9-arg sinks (gcc
+             * rematerializes these into ABI temps instead). */
+            if (ra_o1_mode) {
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    const IRInst *ad = &fn->insts.data[j];
+                    if (ad->op != IR_ADD || ad->is_float || ad->dst < 0
+                        || ad->dst >= nv)
+                        continue;
+                    if (!unique_def[ad->dst]) continue;
+                    if (!value_in_class(fn, ad->dst, float_class,
+                                        cls->exclude_16byte_ld))
+                        continue;
+                    int has_imm = 0;
+                    IRValue base = -1;
+                    if (ad->b >= 0 && def_op_is(fn, ssa_def, ad->b, IR_CONST)
+                        && !fn->insts.data[ssa_def[ad->b]].is_float) {
+                        int64_t imm = fn->insts.data[ssa_def[ad->b]].imm;
+                        if (imm >= 0 && imm <= 64) {
+                            has_imm = 1; base = ad->a;
+                        }
+                    } else if (ad->a >= 0
+                               && def_op_is(fn, ssa_def, ad->a, IR_CONST)
+                               && !fn->insts.data[ssa_def[ad->a]].is_float) {
+                        int64_t imm = fn->insts.data[ssa_def[ad->a]].imm;
+                        if (imm >= 0 && imm <= 64) {
+                            has_imm = 1; base = ad->b;
+                        }
+                    }
+                    if (!has_imm || base < 0 || base >= nv
+                        || ssa_def[base] < 0)
+                        continue;
+                    IRValue bcur = base;
+                    const IRInst *bd = &fn->insts.data[ssa_def[bcur]];
+                    for (int peel = 0; peel < 4 && bd->op == IR_COPY
+                         && bd->a >= 0 && bd->a < nv && ssa_def[bd->a] >= 0
+                         && unique_def[bd->a]; peel++) {
+                        bcur = bd->a;
+                        bd = &fn->insts.data[ssa_def[bcur]];
+                    }
+                    if (bd->op != IR_PARAM || bd->force_stack) continue;
+                    int only_call = 1;
+                    for (size_t ui = 0; ui < fn->insts.len && only_call; ui++) {
+                        const IRInst *u = &fn->insts.data[ui];
+                        if ((u->op == IR_CALL || u->op == IR_ASM)
+                            && u->call_args) {
+                            int hit = 0;
+                            for (int k = 0; k < u->call_nargs; k++)
+                                if (u->call_args[k] == ad->dst) {
+                                    hit = 1; break;
+                                }
+                            if (hit) continue;
+                        }
+                        if (u->op == IR_LABEL || u->op == IR_BR) continue;
+                        if (u->op != IR_ADDR && u->a == ad->dst) only_call = 0;
+                        else if (u->op != IR_CBR && u->op != IR_CALL
+                                 && u->op != IR_ASM && u->b == ad->dst)
+                            only_call = 0;
+                        else if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                                 && u->c == ad->dst)
+                            only_call = 0;
+                    }
+                    if (only_call)
+                        forbid_mask[ad->dst] |= cs_only;
+                }
+            }
         }
     }
 

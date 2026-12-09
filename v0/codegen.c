@@ -10162,6 +10162,48 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             alu_ld_at[uj + 1] = (int)uj;
             fused_skip[uj] = 1;
         }
+        if (g_codegen_o1_mode) {
+            for (size_t gj = 0; gj < fn->insts.len; gj++) {
+                if (skip_body[gj] || fused_skip[gj]) continue;
+                const IRInst *ga = &fn->insts.data[gj];
+                if (ga->op != IR_GADDR || !ga->call_name) continue;
+                if (ga->dst < 0 || ga->dst >= nvals_f || raw_uses[ga->dst] != 1)
+                    continue;
+                int sole_call = 0;
+                int other_use = 0;
+                for (size_t uj = 0; uj < fn->insts.len && !other_use; uj++) {
+                    if (uj == gj) continue;
+                    if (skip_body[uj] || fused_skip[uj]) continue;
+                    const IRInst *u = &fn->insts.data[uj];
+                    if (u->op == IR_CALL && u->call_args) {
+                        for (int k = 0; k < u->call_nargs; k++) {
+                            if (u->call_args[k] != ga->dst) continue;
+                            if (u->call_arg_on_stack
+                                && u->call_arg_on_stack[k]) {
+                                other_use = 1;
+                                break;
+                            }
+                            if (!value_is_float_class(fn, ga->dst))
+                                sole_call = 1;
+                            else
+                                other_use = 1;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (u->a == ga->dst || u->b == ga->dst
+                        || u->dst == ga->dst) {
+                        other_use = 1;
+                        break;
+                    }
+                    if (u->call_callee == ga->dst) {
+                        other_use = 1;
+                        break;
+                    }
+                }
+                if (sole_call && !other_use) fused_skip[gj] = 1;
+            }
+        }
         int va_gp_offset = 0, va_fp_offset = 0, va_overflow_off = 16;
         if (fn->is_variadic) {
             if (target_current()->os == TOS_WINDOWS) {
@@ -11000,8 +11042,37 @@ int cop;
                     int idxr = gp_home(ra, iv);
                     int sc = arith_lea_sc[j];
                     int32_t disp = arith_lea_disp[j];
+                    size_t lea_bxor_at = (size_t)-1;
+                    IRValue lea_bxor_dst = -1;
+                    IRValue lea_bxor_other = -1;
+                    int lea_bxor_dr = -1;
                     if (iv >= 0 && iv < nvals_f && div_lea_rax[iv])
                         idxr = REG_RAX;
+                    if (g_codegen_o1_mode && disp == 0
+                        && inst->dst >= 0 && inst->dst < nvals_f
+                        && raw_uses[inst->dst] == 1) {
+                        for (size_t ui = j + 1; ui < fn->insts.len
+                             && ui < j + 8; ui++) {
+                            if (skip_body[ui] || fused_skip[ui]) continue;
+                            const IRInst *u = &fn->insts.data[ui];
+                            if (u->op == IR_BXOR && !u->is_float
+                                && (u->a == inst->dst || u->b == inst->dst)) {
+                                lea_bxor_at = ui;
+                                lea_bxor_dst = u->dst;
+                                lea_bxor_other = (u->a == inst->dst) ? u->b
+                                                                     : u->a;
+                                lea_bxor_dr = gp_home(ra, u->dst);
+                                if (lea_bxor_dr >= 0 && lea_bxor_dr != br
+                                    && lea_bxor_dr != idxr)
+                                    dst_gp = lea_bxor_dr;
+                                else if (dr >= 0 && dr == br)
+                                    dst_gp = pick_gp_scratch(ra, br, idxr,
+                                                             lea_bxor_dr);
+                                break;
+                            }
+                            break;
+                        }
+                    }
                     if (br < 0) {
                         br = pick_gp_scratch(ra, dst_gp, idxr, -1);
                         ensure_reg(&out->text, bv, br, ra);
@@ -11011,7 +11082,27 @@ int cop;
                         ensure_reg(&out->text, iv, idxr, ra);
                     }
                     if (emit_lea_sib(&out->text, dst_gp, br, idxr, sc, disp, width)) {
-                        spill_if_needed(&out->text, inst->dst, dst_gp, ra);
+                        if (lea_bxor_at != (size_t)-1) {
+                            int oth = gp_home(ra, lea_bxor_other);
+                            if (oth < 0) {
+                                oth = pick_gp_scratch(ra, dst_gp, br, idxr);
+                                ensure_reg(&out->text, lea_bxor_other, oth, ra);
+                            }
+                            emit_arith_rr_w(&out->text, 0x31, dst_gp, oth,
+                                            width);
+                            fused_skip[lea_bxor_at] = 1;
+                            if (lea_bxor_dr >= 0 && lea_bxor_dr != dst_gp)
+                                emit_mov_rr(&out->text, lea_bxor_dr, dst_gp);
+                            spill_if_needed(&out->text, lea_bxor_dst,
+                                            lea_bxor_dr >= 0 ? lea_bxor_dr
+                                                             : dst_gp,
+                                            ra);
+                            break;
+                        }
+                        if (dr >= 0 && dr != dst_gp)
+                            emit_mov_rr(&out->text, dr, dst_gp);
+                        spill_if_needed(&out->text, inst->dst,
+                                        dr >= 0 ? dr : dst_gp, ra);
                         break;
                     }
                 }
@@ -14320,7 +14411,12 @@ int cop;
                                     ? ra_xmm->reg[inst->call_args[k]] : -1;
                             node_home[n] = (h >= 0 && h < 16) ? h : -1;
                         } else {
-                            node_home[n] = gp_home(ra, inst->call_args[k]);
+                            if (g_codegen_o1_mode
+                                && peel_gaddr_name_unique(fn, ssa_def,
+                                                          inst->call_args[k]))
+                                node_home[n] = -1;
+                            else
+                                node_home[n] = gp_home(ra, inst->call_args[k]);
                         }
                         n++;
                     }
@@ -14352,8 +14448,38 @@ int cop;
                                 if (node_xmm[k])
                                     ensure_reg_xmm(&out->text, node_val[k], t,
                                                    ra_xmm, gp_spill_area);
-                                else
-                                    ensure_reg(&out->text, node_val[k], t, ra);
+                                else {
+                                    const char *gan = g_codegen_o1_mode
+                                        ? peel_gaddr_name_unique(fn, ssa_def,
+                                                                 node_val[k])
+                                        : ((void*)0);
+                                    if (gan) {
+                                        int gsym = emit_module_find_symbol(
+                                            out, gan);
+                                        int here = (gsym >= 0
+                                            && out->syms[gsym].shndx
+                                                   != 0);
+                                        if (here) {
+                                            size_t patch = emit_lea_rip(
+                                                &out->text, t);
+                                            emit_module_add_reloc(
+                                                out, patch, 2,
+                                                gsym, -4);
+                                        } else {
+                                            if (gsym < 0)
+                                                gsym = emit_module_add_undefined(
+                                                    out, gan);
+                                            size_t patch = emit_load_rip(
+                                                &out->text, t);
+                                            emit_module_add_reloc(
+                                                out, patch, 9,
+                                                gsym, -4);
+                                        }
+                                    } else {
+                                        ensure_reg(&out->text, node_val[k], t,
+                                                   ra);
+                                    }
+                                }
                             } else if (node_home[k] == -2) {
                                 if (node_xmm[k])
                                     emit_xmm_pop(&out->text, t,
