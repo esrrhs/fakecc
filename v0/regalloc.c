@@ -2903,9 +2903,6 @@ static void greedy_color(const InterfGraph *g, const int *order,
         runtime.free(gep_cand);
         runtime.free(dc);
     }
-    runtime.free(def_at);
-    runtime.free(loop_depth);
-    runtime.free(inst_blk);
     InterfGraph copy_aff;
     copy_aff.nodes = ((void*)0);
     copy_aff.n = 0;
@@ -3039,6 +3036,30 @@ static void greedy_color(const InterfGraph *g, const int *order,
                     if (!liv || av >= n) continue;
                     if (liv[av].live_end != (int)i) continue;
                     if (forbid_mask[av] & cls->caller_saved) continue;
+                    {
+                        int confined = 0;
+                        if (inst_blk && cfg && (size_t)i < fn->insts.len) {
+                            int cb = inst_blk[i];
+                            if (cb >= 0 && (size_t)cb < cfg->num) {
+                                int bs = (int)cfg->blocks[cb].start;
+                                int be = (int)cfg->blocks[cb].end;
+                                if (liv[av].live_start >= bs
+                                    && liv[av].live_end < be)
+                                    confined = 1;
+                            }
+                        }
+                        if (!confined) {
+                            int ok_remat = 0;
+                            if (def_at[av] >= 0 && liv[av].num_uses == 1) {
+                                IROpcode dop = fn->insts.data[def_at[av]].op;
+                                if (dop == IR_GADDR || dop == IR_GADDR_TLS
+                                    || (dop == IR_CONST
+                                        && !fn->insts.data[def_at[av]].is_float))
+                                    ok_remat = 1;
+                            }
+                            if (!ok_remat) continue;
+                        }
+                    }
                     int reg = is_win
                         ? (slot < 4 ? win_gp_regs[slot] : -1)
                         : (slot < 6 ? sysv_gp_regs[slot] : -1);
@@ -3058,6 +3079,12 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 pref_color[v] = -1;
         }
     }
+    runtime.free(def_at);
+    runtime.free(loop_depth);
+    runtime.free(inst_blk);
+    def_at = ((void*)0);
+    loop_depth = ((void*)0);
+    inst_blk = ((void*)0);
     for (int v = 0; v < n; v++) colors[v] = -1;
     int next_spill = 0;
     const int *color_order = order;

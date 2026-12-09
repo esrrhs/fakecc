@@ -2194,9 +2194,8 @@ static void greedy_color(const InterfGraph *g, const int *order,
         free(gep_cand);
         free(dc);
     }
-    free(def_at);
-    free(loop_depth);
-    free(inst_blk);
+    /* def_at / loop_depth / inst_blk stay alive through outgoing ABI prefs
+     * (confined-to-call-block / remat checks below), then freed. */
 
     /* O1 biased coloring metadata: copy-affinity pairs, 2-addr ALU affinity, & ABI param hints. */
     InterfGraph copy_aff;
@@ -2298,10 +2297,11 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
         }
         /* Outgoing SysV/Win GP call-arg preferences (combine_stack,
-         * strength printf).  Only when the value DIES at this call: if it
-         * is still live across the call (loop counter / acc live through
-         * path_a), preferring rsi/rdi forces caller-saved shuffles with a
-         * callee-saved home (reorder/shrink_wrap regression). */
+         * gated CONST).  Value must DIE at this call (not live across it —
+         * that caused reorder/shrink_wrap rsi/rdi shuffles) and its live
+         * range must not be a loop-carried accumulator that only becomes a
+         * call arg after the loop (preferring rsi then inserts a per-trip
+         * copy; one exit mov is cheaper). */
         if (is_x86 && !float_class) {
             for (size_t i = 0; i < fn->insts.len; i++) {
                 const IRInst *in = &fn->insts.data[i];
@@ -2342,6 +2342,38 @@ static void greedy_color(const InterfGraph *g, const int *order,
                     if (!liv || av >= n) continue;
                     if (liv[av].live_end != (int)i) continue;
                     if (forbid_mask[av] & cls->caller_saved) continue;
+                    /* Do not pull loop-carried values into rsi/rdi just so a
+                     * post-loop printf can find them there: that forces a
+                     * copy every iteration.  Prefer only when the live
+                     * range stays inside the call's block (combine_stack
+                     * lea→arg), or the arg is a rematerializable
+                     * CONST/GADDR whose sole use is this call (gated(0)).
+                     * An exit-block mov into the ABI reg is cheaper than a
+                     * per-trip shuffle. */
+                    {
+                        int confined = 0;
+                        if (inst_blk && cfg && (size_t)i < fn->insts.len) {
+                            int cb = inst_blk[i];
+                            if (cb >= 0 && (size_t)cb < cfg->num) {
+                                int bs = (int)cfg->blocks[cb].start;
+                                int be = (int)cfg->blocks[cb].end;
+                                if (liv[av].live_start >= bs
+                                    && liv[av].live_end < be)
+                                    confined = 1;
+                            }
+                        }
+                        if (!confined) {
+                            int ok_remat = 0;
+                            if (def_at[av] >= 0 && liv[av].num_uses == 1) {
+                                IROpcode dop = fn->insts.data[def_at[av]].op;
+                                if (dop == IR_GADDR || dop == IR_GADDR_TLS
+                                    || (dop == IR_CONST
+                                        && !fn->insts.data[def_at[av]].is_float))
+                                    ok_remat = 1;
+                            }
+                            if (!ok_remat) continue;
+                        }
+                    }
                     int reg = is_win
                         ? (slot < 4 ? win_gp_regs[slot] : -1)
                         : (slot < 6 ? sysv_gp_regs[slot] : -1);
@@ -2367,6 +2399,12 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 pref_color[v] = -1;
         }
     }
+    free(def_at);
+    free(loop_depth);
+    free(inst_blk);
+    def_at = NULL;
+    loop_depth = NULL;
+    inst_blk = NULL;
 
     /* color = -1 means "not yet assigned / spilled pending decision"
      * We use -2 to mean "spilled" */
