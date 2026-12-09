@@ -1,6 +1,7 @@
-/* combine-stack / leaf frame cleanup: noinline leaf with SROA'd locals
- * should not emit useless `sub/add $8,%rsp` (omit-fp leaf alignment).
- * Asm evidence on work: no rsp adjust; only lea/xor/ret. */
+/* Leaf rsp cleanup (not full combine-stack-adjustments): omit-fp empty
+ * integer leaves skip the useless even-CS +8 bump.  Asm evidence on work:
+ * no sub/add %rsp — only lea/xor/ret (matches gcc -O1 for this shape).
+ * Merging adjacent real stack adjustments remains TODO. */
 package main;
 import runtime;
 

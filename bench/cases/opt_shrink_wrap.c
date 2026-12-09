@@ -1,6 +1,7 @@
 /* shrink-wrap: early return before callee-saved prologue.
- * Asm evidence on gated: `test`/`jcc` then early `ret` with no CS push;
- * slow path pushes callee-saved because `a` is live across sink(). */
+ * Asm evidence on gated: `test`/`jcc` before push %rbx; stub returns the
+ * early constant (xor eax for 0, mov imm otherwise) then ret — no CS pop.
+ * Slow path pushes callee-saved because `a` is live across sink(). */
 package main;
 import runtime;
 
