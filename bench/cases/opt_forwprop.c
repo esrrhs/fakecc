@@ -1,6 +1,6 @@
-/* Forward prop: fold (x+c1)+c2 with single-use inner.
- * Asm evidence: lea 0x8(x) and lea -0x1(y).  gcc may also strength-reduce
- * the IV to start at 8; that IV bias is separate from forwprop. */
+/* Forward prop: fold (x+c1)+c2 with single-use inner, then IV bias.
+ * Asm evidence: IV starts at 8; loop has lea -0x1(iv) only (no lea 0x8);
+ * compare against N+8.  gcc also omit-fp with rsp-relative volatiles. */
 package main;
 import runtime;
 

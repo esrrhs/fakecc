@@ -1,7 +1,6 @@
 /* shrink-wrap: early return before callee-saved prologue.
- * Asm evidence on gated: `test`/`jcc` before push %rbx; stub returns the
- * early constant (xor eax for 0, mov imm otherwise) then ret — no CS pop.
- * Slow path pushes callee-saved because `a` is live across sink(). */
+ * Early path returns a nonzero constant so a stub that always xor-eax
+ * would miscompile.  Asm: test/jcc before push; stub mov $7,%eax; ret. */
 package main;
 import runtime;
 
@@ -15,7 +14,7 @@ static unsigned sink(unsigned x) {
 __attribute__((noinline))
 static unsigned gated(unsigned x) {
     if (x == 0u)
-        return 0u;
+        return 7u;
     unsigned a = x;
     unsigned i;
     for (i = 0; i < 32; i++)

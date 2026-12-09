@@ -2101,6 +2101,7 @@ static void emit_pop_r(Buffer *b, int r) {
     emit_byte(b, (uint8_t)(0x58 | (r & 7)));
 }
 static void emit_sub_rsp_imm32(Buffer *b, int32_t imm) {
+    if (imm == 0) return;
     emit_rex_w(b);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -2113,6 +2114,7 @@ static void emit_sub_rsp_imm32(Buffer *b, int32_t imm) {
     }
 }
 static void emit_add_rsp_imm32(Buffer *b, int32_t imm) {
+    if (imm == 0) return;
     emit_rex_w(b);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -14062,7 +14064,7 @@ int cop;
                     }
                 } else {
                 need_pad = (n_stack & 1);
-                if (need_pad) emit_sub_rsp_imm32(&out->text, 8);
+                int rsp_hole = need_pad ? 8 : 0;
                 for (int slot = n_stack - 1; slot >= 0; ) {
                     int found = -1;
                     for (int k = 0; k < nargs; k++) {
@@ -14074,26 +14076,28 @@ int cop;
                         }
                     }
                     if (found < 0) {
-                        emit_sub_rsp_imm32(&out->text, 8);
+                        rsp_hole += 8;
                         slot--;
                         continue;
                     }
                     if (slot != arg_slot[found] + arg_nslots[found] - 1) {
-                        emit_sub_rsp_imm32(&out->text, 8);
+                        rsp_hole += 8;
                         slot--;
                         continue;
                     }
                     if (value_is_ld(fn, inst->call_args[found])) {
                         emit_ld_load_op(&out->text, out, fn, ssa_def,
                                         inst->call_args[found], ld_off);
-                        emit_sub_rsp_imm32(&out->text, 16);
+                        emit_sub_rsp_imm32(&out->text, rsp_hole + 16);
+                        rsp_hole = 0;
                         emit_x87_fstpt_rsp(&out->text);
                         x87_note_pop(&x87);
                         slot -= 2;
                     } else if (call_arg_blob_bytes(inst, found)) {
                         int bn = call_arg_blob_bytes(inst, found);
                         int ns = arg_nslots[found];
-                        emit_sub_rsp_imm32(&out->text, ns * 8);
+                        emit_sub_rsp_imm32(&out->text, rsp_hole + ns * 8);
+                        rsp_hole = 0;
                         emit_memcpy_to_addr(&out->text, REG_RSP, 0,
                                             inst->call_args[found], ra, bn);
                         slot -= ns;
@@ -14101,15 +14105,29 @@ int cop;
                         int vb = value_vec_bytes(fn, inst->call_args[found]);
                         ensure_reg_xmm(&out->text, inst->call_args[found],
                                        14, ra_xmm, gp_spill_area);
+                        if (rsp_hole) {
+                            emit_sub_rsp_imm32(&out->text, rsp_hole);
+                            rsp_hole = 0;
+                        }
                         emit_xmm_push(&out->text, 14, vb);
                         slot -= vec_nslots(vb, 0);
                     } else {
                         int sr = materialize_stack_arg_gp(
                             &out->text, fn, ssa_def, ra, alloca_off,
                             inst->call_args[found]);
-                        emit_push_r(&out->text, sr);
+                        if (rsp_hole) {
+                            emit_sub_rsp_imm32(&out->text, rsp_hole + 8);
+                            rsp_hole = 0;
+                            emit_store_rsp_off(&out->text, sr, 0);
+                        } else {
+                            emit_push_r(&out->text, sr);
+                        }
                         slot--;
                     }
+                }
+                if (rsp_hole) {
+                    emit_sub_rsp_imm32(&out->text, rsp_hole);
+                    rsp_hole = 0;
                 }
                 }
                 runtime.free(arg_slot);

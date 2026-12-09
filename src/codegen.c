@@ -991,6 +991,7 @@ static void emit_pop_r(Buffer *b, int r) {
 
 /* sub $imm, %rsp — used for alignment padding.  imm8 form matches gcc. */
 static void emit_sub_rsp_imm32(Buffer *b, int32_t imm) {
+    if (imm == 0) return;
     emit_rex_w(b);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -1005,6 +1006,7 @@ static void emit_sub_rsp_imm32(Buffer *b, int32_t imm) {
 
 /* add $imm, %rsp */
 static void emit_add_rsp_imm32(Buffer *b, int32_t imm) {
+    if (imm == 0) return;
     emit_rex_w(b);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -14950,9 +14952,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 } else {
                 /* Alignment: at call time rsp must be 16-aligned.  The reg-arg
                  * dance is balanced (pushes == pops), so only the nstack
-                 * pushes shift alignment.  Pad iff nstack is odd. */
+                 * pushes shift alignment.  Pad iff nstack is odd.
+                 * combine-stack-adjustments: coalesce pad + alignment holes
+                 * (and the first GP stack slot) into one sub before the next
+                 * real push/store — avoids back-to-back sub $8,%rsp. */
                 need_pad = (n_stack & 1);
-                if (need_pad) emit_sub_rsp_imm32(&out->text, 8);
+                int rsp_hole = need_pad ? 8 : 0;
 
                 /* Push stack-passed args right-to-left, inserting 8-byte
                  * holes so 16-aligned types sit on 16-byte boundaries. */
@@ -14967,26 +14972,28 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         }
                     }
                     if (found < 0) {
-                        emit_sub_rsp_imm32(&out->text, 8);
+                        rsp_hole += 8;
                         slot--;
                         continue;
                     }
                     if (slot != arg_slot[found] + arg_nslots[found] - 1) {
-                        emit_sub_rsp_imm32(&out->text, 8);
+                        rsp_hole += 8;
                         slot--;
                         continue;
                     }
                     if (value_is_ld(fn, inst->call_args[found])) {
                         emit_ld_load_op(&out->text, out, fn, ssa_def,
                                         inst->call_args[found], ld_off);
-                        emit_sub_rsp_imm32(&out->text, 16);
+                        emit_sub_rsp_imm32(&out->text, rsp_hole + 16);
+                        rsp_hole = 0;
                         emit_x87_fstpt_rsp(&out->text);
                         x87_note_pop(&x87);
                         slot -= 2;
                     } else if (call_arg_blob_bytes(inst, found)) {
                         int bn = call_arg_blob_bytes(inst, found);
                         int ns = arg_nslots[found];
-                        emit_sub_rsp_imm32(&out->text, ns * 8);
+                        emit_sub_rsp_imm32(&out->text, rsp_hole + ns * 8);
+                        rsp_hole = 0;
                         emit_memcpy_to_addr(&out->text, REG_RSP, 0,
                                             inst->call_args[found], ra, bn);
                         slot -= ns;
@@ -14994,15 +15001,29 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         int vb = value_vec_bytes(fn, inst->call_args[found]);
                         ensure_reg_xmm(&out->text, inst->call_args[found],
                                        XMM_SCRATCH0, ra_xmm, gp_spill_area);
+                        if (rsp_hole) {
+                            emit_sub_rsp_imm32(&out->text, rsp_hole);
+                            rsp_hole = 0;
+                        }
                         emit_xmm_push(&out->text, XMM_SCRATCH0, vb);
                         slot -= vec_nslots(vb, 0);
                     } else {
                         int sr = materialize_stack_arg_gp(
                             &out->text, fn, ssa_def, ra, alloca_off,
                             inst->call_args[found]);
-                        emit_push_r(&out->text, sr);
+                        if (rsp_hole) {
+                            emit_sub_rsp_imm32(&out->text, rsp_hole + 8);
+                            rsp_hole = 0;
+                            emit_store_rsp_off(&out->text, sr, 0);
+                        } else {
+                            emit_push_r(&out->text, sr);
+                        }
                         slot--;
                     }
+                }
+                if (rsp_hole) {
+                    emit_sub_rsp_imm32(&out->text, rsp_hole);
+                    rsp_hole = 0;
                 }
                 }
                 free(arg_slot);
