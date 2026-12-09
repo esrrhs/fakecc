@@ -47,11 +47,34 @@ bench/
     ├── fl_opcode.c # fakelua interp dense opcode switch
     ├── fl_table.c  # fakelua VarTable quick/hash/array part
     ├── fl_closure.c # fakelua VarClosure indirect call + upvalues
-    └── fl_spec.c   # fakelua specialized-table STRINGID switch / memcmp
+    ├── fl_spec.c   # fakelua specialized-table STRINGID switch / memcmp
+    ├── opt_ccp.c # conditional constant propagation
+    ├── opt_forwprop.c # forward propagation
+    ├── opt_sink.c # code sinking
+    ├── opt_phiopt.c # SSA phi optimization
+    ├── opt_store_motion.c # move loop-invariant stores
+    ├── opt_mem2reg.c # mem2reg / SSA promotion
+    ├── opt_gvn.c # GVN / CSE
+    ├── opt_licm.c # loop-invariant code motion
+    ├── opt_dce.c # dead code elimination
+    ├── opt_copyprop.c # copy propagation
+    ├── opt_strength.c # strength reduction
+    ├── opt_ivsr.c # IV strength reduction
+    ├── opt_ifconv.c # if-conversion
+    ├── opt_thread.c # jump threading
+    ├── opt_reassoc.c # additive reassociation
+    ├── opt_sroa.c # SROA
+    ├── opt_inline.c # static inlining
+    ├── opt_peephole.c # peephole folds
+    ├── opt_cfg.c # CFG simplify
+    ├── opt_dse.c # dead store elimination
+    ├── opt_rotate.c # loop rotation
+    ├── opt_unroll.c # loop unroll
+    └── opt_constfold.c # constant folding
 ```
 
 ```bash
-# host fakecc (37 microbenchmarks + selfhost -O0 compiler benchmark)
+# host fakecc (60 microbenchmarks + selfhost -O0 compiler benchmark)
 bash bench/run_bench.sh ./build/fakecc
 
 # enforce red-line thresholds (-O0 geomean <= 1.15x, -O1/-O2 geomean <= 4.00x, selfhost -O0 <= 1.15x)

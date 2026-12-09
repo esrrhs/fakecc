@@ -45,11 +45,34 @@ bench/
     ├── fl_opcode.c # fakelua 解释器稠密 opcode switch
     ├── fl_table.c  # fakelua VarTable quick/hash/数组部分
     ├── fl_closure.c # fakelua VarClosure 间接调用 + upvalue
-    └── fl_spec.c   # fakelua 特化表 STRINGID switch / memcmp
+    ├── fl_spec.c   # fakelua 特化表 STRINGID switch / memcmp
+    ├── opt_ccp.c # 条件常量传播
+    ├── opt_forwprop.c # 向前传播
+    ├── opt_sink.c # 代码下沉
+    ├── opt_phiopt.c # SSA phi 优化
+    ├── opt_store_motion.c # 循环不变存储外提
+    ├── opt_mem2reg.c # mem2reg / SSA 提升
+    ├── opt_gvn.c # GVN / CSE
+    ├── opt_licm.c # 循环不变代码外提
+    ├── opt_dce.c # 死代码消除
+    ├── opt_copyprop.c # 复制传播
+    ├── opt_strength.c # 强度削减
+    ├── opt_ivsr.c # 归纳变量强度削减
+    ├── opt_ifconv.c # if 转换
+    ├── opt_thread.c # 跳转线程
+    ├── opt_reassoc.c # 加法重结合
+    ├── opt_sroa.c # SROA
+    ├── opt_inline.c # 静态内联
+    ├── opt_peephole.c # 窥孔优化
+    ├── opt_cfg.c # CFG 简化
+    ├── opt_dse.c # 死存储删除
+    ├── opt_rotate.c # 循环旋转
+    ├── opt_unroll.c # 循环展开
+    └── opt_constfold.c # 常量折叠
 ```
 
 ```bash
-# host fakecc（37 个微基准 + selfhost -O0 编译器自编译基准）
+# host fakecc（60 个微基准 + selfhost -O0 编译器自编译基准）
 bash bench/run_bench.sh ./build/fakecc
 
 # 开启红线门禁（-O0 几何平均 <= 1.15x，-O1/-O2 几何平均 <= 4.00x，selfhost -O0 <= 1.15x）
