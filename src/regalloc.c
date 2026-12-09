@@ -551,6 +551,45 @@ static int def_op_is(const IRFunction *fn, const int *def, IRValue v, IROpcode o
     return fn->insts.data[def[v]].op == op;
 }
 
+/* If v is uniquely-defined ADD(param,imm) (i32 imm), return the PARAM
+ * value after COPY peel; else -1.  Used to keep the param live at call
+ * sites that rematerialize the ADD into an ABI register. */
+static IRValue ra_add_imm_param_base(const IRFunction *fn, const int *def,
+                                     const char *unique, IRValue v) {
+    if (!fn || !def || !unique || v < 0 || v >= fn->next_value_id)
+        return -1;
+    if (def[v] < 0 || !unique[v]) return -1;
+    const IRInst *d = &fn->insts.data[def[v]];
+    if (d->op != IR_ADD || d->is_float) return -1;
+    int64_t imm = 0;
+    IRValue base = -1;
+    if (d->b >= 0 && def_op_is(fn, def, d->b, IR_CONST)
+        && !fn->insts.data[def[d->b]].is_float) {
+        imm = fn->insts.data[def[d->b]].imm;
+        if (!ra_imm_fits_i32(imm)) return -1;
+        base = d->a;
+    } else if (d->a >= 0 && def_op_is(fn, def, d->a, IR_CONST)
+               && !fn->insts.data[def[d->a]].is_float) {
+        imm = fn->insts.data[def[d->a]].imm;
+        if (!ra_imm_fits_i32(imm)) return -1;
+        base = d->b;
+    } else {
+        return -1;
+    }
+    if (base < 0 || base >= fn->next_value_id || def[base] < 0) return -1;
+    IRValue bcur = base;
+    const IRInst *bd = &fn->insts.data[def[bcur]];
+    for (int peel = 0; peel < 4 && bd->op == IR_COPY && bd->a >= 0
+         && bd->a < fn->next_value_id && def[bd->a] >= 0 && unique[bd->a];
+         peel++) {
+        bcur = bd->a;
+        bd = &fn->insts.data[def[bcur]];
+    }
+    if (bd->op != IR_PARAM || bd->force_stack) return -1;
+    return bcur;
+}
+
+
 /* Exactly one SSA definition (dst or overflow `c`). */
 static char *ra_build_unique_def(const IRFunction *fn) {
     int nv = fn->next_value_id > 0 ? fn->next_value_id : 1;
@@ -904,9 +943,11 @@ static LiveInfo *compute_liveness(const IRFunction *fn) {
     }
 
     /* Keep ADD operands live through folded [base+index] loads/stores and
-     * match_lea_local_gep ADDs (which peel MUL by 2/4/8 to inner index). */
+     * match_lea_local_gep ADDs (which peel MUL by 2/4/8 to inner index).
+     * Also: call-arg ADD(param,imm) remat keeps the PARAM live at the call. */
     {
         int *def = ra_build_defs(fn);
+        char *unique = ra_build_unique_def(fn);
         for (size_t i = 0; i < fn->insts.len; i++) {
             const IRInst *inst = &fn->insts.data[i];
             IRValue extra[12];
@@ -919,7 +960,17 @@ static LiveInfo *compute_liveness(const IRFunction *fn) {
                 if (extra[k] >= 0 && extra[k] < nv)
                     liv_add_use(&liv[extra[k]], (int)i);
             }
+            if (ra_o1_mode && (inst->op == IR_CALL || inst->op == IR_ASM)
+                && inst->call_args) {
+                for (int k = 0; k < inst->call_nargs; k++) {
+                    IRValue av = inst->call_args[k];
+                    IRValue pb = ra_add_imm_param_base(fn, def, unique, av);
+                    if (pb >= 0 && pb < nv)
+                        liv_add_use(&liv[pb], (int)i);
+                }
+            }
         }
+        free(unique);
         free(def);
     }
 
@@ -1076,6 +1127,7 @@ static void bs_copy(BitSet *dst, const BitSet *src) {
  * definition of upwards-exposed uses. */
 static void compute_use_def(const IRFunction *fn, const CFG *cfg,
                             const int *def, BitSet *use_b, BitSet *def_b) {
+    char *unique = ra_o1_mode ? ra_build_unique_def(fn) : NULL;
     for (size_t bi = 0; bi < cfg->num; bi++) {
         bs_clear(&use_b[bi]);
         bs_clear(&def_b[bi]);
@@ -1114,6 +1166,12 @@ static void compute_use_def(const IRFunction *fn, const CFG *cfg,
                     if (av >= 0 && av < use_b[bi].nv &&
                         !bs_test(&def_b[bi], av))
                         bs_set(&use_b[bi], av);
+                    if (unique) {
+                        IRValue pb = ra_add_imm_param_base(fn, def, unique, av);
+                        if (pb >= 0 && pb < use_b[bi].nv
+                            && !bs_test(&def_b[bi], pb))
+                            bs_set(&use_b[bi], pb);
+                    }
                 }
             } else if (inst->op == IR_VNARROW) {
                 IRValue extra[2] = { inst->c, inst->d };
@@ -1173,6 +1231,7 @@ static void compute_use_def(const IRFunction *fn, const CFG *cfg,
             }
         }
     }
+    free(unique);
 }
 
 /* Fixed-point compute in[b] / out[b]:
@@ -2563,6 +2622,77 @@ static void greedy_color(const InterfGraph *g, const int *order,
         }
     }
 
+    /* O1: sole-use call-arg ADD(param,imm) — uncolor + remat recipe later.
+     * Param must stay colored so lea from its home is valid. */
+    if (ra_o1_mode && !float_class && fn) {
+        int *ssa_def = ra_build_defs(fn);
+        char *unique_def = ra_build_unique_def(fn);
+        int demoted = 0;
+        for (size_t j = 0; j < fn->insts.len; j++) {
+            const IRInst *ad = &fn->insts.data[j];
+            if (ad->op != IR_ADD || ad->is_float || ad->dst < 0 || ad->dst >= n)
+                continue;
+            if (colors[ad->dst] < 0) continue;
+            if (!unique_def[ad->dst]) continue;
+            int has_imm = 0;
+            IRValue base = -1;
+            if (ad->b >= 0 && def_op_is(fn, ssa_def, ad->b, IR_CONST)
+                && !fn->insts.data[ssa_def[ad->b]].is_float) {
+                int64_t imm = fn->insts.data[ssa_def[ad->b]].imm;
+                if (ra_imm_fits_i32(imm)) { has_imm = 1; base = ad->a; }
+            } else if (ad->a >= 0 && def_op_is(fn, ssa_def, ad->a, IR_CONST)
+                       && !fn->insts.data[ssa_def[ad->a]].is_float) {
+                int64_t imm = fn->insts.data[ssa_def[ad->a]].imm;
+                if (ra_imm_fits_i32(imm)) { has_imm = 1; base = ad->b; }
+            }
+            if (!has_imm || base < 0 || base >= n || ssa_def[base] < 0)
+                continue;
+            IRValue bcur = base;
+            const IRInst *bd = &fn->insts.data[ssa_def[bcur]];
+            for (int peel = 0; peel < 4 && bd->op == IR_COPY && bd->a >= 0
+                 && bd->a < n && ssa_def[bd->a] >= 0 && unique_def[bd->a];
+                 peel++) {
+                bcur = bd->a;
+                bd = &fn->insts.data[ssa_def[bcur]];
+            }
+            if (bd->op != IR_PARAM || bd->force_stack) continue;
+            if (colors[bcur] < 0) continue; /* need live param home */
+            int only_call = 1;
+            for (size_t ui = 0; ui < fn->insts.len && only_call; ui++) {
+                const IRInst *u = &fn->insts.data[ui];
+                if ((u->op == IR_CALL || u->op == IR_ASM) && u->call_args) {
+                    int hit = 0;
+                    for (int k = 0; k < u->call_nargs; k++)
+                        if (u->call_args[k] == ad->dst) { hit = 1; break; }
+                    if (hit) continue;
+                }
+                if (u->op == IR_LABEL || u->op == IR_BR || u->op == IR_DBG_VALUE)
+                    continue;
+                if (u->op != IR_ADDR && u->a == ad->dst) only_call = 0;
+                else if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                         && u->b == ad->dst)
+                    only_call = 0;
+                else if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                         && u->c == ad->dst)
+                    only_call = 0;
+            }
+            if (!only_call) continue;
+            colors[ad->dst] = -2;
+            spill_slots[ad->dst] = -1;
+            demoted = 1;
+        }
+        if (demoted) {
+            next_spill = 0;
+            for (int v = 0; v < n; v++) {
+                if (colors[v] != -2) continue;
+                if (spill_slots[v] < 0) continue;
+                spill_slots[v] = next_spill++;
+            }
+        }
+        free(unique_def);
+        free(ssa_def);
+    }
+
     if (pref_color) {
         ig_free(&copy_aff);
         ig_free(&alu_aff);
@@ -2648,6 +2778,7 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
      * a register or a spill slot, so a hot accumulator keeps the register. */
     unsigned char *remat = NULL;
     int64_t *remat_imm = NULL;
+    int *remat_base = NULL;
     if (!float_class && fn) {
         int *def_at = build_def_index(fn);
         int any = 0;
@@ -2691,6 +2822,61 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         }
     }
 
+    /* ADD(param,imm) remat-only (demoted above): lea from param phys home. */
+    if (!float_class && fn) {
+        int *def_at = build_def_index(fn);
+        char *unique_def = ra_build_unique_def(fn);
+        int any_add = 0;
+        for (int v = 0; v < nv; v++) {
+            if (colors[v] >= 0 || spill_slots[v] >= 0) continue;
+            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)) continue;
+            int di = def_at[v];
+            if (di < 0 || !unique_def[v]) continue;
+            const IRInst *d = &fn->insts.data[di];
+            if (d->op != IR_ADD || d->is_float || d->dst != v) continue;
+            int64_t imm = 0;
+            IRValue base = -1;
+            if (d->b >= 0 && def_op_is(fn, def_at, d->b, IR_CONST)
+                && !fn->insts.data[def_at[d->b]].is_float) {
+                imm = fn->insts.data[def_at[d->b]].imm;
+                if (!ra_imm_fits_i32(imm)) continue;
+                base = d->a;
+            } else if (d->a >= 0 && def_op_is(fn, def_at, d->a, IR_CONST)
+                       && !fn->insts.data[def_at[d->a]].is_float) {
+                imm = fn->insts.data[def_at[d->a]].imm;
+                if (!ra_imm_fits_i32(imm)) continue;
+                base = d->b;
+            } else continue;
+            if (base < 0 || base >= nv || def_at[base] < 0) continue;
+            IRValue bcur = base;
+            const IRInst *bd = &fn->insts.data[def_at[bcur]];
+            for (int peel = 0; peel < 4 && bd->op == IR_COPY && bd->a >= 0
+                 && bd->a < nv && def_at[bd->a] >= 0 && unique_def[bd->a];
+                 peel++) {
+                bcur = bd->a;
+                bd = &fn->insts.data[def_at[bcur]];
+            }
+            if (bd->op != IR_PARAM || bd->force_stack) continue;
+            if (colors[bcur] < 0) continue; /* phys home required */
+            if (!remat) {
+                remat = xmalloc((size_t)nv);
+                remat_imm = xmalloc((size_t)nv * sizeof(int64_t));
+                memset(remat, 0, (size_t)nv);
+            }
+            if (!remat_base) {
+                remat_base = xmalloc((size_t)nv * sizeof(int));
+                for (int i = 0; i < nv; i++) remat_base[i] = -1;
+            }
+            remat[v] = 1;
+            remat_imm[v] = imm;
+            remat_base[v] = bcur; /* PARAM SSA id; ensure_reg uses gp_home */
+            any_add = 1;
+        }
+        free(unique_def);
+        free(def_at);
+        (void)any_add;
+    }
+
     /* Build result. */
     RAResult *ra = xmalloc(sizeof(RAResult));
     ra->reg = colors;
@@ -2699,6 +2885,7 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
     ra->num_values = nv;
     ra->remat = remat;
     ra->remat_imm = remat_imm;
+    ra->remat_base = remat_base;
 
     /* SIMD slots are one class-width each (32/64 bytes on x86 with YMM/ZMM,
      * 16 bytes for an arm64 Q register); GP slots are 8 bytes and kept in
@@ -2741,5 +2928,6 @@ void ra_result_free(RAResult *ra) {
     free(ra->spill_slot);
     free(ra->remat);
     free(ra->remat_imm);
+    free(ra->remat_base);
     free(ra);
 }

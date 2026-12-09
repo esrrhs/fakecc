@@ -980,6 +980,7 @@ struct RAResult {
     int stack_size;
     unsigned char *remat;
     int64_t *remat_imm;
+    int *remat_base;
 };typedef struct RAResult RAResult;
 struct RaRegClass {
     const int *regs;

@@ -98,10 +98,12 @@ typedef struct {
     int num_spill_slots;   /* total number of spill slots needed */
     int num_values;        /* fn->next_value_id — number of SSA values */
     int stack_size;        /* total stack allocation (16-byte aligned) for spills */
-    /* remat[v] != 0: spilled integer constant, reload with a mov-imm.
-     * 4 = movl imm32 (zero-extends), 8 = mov imm64. remat_imm holds the bits. */
+    /* remat[v] != 0: rematerialize instead of spill-reload.
+     * 4 = movl imm32, 8 = mov imm64 (remat_imm = bits).
+     * 1 = lea remat_base[v] + remat_imm (ADD(param,imm) sole call-arg). */
     unsigned char *remat;
     int64_t *remat_imm;
+    int *remat_base;       /* PARAM SSA id for remat==1; else unused */
 } RAResult;
 
 /* ------------------------------------------------------------------ */

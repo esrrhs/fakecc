@@ -1285,6 +1285,7 @@ struct RAResult {
     int stack_size;
     unsigned char *remat;
     int64_t *remat_imm;
+    int *remat_base;
 };typedef struct RAResult RAResult;
 struct RaRegClass {
     const int *regs;
@@ -3819,12 +3820,17 @@ static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
     if (vr == dst_reg) return;
     if (vr >= 0 && vr < 16) {
         emit_mov_rr(b, dst_reg, vr);
+    } else if (ra->remat && ra->remat[v] == 1 && ra->remat_base) {
+        int base_v = ra->remat_base[v];
+        int ph = (base_v >= 0 && base_v < ra->num_values) ? ra->reg[base_v] : -1;
+        if (ph >= 0 && ph < 16)
+            emit_lea_reg_disp(b, dst_reg, ph, (int32_t)ra->remat_imm[v], 8);
     } else if (ra->remat && ra->remat[v]) {
         if (ra->remat[v] <= 4)
             emit_mov_imm32(b, dst_reg, (int32_t)ra->remat_imm[v]);
         else
             emit_mov_imm64(b, dst_reg, ra->remat_imm[v]);
-    } else {
+    } else if (ra->spill_slot[v] >= 0) {
         emit_load_spill(b, dst_reg, spill_offset(ra->spill_slot[v]));
     }
 }
