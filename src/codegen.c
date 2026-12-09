@@ -8246,7 +8246,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             && pinned_area == 0 && ld_area == 0
             && bottom_extra == 0 && !stack_params && !needs_frame_addr
             && target_current()->arch == TARGET_ARCH_X86_64) {
-            omit_fp = 1; /* BISECT_OMIT_FP */
+            omit_fp = 1;
         }
         if (omit_fp) {
             /* entry rsp%16==8; without push %rbp, even CS count leaves

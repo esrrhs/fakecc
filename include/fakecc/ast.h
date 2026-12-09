@@ -460,6 +460,7 @@ typedef struct {
     int    ctor_prio;      /* constructor priority (smaller runs first; 65535 = default) */
     int    dtor_prio;
     int    is_naked;       /* 1 = __attribute__((naked)): no prologue/epilogue */
+    int    is_noinline;    /* 1 = __attribute__((noinline)): never inline */
 } FunctionDecl;
 
 typedef struct {

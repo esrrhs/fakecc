@@ -13525,6 +13525,7 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
         irfn.is_constructor = fd->is_constructor;
         irfn.is_destructor = fd->is_destructor;
         irfn.is_naked = fd->is_naked;
+        irfn.is_noinline = fd->is_noinline;
         irfn.ctor_prio = fd->ctor_prio ? fd->ctor_prio : 65535;
         irfn.dtor_prio = fd->dtor_prio ? fd->dtor_prio : 65535;
         irfn.sret_value = -1;

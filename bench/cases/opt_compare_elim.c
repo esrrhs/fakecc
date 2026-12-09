@@ -1,11 +1,14 @@
-/* Compare-elim: (a-b)==0 becomes a==b without materializing the sub. */
+/* Compare-elim: (a-b)==0 becomes a==b.
+ * Asm evidence: cmp %reg,%reg and call sink — no sub+test of the difference. */
 package main;
 import runtime;
 
 enum { N = 20000000 };
 
 __attribute__((noinline))
-static unsigned sink(unsigned x) { return x; }
+static unsigned sink(unsigned x) {
+    return x * 3u + 1u;
+}
 
 int main(void) {
     unsigned i, acc = 0;

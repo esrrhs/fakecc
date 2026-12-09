@@ -551,6 +551,7 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;

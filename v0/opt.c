@@ -231,6 +231,7 @@ struct IRFunction {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -805,6 +806,7 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -2212,7 +2214,7 @@ static int inline_count_params(const IRFunction *fn) {
 }
 static int fn_is_inline_candidate(const IRFunction *fn, int *out_body_size) {
     if (!fn || !fn->is_static || !fn->name) return 0;
-    if (fn->is_variadic || fn->is_naked || fn->has_dyn_alloca
+    if (fn->is_variadic || fn->is_naked || fn->is_noinline || fn->has_dyn_alloca
         || fn->needs_apply || fn->needs_apply_args || fn->is_weak
         || fn->ret_is_complex_ld || fn->ret_x87_bytes
         || fn->is_constructor || fn->is_destructor)
@@ -11232,7 +11234,7 @@ static int opt_fre_div(IRFunction *fn) {
     domtree_free(&dt); cfg_free(&cfg);
     return changed;
 }
-static int  opt_scev_cprop(IRFunction *fn) {
+static int opt_scev_cprop(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -11256,7 +11258,6 @@ static int  opt_scev_cprop(IRFunction *fn) {
             if (!domtree_dominates(&dt, header, (int)latch)) continue;
             if (cfg.blocks[header].num_preds != 2) continue;
             IRValue iv = -1;
-            int64_t lim = -1;
             int found_step = 0;
             for (size_t i = cfg.blocks[latch].start; i < cfg.blocks[latch].end; i++) {
                 IRInst *in = &fn->insts.data[i];
@@ -11264,23 +11265,24 @@ static int  opt_scev_cprop(IRFunction *fn) {
                 if (in->b < 0 || in->b >= nv || !is_const[in->b] || cval[in->b] != 1)
                     continue;
                 if (in->a < 0 || in->dst < 0) continue;
-                if (def_cnt[in->a] < 2) continue;
-                if (in->dst != in->a && def_cnt[in->dst] < 2) {
-                    continue;
+                if (in->dst == in->a && def_cnt[in->a] >= 2) {
+                    iv = in->a;
+                    found_step = 1;
+                    break;
                 }
-                iv = (in->dst == in->a) ? in->a : in->a;
-                if (in->dst != in->a) {
-                    int ok_copy = 0;
+                if (def_cnt[in->a] >= 2) {
+                    int ok = 0;
                     for (size_t k = i + 1; k < cfg.blocks[latch].end; k++) {
                         IRInst *c = &fn->insts.data[k];
                         if (c->op == IR_COPY && c->dst == in->a && c->a == in->dst)
-                            ok_copy = 1;
+                            ok = 1;
                     }
-                    if (!ok_copy) continue;
-                    iv = in->a;
+                    if (ok) {
+                        iv = in->a;
+                        found_step = 1;
+                        break;
+                    }
                 }
-                found_step = 1;
-                break;
             }
             if (!found_step || iv < 0) continue;
             int pre = -1;
@@ -11308,10 +11310,11 @@ static int  opt_scev_cprop(IRFunction *fn) {
             }
             if (!cbr || cbr->a < 0 || cbr->a >= nv || udef[cbr->a] < 0) continue;
             IRInst *cmp = &fn->insts.data[udef[cbr->a]];
-            if (cmp->op != IR_LT && cmp->op != IR_NE) continue;
+            if (cmp->op != IR_LT) continue;
+            if (cmp->is_float) continue;
             if (cmp->a != iv) continue;
             if (cmp->b < 0 || cmp->b >= nv || !is_const[cmp->b]) continue;
-            lim = cval[cmp->b];
+            int64_t lim = cval[cmp->b];
             if (lim <= 0 || lim > 100000000) continue;
             char *in_loop = xmalloc(cfg.num ? cfg.num : 1);
             runtime.memset(in_loop, 0, cfg.num ? cfg.num : 1);
@@ -11338,27 +11341,41 @@ static int  opt_scev_cprop(IRFunction *fn) {
                 }
             }
             if (nexit != 1 || exit_b < 0) { runtime.free(in_loop); continue; }
-            int any = 0;
+            size_t *uses = ((void*)0);
+            int nuses = 0, cap = 0;
             for (size_t i = cfg.blocks[exit_b].start; i < cfg.blocks[exit_b].end; i++) {
                 IRInst *in = &fn->insts.data[i];
                 if (in->dst == iv) continue;
-                if ((in->op != IR_LABEL && in->op != IR_BR && in->op != IR_ADDR && in->a == iv)
-                    || (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM && in->b == iv)
-                    || ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c == iv))
-                    any = 1;
+                int hit = 0;
+                if (in->op != IR_LABEL && in->op != IR_BR && in->op != IR_ADDR && in->a == iv)
+                    hit = 1;
+                if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM && in->b == iv)
+                    hit = 1;
+                if ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c == iv) hit = 1;
+                if (in->op == IR_CALL || in->op == IR_ASM) {
+                    if (in->op == IR_CALL && in->call_callee == iv) hit = 1;
+                    for (int k = 0; k < in->call_nargs; k++)
+                        if (in->call_args[k] == iv) hit = 1;
+                }
+                if (!hit) continue;
+                if (nuses >= cap) {
+                    cap = cap ? cap * 2 : 4;
+                    uses = xrealloc(uses, (size_t)cap * sizeof(size_t));
+                }
+                uses[nuses++] = i;
             }
-            if (!any) { runtime.free(in_loop); continue; }
+            if (nuses == 0) { runtime.free(in_loop); runtime.free(uses); continue; }
             size_t ins = cfg.blocks[exit_b].start;
             if (ins < fn->insts.len && fn->insts.data[ins].op == IR_LABEL) ins++;
             int w = opt_val_width(fn, iv);
             IRValue kc = o1_insert_const(fn, lim, w, opt_val_unsigned(fn, iv),
                                          fn->loc, ins);
-            size_t end = cfg.blocks[exit_b].end + 1;
-            if (end > fn->insts.len) end = fn->insts.len;
-            for (size_t i = ins + 1; i < end; i++) {
-                if (o1_replace_use_val(&fn->insts.data[i], iv, kc))
+            for (int u = 0; u < nuses; u++) {
+                size_t ui = uses[u] + (uses[u] >= ins ? 1 : 0);
+                if (o1_replace_use_val(&fn->insts.data[ui], iv, kc))
                     changed = 1;
             }
+            runtime.free(uses);
             runtime.free(in_loop);
             break;
         }
@@ -11507,19 +11524,9 @@ static int opt_auto_inc_dec(IRFunction *fn) {
                 if (w == 4) sum = (int64_t)(int32_t)sum;
                 IRValue base = a1->a;
                 int64_t abs_c = sum < 0 ? -sum : sum;
-                IRValue kc = -1;
-                for (size_t k = 0; k < j; k++) {
-                    const IRInst *c = &fn->insts.data[k];
-                    if (c->op == IR_CONST && c->imm == abs_c && c->width == a2->width
-                        && !c->is_float && c->dst >= 0) {
-                        kc = c->dst; break;
-                    }
-                }
-                if (kc < 0) {
-                    kc = o1_insert_const(fn, abs_c, a2->width, a2->is_unsigned,
-                                         a2->loc, j);
-                    a2 = &fn->insts.data[j + 1];
-                }
+                IRValue kc = o1_insert_const(fn, abs_c, a2->width, a2->is_unsigned,
+                                             a2->loc, j);
+                a2 = &fn->insts.data[j + 1];
                 a2->op = (sum >= 0) ? IR_ADD : IR_SUB;
                 a2->a = base;
                 a2->b = kc;
@@ -11539,15 +11546,13 @@ static int opt_auto_inc_dec(IRFunction *fn) {
     runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval); runtime.free(use_cnt);
     return changed;
 }
-static int  opt_reorder_blocks(IRFunction *fn) {
+static int opt_reorder_blocks(IRFunction *fn) {
     int changed = 0;
     for (size_t i = 0; i + 1 < fn->insts.len; i++) {
         IRInst *cbr = &fn->insts.data[i];
         if (cbr->op != IR_CBR) continue;
         size_t j = i + 1;
-        while (j < fn->insts.len && fn->insts.data[j].op != IR_LABEL
-               && fn->insts.data[j].op != IR_BR && fn->insts.data[j].op != IR_CBR
-               && fn->insts.data[j].op != IR_RETURN)
+        while (j < fn->insts.len && fn->insts.data[j].op == IR_DBG_VALUE)
             j++;
         if (j >= fn->insts.len || fn->insts.data[j].op != IR_LABEL) continue;
         int next_lbl = (int)fn->insts.data[j].imm;
@@ -11564,10 +11569,6 @@ static int  opt_reorder_blocks(IRFunction *fn) {
             switch (cmp->op) {
             case IR_EQ: nop = IR_NE; break;
             case IR_NE: nop = IR_EQ; break;
-            case IR_LT: nop = IR_GE; break;
-            case IR_LE: nop = IR_GT; break;
-            case IR_GT: nop = IR_LE; break;
-            case IR_GE: nop = IR_LT; break;
             default: nop = cmp->op; break;
             }
             if (nop != cmp->op) {
@@ -11692,6 +11693,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_reassoc_add(fn)) {
             scalar_opt_o1(fn);
         }
+        if (has_loop && opt_scev_cprop(fn))
+            scalar_opt_o1(fn);
         if (g_opt_o2_mode && has_loop && opt_loop_vectorize_narrow(fn)) {
             continue;
         }
@@ -11728,6 +11731,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
         if (g_opt_o2_mode && opt_correlate_switch(fn))
             scalar_opt_o1(fn);
+        if (opt_compare_elim(fn))
+            scalar_opt_o1(fn);
         int ncbr = fn_count_cbr(fn);
         if (ncbr >= 1 && opt_if_convert(fn, 0))
             scalar_opt_o1(fn);
@@ -11757,9 +11762,13 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (has_loop && opt_move_loop_stores(ir, fn))
             scalar_opt_o1(fn);
+        if (has_loop && opt_scev_cprop(fn))
+            scalar_opt_o1(fn);
         if (opt_lifetime_dse(fn))
             scalar_opt_o1(fn);
         if (opt_allocation_dce(fn))
+            scalar_opt_o1(fn);
+        if (opt_reorder_blocks(fn))
             scalar_opt_o1(fn);
         if (g_opt_o2_mode && opt_select_cond_add(fn))
             scalar_opt_o1(fn);

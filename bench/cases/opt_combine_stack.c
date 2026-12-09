@@ -1,6 +1,5 @@
-/* combine-stack-adjustments (gcc): merge adjacent sub/add %rsp.
- * No dedicated peephole yet — bench matches gcc output and exercises
- * functions with pinned stack traffic. */
+/* combine-stack-adjustments: not implemented.  noinline work keeps a
+ * separate frame; look for merged adjacent sub/add %rsp when added. */
 package main;
 import runtime;
 

@@ -1,5 +1,5 @@
-/* SCEV copy-prop: after for(i=0;i<N;i++), exit uses of i become N.
- * Pass implemented but not yet enabled at -O1 (stage2 fixed-point). */
+/* SCEV copy-prop: exit use of IV becomes N.
+ * Asm evidence: xor $0x1312d00 (N=20000000), not xor of the IV register. */
 package main;
 import runtime;
 

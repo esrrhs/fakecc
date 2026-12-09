@@ -1,6 +1,6 @@
-/* shrink-wrap (gcc -fshrink-wrap): delay prologue past early exits.
- * Not yet implemented in fakecc codegen — bench keeps output parity with
- * gcc -O1 and documents the intended future transform. */
+/* shrink-wrap: not implemented yet.  Bench requires noinline heavy so the
+ * call remains; once shrink-wrap exists, the fast path should avoid heavy's
+ * frame setup.  Output matches gcc -O1. */
 package main;
 import runtime;
 

@@ -947,7 +947,7 @@ static int inline_count_params(const IRFunction *fn) {
 
 static int fn_is_inline_candidate(const IRFunction *fn, int *out_body_size) {
     if (!fn || !fn->is_static || !fn->name) return 0;
-    if (fn->is_variadic || fn->is_naked || fn->has_dyn_alloca
+    if (fn->is_variadic || fn->is_naked || fn->is_noinline || fn->has_dyn_alloca
         || fn->needs_apply || fn->needs_apply_args || fn->is_weak
         || fn->ret_is_complex_ld || fn->ret_x87_bytes
         || fn->is_constructor || fn->is_destructor)
@@ -10922,12 +10922,11 @@ static int opt_fre_div(IRFunction *fn) {
 }
 
 /* SCEV copy-prop lite (gcc -ftree-scev-cprop).
- * Only the textbook case: IV with preheader CONST 0, latch `iv = iv + 1`,
- * header `iv < N` (N const), unique exit — then exit-block uses of that
- * IV become N.  Skips multi-exit / non-+1 / non-zero-init loops. */
-/* Present but not wired into -O1: enables it breaks the stage2 binary
- * fixed point (miscompile under investigation). Bench still checks output. */
-static int __attribute__((unused)) opt_scev_cprop(IRFunction *fn) {
+ * Textbook case only: IV init 0 in preheader, latch step +1, header
+ * `iv < N` (N const > 0), unique exit — then exit-block uses of iv
+ * become the constant N.  Mutates by collecting use indices first so
+ * CFG block bounds are not trusted after CONST insertion. */
+static int opt_scev_cprop(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
 
@@ -10952,12 +10951,10 @@ static int __attribute__((unused)) opt_scev_cprop(IRFunction *fn) {
         for (size_t s = 0; s < cfg.blocks[latch].num_succs; s++) {
             int header = cfg.blocks[latch].succs[s];
             if (!domtree_dominates(&dt, header, (int)latch)) continue;
-            if (cfg.blocks[header].num_preds != 2) continue; /* preheader+latch */
+            if (cfg.blocks[header].num_preds != 2) continue;
 
-            /* Identify IV: in latch, a unique-def ADD iv_next = iv + 1,
-             * and both iv and iv_next are the same multi-def SSA (phi). */
+            /* Latch step: t = iv + 1, then optional COPY iv = t; or iv = iv + 1. */
             IRValue iv = -1;
-            int64_t lim = -1;
             int found_step = 0;
             for (size_t i = cfg.blocks[latch].start; i < cfg.blocks[latch].end; i++) {
                 IRInst *in = &fn->insts.data[i];
@@ -10965,32 +10962,28 @@ static int __attribute__((unused)) opt_scev_cprop(IRFunction *fn) {
                 if (in->b < 0 || in->b >= nv || !is_const[in->b] || cval[in->b] != 1)
                     continue;
                 if (in->a < 0 || in->dst < 0) continue;
-                /* Phi-style: dst and a share the same value id family —
-                 * mem2reg uses COPY to same dst.  Require def_cnt[a] >= 2
-                 * and a COPY/ADD defining the latch update into same dst. */
-                if (def_cnt[in->a] < 2) continue;
-                if (in->dst != in->a && def_cnt[in->dst] < 2) {
-                    /* iv_next = iv + 1 with later COPY iv = iv_next */
-                    continue;
+                if (in->dst == in->a && def_cnt[in->a] >= 2) {
+                    iv = in->a;
+                    found_step = 1;
+                    break;
                 }
-                iv = (in->dst == in->a) ? in->a : in->a;
-                /* Accept dst==a (two-addr style) or look for COPY to a. */
-                if (in->dst != in->a) {
-                    int ok_copy = 0;
+                /* t = iv + 1; later COPY iv = t */
+                if (def_cnt[in->a] >= 2) {
+                    int ok = 0;
                     for (size_t k = i + 1; k < cfg.blocks[latch].end; k++) {
                         IRInst *c = &fn->insts.data[k];
                         if (c->op == IR_COPY && c->dst == in->a && c->a == in->dst)
-                            ok_copy = 1;
+                            ok = 1;
                     }
-                    if (!ok_copy) continue;
-                    iv = in->a;
+                    if (ok) {
+                        iv = in->a;
+                        found_step = 1;
+                        break;
+                    }
                 }
-                found_step = 1;
-                break;
             }
             if (!found_step || iv < 0) continue;
 
-            /* Preheader must feed CONST 0 into iv. */
             int pre = -1;
             for (size_t p = 0; p < cfg.blocks[header].num_preds; p++) {
                 int pb = cfg.blocks[header].preds[p];
@@ -11008,7 +11001,6 @@ static int __attribute__((unused)) opt_scev_cprop(IRFunction *fn) {
             }
             if (!init0) continue;
 
-            /* Header CBR: iv < N or iv != N with const N. */
             IRInst *cbr = NULL;
             for (size_t i = cfg.blocks[header].end; i-- > cfg.blocks[header].start; ) {
                 if (fn->insts.data[i].op == IR_CBR) {
@@ -11018,13 +11010,13 @@ static int __attribute__((unused)) opt_scev_cprop(IRFunction *fn) {
             }
             if (!cbr || cbr->a < 0 || cbr->a >= nv || udef[cbr->a] < 0) continue;
             IRInst *cmp = &fn->insts.data[udef[cbr->a]];
-            if (cmp->op != IR_LT && cmp->op != IR_NE) continue;
+            if (cmp->op != IR_LT) continue; /* only iv < N */
+            if (cmp->is_float) continue;
             if (cmp->a != iv) continue;
             if (cmp->b < 0 || cmp->b >= nv || !is_const[cmp->b]) continue;
-            lim = cval[cmp->b];
+            int64_t lim = cval[cmp->b];
             if (lim <= 0 || lim > 100000000) continue;
 
-            /* Unique exit = false target of LT (or true of inverted). */
             char *in_loop = xmalloc(cfg.num ? cfg.num : 1);
             memset(in_loop, 0, cfg.num ? cfg.num : 1);
             in_loop[header] = 1;
@@ -11051,28 +11043,44 @@ static int __attribute__((unused)) opt_scev_cprop(IRFunction *fn) {
             }
             if (nexit != 1 || exit_b < 0) { free(in_loop); continue; }
 
-            int any = 0;
+            /* Collect exit-block use indices of iv BEFORE mutating IR. */
+            size_t *uses = NULL;
+            int nuses = 0, cap = 0;
             for (size_t i = cfg.blocks[exit_b].start; i < cfg.blocks[exit_b].end; i++) {
                 IRInst *in = &fn->insts.data[i];
                 if (in->dst == iv) continue;
-                if ((in->op != IR_LABEL && in->op != IR_BR && in->op != IR_ADDR && in->a == iv)
-                    || (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM && in->b == iv)
-                    || ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c == iv))
-                    any = 1;
+                int hit = 0;
+                if (in->op != IR_LABEL && in->op != IR_BR && in->op != IR_ADDR && in->a == iv)
+                    hit = 1;
+                if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM && in->b == iv)
+                    hit = 1;
+                if ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c == iv) hit = 1;
+                if (in->op == IR_CALL || in->op == IR_ASM) {
+                    if (in->op == IR_CALL && in->call_callee == iv) hit = 1;
+                    for (int k = 0; k < in->call_nargs; k++)
+                        if (in->call_args[k] == iv) hit = 1;
+                }
+                if (!hit) continue;
+                if (nuses >= cap) {
+                    cap = cap ? cap * 2 : 4;
+                    uses = xrealloc(uses, (size_t)cap * sizeof(size_t));
+                }
+                uses[nuses++] = i;
             }
-            if (!any) { free(in_loop); continue; }
+            if (nuses == 0) { free(in_loop); free(uses); continue; }
 
             size_t ins = cfg.blocks[exit_b].start;
             if (ins < fn->insts.len && fn->insts.data[ins].op == IR_LABEL) ins++;
             int w = opt_val_width(fn, iv);
             IRValue kc = o1_insert_const(fn, lim, w, opt_val_unsigned(fn, iv),
                                          fn->loc, ins);
-            size_t end = cfg.blocks[exit_b].end + 1;
-            if (end > fn->insts.len) end = fn->insts.len;
-            for (size_t i = ins + 1; i < end; i++) {
-                if (o1_replace_use_val(&fn->insts.data[i], iv, kc))
+            /* Indices >= ins shifted by +1. */
+            for (int u = 0; u < nuses; u++) {
+                size_t ui = uses[u] + (uses[u] >= ins ? 1 : 0);
+                if (o1_replace_use_val(&fn->insts.data[ui], iv, kc))
                     changed = 1;
             }
+            free(uses);
             free(in_loop);
             break;
         }
@@ -11081,6 +11089,7 @@ static int __attribute__((unused)) opt_scev_cprop(IRFunction *fn) {
     domtree_free(&dt); cfg_free(&cfg);
     return changed;
 }
+
 
 
 /* IV canon lite (gcc -ftree-loop-ivcanon): rewrite `i = i + 1` where the
@@ -11270,19 +11279,10 @@ static int opt_auto_inc_dec(IRFunction *fn) {
                 if (w == 4) sum = (int64_t)(int32_t)sum;
                 IRValue base = a1->a;
                 int64_t abs_c = sum < 0 ? -sum : sum;
-                IRValue kc = -1;
-                for (size_t k = 0; k < j; k++) {
-                    const IRInst *c = &fn->insts.data[k];
-                    if (c->op == IR_CONST && c->imm == abs_c && c->width == a2->width
-                        && !c->is_float && c->dst >= 0) {
-                        kc = c->dst; break;
-                    }
-                }
-                if (kc < 0) {
-                    kc = o1_insert_const(fn, abs_c, a2->width, a2->is_unsigned,
-                                         a2->loc, j);
-                    a2 = &fn->insts.data[j + 1];
-                }
+                /* Fresh CONST only — linear-index reuse is not dominance-safe. */
+                IRValue kc = o1_insert_const(fn, abs_c, a2->width, a2->is_unsigned,
+                                             a2->loc, j);
+                a2 = &fn->insts.data[j + 1];
                 a2->op = (sum >= 0) ? IR_ADD : IR_SUB;
                 a2->a = base;
                 a2->b = kc;
@@ -11312,18 +11312,16 @@ static int opt_auto_inc_dec(IRFunction *fn) {
  * true is, invert cmp so the common path falls through in linear emit.
  * IR_CBR: imm = true label, b = false label.  Codegen typically emits
  * jcc true; jmp false or fallthrough.  Invert when next label is true. */
-/* Present but not wired into -O1: enables it breaks the stage2 binary
- * fixed point (CBR invert / layout). Bench still checks output. */
-static int __attribute__((unused)) opt_reorder_blocks(IRFunction *fn) {
+static int opt_reorder_blocks(IRFunction *fn) {
     int changed = 0;
     for (size_t i = 0; i + 1 < fn->insts.len; i++) {
         IRInst *cbr = &fn->insts.data[i];
         if (cbr->op != IR_CBR) continue;
-        /* Find next label. */
+        /* Fallthrough must be the very next insn: only DBG_VALUE may intervene.
+         * Skipping arbitrary ops (old code) made intervening side effects run
+         * on the wrong edge and broke stage2. */
         size_t j = i + 1;
-        while (j < fn->insts.len && fn->insts.data[j].op != IR_LABEL
-               && fn->insts.data[j].op != IR_BR && fn->insts.data[j].op != IR_CBR
-               && fn->insts.data[j].op != IR_RETURN)
+        while (j < fn->insts.len && fn->insts.data[j].op == IR_DBG_VALUE)
             j++;
         if (j >= fn->insts.len || fn->insts.data[j].op != IR_LABEL) continue;
         int next_lbl = (int)fn->insts.data[j].imm;
@@ -11340,13 +11338,11 @@ static int __attribute__((unused)) opt_reorder_blocks(IRFunction *fn) {
         if (udef[cbr->a] >= 0 && def_cnt[cbr->a] == 1) {
             IRInst *cmp = &fn->insts.data[udef[cbr->a]];
             IROpcode nop = cmp->op;
+            /* Only EQ/NE: relational invert interacts badly with
+             * unsigned/signed and loop latches during bootstrap. */
             switch (cmp->op) {
             case IR_EQ: nop = IR_NE; break;
             case IR_NE: nop = IR_EQ; break;
-            case IR_LT: nop = IR_GE; break;
-            case IR_LE: nop = IR_GT; break;
-            case IR_GT: nop = IR_LE; break;
-            case IR_GE: nop = IR_LT; break;
             default: nop = cmp->op; break;
             }
             if (nop != cmp->op) {
@@ -11490,6 +11486,9 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_reassoc_add(fn)) {
             scalar_opt_o1(fn);
         }
+        /* SCEV before unroll while the IV step is still +1. */
+        if (has_loop && opt_scev_cprop(fn))
+            scalar_opt_o1(fn);
         if (g_opt_o2_mode && has_loop && opt_loop_vectorize_narrow(fn)) {
             /* The narrow kernel is already a complete target operation.
              * Do not let later scalar cleanup/unrolling treat it as an
@@ -11540,6 +11539,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
         if (g_opt_o2_mode && opt_correlate_switch(fn))
             scalar_opt_o1(fn);
+        if (opt_compare_elim(fn))
+            scalar_opt_o1(fn);
         int ncbr = fn_count_cbr(fn);
         if (ncbr >= 1 && opt_if_convert(fn, 0))
             scalar_opt_o1(fn);
@@ -11570,9 +11571,13 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (has_loop && opt_move_loop_stores(ir, fn))
             scalar_opt_o1(fn);
+        if (has_loop && opt_scev_cprop(fn))
+            scalar_opt_o1(fn);
         if (opt_lifetime_dse(fn))
             scalar_opt_o1(fn);
         if (opt_allocation_dce(fn))
+            scalar_opt_o1(fn);
+        if (opt_reorder_blocks(fn))
             scalar_opt_o1(fn);
         if (g_opt_o2_mode && opt_select_cond_add(fn))
             scalar_opt_o1(fn);
