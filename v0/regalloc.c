@@ -3036,27 +3036,26 @@ static void greedy_color(const InterfGraph *g, const int *order,
                     if (on_stack || is_f || is_ldv) continue;
                     int slot = ng - 1;
                     if (pref_color[av] >= 0) continue;
+                    if (!liv || av >= n) continue;
+                    if (liv[av].live_end != (int)i) continue;
+                    if (forbid_mask[av] & cls->caller_saved) continue;
                     int reg = is_win
                         ? (slot < 4 ? win_gp_regs[slot] : -1)
                         : (slot < 6 ? sysv_gp_regs[slot] : -1);
                     if (reg < 0) continue;
                     int col = find_color_for_reg(cls, reg);
-                    if (col >= 0) pref_color[av] = col;
+                    if (col < 0) continue;
+                    if (forbid_mask[av] & (1u << col)) continue;
+                    pref_color[av] = col;
                 }
             }
-            {
-                int *def = build_def_index(fn);
-                char *uniq = ra_build_unique_def(fn);
-                for (int v = 0; v < n; v++) {
-                    if (pref_color[v] < 0 || def[v] < 0 || !uniq[v]) continue;
-                    IROpcode op = fn->insts.data[def[v]].op;
-                    if (op == IR_GADDR || op == IR_GADDR_TLS
-                        || (op == IR_CONST && !fn->insts.data[def[v]].is_float))
-                        pref_color[v] = -1;
-                }
-                runtime.free(uniq);
-                runtime.free(def);
-            }
+        }
+    }
+    if (pref_color) {
+        for (int v = 0; v < n; v++) {
+            int pc = pref_color[v];
+            if (pc >= 0 && (forbid_mask[v] & (1u << pc)))
+                pref_color[v] = -1;
         }
     }
     for (int v = 0; v < n; v++) colors[v] = -1;

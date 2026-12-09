@@ -2297,7 +2297,11 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 }
             }
         }
-        /* Outgoing SysV/Win GP call-arg preferences (combine_stack). */
+        /* Outgoing SysV/Win GP call-arg preferences (combine_stack,
+         * strength printf).  Only when the value DIES at this call: if it
+         * is still live across the call (loop counter / acc live through
+         * path_a), preferring rsi/rdi forces caller-saved shuffles with a
+         * callee-saved home (reorder/shrink_wrap regression). */
         if (is_x86 && !float_class) {
             for (size_t i = 0; i < fn->insts.len; i++) {
                 const IRInst *in = &fn->insts.data[i];
@@ -2331,32 +2335,36 @@ static void greedy_color(const InterfGraph *g, const int *order,
                         else ng++;
                     }
                     if (on_stack || is_f || is_ldv) continue;
-                    /* ng already counted this GP arg; slot is ng-1 */
                     int slot = ng - 1;
                     if (pref_color[av] >= 0) continue;
+                    /* Last use must be at this call — no later use, and not
+                     * live across any other call (forbid already marks CS). */
+                    if (!liv || av >= n) continue;
+                    if (liv[av].live_end != (int)i) continue;
+                    if (forbid_mask[av] & cls->caller_saved) continue;
                     int reg = is_win
                         ? (slot < 4 ? win_gp_regs[slot] : -1)
                         : (slot < 6 ? sysv_gp_regs[slot] : -1);
                     if (reg < 0) continue;
                     int col = find_color_for_reg(cls, reg);
-                    if (col >= 0) pref_color[av] = col;
+                    if (col < 0) continue;
+                    if (forbid_mask[av] & (1u << col)) continue;
+                    pref_color[av] = col;
                 }
             }
-            /* Drop prefs on rematerializable sole call-arg GADDR/CONST —
-             * they remat into the ABI reg and must not occupy rsi/rdi. */
-            {
-                int *def = build_def_index(fn);
-                char *uniq = ra_build_unique_def(fn);
-                for (int v = 0; v < n; v++) {
-                    if (pref_color[v] < 0 || def[v] < 0 || !uniq[v]) continue;
-                    IROpcode op = fn->insts.data[def[v]].op;
-                    if (op == IR_GADDR || op == IR_GADDR_TLS
-                        || (op == IR_CONST && !fn->insts.data[def[v]].is_float))
-                        pref_color[v] = -1;
-                }
-                free(uniq);
-                free(def);
-            }
+            /* Rematerializable GADDR/CONST keep their die-at-call ABI
+             * prefs so CONST 0 colors into edi for gated(0) rather than
+             * first-free rsi + mov.  Cross-call pulls are already stopped
+             * by live_end/forbid checks above. */
+        }
+    }
+
+    /* Drop ABI prefs that forbid_mask rejects (live across calls). */
+    if (pref_color) {
+        for (int v = 0; v < n; v++) {
+            int pc = pref_color[v];
+            if (pc >= 0 && (forbid_mask[v] & (1u << pc)))
+                pref_color[v] = -1;
         }
     }
 
