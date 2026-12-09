@@ -10771,6 +10771,142 @@ static int opt_bit_ccp(IRFunction *fn) {
     return changed;
 }
 
+
+/* Fold a proven-always-true (x&K)==0 branch into `t = x & (K|M)` when the
+ * zero edge computes t+(x&M) with disjoint K,M and a counted IV bound N<=K
+ * (K power of two) proves the nonzero edge dead — gcc bit-CCP shape. */
+static int opt_bit_mask_ifconv(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int changed = 0;
+
+    for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        if (blk->end == 0) continue;
+        IRInst *cbr = &fn->insts.data[blk->end - 1];
+        if (cbr->op != IR_CBR || cbr->a < 0 || cbr->a >= nv) continue;
+        int cmp_i = udef[cbr->a];
+        if (cmp_i < 0) continue;
+        const IRInst *cmp = &fn->insts.data[cmp_i];
+        if ((cmp->op != IR_EQ && cmp->op != IR_NE) || cmp->is_float) continue;
+        IRValue tval = -1;
+        int eq_zero = 0;
+        if (cmp->b >= 0 && cmp->b < nv && is_const[cmp->b] && cval[cmp->b] == 0
+            && cmp->a >= 0 && cmp->a < nv) {
+            tval = cmp->a; eq_zero = (cmp->op == IR_EQ);
+        } else if (cmp->a >= 0 && cmp->a < nv && is_const[cmp->a] && cval[cmp->a] == 0
+                   && cmp->b >= 0 && cmp->b < nv) {
+            tval = cmp->b; eq_zero = (cmp->op == IR_EQ);
+        } else continue;
+        if (tval < 0 || udef[tval] < 0 || def_cnt[tval] != 1) continue;
+        const IRInst *band = &fn->insts.data[udef[tval]];
+        if (band->op != IR_BAND || band->is_float) continue;
+        IRValue x = -1; int64_t K = 0; int k_is_b = 0;
+        if (band->b >= 0 && band->b < nv && is_const[band->b]) {
+            x = band->a; K = cval[band->b]; k_is_b = 1;
+        } else if (band->a >= 0 && band->a < nv && is_const[band->a]) {
+            x = band->b; K = cval[band->a]; k_is_b = 0;
+        } else continue;
+        if (x < 0 || K <= 0 || (K & (K - 1)) != 0) continue; /* K power of 2 */
+
+        int z_lab = eq_zero ? (int)cbr->imm : cbr->b;
+        int n_lab = eq_zero ? cbr->b : (int)cbr->imm;
+        int zblk = cfg_find_label(&cfg, z_lab);
+        int nblk = cfg_find_label(&cfg, n_lab);
+        if (zblk < 0 || nblk < 0) continue;
+        if (cfg.blocks[zblk].num_preds != 1 || cfg.blocks[nblk].num_preds != 1)
+            continue;
+        if (cfg.blocks[zblk].num_succs != 1 || cfg.blocks[nblk].num_succs != 1)
+            continue;
+        if (cfg.blocks[zblk].succs[0] != cfg.blocks[nblk].succs[0]) continue;
+
+        /* Peel x to root */
+        IRValue xv = x;
+        for (int g = 0; g < 8 && xv >= 0 && xv < nv && udef[xv] >= 0; g++) {
+            const IRInst *d = &fn->insts.data[udef[xv]];
+            if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                || d->op == IR_TRUNC) { xv = d->a; continue; }
+            break;
+        }
+        int64_t Nbound = -1;
+        for (size_t ci = 0; ci < fn->insts.len; ci++) {
+            const IRInst *c = &fn->insts.data[ci];
+            if (c->op != IR_LT || c->is_float) continue;
+            int64_t lim = 0; IRValue iv = -1;
+            if (c->b >= 0 && c->b < nv && is_const[c->b]) { iv = c->a; lim = cval[c->b]; }
+            else if (c->a >= 0 && c->a < nv && is_const[c->a]) { iv = c->b; lim = cval[c->a]; }
+            else continue;
+            IRValue ivr = iv;
+            for (int g = 0; g < 8 && ivr >= 0 && ivr < nv && udef[ivr] >= 0; g++) {
+                const IRInst *d = &fn->insts.data[udef[ivr]];
+                if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                    || d->op == IR_TRUNC) { ivr = d->a; continue; }
+                break;
+            }
+            if (ivr == xv && lim > 0 && (Nbound < 0 || lim < Nbound))
+                Nbound = lim;
+        }
+        if (!(Nbound > 0 && Nbound <= K)) continue;
+
+        /* Find M = low mask on zero edge */
+        int64_t M = -1; IRValue low_dst = -1;
+        for (size_t i = cfg.blocks[zblk].start; i < cfg.blocks[zblk].end; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op != IR_BAND || in->is_float || in->dst < 0) continue;
+            int64_t mc = 0; IRValue ox = -1;
+            if (in->b >= 0 && in->b < nv && is_const[in->b]) { ox = in->a; mc = cval[in->b]; }
+            else if (in->a >= 0 && in->a < nv && is_const[in->a]) { ox = in->b; mc = cval[in->a]; }
+            else continue;
+            IRValue oxr = ox;
+            for (int g = 0; g < 8 && oxr >= 0 && oxr < nv && udef[oxr] >= 0; g++) {
+                const IRInst *d = &fn->insts.data[udef[oxr]];
+                if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                    || d->op == IR_TRUNC) { oxr = d->a; continue; }
+                break;
+            }
+            if (oxr == xv && (K & mc) == 0) { M = mc; low_dst = in->dst; break; }
+        }
+        if (M < 0 || low_dst < 0) continue;
+
+        int64_t KM = K | M;
+        IRValue k_ssa = k_is_b ? band->b : band->a;
+        if (k_ssa < 0 || k_ssa >= nv || udef[k_ssa] < 0) continue;
+        IRInst *kc = &fn->insts.data[udef[k_ssa]];
+        if (kc->op != IR_CONST || def_cnt[k_ssa] != 1) continue;
+        kc->imm = KM;
+
+        /* Always branch to zero edge */
+        cbr->op = IR_BR;
+        cbr->a = -1;
+        cbr->b = -1;
+        cbr->imm = z_lab;
+
+        /* t+(x&M) -> COPY t  (t is now x&(K|M)) */
+        for (size_t i = cfg.blocks[zblk].start; i < cfg.blocks[zblk].end; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_ADD && !in->is_float
+                && ((in->a == tval && in->b == low_dst)
+                    || (in->b == tval && in->a == low_dst))) {
+                in->op = IR_COPY;
+                in->a = tval;
+                in->b = -1;
+                in->imm = 0;
+            }
+        }
+        changed = 1;
+    }
+    free(def_cnt); free(udef); free(is_const); free(cval);
+    cfg_free(&cfg);
+    return changed;
+}
+
 /* Compare elimination at IR: t = a - b; c = (t == 0) -> c = (a == b)
  * (and !=).  Avoids a separate subtract when only the flag is needed
  * (gcc -fcompare-elim). */
@@ -11589,7 +11725,31 @@ static int opt_auto_inc_dec(IRFunction *fn) {
  * IR_CBR: imm = true label, b = false label.  Codegen typically emits
  * jcc true; jmp false or fallthrough.  Invert when next label is true. */
 
-/* Remove CBR whose true and false targets are the same label. */
+/* True if block contains only LABEL / DBG_VALUE / BR (no side effects).
+ * On success sets *br_lab to the BR target label (or -1 if no BR). */
+static int o1_block_empty_br(const IRFunction *fn, const CFGBlock *b, int *br_lab) {
+    int lab = -1;
+    for (size_t i = b->start; i < b->end; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL || in->op == IR_DBG_VALUE) continue;
+        if (in->op == IR_BR) {
+            lab = (int)in->imm;
+            /* only allow BR as the last non-debug insn */
+            for (size_t k = i + 1; k < b->end; k++) {
+                if (fn->insts.data[k].op != IR_DBG_VALUE) return 0;
+            }
+            if (br_lab) *br_lab = lab;
+            return 1;
+        }
+        return 0;
+    }
+    if (br_lab) *br_lab = lab;
+    return 1; /* empty fallthrough */
+}
+
+/* Remove CBR whose true and false targets are the same label, or whose
+ * both arms are empty and branch to the same join (phiprop leftover), or
+ * one arm is empty and transfers into the other (fallthrough or BR). */
 static int opt_cbr_same_target(IRFunction *fn) {
     int changed = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
@@ -11603,6 +11763,64 @@ static int opt_cbr_same_target(IRFunction *fn) {
             break;
         }
     }
+    if (changed) return 1;
+    if (fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        if (blk->end == 0) continue;
+        IRInst *cbr = &fn->insts.data[blk->end - 1];
+        if (cbr->op != IR_CBR) continue;
+        int t = cfg_find_label(&cfg, (int)cbr->imm);
+        int f = cfg_find_label(&cfg, cbr->b);
+        if (t < 0 || f < 0 || t == f) continue;
+        int t_lab = -1, f_lab = -1;
+        int te = o1_block_empty_br(fn, &cfg.blocks[t], &t_lab);
+        int fe = o1_block_empty_br(fn, &cfg.blocks[f], &f_lab);
+        int join = -1;
+        if (te && fe) {
+            /* Both arms empty: join is BR target, or the other arm if one
+             * arm is BR-less fallthrough into the sibling. */
+            if (t_lab >= 0 && f_lab >= 0 && t_lab == f_lab)
+                join = t_lab;
+            else if (t_lab < 0 && f_lab == (int)cbr->imm)
+                join = (int)cbr->imm;
+            else if (f_lab < 0 && t_lab == cbr->b)
+                join = cbr->b;
+            else if (t_lab == cbr->b && f_lab == (int)cbr->imm)
+                join = t_lab;
+            else if (t_lab < 0 && f_lab < 0
+                     && cfg.blocks[t].end == cfg.blocks[f].start)
+                join = cbr->b; /* empty true falls into false */
+            else if (t_lab < 0 && f_lab < 0
+                     && cfg.blocks[f].end == cfg.blocks[t].start)
+                join = (int)cbr->imm; /* empty false falls into true */
+            else if (t_lab < 0 && cfg.blocks[t].end == cfg.blocks[f].start)
+                join = cbr->b;
+            else if (f_lab < 0 && cfg.blocks[f].end == cfg.blocks[t].start)
+                join = (int)cbr->imm;
+        } else if (te && !fe) {
+            /* Empty true transfers into false → both edges reach false. */
+            if (t_lab < 0 && cfg.blocks[t].end == cfg.blocks[f].start)
+                join = cbr->b;
+            else if (t_lab == cbr->b)
+                join = cbr->b;
+        } else if (fe && !te) {
+            /* Empty false transfers into true → both edges reach true. */
+            if (f_lab < 0 && cfg.blocks[f].end == cfg.blocks[t].start)
+                join = (int)cbr->imm;
+            else if (f_lab == (int)cbr->imm)
+                join = (int)cbr->imm;
+        }
+        if (join < 0) continue;
+        cbr->op = IR_BR;
+        cbr->a = -1;
+        cbr->b = -1;
+        cbr->imm = join;
+        changed = 1;
+    }
+    cfg_free(&cfg);
     return changed;
 }
 
@@ -11851,6 +12069,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_forwprop(fn))
             scalar_opt_o1(fn);
         for (int bccp = 0; bccp < 4 && opt_bit_ccp(fn); bccp++)
+            scalar_opt_o1(fn);
+        if (opt_bit_mask_ifconv(fn))
             scalar_opt_o1(fn);
         if (opt_ivcanon(fn))
             scalar_opt_o1(fn);

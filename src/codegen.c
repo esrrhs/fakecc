@@ -47,6 +47,8 @@ static void emit_modrm(Buffer *b, int mod, int reg, int rm) {
     emit_byte(b, (uint8_t)(((mod & 3) << 6) | ((reg & 7) << 3) | (rm & 7)));
 }
 static void emit_modrm_disp(Buffer *b, int reg_field, int base, int off);
+static int frame_addr_off(int rbp_off);
+static void frame_base_off(int *base, int *off);
 static void emit_modrm_indirect(Buffer *b, int reg_field, int base);
 /* Code model: 0 = small (default), 1 = kernel (higher-half / -2GiB). */
 static int g_code_model_kernel = 0;
@@ -272,6 +274,7 @@ static void emit_cmp_rr_w(Buffer *b, int dst, int src, int width) {
 /* CMP r, [base+off]: flags are reg - mem.  gcc -O0 leaves the other
  * operand in its frame slot instead of loading it into a scratch. */
 static void emit_cmp_r_disp(Buffer *b, int reg, int base, int off, int width) {
+    frame_base_off(&base, &off);
     emit_rex_if(b, alu_w64(width), reg, 0, base);
     emit_byte(b, 0x3B);
     emit_modrm_disp(b, reg, base, off);
@@ -279,6 +282,7 @@ static void emit_cmp_r_disp(Buffer *b, int reg, int base, int off, int width) {
 
 /* CMP [base+off], r: flags are mem - reg. */
 static void emit_cmp_disp_r(Buffer *b, int base, int off, int reg, int width) {
+    frame_base_off(&base, &off);
     emit_rex_if(b, alu_w64(width), reg, 0, base);
     emit_byte(b, 0x39);
     emit_modrm_disp(b, reg, base, off);
@@ -623,32 +627,24 @@ static void emit_vmovaps_rr(Buffer *b, int dst, int src) {
     emit_modrm(b, 3, dst & 7, src & 7);
 }
 
-/* movups xmm_dst, [rbp+off]  →  0F 10 /r.  16-byte unaligned spill load. */
+/* movups xmm_dst, [rbp/rsp+off] */
 static void emit_sse_load_spill(Buffer *b, int dst, int off) {
-    emit_rex_wrb(b, 0, dst, REG_RBP);
+    int base = REG_RBP;
+    frame_base_off(&base, &off);
+    emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
     emit_byte(b, 0x10);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, dst & 7, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, dst & 7, REG_RBP);
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, dst, base, off);
 }
 
-/* movups [rbp+off], xmm_src  →  0F 11 /r.  16-byte unaligned spill store. */
+/* movups [rbp/rsp+off], xmm_src */
 static void emit_sse_store_spill(Buffer *b, int src, int off) {
-    emit_rex_wrb(b, 0, src, REG_RBP);
+    int base = REG_RBP;
+    frame_base_off(&base, &off);
+    emit_rex_wrb(b, 0, src, base);
     emit_byte(b, 0x0F);
     emit_byte(b, 0x11);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, src & 7, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, src & 7, REG_RBP);
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, src, base, off);
 }
 
 /* SSE scalar arithmetic: add/sub/mul/div.
@@ -667,6 +663,7 @@ static void emit_sse_arith(Buffer *b, int op, int dst, int src, int is_float) {
 /* addsd/subsd/mulsd/divsd xmm, off(%rbp) — gcc -O0 memory operand form. */
 static void emit_sse_arith_disp(Buffer *b, int op, int dst, int base, int off,
                                 int is_float) {
+    frame_base_off(&base, &off);
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
@@ -679,6 +676,7 @@ static void emit_modrm_sib_disp(Buffer *b, int reg_field, int base, int index,
 
 static void emit_sse_arith_sib(Buffer *b, int op, int dst, int base, int idx,
                                int scale2, int disp, int is_float) {
+    frame_base_off(&base, &disp);
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_if(b, 0, dst, idx, base);
     emit_byte(b, 0x0F);
@@ -896,6 +894,7 @@ static void emit_sse_store_rsp_off(Buffer *b, int dst, int off) {
 /* movsd xmm_dst, [base+off] (load)  →  F2 0F 10 [mod dst rm=base] disp.
  * Generic: base is any register (encoding handles [rsp]-style SIB as needed). */
 static void emit_sse_load_base_off(Buffer *b, int dst, int base, int off) {
+    frame_base_off(&base, &off);
     emit_byte(b, 0xF2);
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
@@ -977,21 +976,29 @@ static int emit_jcc_short_to(Buffer *b, uint8_t cc_opcode, size_t target) {
     return 1;
 }
 
+/* omit-fp: rsp-relative frame via frame_base_off. */
+static int curr_omit_fp = 0;
+static int curr_prologue_stack = 0;
+static int curr_rsp_delta = 0;
+
 /* push %r  →  50+r  (with REX.B for r8-r15) */
 static void emit_push_r(Buffer *b, int r) {
     if (r >= 8) emit_byte(b, 0x41);  /* REX.B */
     emit_byte(b, (uint8_t)(0x50 | (r & 7)));
+    curr_rsp_delta += 8;
 }
 
 /* pop %r  →  58+r  (with REX.B for r8-r15) */
 static void emit_pop_r(Buffer *b, int r) {
     if (r >= 8) emit_byte(b, 0x41);
     emit_byte(b, (uint8_t)(0x58 | (r & 7)));
+    curr_rsp_delta -= 8;
 }
 
 /* sub $imm, %rsp — used for alignment padding.  imm8 form matches gcc. */
 static void emit_sub_rsp_imm32(Buffer *b, int32_t imm) {
     if (imm == 0) return;
+    curr_rsp_delta += imm;
     emit_rex_w(b);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -1007,6 +1014,7 @@ static void emit_sub_rsp_imm32(Buffer *b, int32_t imm) {
 /* add $imm, %rsp */
 static void emit_add_rsp_imm32(Buffer *b, int32_t imm) {
     if (imm == 0) return;
+    curr_rsp_delta -= imm;
     emit_rex_w(b);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -1624,24 +1632,37 @@ static int curr_xmm_spill = 16;
 
 static int spill_offset(int slot) { return -8 * (slot + 1 + curr_cs_count); }
 
-/* mov [rbp+off], %reg */
-static void emit_store_spill(Buffer *b, int reg, int off) {
-    spill_fwd_hold = 1;
-    emit_rex_wrb(b, 1, reg, REG_RBP);
-    emit_byte(b, 0x89);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, reg, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, reg, REG_RBP);
-        emit_int32(b, off);
+static int frame_addr_off(int rbp_off) {
+    if (!curr_omit_fp) return rbp_off;
+    return rbp_off + 8 * curr_cs_count + curr_prologue_stack + curr_rsp_delta;
+}
+
+static void frame_base_off(int *base, int *off) {
+    if (curr_omit_fp && *base == REG_RBP) {
+        *off = frame_addr_off(*off);
+        *base = REG_RSP;
     }
+}
+
+/* Remap frame base for one-shot call sites that pass REG_RBP + rbp_off. */
+static int frame_reg_for(int *off) {
+    int base = REG_RBP;
+    frame_base_off(&base, off);
+    return base;
+}
+
+static void emit_store_spill(Buffer *b, int reg, int off) {
+    int base = REG_RBP, aoff = off;
+    frame_base_off(&base, &aoff);
+    spill_fwd_hold = 1;
+    emit_rex_wrb(b, 1, reg, base);
+    emit_byte(b, 0x89);
+    emit_modrm_disp(b, reg, base, aoff);
     spill_fwd_hold = 0;
     spill_fwd_reg = reg;
     spill_fwd_off = off;
 }
 
-/* mov [rbp+off], %reg → load from spill slot */
 static void emit_load_spill(Buffer *b, int reg, int off) {
     if (spill_fwd_reg >= 0 && spill_fwd_off == off) {
         int src = spill_fwd_reg;
@@ -1651,28 +1672,19 @@ static void emit_load_spill(Buffer *b, int reg, int off) {
         }
         return;
     }
-    emit_rex_wrb(b, 1, reg, REG_RBP);
+    int base = REG_RBP, aoff = off;
+    frame_base_off(&base, &aoff);
+    emit_rex_wrb(b, 1, reg, base);
     emit_byte(b, 0x8B);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, reg, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, reg, REG_RBP);
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, reg, base, aoff);
 }
 
-/* lea dst_reg, [rbp+off]  →  REX 8D [ModRM: reg=dst, rm=rbp, mod=disp] */
 static void emit_lea_rbp(Buffer *b, int dst, int off) {
-    emit_rex_wrb(b, 1, dst, REG_RBP);
+    int base = REG_RBP;
+    frame_base_off(&base, &off);
+    emit_rex_wrb(b, 1, dst, base);
     emit_byte(b, 0x8D);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, dst, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, dst, REG_RBP);
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, dst, base, off);
 }
 
 /* lea dst, disp(base) — 32-bit/64-bit address math for x+imm when dst != base.
@@ -2007,6 +2019,7 @@ static void emit_modrm_disp(Buffer *b, int reg_field, int base, int off) {
  * addressed as [base+off] instead of [ptr].  Folds alloca ADDR+load/store
  * into a gcc-O0-style `mov eax, [rbp-4]`. */
 static void emit_load_disp(Buffer *b, int dst, int base, int off, int width, int is_unsigned) {
+    frame_base_off(&base, &off);
     switch (width) {
     case 1:
         emit_rex_wrb(b, 1, dst, base);
@@ -2037,6 +2050,7 @@ static void emit_load_disp(Buffer *b, int dst, int base, int off, int width, int
 }
 
 static void emit_store_disp(Buffer *b, int base, int src, int off, int width) {
+    frame_base_off(&base, &off);
     switch (width) {
     case 1: {
         uint8_t rex = 0x40 | ((src & 8) >> 1) | ((base & 8) >> 3);
@@ -2068,6 +2082,7 @@ static void emit_store_disp(Buffer *b, int base, int src, int off, int width) {
 /* addl/subl/… $imm, off(%rbp) for 32-bit stack slots (gcc -O0 i++). */
 static void emit_arith_imm32_disp(Buffer *b, int ext, int base, int32_t imm,
                                   int off) {
+    frame_base_off(&base, &off);
     if (base >= 8) emit_byte(b, 0x41);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -2082,6 +2097,7 @@ static void emit_arith_imm32_disp(Buffer *b, int ext, int base, int32_t imm,
 
 /* addl/xorl %src, off(%base) — 32-bit.  op: 0x01 add, 0x31 xor. */
 static void emit_arith_r32_disp(Buffer *b, int op, int base, int src, int off) {
+    frame_base_off(&base, &off);
     if (src >= 8 || base >= 8) emit_rex_wrb(b, 0, src, base);
     emit_byte(b, (uint8_t)op);
     emit_modrm_disp(b, src, base, off);
@@ -2091,6 +2107,7 @@ static void emit_arith_r32_disp(Buffer *b, int op, int base, int src, int off) {
  * gcc -O0 `xor -0x8(%rbp), %eax` (fptr a^b both in frame). */
 static void emit_arith_rm_disp(Buffer *b, uint8_t op, int dst, int base,
                                int off, int width) {
+    frame_base_off(&base, &off);
     emit_rex_if(b, alu_w64(width), dst, 0, base);
     emit_byte(b, (uint8_t)(op + 2));
     emit_modrm_disp(b, dst, base, off);
@@ -2113,6 +2130,7 @@ static void emit_arith_r_via_ptr(Buffer *b, uint8_t op, int ptr, int src,
 /* andb/orb/… $imm8, off(%base) — byte RMW (sieve bit clear, bitfields). */
 static void emit_arith_imm8_disp(Buffer *b, int ext, int base, int32_t imm,
                                  int off) {
+    frame_base_off(&base, &off);
     if (base >= 8) emit_byte(b, 0x41);
     emit_byte(b, 0x80);
     emit_modrm_disp(b, ext, base, off);
@@ -2122,6 +2140,7 @@ static void emit_arith_imm8_disp(Buffer *b, int ext, int base, int32_t imm,
 /* andb/orb/… %src8, off(%base).  op is the 32-bit form (0x01/0x09/…);
  * the byte opcode is op & ~1.  Force REX for SIL/DIL/BPL/SPL. */
 static void emit_arith_r8_disp(Buffer *b, int op, int base, int src, int off) {
+    frame_base_off(&base, &off);
     int need_rex = (src >= 4 && src <= 7) || src >= 8 || base >= 8;
     if (need_rex) emit_rex_wrb(b, 0, src, base);
     else if (base >= 8) emit_byte(b, 0x41);
@@ -2256,6 +2275,7 @@ static size_t emit_arith_r_abs32(Buffer *b, int op, int src, int index,
 /* addw/xorw $imm, off(%base) */
 static void emit_arith_imm16_disp(Buffer *b, int ext, int base, int32_t imm,
                                   int off) {
+    frame_base_off(&base, &off);
     int imm8 = (imm >= -128 && imm <= 127);
     emit_byte(b, 0x66);
     if (base >= 8) emit_byte(b, 0x41);
@@ -2271,6 +2291,7 @@ static void emit_arith_imm16_disp(Buffer *b, int ext, int base, int32_t imm,
 
 /* addw/xorw %src, off(%base) */
 static void emit_arith_r16_disp(Buffer *b, int op, int base, int src, int off) {
+    frame_base_off(&base, &off);
     emit_byte(b, 0x66);
     if (src >= 8 || base >= 8) emit_rex_wrb(b, 0, src, base);
     emit_byte(b, (uint8_t)op);
@@ -2308,6 +2329,7 @@ static size_t emit_arith_r16_rip(Buffer *b, int op, int src) {
 /* addq/subq $imm, off(%base).  imm32 is sign-extended (gcc -O0 i++). */
 static void emit_arith_imm64_disp(Buffer *b, int ext, int base, int32_t imm,
                                   int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 1, 0, base);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -2322,6 +2344,7 @@ static void emit_arith_imm64_disp(Buffer *b, int ext, int base, int32_t imm,
 
 static void emit_arith_imm_disp_w(Buffer *b, int ext, int base, int32_t imm,
                                   int off, int width) {
+    frame_base_off(&base, &off);
     if (width == 1)
         emit_arith_imm8_disp(b, ext, base, imm, off);
     else if (width == 2)
@@ -2333,6 +2356,7 @@ static void emit_arith_imm_disp_w(Buffer *b, int ext, int base, int32_t imm,
 }
 
 static void emit_arith_r64_disp(Buffer *b, int op, int base, int src, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 1, src, base);
     emit_byte(b, (uint8_t)op);
     emit_modrm_disp(b, src, base, off);
@@ -2340,6 +2364,7 @@ static void emit_arith_r64_disp(Buffer *b, int op, int base, int src, int off) {
 
 static void emit_arith_r_disp_w(Buffer *b, int op, int base, int src, int off,
                                 int width) {
+    frame_base_off(&base, &off);
     if (width == 1)
         emit_arith_r8_disp(b, op, base, src, off);
     else if (width == 2)
@@ -2402,6 +2427,7 @@ static size_t emit_arith_r32_rip(Buffer *b, int op, int src) {
 /* mov{b,w,l,q} $imm, off(%base) — gcc -O0 form for storing a constant. */
 static void emit_store_imm_disp(Buffer *b, int base, int32_t imm, int off,
                                 int width) {
+    frame_base_off(&base, &off);
     switch (width) {
     case 1: {
         if (base >= 8) emit_byte(b, 0x41);
@@ -2436,6 +2462,7 @@ static void emit_store_imm_disp(Buffer *b, int base, int32_t imm, int off,
 }
 
 static void emit_sse_load_disp(Buffer *b, int dst, int base, int off, int is_float) {
+    frame_base_off(&base, &off);
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
@@ -2445,12 +2472,14 @@ static void emit_sse_load_disp(Buffer *b, int dst, int base, int off, int is_flo
 
 /* movups xmm, [base+off] / [base+off], xmm — 16-byte unaligned. */
 static void emit_movups_load_disp(Buffer *b, int dst, int base, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
     emit_byte(b, 0x10);
     emit_modrm_disp(b, dst, base, off);
 }
 static void emit_movups_store_disp(Buffer *b, int base, int src, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 0, src, base);
     emit_byte(b, 0x0F);
     emit_byte(b, 0x11);
@@ -2458,6 +2487,7 @@ static void emit_movups_store_disp(Buffer *b, int base, int src, int off) {
 }
 
 static void emit_sse_store_disp(Buffer *b, int base, int src, int off, int is_float) {
+    frame_base_off(&base, &off);
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_wrb(b, 0, src, base);
     emit_byte(b, 0x0F);
@@ -2466,11 +2496,13 @@ static void emit_sse_store_disp(Buffer *b, int base, int src, int off, int is_fl
 }
 
 static void emit_x87_fldt_disp(Buffer *b, int base, int off) {
+    frame_base_off(&base, &off);
     emit_byte(b, 0xDB);
     emit_modrm_disp(b, 5, base, off);
 }
 
 static void emit_x87_fstpt_disp(Buffer *b, int base, int off) {
+    frame_base_off(&base, &off);
     emit_byte(b, 0xDB);
     emit_modrm_disp(b, 7, base, off);
 }
@@ -2520,6 +2552,7 @@ static void emit_modrm_sib_disp(Buffer *b, int reg_field, int base, int index,
 
 static void emit_load_sib(Buffer *b, int dst, int base, int index, int scale2,
                           int off, int width, int is_unsigned) {
+    frame_base_off(&base, &off);
     switch (width) {
     case 1:
         emit_rex_if(b, 1, dst, index, base);
@@ -2549,6 +2582,7 @@ static void emit_load_sib(Buffer *b, int dst, int base, int index, int scale2,
 
 static void emit_store_sib(Buffer *b, int base, int index, int scale2,
                            int off, int src, int width) {
+    frame_base_off(&base, &off);
     switch (width) {
     case 1: {
         uint8_t rex = 0x40 | ((src & 8) >> 1) | ((index & 8) >> 2) | ((base & 8) >> 3);
@@ -2580,6 +2614,7 @@ static void emit_store_sib(Buffer *b, int base, int index, int scale2,
 /* movsd/ss xmm, [base+index*2^scale+off] — gcc -O0 stack-array float load. */
 static void emit_sse_load_sib(Buffer *b, int dst, int base, int index, int scale2,
                               int off, int is_float) {
+    frame_base_off(&base, &off);
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_if(b, 0, dst, index, base);
     emit_byte(b, 0x0F);
@@ -2589,6 +2624,7 @@ static void emit_sse_load_sib(Buffer *b, int dst, int base, int index, int scale
 
 static void emit_sse_store_sib(Buffer *b, int base, int index, int scale2,
                                int off, int src, int is_float) {
+    frame_base_off(&base, &off);
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_if(b, 0, src, index, base);
     emit_byte(b, 0x0F);
@@ -2826,6 +2862,7 @@ static size_t emit_store_abs32(Buffer *b, int src, int index, int scale2,
 /* movsx reg64, reg_small — sign-extend a register's low `src_w` bytes. */
 /* movsxd dst64, dword [base+off] — fused SEXT of a 32-bit frame load. */
 static void emit_movsxd_disp(Buffer *b, int dst, int base, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 1, dst, base);
     emit_byte(b, 0x63);
     emit_modrm_disp(b, dst, base, off);
@@ -2921,28 +2958,20 @@ static int old_slot(int v) { return -(8 * (v + 1)); }
 
 static void old_load(Buffer *b, int v, int reg) {
     int off = old_slot(v);
-    emit_rex_wrb(b, 1, reg, REG_RBP);
+    int base = REG_RBP;
+    frame_base_off(&base, &off);
+    emit_rex_wrb(b, 1, reg, base);
     emit_byte(b, 0x8B);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, reg, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, reg, REG_RBP);
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, reg, base, off);
 }
 
 static void old_store(Buffer *b, int v, int reg) {
     int off = old_slot(v);
-    emit_rex_wrb(b, 1, reg, REG_RBP);
+    int base = REG_RBP;
+    frame_base_off(&base, &off);
+    emit_rex_wrb(b, 1, reg, base);
     emit_byte(b, 0x89);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, reg, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, reg, REG_RBP);
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, reg, base, off);
 }
 
 /* ================================================================== */
@@ -3138,6 +3167,7 @@ static int pick_gp_scratch(const RAResult *ra, int a, int b, int c) {
 }
 
 static void emit_movq_xmm_mem_disp(Buffer *b, int dst, int base, int off) {
+    frame_base_off(&base, &off);
     emit_byte(b, 0xF3);
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
@@ -3145,6 +3175,7 @@ static void emit_movq_xmm_mem_disp(Buffer *b, int dst, int base, int off) {
     emit_modrm_disp(b, dst, base, off);
 }
 static void emit_movq_mem_xmm_disp(Buffer *b, int base, int src, int off) {
+    frame_base_off(&base, &off);
     emit_byte(b, 0x66);
     emit_rex_wrb(b, 0, src, base);
     emit_byte(b, 0x0F);
@@ -3156,6 +3187,7 @@ static void emit_vec_load_xmm_disp(Buffer *b, int xmm, int base, int off, int ve
     if (vec_sz >= 16) emit_movups_load_disp(b, xmm, base, off);
     else if (vec_sz >= 8) emit_movq_xmm_mem_disp(b, xmm, base, off);
     else {
+        frame_base_off(&base, &off);
         emit_byte(b, 0x66);
         emit_rex_wrb(b, 0, xmm, base);
         emit_byte(b, 0x0F);
@@ -3167,6 +3199,7 @@ static void emit_vec_store_xmm_disp(Buffer *b, int base, int xmm, int off, int v
     if (vec_sz >= 16) emit_movups_store_disp(b, base, xmm, off);
     else if (vec_sz >= 8) emit_movq_mem_xmm_disp(b, base, xmm, off);
     else {
+        frame_base_off(&base, &off);
         emit_byte(b, 0x66);
         emit_rex_wrb(b, 0, xmm, base);
         emit_byte(b, 0x0F);
@@ -3355,6 +3388,7 @@ static void emit_modrm_sib_disp(Buffer *b, int reg_field, int base, int index,
 
 static void emit_arith_rm_sib(Buffer *b, uint8_t op, int dst, int base,
                               int index, int scale2, int off, int width) {
+    frame_base_off(&base, &off);
     emit_rex_if(b, alu_w64(width), dst, index, base);
     emit_byte(b, (uint8_t)(op + 2));
     emit_modrm_sib_disp(b, dst, base, index, scale2, off);
@@ -3362,6 +3396,7 @@ static void emit_arith_rm_sib(Buffer *b, uint8_t op, int dst, int base,
 
 static void emit_arith_r_sib(Buffer *b, uint8_t op, int base, int index,
                              int scale2, int off, int src, int width) {
+    frame_base_off(&base, &off);
     emit_rex_if(b, alu_w64(width), src, index, base);
     emit_byte(b, op);
     emit_modrm_sib_disp(b, src, base, index, scale2, off);
@@ -3814,14 +3849,18 @@ static void emit_xmm_copy(Buffer *b, int dst, int src, int nbytes) {
 }
 
 static void emit_xmm_load_spill(Buffer *b, int dst, int off, int nbytes) {
-    if (nbytes >= 64) emit_evex_vmovups_mem(b, dst, REG_RBP, off, 0);
-    else if (nbytes >= 32) emit_vmovups_mem(b, dst, REG_RBP, off, 0);
+    int base = REG_RBP, aoff = off;
+    frame_base_off(&base, &aoff);
+    if (nbytes >= 64) emit_evex_vmovups_mem(b, dst, base, aoff, 0);
+    else if (nbytes >= 32) emit_vmovups_mem(b, dst, base, aoff, 0);
     else emit_sse_load_spill(b, dst, off);
 }
 
 static void emit_xmm_store_spill(Buffer *b, int src, int off, int nbytes) {
-    if (nbytes >= 64) emit_evex_vmovups_mem(b, src, REG_RBP, off, 1);
-    else if (nbytes >= 32) emit_vmovups_mem(b, src, REG_RBP, off, 1);
+    int base = REG_RBP, aoff = off;
+    frame_base_off(&base, &aoff);
+    if (nbytes >= 64) emit_evex_vmovups_mem(b, src, base, aoff, 1);
+    else if (nbytes >= 32) emit_vmovups_mem(b, src, base, aoff, 1);
     else emit_sse_store_spill(b, src, off);
 }
 
@@ -4028,84 +4067,34 @@ static void collect_callee_saved(const RAResult *ra, const IRFunction *fn,
 
 /* mov [base+off], %reg  →  REX.W 89 [mod=01/10 reg=src rm=base] disp. */
 static void emit_store_base_off(Buffer *b, int base, int reg, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 1, reg, base);
     emit_byte(b, 0x89);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, reg, base);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, reg, base);
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, reg, base, off);
 }
 
-/* mov %reg, [base+off] (load)  →  REX.W 8B [mod=01/10 reg=dst rm=base] disp. */
+/* mov %reg, [base+off] (load). */
 static void emit_load_base_off(Buffer *b, int dst, int base, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 1, dst, base);
     emit_byte(b, 0x8B);
-    if (off >= -128 && off <= 127) {
-        if ((base & 7) == 4) {
-            emit_modrm(b, 1, dst, 4);
-            emit_byte(b, 0x24);
-        } else {
-            emit_modrm(b, 1, dst, base);
-        }
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        if ((base & 7) == 4) {
-            emit_modrm(b, 2, dst, 4);
-            emit_byte(b, 0x24);
-        } else {
-            emit_modrm(b, 2, dst, base);
-        }
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, dst, base, off);
 }
 
-/* mov [base+off], %reg (32-bit) → 89 [mod=01/10 reg=src rm=base] disp (no REX.W). */
+/* mov [base+off], %reg (32-bit). */
 static void emit_store_base_off32(Buffer *b, int base, int reg, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 0, reg, base);
     emit_byte(b, 0x89);
-    if (off >= -128 && off <= 127) {
-        if ((base & 7) == 4) {
-            emit_modrm(b, 1, reg, 4);
-            emit_byte(b, 0x24);
-        } else {
-            emit_modrm(b, 1, reg, base);
-        }
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        if ((base & 7) == 4) {
-            emit_modrm(b, 2, reg, 4);
-            emit_byte(b, 0x24);
-        } else {
-            emit_modrm(b, 2, reg, base);
-        }
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, reg, base, off);
 }
 
 /* mov reg, [base+off] (32-bit load) → 8B [mod=01/10 reg=dst rm=base] disp (no REX.W). */
 static void emit_load_base_off32(Buffer *b, int dst, int base, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x8B);
-    if (off >= -128 && off <= 127) {
-        if ((base & 7) == 4) {
-            emit_modrm(b, 1, dst, 4);
-            emit_byte(b, 0x24);
-        } else {
-            emit_modrm(b, 1, dst, base);
-        }
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        if ((base & 7) == 4) {
-            emit_modrm(b, 2, dst, 4);
-            emit_byte(b, 0x24);
-        } else {
-            emit_modrm(b, 2, dst, base);
-        }
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, dst, base, off);
 }
 
 
@@ -4142,6 +4131,7 @@ static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7], int h
 /* movaps xmm <-> [base+off].  store=1 writes memory.  Address must be
  * 16-byte aligned (GCC uses GET_MODE_ALIGNMENT of the SSE mode). */
 static void emit_sse_movaps_base_off(Buffer *b, int xmm, int base, int off, int store) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 0, xmm, base);
     emit_byte(b, 0x0F);
     emit_byte(b, store ? 0x29 : 0x28);
@@ -8396,20 +8386,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (ci->op == IR_CALL || ci->op == IR_ASM)
                 has_calls = 1;
         }
+        /* Spills and pinned allocas OK: all frame emits go through
+         * frame_base_off.  ld_area still needs rbp (x87). */
         if (!fn->is_naked && !want_debug && !fn->has_dyn_alloca && !fn->is_variadic
             && !fn->needs_apply && !fn->needs_apply_args
-            && gp_spill_area == 0 && xmm_spill_area == 0
-            && pinned_area == 0 && ld_area == 0
+            && ld_area == 0
             && bottom_extra == 0 && !stack_params && !needs_frame_addr
             && target_current()->arch == TARGET_ARCH_X86_64) {
             omit_fp = 1;
         }
+        (void)has_calls;
         if (omit_fp) {
-            /* Keep the even-CS +8 bump whenever there are calls or any CS
-             * saves (movaps alignment / historical runtime shape).  Skip it
-             * only for empty integer leaves — removes useless sub/add $8. */
-            if ((cs_count & 1) == 0 && (has_calls || cs_count > 0))
-                stack_size += 8;
+            /* Even-CS +8 folded into call outgoing (combine-stack). */
         } else {
             if ((cs_count & 1) != 0) stack_size += 8;
         }
@@ -8431,6 +8419,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         int prologue_stack = stack_size;
         int naked = fn->is_naked;
         if (naked) prologue_stack = 0;
+        curr_omit_fp = omit_fp && !naked;
+        curr_prologue_stack = prologue_stack;
+        curr_rsp_delta = 0;
 
         ShrinkWrap sw = detect_shrink_wrap(fn);
         size_t sw_jcc_patch = 0;
@@ -10598,6 +10589,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
         if (prologue_stack != 0)
             emit_sub_rsp_imm32(&out->text, prologue_stack);
+        curr_rsp_delta = 0;
         size_t after_sub_rsp_pc = out->text.len;
 
         /* Variadic: save the incoming argument registers into the save area at
@@ -12893,21 +12885,26 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     int vw = inst->width;
                     if (vw >= 64) {
                         if (folded)
-                            emit_evex_vmovups_mem(&out->text, dst_xmm, REG_RBP, ptr_off, 0);
+                            {
+                                int __fo = ptr_off;
+                                int __fb = frame_reg_for(&__fo);
+                                emit_evex_vmovups_mem(&out->text, dst_xmm, __fb, __fo, 0);
+                            }
                         else
                             emit_evex_vmovups_via_ptr(&out->text, dst_xmm, ptr_r, 0);
                     } else if (vw >= 32) {
                         if (folded)
-                            emit_vmovups_mem(&out->text, dst_xmm, REG_RBP, ptr_off, 0);
+                            {
+                                int __fo = ptr_off;
+                                int __fb = frame_reg_for(&__fo);
+                                emit_vmovups_mem(&out->text, dst_xmm, __fb, __fo, 0);
+                            }
                         else
                             emit_vmovups_via_ptr(&out->text, dst_xmm, ptr_r, 0);
                     } else if (vw == 16) {
-                        if (folded) {
-                            emit_rex_wrb(&out->text, 0, dst_xmm, REG_RBP);
-                            emit_byte(&out->text, 0x0F);
-                            emit_byte(&out->text, 0x10);
-                            emit_modrm_disp(&out->text, dst_xmm, REG_RBP, ptr_off);
-                        } else
+                        if (folded)
+                            emit_movups_load_disp(&out->text, dst_xmm, REG_RBP, ptr_off);
+                        else
                             emit_movups_load_via_ptr(&out->text, dst_xmm, ptr_r);
                     } else {
                         int is_float = (inst->width == 4);
@@ -13150,21 +13147,26 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                    gp_spill_area);
                     if (inst->width >= 64) {
                         if (folded)
-                            emit_evex_vmovups_mem(&out->text, XMM_SCRATCH0, REG_RBP, ptr_off, 1);
+                            {
+                                int __fo = ptr_off;
+                                int __fb = frame_reg_for(&__fo);
+                                emit_evex_vmovups_mem(&out->text, XMM_SCRATCH0, __fb, __fo, 1);
+                            }
                         else
                             emit_evex_vmovups_via_ptr(&out->text, XMM_SCRATCH0, ptr_r, 1);
                     } else if (inst->width >= 32) {
                         if (folded)
-                            emit_vmovups_mem(&out->text, XMM_SCRATCH0, REG_RBP, ptr_off, 1);
+                            {
+                                int __fo = ptr_off;
+                                int __fb = frame_reg_for(&__fo);
+                                emit_vmovups_mem(&out->text, XMM_SCRATCH0, __fb, __fo, 1);
+                            }
                         else
                             emit_vmovups_via_ptr(&out->text, XMM_SCRATCH0, ptr_r, 1);
                     } else if (inst->width == 16) {
-                        if (folded) {
-                            emit_rex_wrb(&out->text, 0, XMM_SCRATCH0, REG_RBP);
-                            emit_byte(&out->text, 0x0F);
-                            emit_byte(&out->text, 0x11);
-                            emit_modrm_disp(&out->text, XMM_SCRATCH0, REG_RBP, ptr_off);
-                        } else
+                        if (folded)
+                            emit_movups_store_disp(&out->text, REG_RBP, XMM_SCRATCH0, ptr_off);
+                        else
                             emit_movups_store_via_ptr(&out->text, ptr_r, XMM_SCRATCH0);
                     } else {
                         int is_float = (inst->width == 4);
@@ -14858,6 +14860,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                 }
                 int need_pad = 0;
+                int call_out = 0;
                 int aligned_call = (!is_win && max_al >= 32 && n_stack > 0);
                 int stack_bytes = n_stack * 8;
                 int win_total_bytes = 0;
@@ -14950,14 +14953,21 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         }
                     }
                 } else {
-                /* Alignment: at call time rsp must be 16-aligned.  The reg-arg
-                 * dance is balanced (pushes == pops), so only the nstack
-                 * pushes shift alignment.  Pad iff nstack is odd.
+                /* Alignment: before `call`, rsp must be 8 mod 16 (so the
+                 * return address push restores 0 mod 16).  Entry after our
+                 * return address is 0 mod 16; prologue is rbp? + CS pushes +
+                 * fixed spill sub; curr_rsp_delta covers any open adjust.
+                 * Pad when (prologue + n_stack*8) would leave rsp 0 mod 16.
                  * combine-stack-adjustments: coalesce pad + alignment holes
-                 * (and the first GP stack slot) into one sub before the next
-                 * real push/store — avoids back-to-back sub $8,%rsp. */
-                need_pad = (n_stack & 1);
+                 * into one sub before the next real push/store. */
+                {
+                    int prol = curr_prologue_stack + 8 * cs_count
+                               + (omit_fp ? 0 : 8) + curr_rsp_delta;
+                    int now = prol & 15;
+                    need_pad = ((now + n_stack * 8) & 15) == 0;
+                }
                 int rsp_hole = need_pad ? 8 : 0;
+                call_out = rsp_hole + n_stack * 8;
 
                 /* Push stack-passed args right-to-left, inserting 8-byte
                  * holes so 16-aligned types sit on 16-byte boundaries. */
@@ -15314,7 +15324,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     else
                         emit_lea_rbp(&out->text, REG_RSP, -frame_down);
                 } else {
-                    int cleanup = n_stack * 8 + (need_pad ? 8 : 0);
+                    int cleanup = call_out;
                     if (cleanup > 0) emit_add_rsp_imm32(&out->text, cleanup);
                 }
 
