@@ -8809,6 +8809,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         IRValue *arith_lea_idx = xmalloc(ninst_f * sizeof(IRValue));
         int *arith_lea_sc = xmalloc(ninst_f * sizeof(int));
         int32_t *arith_lea_disp = xmalloc(ninst_f * sizeof(int32_t));
+        char *div_lea_rax = xmalloc(nvals_f ? (size_t)nvals_f : 1);
+        memset(div_lea_rax, 0, nvals_f ? (size_t)nvals_f : 1);
         int *fused_cmp_at = xmalloc(ninst_f * sizeof(int));
         int *fused_test_at = xmalloc(ninst_f * sizeof(int));
         char *fused_inv_at = xmalloc(ninst_f);
@@ -10052,6 +10054,38 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 && raw_uses[ld->a] == 1 && ssa_def[ld->a] >= 0)
                 fused_skip[ssa_def[ld->a]] = 1;
         }
+        /* Sole-use frame LOAD as a bitwise ALU operand (non-imm other side):
+         * isel_arith remats via remat_sole_frame_load — skip the LOAD emit so
+         * we do not get a dead reload before the rematerialized use. */
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            const IRInst *al = &fn->insts.data[uj];
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (al->op != IR_BXOR && al->op != IR_BAND && al->op != IR_BOR)
+                continue;
+            if (al->is_float) continue;
+            for (int side = 0; side < 2; side++) {
+                IRValue sv = side ? al->b : al->a;
+                IRValue ov = side ? al->a : al->b;
+                if (sv < 0 || sv >= nvals_f || raw_uses[sv] != 1) continue;
+                if (!value_unique_def(fn, sv) || ssa_def[sv] < 0) continue;
+                int64_t imm = 0;
+                /* Imm side already handled above. */
+                if (ssa_const_imm_chain(fn, ssa_def, ov, &imm)) continue;
+                if (ssa_const_imm_chain(fn, ssa_def, sv, &imm)) continue;
+                int li = ssa_def[sv];
+                if (skip_body[li] || fused_skip[li]) continue;
+                const IRInst *ld = &fn->insts.data[li];
+                int off = 0;
+                if ((ld->op != IR_LOAD && ld->op != IR_LOAD_PTR)
+                    || !fold_ptr_off(fn, ssa_def, alloca_off, ld->a, &off, 0)
+                    || off == 0)
+                    continue;
+                fused_skip[li] = 1;
+                if (ld->op == IR_LOAD_PTR && ld->a >= 0 && ld->a < nvals_f
+                    && raw_uses[ld->a] == 1 && ssa_def[ld->a] >= 0)
+                    fused_skip[ssa_def[ld->a]] = 1;
+            }
+        }
         /* BAND/BOR/BXOR, and ADD/SUB of two param-home LOADs (width<=8). */
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
             const IRInst *al = &fn->insts.data[uj];
@@ -11257,6 +11291,23 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         break;
                     }
                 }
+                if (inner->op == IR_MUL && !inner->is_float) {
+                    int64_t m = 0;
+                    if (ssa_const_imm(fn, ssa_def, inner->b, &m) && m == 2
+                        && inner->a >= 0) {
+                        base = oth;
+                        idx = inner->a;
+                        other = cand;
+                        break;
+                    }
+                    if (ssa_const_imm(fn, ssa_def, inner->a, &m) && m == 2
+                        && inner->b >= 0) {
+                        base = oth;
+                        idx = inner->b;
+                        other = cand;
+                        break;
+                    }
+                }
             }
             if (other < 0 || base < 0 || idx < 0 || ii < 0) continue;
             fused_skip[ii] = 1;
@@ -11264,6 +11315,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             arith_lea_idx[uj] = idx;
             arith_lea_sc[uj] = 1; /* *2 */
             arith_lea_disp[uj] = 0;
+            /* Quotient only feeds this lea via fused ADD(q,q)/SHL/MUL*2:
+             * keep magic-div result in %rax and use it as the lea index. */
+            if (idx >= 0 && idx < nvals_f && value_unique_def(fn, idx)
+                && ssa_def[idx] >= 0) {
+                const IRInst *qd = &fn->insts.data[ssa_def[idx]];
+                if (qd->op == IR_DIV && !qd->is_float && qd->width == 4)
+                    div_lea_rax[idx] = 1;
+            }
         }
         /* ---- Instruction loop ---- */
         int vec16_live_off = 0;
@@ -11483,6 +11542,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     int idxr = gp_home(ra, iv);
                     int sc = arith_lea_sc[j];
                     int32_t disp = arith_lea_disp[j];
+                    if (iv >= 0 && iv < nvals_f && div_lea_rax[iv])
+                        idxr = REG_RAX;
                     if (br < 0) {
                         br = pick_gp_scratch(ra, dst_gp, idxr, -1);
                         ensure_reg(&out->text, bv, br, ra);
@@ -11841,10 +11902,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                     r_dr >= 0 ? r_dr : REG_RDX, ra);
                 } else if (inst->op == IR_DIV) {
                     mask_after_alu(&out->text, REG_RAX, width, inst->is_unsigned);
-                    if (dr >= 0 && dr != REG_RAX)
-                        emit_mov_rr(&out->text, dr, REG_RAX);
-                    spill_if_needed(&out->text, inst->dst,
-                                    dr >= 0 ? dr : REG_RAX, ra);
+                    if (inst->dst >= 0 && inst->dst < nvals_f
+                        && div_lea_rax[inst->dst]) {
+                        /* Leave quotient in %rax for the following scale-2 lea. */
+                        ;
+                    } else {
+                        if (dr >= 0 && dr != REG_RAX)
+                            emit_mov_rr(&out->text, dr, REG_RAX);
+                        spill_if_needed(&out->text, inst->dst,
+                                        dr >= 0 ? dr : REG_RAX, ra);
+                    }
                 } else {
                     mask_after_alu(&out->text, REG_RDX, width, inst->is_unsigned);
                     if (dr >= 0 && dr != REG_RDX)
@@ -16661,6 +16728,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         free(arith_lea_idx);
         free(arith_lea_sc);
         free(arith_lea_disp);
+        free(div_lea_rax);
         free(fused_skip);
         free(carry_hi_at);
         free(carry_is_sub);

@@ -12764,6 +12764,241 @@ static int opt_lftr(IRFunction *fn) {
     return changed;
 }
 
+/* Undo lea-friendly IV strength reduction when the primary IV still owns
+ * the trip test.  After opt_iv_sr, `i*3` may become a step-3 secondary IV
+ * while `i` remains for the compare and other uses.  gcc -O1 instead keeps
+ * the step-1 IV and emits `lea (i,i,2)` for the multiply.  Only expand when
+ * the factor is 3/5/9 (lea-friendly) and every non-IV use of the secondary
+ * is a simple ALU operand — never address math — so the rewrite is a pure
+ * strength demotion back to MUL that isel turns into lea. */
+static int opt_iv_expand_lea_sr(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
+
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+
+    int changed = 0;
+    for (size_t latch = 0; latch < cfg.num && !changed; latch++) {
+        for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
+            int header = cfg.blocks[latch].succs[s];
+            if (!domtree_dominates(&dt, header, (int)latch)) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
+
+            int pre = -1, n_pre = 0, n_latch = 0;
+            for (size_t p = 0; p < cfg.blocks[header].num_preds; p++) {
+                int pb = cfg.blocks[header].preds[p];
+                if (pb == (int)latch) n_latch++;
+                else { pre = pb; n_pre++; }
+            }
+            if (n_pre != 1 || n_latch != 1 || pre < 0) continue;
+
+            typedef struct {
+                IRValue iv, nxt;
+                int64_t step, init;
+                size_t step_i, copy_i, init_i;
+                int w, uns;
+            } EIV;
+            EIV ivs[8];
+            int niv = 0;
+
+            for (size_t i = cfg.blocks[latch].start;
+                 i < cfg.blocks[latch].end && niv < 8; i++) {
+                IRInst *cp = &fn->insts.data[i];
+                if (cp->op != IR_COPY || cp->dst < 0 || cp->dst >= nv) continue;
+                if (def_cnt[cp->dst] < 2 || opt_val_float(fn, cp->dst)) continue;
+                if (opt_val_width(fn, cp->dst) != 4) continue;
+                IRValue iv = cp->dst;
+                IRValue nxt = cp->a;
+                if (nxt < 0 || nxt >= nv || udef[nxt] < 0) continue;
+                IRInst *ad = &fn->insts.data[udef[nxt]];
+                if (ad->op != IR_ADD || ad->is_float) continue;
+                int64_t step = 0;
+                if (ad->a == iv && ad->b >= 0 && ad->b < nv && is_const[ad->b]
+                    && cval[ad->b] > 0 && cval[ad->b] <= 65536)
+                    step = cval[ad->b];
+                else if (ad->b == iv && ad->a >= 0 && ad->a < nv && is_const[ad->a]
+                         && cval[ad->a] > 0 && cval[ad->a] <= 65536)
+                    step = cval[ad->a];
+                else
+                    continue;
+                int64_t init = -1;
+                size_t init_i = (size_t)-1;
+                for (size_t j = cfg.blocks[pre].start; j < cfg.blocks[pre].end; j++) {
+                    IRInst *in = &fn->insts.data[j];
+                    if (in->op == IR_COPY && in->dst == iv && in->a >= 0
+                        && in->a < nv && is_const[in->a]) {
+                        init = cval[in->a];
+                        init_i = j;
+                    } else if (in->op == IR_CONST && in->dst == iv) {
+                        init = in->imm;
+                        init_i = j;
+                    }
+                }
+                if (init < 0 || init_i == (size_t)-1) continue;
+                ivs[niv].iv = iv;
+                ivs[niv].nxt = nxt;
+                ivs[niv].step = step;
+                ivs[niv].init = init;
+                ivs[niv].step_i = (size_t)udef[nxt];
+                ivs[niv].copy_i = i;
+                ivs[niv].init_i = init_i;
+                ivs[niv].w = 4;
+                ivs[niv].uns = opt_val_unsigned(fn, iv);
+                niv++;
+            }
+            if (niv < 2) continue;
+
+            int pri = -1, sec = -1;
+            for (int a = 0; a < niv; a++) {
+                if (ivs[a].step != 1) continue;
+                /* Primary must own an exact-trip LT/NE. */
+                int owns = 0;
+                for (size_t ci = 0; ci < fn->insts.len; ci++) {
+                    IRInst *in = &fn->insts.data[ci];
+                    if ((in->op != IR_LT && in->op != IR_NE) || in->is_float)
+                        continue;
+                    IRValue lhs = o1_peel_copy(fn, in->a, udef, def_cnt, nv, 4);
+                    if (lhs != ivs[a].iv) continue;
+                    if (in->b < 0 || in->b >= nv || !is_const[in->b]) continue;
+                    int linked = 0;
+                    for (size_t j = ci + 1; j < fn->insts.len && j < ci + 6; j++) {
+                        IRInst *cbr = &fn->insts.data[j];
+                        if (cbr->op != IR_CBR || cbr->a != in->dst) continue;
+                        linked = 1;
+                        break;
+                    }
+                    if (!linked) continue;
+                    owns = 1;
+                    break;
+                }
+                if (!owns) continue;
+                for (int b = 0; b < niv; b++) {
+                    if (a == b) continue;
+                    int64_t A = ivs[b].step;
+                    if (A != 3 && A != 5 && A != 9) continue;
+                    if (ivs[b].uns != ivs[a].uns) continue;
+                    int64_t expect = 0;
+                    if (o1_mul_overflow_bound(A, ivs[a].init, &expect,
+                                              ivs[a].uns, 4))
+                        continue;
+                    if (ivs[b].init != expect) continue;
+                    pri = a;
+                    sec = b;
+                    break;
+                }
+                if (pri >= 0) break;
+            }
+            if (pri < 0 || sec < 0) continue;
+
+            IRValue piv = ivs[pri].iv;
+            IRValue siv = ivs[sec].iv;
+            int64_t A = ivs[sec].step;
+            int uns = ivs[pri].uns;
+
+            /* Every non-IV use of siv must be a simple ALU operand. */
+            int ok = 1;
+            size_t use_is[16];
+            int nuse = 0;
+            for (size_t i = 0; i < fn->insts.len && ok; i++) {
+                IRInst *in = &fn->insts.data[i];
+                if (!o1_inst_uses_val(in, siv)) continue;
+                if (i == ivs[sec].step_i) continue;
+                if (in->op == IR_COPY && in->dst == siv) continue;
+                if (in->op == IR_COPY && in->a == siv && in->dst == siv) continue;
+                if (in->op == IR_ADD || in->op == IR_SUB || in->op == IR_BXOR
+                    || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_MUL
+                    || in->op == IR_EQ || in->op == IR_NE || in->op == IR_LT
+                    || in->op == IR_LE || in->op == IR_GT || in->op == IR_GE) {
+                    if (nuse < 16) use_is[nuse++] = i;
+                    else ok = 0;
+                    continue;
+                }
+                ok = 0;
+            }
+            if (!ok || nuse == 0) continue;
+
+            /* Rebuild: drop secondary IV chain; rewrite uses to MUL(pri,A). */
+            IRInstArray out;
+            out.len = 0;
+            out.cap = fn->insts.len + (size_t)nuse * 2 + 8;
+            out.data = xmalloc(out.cap * sizeof(IRInst));
+
+            char *skip = xmalloc(fn->insts.len);
+            memset(skip, 0, fn->insts.len);
+            skip[ivs[sec].step_i] = 1;
+            skip[ivs[sec].copy_i] = 1;
+            skip[ivs[sec].init_i] = 1;
+            /* Header COPY of siv (phi from latch). */
+            for (size_t i = cfg.blocks[header].start; i < cfg.blocks[header].end; i++) {
+                IRInst *in = &fn->insts.data[i];
+                if (in->op == IR_COPY && in->dst == siv) skip[i] = 1;
+            }
+            /* Step's CONST A if sole-used by the step ADD. */
+            {
+                IRInst *ad = &fn->insts.data[ivs[sec].step_i];
+                IRValue cv = (ad->a == siv) ? ad->b : ad->a;
+                if (cv >= 0 && cv < nv && def_cnt[cv] == 1 && udef[cv] >= 0
+                    && is_const[cv] && cval[cv] == A) {
+                    int only = 1;
+                    for (size_t i = 0; i < fn->insts.len; i++) {
+                        if ((size_t)i == ivs[sec].step_i) continue;
+                        if (o1_inst_uses_val(&fn->insts.data[i], cv)) {
+                            only = 0; break;
+                        }
+                    }
+                    if (only) skip[udef[cv]] = 1;
+                }
+            }
+
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                if (skip[i]) continue;
+                int is_use = 0;
+                for (int u = 0; u < nuse; u++)
+                    if (use_is[u] == i) { is_use = 1; break; }
+                if (is_use) {
+                    IRInst *in = &fn->insts.data[i];
+                    IRValue kc = fn->next_value_id++;
+                    opt_set_value_meta(fn, kc, 4, uns, 0);
+                    IRValue mv = fn->next_value_id++;
+                    opt_set_value_meta(fn, mv, 4, uns, 0);
+                    if (out.len + 3 > out.cap) {
+                        out.cap *= 2;
+                        out.data = xrealloc(out.data, out.cap * sizeof(IRInst));
+                    }
+                    out.data[out.len++] = opt_make_inst(IR_CONST, kc, -1, -1, A,
+                                                         4, uns, 0, in->loc);
+                    out.data[out.len++] = opt_make_inst(IR_MUL, mv, piv, kc, 0,
+                                                         4, uns, 0, in->loc);
+                    IRInst rep = *in;
+                    o1_replace_use_val(&rep, siv, mv);
+                    out.data[out.len++] = rep;
+                } else {
+                    if (out.len + 1 > out.cap) {
+                        out.cap *= 2;
+                        out.data = xrealloc(out.data, out.cap * sizeof(IRInst));
+                    }
+                    out.data[out.len++] = fn->insts.data[i];
+                }
+            }
+            free(skip);
+            free(fn->insts.data);
+            fn->insts = out;
+            changed = 1;
+        }
+    }
+    free(def_cnt); free(udef); free(is_const); free(cval);
+    domtree_free(&dt); cfg_free(&cfg);
+    return changed;
+}
+
 /* IV bias (gcc ivopts subset): if a counted IV is only used for
  * `t = iv + C`, the step, and `iv < Bound` (possibly duplicated at
  * preheader/header), rewrite the IV to start at init+C and compare
@@ -13759,6 +13994,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (has_loop && opt_lftr(fn))
             scalar_opt_o1(fn);
+        if (has_loop && opt_iv_expand_lea_sr(fn))
+            scalar_opt_o1(fn);
         if (opt_compare_elim(fn))
             scalar_opt_o1(fn);
         for (int sk = 0; sk < 4 && opt_sink(fn); sk++)
@@ -13799,6 +14036,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         for (int st = 0; st < 8 && opt_sched_mask_test(fn); st++)
             ;
     }
+
 
 
 
