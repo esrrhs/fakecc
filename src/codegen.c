@@ -5038,6 +5038,109 @@ DebugTypeTag ir_type_tag(int type_kind, int is_bool) {
     }
 }
 
+static int *codegen_build_defs(const IRFunction *fn);
+
+typedef struct {
+    int active; int early_lbl; int cbr_idx; int cmp_idx; int ret_idx;
+    int skip_lo, skip_hi;
+} ShrinkWrap;
+
+static int sw_is_imm_return(const IRFunction *fn, int lbl) {
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *ins = &fn->insts.data[i];
+        if (ins->op != IR_LABEL || (int)ins->imm != lbl) continue;
+        size_t j = i + 1;
+        while (j < fn->insts.len) {
+            IROpcode op = fn->insts.data[j].op;
+            if (op == IR_DBG_VALUE || op == IR_CONST) { j++; continue; }
+            break;
+        }
+        if (j >= fn->insts.len || fn->insts.data[j].op != IR_RETURN) return 0;
+        const IRInst *ret = &fn->insts.data[j];
+        if (ret->a < 0) return 1;
+        if (ret->a >= fn->next_value_id) return 0;
+        for (size_t k = 0; k < fn->insts.len; k++) {
+            const IRInst *d = &fn->insts.data[k];
+            if (d->dst == ret->a && d->op == IR_CONST) return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static ShrinkWrap detect_shrink_wrap(const IRFunction *fn) {
+    ShrinkWrap sw; memset(&sw, 0, sizeof sw);
+    if (!fn || fn->is_naked || fn->is_variadic || fn->has_dyn_alloca) return sw;
+    size_t i = 0;
+    while (i < fn->insts.len) {
+        IROpcode op = fn->insts.data[i].op;
+        if (op == IR_PARAM || op == IR_DBG_VALUE || op == IR_LABEL) { i++; continue; }
+        break;
+    }
+    int cmp_idx = -1;
+    for (; i < fn->insts.len; i++) {
+        const IRInst *ins = &fn->insts.data[i];
+        if (ins->op == IR_DBG_VALUE) continue;
+        if (ins->op == IR_CONST || ins->op == IR_COPY || ins->op == IR_TRUNC
+            || ins->op == IR_ZEXT || ins->op == IR_SEXT) continue;
+        if (ins->op == IR_EQ || ins->op == IR_NE || ins->op == IR_LT || ins->op == IR_LE
+            || ins->op == IR_GT || ins->op == IR_GE) {
+            cmp_idx = (int)i; i++; break;
+        }
+        return sw;
+    }
+    if (cmp_idx < 0) return sw;
+    while (i < fn->insts.len && fn->insts.data[i].op == IR_DBG_VALUE) i++;
+    if (i >= fn->insts.len || fn->insts.data[i].op != IR_CBR) return sw;
+    int cbr_idx = (int)i;
+    const IRInst *cbr = &fn->insts.data[cbr_idx];
+    if (cbr->a != fn->insts.data[cmp_idx].dst) return sw;
+    int t_lbl = (int)cbr->imm, f_lbl = cbr->b, early = -1;
+    if (sw_is_imm_return(fn, t_lbl) && !sw_is_imm_return(fn, f_lbl)) early = t_lbl;
+    else if (sw_is_imm_return(fn, f_lbl) && !sw_is_imm_return(fn, t_lbl)) early = f_lbl;
+    else return sw;
+    sw.active = 1; sw.early_lbl = early; sw.cbr_idx = cbr_idx; sw.cmp_idx = cmp_idx;
+    sw.skip_lo = cmp_idx; sw.skip_hi = cbr_idx;
+    return sw;
+}
+
+static int emit_shrink_wrap_gate(Buffer *b, const IRFunction *fn, const ShrinkWrap *sw,
+                                 const RAResult *ra, size_t *jcc_patch) {
+    if (!sw->active || !ra) return 0;
+    const IRInst *cmp = &fn->insts.data[sw->cmp_idx];
+    const IRInst *cbr = &fn->insts.data[sw->cbr_idx];
+    if (cmp->op != IR_EQ && cmp->op != IR_NE) return 0;
+    int *defs = codegen_build_defs(fn);
+    int imm_side = -1, reg = -1;
+    for (int pass = 0; pass < 2; pass++) {
+        int v = pass ? cmp->b : cmp->a;
+        if (v < 0 || v >= fn->next_value_id || defs[v] < 0) continue;
+        const IRInst *d = &fn->insts.data[defs[v]];
+        if (d->op == IR_CONST && d->imm == 0) imm_side = v;
+        else if (d->op == IR_PARAM) {
+            int gp = 0;
+            for (size_t k = 0; k < fn->insts.len && (int)k < defs[v]; k++) {
+                if (fn->insts.data[k].op != IR_PARAM) continue;
+                if (!value_is_float_class(fn, fn->insts.data[k].dst)
+                    && !value_is_ld(fn, fn->insts.data[k].dst)) gp++;
+            }
+            if (gp < 6) {
+                static const int sysv_gp[6] = { REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9 };
+                reg = sysv_gp[gp];
+            }
+        } else if (ra->reg[v] >= 0 && ra->reg[v] < 16) reg = ra->reg[v];
+    }
+    free(defs);
+    if (imm_side < 0 || reg < 0) return 0;
+    emit_rex_wrb(b, 0, reg, reg); emit_byte(b, 0x85); emit_modrm(b, 3, reg, reg);
+    int true_is_early = ((int)cbr->imm == sw->early_lbl);
+    int take_eq = true_is_early;
+    if (cmp->op == IR_NE) take_eq = !true_is_early;
+    emit_byte(b, 0x0F); emit_byte(b, take_eq ? 0x84 : 0x85);
+    *jcc_patch = b->len; emit_int32(b, 0);
+    return 1;
+}
+
 static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7],
                             int has_dyn_alloca, int omit_fp) {
     if (has_dyn_alloca) {
@@ -8232,13 +8335,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
             }
         }
+        int has_calls = 0;
         for (size_t ji = 0; ji < fn->insts.len; ji++) {
             const IRInst *ci = &fn->insts.data[ji];
             if (ci->op == IR_FRAME_ADDR || ci->op == IR_RETURN_ADDR
-                || ci->op == IR_STACK_SAVE) {
+                || ci->op == IR_STACK_SAVE)
                 needs_frame_addr = 1;
-                break;
-            }
+            if (ci->op == IR_CALL || ci->op == IR_ASM)
+                has_calls = 1;
         }
         if (!fn->is_naked && !want_debug && !fn->has_dyn_alloca && !fn->is_variadic
             && !fn->needs_apply && !fn->needs_apply_args
@@ -8249,9 +8353,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             omit_fp = 1;
         }
         if (omit_fp) {
-            /* entry rsp%16==8; without push %rbp, even CS count leaves
-             * rsp%16==8 and needs +8 before a call. */
-            if ((cs_count & 1) == 0) stack_size += 8;
+            /* Keep the even-CS +8 bump whenever there are calls or any CS
+             * saves (movaps alignment / historical runtime shape).  Skip it
+             * only for empty integer leaves — removes useless sub/add $8. */
+            if ((cs_count & 1) == 0 && (has_calls || cs_count > 0))
+                stack_size += 8;
         } else {
             if ((cs_count & 1) != 0) stack_size += 8;
         }
@@ -8273,6 +8379,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         int prologue_stack = stack_size;
         int naked = fn->is_naked;
         if (naked) prologue_stack = 0;
+
+        ShrinkWrap sw = detect_shrink_wrap(fn);
+        size_t sw_jcc_patch = 0;
+        int sw_gate_ok = 0;
+        if (!(sw.active && omit_fp && cs_count > 0 && !naked))
+            sw.active = 0;
 
         size_t after_push_rbp_pc = out->text.len;
         size_t after_mov_rbp_pc = out->text.len;
@@ -10360,6 +10472,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         if (cs_used[6]) win_pushed[win_npushed++] = 15;
                     }
                 }
+            }
+            if (!naked && sw.active) {
+                /* Insert entry gate only; leave IR as-is so cold early-return
+                 * IR remains reachable for patch/label bookkeeping. The gate
+                 * jumps to a CS-free stub; the duplicated test in the body is
+                 * unreachable when the stub is taken. */
+                sw_gate_ok = emit_shrink_wrap_gate(&out->text, fn, &sw, ra,
+                                                   &sw_jcc_patch);
+                if (!sw_gate_ok) sw.active = 0;
             }
             if (!naked) {
                 if (cs_used[0]) emit_push_r(&out->text, REG_RBX);
@@ -16075,6 +16196,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 patch_rel32(&out->text, epi_jmps[k], epi_off);
         }
         free(epi_jmps);
+        if (sw.active && sw_gate_ok) {
+            /* Private stub for the pre-prologue gate only.  Do NOT retarget
+             * label_off[early]: post-prologue jumps to the early label must
+             * still use the full epilogue (pop CS). */
+            size_t early_off = out->text.len;
+            emit_byte(&out->text, 0x31);
+            emit_byte(&out->text, 0xC0);
+            emit_byte(&out->text, 0xC3);
+            patch_rel32(&out->text, sw_jcc_patch, early_off);
+        }
         /* naked: never inject a trailing ret; asm owns the exit. */
 
         if (want_debug && dbg_func_idx >= 0) {

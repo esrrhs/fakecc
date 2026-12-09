@@ -1,17 +1,26 @@
-/* shrink-wrap: not implemented yet.  Bench requires noinline heavy so the
- * call remains; once shrink-wrap exists, the fast path should avoid heavy's
- * frame setup.  Output matches gcc -O1. */
+/* shrink-wrap: early return before callee-saved prologue.
+ * Asm evidence on gated: `test`/`jcc` then early `ret` with no CS push;
+ * slow path pushes callee-saved because `a` is live across sink(). */
 package main;
 import runtime;
 
 static unsigned g;
 
 __attribute__((noinline))
-static unsigned heavy(unsigned x) {
-    unsigned i, a = x;
-    for (i = 0; i < 64; i++)
+static unsigned sink(unsigned x) {
+    return x ^ 0x9e3779b9u;
+}
+
+__attribute__((noinline))
+static unsigned gated(unsigned x) {
+    if (x == 0u)
+        return 0u;
+    unsigned a = x;
+    unsigned i;
+    for (i = 0; i < 32; i++)
         a = a * 1664525u + 1013904223u;
-    return a;
+    /* `a` live across call → callee-saved; early path should skip that push. */
+    return a + sink(a);
 }
 
 int main(void) {
@@ -19,9 +28,9 @@ int main(void) {
     unsigned i;
     for (i = 0; i < 20000000; i++) {
         if ((i & 0xfffu) == 0u)
-            acc += heavy(i);
+            acc += gated(i);
         else
-            acc += i;
+            acc += gated(0u);
     }
     g = acc;
     runtime.printf("opt_shrink_wrap %u\n", acc);

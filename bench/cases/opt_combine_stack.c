@@ -1,5 +1,6 @@
-/* combine-stack-adjustments: not implemented.  noinline work keeps a
- * separate frame; look for merged adjacent sub/add %rsp when added. */
+/* combine-stack / leaf frame cleanup: noinline leaf with SROA'd locals
+ * should not emit useless `sub/add $8,%rsp` (omit-fp leaf alignment).
+ * Asm evidence on work: no rsp adjust; only lea/xor/ret. */
 package main;
 import runtime;
 
