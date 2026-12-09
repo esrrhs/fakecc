@@ -11967,6 +11967,16 @@ static int o1_mul_overflow_bound(int64_t a, int64_t b, int64_t *out,
     }
     return 0;
 }
+static int64_t o1_igcd(int64_t a, int64_t b) {
+    if (a < 0) a = -a;
+    if (b < 0) b = -b;
+    while (b) {
+        int64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
 static int opt_ivopts(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
@@ -12106,25 +12116,28 @@ static int opt_ivopts(IRFunction *fn) {
                 cmp_cap = tc;
                 break;
             }
-            if (pri < 0) { runtime.free(in_loop); continue; }
             (void)cmp_cap;
-            IRValue piv = ivs[pri].iv;
-            int64_t pinit = ivs[pri].init_val;
-            int puns = ivs[pri].uns;
-            int pw = ivs[pri].w;
             int sec = -1;
-            for (int k = 0; k < niv; k++) {
-                if (k == pri || ivs[k].step < 2) continue;
-                int64_t expect;
-                if (o1_mul_overflow_bound(ivs[k].step, pinit, &expect, puns, pw))
-                    continue;
-                if (ivs[k].init_val != expect) continue;
-                sec = k;
-                break;
+            if (pri >= 0) {
+                int64_t pinit = ivs[pri].init_val;
+                int puns = ivs[pri].uns;
+                int pw = ivs[pri].w;
+                for (int k = 0; k < niv; k++) {
+                    if (k == pri || ivs[k].step < 2) continue;
+                    int64_t expect;
+                    if (o1_mul_overflow_bound(ivs[k].step, pinit, &expect, puns, pw))
+                        continue;
+                    if (ivs[k].init_val != expect) continue;
+                    sec = k;
+                    break;
+                }
             }
-            if (sec >= 0) {
+            if (pri >= 0 && sec >= 0) {
+                IRValue piv = ivs[pri].iv;
                 IRValue siv = ivs[sec].iv;
                 int64_t A = ivs[sec].step;
+                int puns = ivs[pri].uns;
+                int pw = ivs[pri].w;
                 for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
                     if (!in_loop[bi]) continue;
                     for (size_t i = cfg.blocks[bi].start;
@@ -12189,121 +12202,448 @@ static int opt_ivopts(IRFunction *fn) {
                     break;
                 }
             }
-            {
-                int64_t scale_a = 0;
-                size_t *mul_is = ((void*)0);
-                int nmul = 0, mcap = 0;
+            for (int cand = 0; cand < niv && !changed; cand++) {
+                IRValue civ = ivs[cand].iv;
+                int64_t cstep = ivs[cand].step;
+                int64_t cinit = ivs[cand].init_val;
+                int cuns = ivs[cand].uns;
+                int cw = ivs[cand].w;
+                size_t cinit_i = ivs[cand].init_i;
+                size_t cstep_i = ivs[cand].step_i;
+                size_t *ccmp = ((void*)0);
+                int ncc = 0, ccap = 0;
+                int64_t cbound = 0;
+                int have_b = 0;
+                for (size_t i = 0; i < fn->insts.len; i++) {
+                    IRInst *in = &fn->insts.data[i];
+                    if ((in->op != IR_LT && in->op != IR_GE) || in->is_float)
+                        continue;
+                    IRValue lhs = o1_peel_copy(fn, in->a, udef, def_cnt, nv, 4);
+                    if (lhs != civ) continue;
+                    if (in->b < 0 || in->b >= nv || !is_const[in->b]) continue;
+                    if (!have_b) { cbound = cval[in->b]; have_b = 1; }
+                    else if (cval[in->b] != cbound) continue;
+                    if (ncc >= ccap) {
+                        ccap = ccap ? ccap * 2 : 4;
+                        ccmp = xrealloc(ccmp, (size_t)ccap * sizeof(size_t));
+                    }
+                    ccmp[ncc++] = i;
+                }
+                if (!have_b || ncc == 0 || cbound <= cinit) {
+                    runtime.free(ccmp);
+                    continue;
+                }
+                enum { U_MUL = 1, U_DBL = 2, U_SHLSHR = 3 };
+                struct O1Use {
+                    int kind;
+    size_t i0;
+    size_t i1;
+                    int64_t coeff;
+                    int64_t mask;
+                    int sh_amt;
+                    int sr_amt;
+                };typedef struct O1Use O1Use;
+                O1Use uses[16];
+                int nuse = 0;
+                char *shl_consumed = xmalloc(fn->insts.len);
+                runtime.memset(shl_consumed, 0, fn->insts.len);
                 int safe = 1;
                 for (size_t i = 0; i < fn->insts.len && safe; i++) {
+                    IRInst *sh = &fn->insts.data[i];
+                    if (sh->op != IR_SHR || sh->is_float || !sh->is_unsigned)
+                        continue;
+                    if (sh->dst < 0 || def_cnt[sh->dst] != 1) continue;
+                    if (sh->b < 0 || sh->b >= nv || !is_const[sh->b]) continue;
+                    int64_t sr = cval[sh->b];
+                    if (sr < 1 || sr > 30) continue;
+                    IRValue mid = sh->a;
+                    if (mid < 0 || mid >= nv || udef[mid] < 0 || def_cnt[mid] != 1)
+                        continue;
+                    IRInst *sl = &fn->insts.data[udef[mid]];
+                    if (sl->op != IR_SHL || sl->is_float) continue;
+                    if (sl->a != civ) continue;
+                    if (sl->b < 0 || sl->b >= nv || !is_const[sl->b]) continue;
+                    int64_t slamt = cval[sl->b];
+                    if (slamt <= sr || slamt > 31) continue;
+                    int64_t coeff = (int64_t)1 << (slamt - sr);
+                    if (coeff < 2 || coeff > 4096) continue;
+                    int64_t mask = (1LL << (32 - sr)) - 1;
+                    if (nuse >= 16) { safe = 0; break; }
+                    uses[nuse].kind = U_SHLSHR;
+                    uses[nuse].i0 = (size_t)udef[mid];
+                    uses[nuse].i1 = i;
+                    uses[nuse].coeff = coeff;
+                    uses[nuse].mask = mask;
+                    uses[nuse].sh_amt = (int)slamt;
+                    uses[nuse].sr_amt = (int)sr;
+                    nuse++;
+                    shl_consumed[udef[mid]] = 1;
+                    shl_consumed[i] = 1;
+                }
+                for (size_t i = 0; i < fn->insts.len && safe; i++) {
+                    if (shl_consumed[i]) continue;
                     IRInst *in = &fn->insts.data[i];
-                    if (!o1_inst_uses_val(in, piv)) continue;
-                    if (i == ivs[pri].step_i) continue;
+                    if (!o1_inst_uses_val(in, civ)) continue;
+                    if (i == cstep_i) continue;
                     int is_cmp = 0;
-                    for (int c = 0; c < ncmp; c++)
-                        if (cmp_is[c] == i) { is_cmp = 1; break; }
+                    for (int c = 0; c < ncc; c++)
+                        if (ccmp[c] == i) { is_cmp = 1; break; }
                     if (is_cmp) continue;
-                    if (in->op == IR_COPY && in->a == piv) continue;
+                    if (in->op == IR_COPY && in->a == civ) continue;
                     if (in->op == IR_MUL && !in->is_float) {
                         int64_t sc = 0;
-                        if (in->a == piv && in->b >= 0 && in->b < nv
+                        if (in->a == civ && in->b >= 0 && in->b < nv
                             && is_const[in->b])
                             sc = cval[in->b];
-                        else if (in->b == piv && in->a >= 0 && in->a < nv
+                        else if (in->b == civ && in->a >= 0 && in->a < nv
                                  && is_const[in->a])
                             sc = cval[in->a];
                         else { safe = 0; break; }
                         if (sc < 2 || sc > 4096) { safe = 0; break; }
-                        if (scale_a == 0) scale_a = sc;
-                        else if (scale_a != sc) { safe = 0; break; }
-                        if (nmul >= mcap) {
-                            mcap = mcap ? mcap * 2 : 4;
-                            mul_is = xrealloc(mul_is, (size_t)mcap * sizeof(size_t));
-                        }
-                        mul_is[nmul++] = i;
+                        if (nuse >= 16) { safe = 0; break; }
+                        uses[nuse].kind = U_MUL;
+                        uses[nuse].i0 = i;
+                        uses[nuse].i1 = i;
+                        uses[nuse].coeff = sc;
+                        uses[nuse].mask = 0;
+                        nuse++;
+                        continue;
+                    }
+                    if (in->op == IR_ADD && !in->is_float
+                        && in->a == civ && in->b == civ) {
+                        if (nuse >= 16) { safe = 0; break; }
+                        uses[nuse].kind = U_DBL;
+                        uses[nuse].i0 = i;
+                        uses[nuse].i1 = i;
+                        uses[nuse].coeff = 2;
+                        uses[nuse].mask = 0;
+                        nuse++;
+                        continue;
+                    }
+                    if (in->op == IR_SHL && !in->is_float && in->a == civ
+                        && in->b >= 0 && in->b < nv && is_const[in->b]) {
+                        int64_t sa = cval[in->b];
+                        if (sa < 1 || sa > 12) { safe = 0; break; }
+                        int64_t sc = (int64_t)1 << sa;
+                        if (nuse >= 16) { safe = 0; break; }
+                        uses[nuse].kind = U_MUL;
+                        uses[nuse].i0 = i;
+                        uses[nuse].i1 = i;
+                        uses[nuse].coeff = sc;
+                        uses[nuse].mask = 0;
+                        nuse++;
                         continue;
                     }
                     safe = 0;
                 }
-                if (safe && scale_a >= 2 && nmul > 0) {
+                runtime.free(shl_consumed);
+                if (!safe || nuse == 0) {
+                    runtime.free(ccmp);
+                    continue;
+                }
+                int64_t G = uses[0].coeff;
+                for (int u = 1; u < nuse; u++)
+                    G = o1_igcd(G, uses[u].coeff);
+                if (G < 2) {
+                    runtime.free(ccmp);
+                    continue;
+                }
+                for (int u = 0; u < nuse; u++)
+                    if (uses[u].coeff % G != 0) {
+                        G = 0; break;
+                    }
+                if (G < 2) {
+                    runtime.free(ccmp);
+                    continue;
+                }
+int64_t new_step;
 int64_t new_init;
 int64_t new_bound;
-                    if (!o1_mul_overflow_bound(scale_a, pinit, &new_init, puns, pw)
-                        && !o1_mul_overflow_bound(scale_a, bound, &new_bound,
-                                                  puns, pw)
-                        && new_bound > new_init) {
-                        size_t step_i = ivs[pri].step_i;
-                        size_t init_i = ivs[pri].init_i;
-                        IRInst *step_ad = &fn->insts.data[step_i];
-                        IRValue kc_step = o1_insert_const(fn, scale_a, pw, puns,
-                                                          step_ad->loc, step_i);
-                        size_t sh = step_i;
-                        step_i++;
-                        if (init_i >= sh) init_i++;
-                        for (int c = 0; c < ncmp; c++)
-                            if (cmp_is[c] >= sh) cmp_is[c]++;
-                        for (int m = 0; m < nmul; m++)
-                            if (mul_is[m] >= sh) mul_is[m]++;
-                        step_ad = &fn->insts.data[step_i];
-                        if (step_ad->op == IR_ADD) {
-                            if (step_ad->a == piv) step_ad->b = kc_step;
-                            else if (step_ad->b == piv) step_ad->a = kc_step;
+                if (o1_mul_overflow_bound(cstep, G, &new_step, cuns, cw)
+                    || o1_mul_overflow_bound(cinit, G, &new_init, cuns, cw)
+                    || o1_mul_overflow_bound(cbound, G, &new_bound, cuns, cw)
+                    || new_bound <= new_init || new_step < 2 || new_step > 65536) {
+                    runtime.free(ccmp);
+                    continue;
+                }
+                IRInst *step_ad = &fn->insts.data[cstep_i];
+                IRValue kc_step = o1_insert_const(fn, new_step, cw, cuns,
+                                                  step_ad->loc, cstep_i);
+                size_t sh = cstep_i;
+                cstep_i++;
+                if (cinit_i >= sh) cinit_i++;
+                for (int c = 0; c < ncc; c++)
+                    if (ccmp[c] >= sh) ccmp[c]++;
+                for (int u = 0; u < nuse; u++) {
+                    if (uses[u].i0 >= sh) uses[u].i0++;
+                    if (uses[u].i1 >= sh) uses[u].i1++;
+                }
+                step_ad = &fn->insts.data[cstep_i];
+                if (step_ad->op == IR_ADD) {
+                    if (step_ad->a == civ) step_ad->b = kc_step;
+                    else if (step_ad->b == civ) step_ad->a = kc_step;
+                }
+                if (new_init != cinit) {
+                    IRValue kc_init = o1_insert_const(fn, new_init, cw, cuns,
+                                                      fn->loc, cinit_i);
+                    sh = cinit_i;
+                    cinit_i++;
+                    for (int c = 0; c < ncc; c++)
+                        if (ccmp[c] >= sh) ccmp[c]++;
+                    for (int u = 0; u < nuse; u++) {
+                        if (uses[u].i0 >= sh) uses[u].i0++;
+                        if (uses[u].i1 >= sh) uses[u].i1++;
+                    }
+                    IRInst *init_ins = &fn->insts.data[cinit_i];
+                    if (init_ins->op == IR_COPY && init_ins->dst == civ)
+                        init_ins->a = kc_init;
+                    else if (init_ins->op == IR_CONST && init_ins->dst == civ)
+                        init_ins->imm = new_init;
+                }
+                size_t first_cmp = ccmp[0];
+                for (int c = 1; c < ncc; c++)
+                    if (ccmp[c] < first_cmp) first_cmp = ccmp[c];
+                IRValue kc_bound = o1_insert_const(fn, new_bound, cw, cuns,
+                                                   fn->loc, first_cmp);
+                sh = first_cmp;
+                for (int c = 0; c < ncc; c++)
+                    if (ccmp[c] >= sh) ccmp[c]++;
+                for (int u = 0; u < nuse; u++) {
+                    if (uses[u].i0 >= sh) uses[u].i0++;
+                    if (uses[u].i1 >= sh) uses[u].i1++;
+                }
+                for (int c = 0; c < ncc; c++) {
+                    IRInst *cp = &fn->insts.data[ccmp[c]];
+                    if (cp->op == IR_LT || cp->op == IR_GE)
+                        cp->b = kc_bound;
+                }
+                for (int a = 0; a < nuse; a++) {
+                    for (int b = a + 1; b < nuse; b++) {
+                        size_t ka = uses[a].i0 > uses[a].i1 ? uses[a].i0 : uses[a].i1;
+                        size_t kb = uses[b].i0 > uses[b].i1 ? uses[b].i0 : uses[b].i1;
+                        if (kb > ka) {
+                            O1Use tmp = uses[a];
+                            uses[a] = uses[b];
+                            uses[b] = tmp;
                         }
-                        if (new_init != pinit) {
-                            IRValue kc_init = o1_insert_const(fn, new_init, pw,
-                                                              puns, fn->loc,
-                                                              init_i);
-                            sh = init_i;
-                            init_i++;
-                            for (int c = 0; c < ncmp; c++)
-                                if (cmp_is[c] >= sh) cmp_is[c]++;
-                            for (int m = 0; m < nmul; m++)
-                                if (mul_is[m] >= sh) mul_is[m]++;
-                            IRInst *init_ins = &fn->insts.data[init_i];
-                            if (init_ins->op == IR_COPY && init_ins->dst == piv)
-                                init_ins->a = kc_init;
-                            else if (init_ins->op == IR_CONST
-                                     && init_ins->dst == piv)
-                                init_ins->imm = new_init;
-                        }
-                        size_t first_cmp = cmp_is[0];
-                        for (int c = 1; c < ncmp; c++)
-                            if (cmp_is[c] < first_cmp) first_cmp = cmp_is[c];
-                        IRValue kc_bound = o1_insert_const(fn, new_bound, pw,
-                                                           puns, fn->loc,
-                                                           first_cmp);
-                        sh = first_cmp;
-                        for (int c = 0; c < ncmp; c++)
-                            if (cmp_is[c] >= sh) cmp_is[c]++;
-                        for (int m = 0; m < nmul; m++)
-                            if (mul_is[m] >= sh) mul_is[m]++;
-                        for (int c = 0; c < ncmp; c++) {
-                            IRInst *cp = &fn->insts.data[cmp_is[c]];
-                            if (cp->op == IR_LT || cp->op == IR_GE)
-                                cp->b = kc_bound;
-                        }
-                        for (int m = 0; m < nmul; m++) {
-                            IRInst *mu = &fn->insts.data[mul_is[m]];
-                            if (mu->op == IR_MUL) {
-                                mu->op = IR_COPY;
-                                mu->a = piv;
-                                mu->b = -1;
-                                mu->imm = 0;
-                            }
-                        }
-                        changed = 1;
-                        runtime.free(mul_is);
-                        runtime.free(cmp_is);
-                        runtime.free(in_loop);
-                        break;
                     }
                 }
-                runtime.free(mul_is);
+                for (int u = 0; u < nuse; u++) {
+                    int64_t nc = uses[u].coeff / G;
+                    if (uses[u].kind == U_DBL || (uses[u].kind == U_MUL && nc == 1
+                        && fn->insts.data[uses[u].i0].op != IR_SHL)) {
+                        IRInst *mu = &fn->insts.data[uses[u].i0];
+                        if (mu->op == IR_MUL || mu->op == IR_ADD) {
+                            mu->op = IR_COPY;
+                            mu->a = civ;
+                            mu->b = -1;
+                            mu->imm = 0;
+                        }
+                    } else if (uses[u].kind == U_MUL) {
+                        IRInst *mu = &fn->insts.data[uses[u].i0];
+                        if (mu->op == IR_SHL) {
+                            if (nc == 1) {
+                                mu->op = IR_COPY;
+                                mu->a = civ;
+                                mu->b = -1;
+                                mu->imm = 0;
+                            } else if ((nc & (nc - 1)) == 0) {
+                                int lg = 0;
+                                int64_t t = nc;
+                                while (t > 1) { t >>= 1; lg++; }
+                                IRValue kc = o1_insert_const(fn, lg, cw, cuns,
+                                                             mu->loc, uses[u].i0);
+                                IRInst *m2 = &fn->insts.data[uses[u].i0 + 1];
+                                m2->b = kc;
+                                for (int v = u + 1; v < nuse; v++) {
+                                    if (uses[v].i0 >= uses[u].i0) uses[v].i0++;
+                                    if (uses[v].i1 >= uses[u].i0) uses[v].i1++;
+                                }
+                            } else {
+                                IRValue kc = o1_insert_const(fn, nc, cw, cuns,
+                                                             mu->loc, uses[u].i0);
+                                IRInst *m2 = &fn->insts.data[uses[u].i0 + 1];
+                                m2->op = IR_MUL;
+                                m2->a = civ;
+                                m2->b = kc;
+                                m2->imm = 0;
+                                for (int v = u + 1; v < nuse; v++) {
+                                    if (uses[v].i0 >= uses[u].i0) uses[v].i0++;
+                                    if (uses[v].i1 >= uses[u].i0) uses[v].i1++;
+                                }
+                            }
+                        } else if (mu->op == IR_MUL) {
+                            if (nc == 1) {
+                                mu->op = IR_COPY;
+                                mu->a = civ;
+                                mu->b = -1;
+                                mu->imm = 0;
+                            } else {
+                                IRValue kc = o1_insert_const(fn, nc, cw, cuns,
+                                                             mu->loc, uses[u].i0);
+                                IRInst *m2 = &fn->insts.data[uses[u].i0 + 1];
+                                if (m2->a == civ) m2->b = kc;
+                                else if (m2->b == civ) m2->a = kc;
+                                for (int v = u + 1; v < nuse; v++) {
+                                    if (uses[v].i0 >= uses[u].i0) uses[v].i0++;
+                                    if (uses[v].i1 >= uses[u].i0) uses[v].i1++;
+                                }
+                            }
+                        }
+                    } else if (uses[u].kind == U_SHLSHR) {
+                        size_t si = uses[u].i0;
+                        size_t ri = uses[u].i1;
+                        IRValue kc = o1_insert_const(fn, uses[u].mask, cw, 1,
+                                                     fn->insts.data[si].loc, si);
+                        ri++;
+                        IRInst *sl = &fn->insts.data[si + 1];
+                        sl->op = IR_BAND;
+                        sl->a = civ;
+                        sl->b = kc;
+                        sl->imm = 0;
+                        sl->is_unsigned = 1;
+                        IRInst *sr = &fn->insts.data[ri];
+                        if (sr->op == IR_SHR) {
+                            sr->op = IR_COPY;
+                            sr->b = -1;
+                            sr->imm = 0;
+                        }
+                        for (int v = u + 1; v < nuse; v++) {
+                            if (uses[v].i0 >= si) uses[v].i0++;
+                            if (uses[v].i1 >= si) uses[v].i1++;
+                        }
+                    }
+                }
+                changed = 1;
+                runtime.free(ccmp);
+                runtime.free(cmp_is);
+                runtime.free(in_loop);
+                break;
             }
-            if (!changed && sec >= 0) {
+            if (changed) break;
+            if (pri >= 0 && !changed) {
+                IRValue piv = ivs[pri].iv;
+                int64_t pinit = ivs[pri].init_val;
+                int puns = ivs[pri].uns;
+                int pw = ivs[pri].w;
+                size_t pinit_i = ivs[pri].init_i;
+                if (cmp_is && ncmp > 0) {
+                    size_t add_iv_i = (size_t)-1;
+                    size_t add_c_i = (size_t)-1;
+                    int64_t bias_c = 0;
+                    int ok_uses = 1;
+                    for (size_t i = 0; i < fn->insts.len && ok_uses; i++) {
+                        IRInst *in = &fn->insts.data[i];
+                        if (!o1_inst_uses_val(in, piv)) continue;
+                        if (i == ivs[pri].step_i) continue;
+                        int is_cmp = 0;
+                        for (int c = 0; c < ncmp; c++)
+                            if (cmp_is[c] == i) { is_cmp = 1; break; }
+                        if (is_cmp) continue;
+                        if (in->op == IR_COPY && in->a == piv) continue;
+                        if (in->op == IR_ADD && !in->is_float
+                            && in->dst >= 0 && def_cnt[in->dst] == 1
+                            && (in->a == piv || in->b == piv)) {
+                            IRValue other = (in->a == piv) ? in->b : in->a;
+                            if (other == piv) { ok_uses = 0; break; }
+                            if (other >= 0 && other < nv && is_const[other]) {
+                                ok_uses = 0; break;
+                            }
+                            int found_c = 0;
+                            for (size_t j = 0; j < fn->insts.len; j++) {
+                                IRInst *u = &fn->insts.data[j];
+                                if (u->op != IR_ADD || u->is_float) continue;
+                                if (!(u->a == in->dst || u->b == in->dst))
+                                    continue;
+                                IRValue oc = (u->a == in->dst) ? u->b : u->a;
+                                if (oc < 0 || oc >= nv || !is_const[oc]) continue;
+                                int64_t c = cval[oc];
+                                if (c == 0) continue;
+                                if (found_c) { found_c = -1; break; }
+                                found_c = 1;
+                                add_iv_i = i;
+                                add_c_i = j;
+                                bias_c = c;
+                            }
+                            if (found_c == 1) continue;
+                        }
+                        ok_uses = 0;
+                    }
+                    if (ok_uses && add_iv_i != (size_t)-1 && bias_c != 0) {
+int64_t new_init;
+int64_t new_bound;
+                        if (!__builtin_add_overflow(pinit, bias_c, &new_init)
+                            && !__builtin_add_overflow(bound, bias_c, &new_bound)
+                            && new_bound > new_init
+                            && (puns
+                                ? ((uint64_t)new_init <= 0xffffffffULL
+                                   && (uint64_t)new_bound <= 0xffffffffULL)
+                                : (new_init >= 0 && new_bound <= 0x7fffffffLL
+                                   && new_init <= 0x7fffffffLL))) {
+                            size_t first_cmp = cmp_is[0];
+                            for (int c = 1; c < ncmp; c++)
+                                if (cmp_is[c] < first_cmp) first_cmp = cmp_is[c];
+                            IRValue kc_bound = o1_insert_const(fn, new_bound, pw,
+                                                               puns, fn->loc,
+                                                               first_cmp);
+                            size_t sh = first_cmp;
+                            for (int c = 0; c < ncmp; c++)
+                                if (cmp_is[c] >= sh) cmp_is[c]++;
+                            if (pinit_i >= sh) pinit_i++;
+                            if (add_c_i >= sh) add_c_i++;
+                            if (add_iv_i >= sh) add_iv_i++;
+                            for (int c = 0; c < ncmp; c++) {
+                                IRInst *cp = &fn->insts.data[cmp_is[c]];
+                                if (cp->op == IR_LT || cp->op == IR_GE)
+                                    cp->b = kc_bound;
+                            }
+                            if (new_init != pinit) {
+                                IRValue kc_init = o1_insert_const(fn, new_init,
+                                                                  pw, puns,
+                                                                  fn->loc,
+                                                                  pinit_i);
+                                sh = pinit_i;
+                                pinit_i++;
+                                if (add_c_i >= sh) add_c_i++;
+                                if (add_iv_i >= sh) add_iv_i++;
+                                IRInst *init_ins = &fn->insts.data[pinit_i];
+                                if (init_ins->op == IR_COPY && init_ins->dst == piv)
+                                    init_ins->a = kc_init;
+                                else if (init_ins->op == IR_CONST
+                                         && init_ins->dst == piv)
+                                    init_ins->imm = new_init;
+                            }
+                            IRInst *ac = &fn->insts.data[add_c_i];
+                            if (ac->op == IR_ADD) {
+                                IRValue keep = (ac->a == fn->insts.data[add_iv_i].dst)
+                                    ? ac->a : ((ac->b == fn->insts.data[add_iv_i].dst)
+                                               ? ac->b : -1);
+                                IRValue tdst = fn->insts.data[add_iv_i].dst;
+                                if (ac->a == tdst || ac->b == tdst) {
+                                    ac->op = IR_COPY;
+                                    ac->a = tdst;
+                                    ac->b = -1;
+                                    ac->imm = 0;
+                                    changed = 1;
+                                }
+                                (void)keep;
+                            }
+                        }
+                    }
+                }
+                if (changed) {
+                    runtime.free(cmp_is); runtime.free(in_loop);
+                    break;
+                }
+            }
+            if (!changed && pri >= 0 && sec >= 0 && cmp_is) {
+                IRValue piv = ivs[pri].iv;
                 IRValue siv = ivs[sec].iv;
                 int64_t A = ivs[sec].step;
                 int64_t sinit = ivs[sec].init_val;
                 size_t sinit_i = ivs[sec].init_i;
+                int puns = ivs[pri].uns;
+                int pw = ivs[pri].w;
                 int safe = 1;
                 for (size_t i = 0; i < fn->insts.len && safe; i++) {
                     IRInst *in = &fn->insts.data[i];
