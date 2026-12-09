@@ -1466,6 +1466,12 @@ static void emit_rex_if(Buffer *b, int w, int r_reg, int index, int rm_reg) {
         emit_byte(b, (uint8_t)(0x40 | (w << 3) | (R << 2) | (X << 1) | B));
 }
 static int alu_w64(int width) { return width >= 8 ? 1 : 0; }
+static void emit_movl_rr(Buffer *b, int dst, int src) {
+    if (dst == src) return;
+    emit_rex_if(b, 0, src, 0, dst);
+    emit_byte(b, 0x89);
+    emit_modrm(b, 3, src, dst);
+}
 static void emit_rol_rcx(Buffer *b, int dst, int width) {
     if (width == 1) {
         uint8_t rex = 0x40 | ((dst & 8) >> 3);
@@ -1486,6 +1492,17 @@ static void emit_arith_rr_w(Buffer *b, uint8_t op, int dst, int src, int width) 
     emit_modrm(b, 3, src, dst);
 }
 static void emit_arith_imm_w(Buffer *b, int ext, int dst, int32_t imm, int width) {
+    if ((ext == 6 || ext == 1) && width >= 4
+        && (uint32_t)imm <= 0xffu) {
+        if (dst >= 8)
+            emit_rex_if(b, 0, 0, 0, dst);
+        else if (dst >= 4)
+            emit_byte(b, 0x40);
+        emit_byte(b, 0x80);
+        emit_modrm(b, 3, ext, dst);
+        emit_byte(b, (uint8_t)imm);
+        return;
+    }
     emit_rex_if(b, alu_w64(width), 0, 0, dst);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -11624,26 +11641,40 @@ int cop;
                         uint32_t umag = 0;
                         int us = 0, uadd = 0;
                         if (compute_udiv32_magic((uint32_t)div_imm, &umag, &us, &uadd)) {
-                            ensure_reg(&out->text, inst->a, REG_RCX, ra);
-                            emit_byte(&out->text, 0x89);
-                            emit_modrm(&out->text, 3, REG_RCX, REG_RAX);
-                            emit_mov_imm32(&out->text, REG_RDX, (int32_t)umag);
-                            emit_imul_rr_w(&out->text, REG_RAX, REG_RDX, 8);
-                            if (!uadd) {
-                                emit_shift_imm_w(&out->text, 5, REG_RAX, 32 + us, 8);
-                            } else {
-                                emit_shift_imm_w(&out->text, 5, REG_RAX, 32, 8);
-                                emit_mov_rr(&out->text, REG_RDX, REG_RCX);
-                                emit_arith_rr_w(&out->text, 0x29, REG_RDX, REG_RAX, 4);
-                                emit_shift_imm_w(&out->text, 5, REG_RDX, 1, 4);
-                                emit_arith_rr_w(&out->text, 0x01, REG_RAX, REG_RDX, 4);
+                            int src = gp_home(ra, inst->a);
+                            if (src < 0 || src == REG_RAX || src == REG_RDX) {
+                                ensure_reg(&out->text, inst->a, REG_RCX, ra);
+                                src = REG_RCX;
+                            }
+                            if (uadd) {
+                                emit_movl_rr(&out->text, REG_RDX, src);
+                                emit_imul_imm_w(&out->text, REG_RDX,
+                                                (int32_t)umag, 8);
+                                emit_shift_imm_w(&out->text, 5, REG_RDX, 32, 8);
+                                emit_movl_rr(&out->text, REG_RAX, src);
+                                emit_arith_rr_w(&out->text, 0x29, REG_RAX,
+                                                REG_RDX, 4);
+                                emit_shift_imm_w(&out->text, 5, REG_RAX, 1, 4);
+                                emit_arith_rr_w(&out->text, 0x01, REG_RAX,
+                                                REG_RDX, 4);
                                 if (us > 1)
-                                    emit_shift_imm_w(&out->text, 5, REG_RAX, us - 1, 4);
+                                    emit_shift_imm_w(&out->text, 5, REG_RAX,
+                                                     us - 1, 4);
+                            } else {
+                                emit_movl_rr(&out->text, REG_RAX, src);
+                                emit_mov_imm32(&out->text, REG_RDX,
+                                               (int32_t)umag);
+                                emit_imul_rr_w(&out->text, REG_RAX, REG_RDX, 8);
+                                emit_shift_imm_w(&out->text, 5, REG_RAX,
+                                                 32 + us, 8);
                             }
                             if (divmod_at[j] >= 0 || inst->op == IR_MOD) {
                                 emit_mov_rr(&out->text, REG_RDX, REG_RAX);
-                                emit_imul_imm_w(&out->text, REG_RDX, (int32_t)div_imm, 4);
-                                emit_arith_rr_w(&out->text, 0x29, REG_RCX, REG_RDX, 4);
+                                emit_imul_imm_w(&out->text, REG_RDX,
+                                                (int32_t)div_imm, 4);
+                                emit_mov_rr(&out->text, REG_RCX, src);
+                                emit_arith_rr_w(&out->text, 0x29, REG_RCX,
+                                                REG_RDX, 4);
                                 emit_mov_rr(&out->text, REG_RDX, REG_RCX);
                             }
                             used_magic = 1;

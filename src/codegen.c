@@ -174,6 +174,15 @@ static void emit_rex_if(Buffer *b, int w, int r_reg, int index, int rm_reg) {
 
 static int alu_w64(int width) { return width >= 8 ? 1 : 0; }
 
+/* movl %src, %dst — 32-bit, zero-extends; REX for r8-r15. */
+static void emit_movl_rr(Buffer *b, int dst, int src) {
+    if (dst == src) return;
+    emit_rex_if(b, 0, src, 0, dst);
+    emit_byte(b, 0x89);
+    emit_modrm(b, 3, src, dst);
+}
+
+
 /* rol %cl, %dst — rotate through the native width, not a 64-bit shl/shr pair.
  * width 4 uses the 32-bit encoding so bits wrap at 32 (REX.W would wrap at 64). */
 static void emit_rol_rcx(Buffer *b, int dst, int width) {
@@ -200,8 +209,23 @@ static void emit_arith_rr_w(Buffer *b, uint8_t op, int dst, int src, int width) 
 }
 
 /* Group-1 ALU with sign-extended imm8 or imm32.  ext is the /digit
- * (0 add, 1 or, 4 and, 5 sub, 6 xor). */
+ * (0 add, 1 or, 4 and, 5 sub, 6 xor).
+ * XOR/OR with an imm whose bits 8.. are clear is equivalent on the low
+ * byte alone (high bits unchanged), so emit xorb/orb like gcc -O1.  AND
+ * must not use the byte form — it would clear bits 8+. */
 static void emit_arith_imm_w(Buffer *b, int ext, int dst, int32_t imm, int width) {
+    if ((ext == 6 || ext == 1) && width >= 4
+        && (uint32_t)imm <= 0xffu) {
+        /* 0x80 /ext ib on the low byte of dst. */
+        if (dst >= 8)
+            emit_rex_if(b, 0, 0, 0, dst);      /* REX.B for r8b.. */
+        else if (dst >= 4)
+            emit_byte(b, 0x40);                 /* REX for sil/dil/bpl/spl */
+        emit_byte(b, 0x80);
+        emit_modrm(b, 3, ext, dst);
+        emit_byte(b, (uint8_t)imm);
+        return;
+    }
     emit_rex_if(b, alu_w64(width), 0, 0, dst);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -12218,27 +12242,48 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         uint32_t umag = 0;
                         int us = 0, uadd = 0;
                         if (compute_udiv32_magic((uint32_t)div_imm, &umag, &us, &uadd)) {
-                            ensure_reg(&out->text, inst->a, REG_RCX, ra);
-                            /* movl %ecx, %eax (zero-extends to 64-bit %rax). */
-                            emit_byte(&out->text, 0x89);
-                            emit_modrm(&out->text, 3, REG_RCX, REG_RAX);
-                            emit_mov_imm32(&out->text, REG_RDX, (int32_t)umag);
-                            emit_imul_rr_w(&out->text, REG_RAX, REG_RDX, 8);
-                            if (!uadd) {
-                                emit_shift_imm_w(&out->text, 5, REG_RAX, 32 + us, 8);
-                            } else {
-                                emit_shift_imm_w(&out->text, 5, REG_RAX, 32, 8);
-                                emit_mov_rr(&out->text, REG_RDX, REG_RCX);
-                                emit_arith_rr_w(&out->text, 0x29, REG_RDX, REG_RAX, 4);
-                                emit_shift_imm_w(&out->text, 5, REG_RDX, 1, 4);
-                                emit_arith_rr_w(&out->text, 0x01, REG_RAX, REG_RDX, 4);
+                            /* Use the dividend's GP home directly.  RCX is not
+                             * allocatable; bouncing every dividend through it
+                             * forced `mov %r8,%rcx; mov %ecx,%eax` (opt_fre).
+                             * Keep src live and only copy into eax/edx like gcc. */
+                            int src = gp_home(ra, inst->a);
+                            if (src < 0 || src == REG_RAX || src == REG_RDX) {
+                                ensure_reg(&out->text, inst->a, REG_RCX, ra);
+                                src = REG_RCX;
+                            }
+                            if (uadd) {
+                                /* gcc /7: mov src,edx; imulq $mag,%rdx; shr $32;
+                                 * mov src,eax; sub edx,eax; shr; add; shr. */
+                                emit_movl_rr(&out->text, REG_RDX, src);
+                                emit_imul_imm_w(&out->text, REG_RDX,
+                                                (int32_t)umag, 8);
+                                emit_shift_imm_w(&out->text, 5, REG_RDX, 32, 8);
+                                emit_movl_rr(&out->text, REG_RAX, src);
+                                emit_arith_rr_w(&out->text, 0x29, REG_RAX,
+                                                REG_RDX, 4);
+                                emit_shift_imm_w(&out->text, 5, REG_RAX, 1, 4);
+                                emit_arith_rr_w(&out->text, 0x01, REG_RAX,
+                                                REG_RDX, 4);
                                 if (us > 1)
-                                    emit_shift_imm_w(&out->text, 5, REG_RAX, us - 1, 4);
+                                    emit_shift_imm_w(&out->text, 5, REG_RAX,
+                                                     us - 1, 4);
+                            } else {
+                                emit_movl_rr(&out->text, REG_RAX, src);
+                                emit_mov_imm32(&out->text, REG_RDX,
+                                               (int32_t)umag);
+                                emit_imul_rr_w(&out->text, REG_RAX, REG_RDX, 8);
+                                emit_shift_imm_w(&out->text, 5, REG_RAX,
+                                                 32 + us, 8);
                             }
                             if (divmod_at[j] >= 0 || inst->op == IR_MOD) {
+                                /* rem = src - quot*div into RDX; do not
+                                 * clobber the dividend's live home. */
                                 emit_mov_rr(&out->text, REG_RDX, REG_RAX);
-                                emit_imul_imm_w(&out->text, REG_RDX, (int32_t)div_imm, 4);
-                                emit_arith_rr_w(&out->text, 0x29, REG_RCX, REG_RDX, 4);
+                                emit_imul_imm_w(&out->text, REG_RDX,
+                                                (int32_t)div_imm, 4);
+                                emit_mov_rr(&out->text, REG_RCX, src);
+                                emit_arith_rr_w(&out->text, 0x29, REG_RCX,
+                                                REG_RDX, 4);
                                 emit_mov_rr(&out->text, REG_RDX, REG_RCX);
                             }
                             used_magic = 1;
