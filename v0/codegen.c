@@ -10795,6 +10795,32 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
             runtime.free(lab_at);
         }
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            const IRInst *al = &fn->insts.data[uj];
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (al->op != IR_ADD && al->op != IR_SUB) continue;
+            if (al->is_float) continue;
+            IRValue ops[2] = { al->a, al->b };
+            for (int oi = 0; oi < 2; oi++) {
+                IRValue ov = ops[oi];
+                if (ov < 0 || ov >= nvals_f || raw_uses[ov] != 1) continue;
+                if (call_cbr_rax[ov]) continue;
+                if (ssa_def[ov] < 0 || !value_unique_def(fn, ov)) continue;
+                int ci = ssa_def[ov];
+                if (skip_body[ci] || fused_skip[ci]) continue;
+                if (fn->insts.data[ci].op != IR_CALL) continue;
+                if (value_is_float_class(fn, ov) || value_is_ld(fn, ov))
+                    continue;
+                int blocked = 0;
+                for (int k = ci + 1; k < (int)uj; k++) {
+                    if (skip_body[k] || fused_skip[k]) continue;
+                    if (fn->insts.data[k].op == IR_DBG_VALUE) continue;
+                    blocked = 1;
+                    break;
+                }
+                if (!blocked) call_cbr_rax[ov] = 1;
+            }
+        }
         int rax_holder = -1;
         int n_returns = 0, last_ret = -1, needs_ret = 0;
         if (fn->insts.len == 0) {
@@ -11037,7 +11063,34 @@ int cop;
             }
             if (fn->is_naked && inst->op != IR_ASM)
                 continue;
-            if (skip_body[j] || fused_skip[j]) continue;
+            if (skip_body[j] || fused_skip[j]) {
+                if (rax_holder >= 0) {
+                    const IRInst *sk = inst;
+                    int uses = 0;
+                    if (sk->op != IR_ADDR && sk->a == rax_holder) uses = 1;
+                    else if (sk->op != IR_CBR && sk->op != IR_CALL && sk->op != IR_ASM
+                             && sk->b == rax_holder)
+                        uses = 1;
+                    else if ((sk->op == IR_RETURN || sk->op == IR_SELECT)
+                             && sk->c == rax_holder)
+                        uses = 1;
+                    else if (sk->op == IR_CALL && sk->call_args) {
+                        for (int ak = 0; ak < sk->call_nargs; ak++)
+                            if (sk->call_args[ak] == rax_holder) {
+                                uses = 1; break;
+                            }
+                    }
+                    if (uses) {
+                        int h = gp_home(ra, rax_holder);
+                        if (h >= 0 && h != REG_RAX)
+                            emit_mov_rr(&out->text, h, REG_RAX);
+                        else if (h < 0)
+                            spill_if_needed(&out->text, rax_holder, REG_RAX, ra);
+                        rax_holder = -1;
+                    }
+                }
+                continue;
+            }
             {
                 int fold_off = 0;
                 IRValue dummy_b = -1, dummy_idx = -1;
@@ -11147,8 +11200,18 @@ int cop;
                                     || inst->op == IR_GT || inst->op == IR_GE));
             if (leave_in_rax)
                 dr = REG_RAX;
-            else if (inst->op != IR_RETURN && inst->op != IR_CBR)
-                rax_holder = -1;
+            else if (inst->op != IR_RETURN && inst->op != IR_CBR
+                     && !((inst->op == IR_ADD || inst->op == IR_SUB)
+                          && (rax_holder == inst->a || rax_holder == inst->b))) {
+                if (rax_holder >= 0) {
+                    int h = gp_home(ra, rax_holder);
+                    if (h >= 0 && h != REG_RAX)
+                        emit_mov_rr(&out->text, h, REG_RAX);
+                    else if (h < 0)
+                        spill_if_needed(&out->text, rax_holder, REG_RAX, ra);
+                    rax_holder = -1;
+                }
+            }
             switch (inst->op) {
             case IR_CONST: {
                 if (value_is_ld(fn, inst->dst)) {
@@ -11279,6 +11342,35 @@ int cop;
             case IR_BAND:
             case IR_BOR:
             case IR_BXOR:
+                if ((inst->op == IR_ADD || inst->op == IR_SUB)
+                    && (rax_holder == inst->a || rax_holder == inst->b)
+                    && !(j < ninst_f && carry_hi_at[j] >= 0)) {
+                    int width = inst->width > 0 ? inst->width : 8;
+                    IRValue vh = rax_holder;
+                    IRValue other = (vh == inst->a) ? inst->b : inst->a;
+                    if (ssa_def[vh] >= 0) {
+                        int cw = fn->insts.data[ssa_def[vh]].width;
+                        if (cw > 0 && cw <= 4 && width > 4)
+                            width = 4;
+                    }
+                    int oh = gp_home(ra, other);
+                    int in_place = (inst->op == IR_ADD && dr >= 0 && oh == dr);
+                    if (in_place) {
+                        emit_arith_rr_w(&out->text, 0x01, dr, REG_RAX, width);
+                        finish_gp_dst(&out->text, dr, dr, inst->dst, ra, width,
+                                      inst->is_unsigned);
+                        rax_holder = -1;
+                        break;
+                    }
+                    {
+                        int h = gp_home(ra, vh);
+                        if (h >= 0 && h != REG_RAX)
+                            emit_mov_rr(&out->text, h, REG_RAX);
+                        else if (h < 0)
+                            spill_if_needed(&out->text, vh, REG_RAX, ra);
+                        rax_holder = -1;
+                    }
+                }
                 if (j < ninst_f && alu_mem_side[j] != 0) {
                     int width = inst->width > 0 ? inst->width : 8;
                     int moff = alu_mem_off[j];
