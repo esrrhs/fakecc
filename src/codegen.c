@@ -5745,21 +5745,46 @@ static int remat_add_imm(Buffer *b, const IRFunction *fn, const int *def,
         base = d->b;
     else
         return 0;
-    /* Do not use gp_home(base): later stack-arg setup may have
-     * overwritten that register (sret i+2 remat from r13 holding i+3).
-     * Only reload a stable frame slot of i. */
-    if (!alloca_off || base < 0 || base >= fn->next_value_id || def[base] < 0
+    if (base < 0 || base >= fn->next_value_id || def[base] < 0
         || !value_unique_def(fn, base))
         return 0;
-    const IRInst *ld = &fn->insts.data[def[base]];
-    int off = 0;
-    if ((ld->op != IR_LOAD && ld->op != IR_LOAD_PTR)
-        || !fold_ptr_off(fn, def, alloca_off, ld->a, &off, 0) || off == 0)
-        return 0;
-    int lw = ld->width > 0 ? ld->width : width;
-    emit_load_disp(b, dst, REG_RBP, off, lw, ld->is_unsigned);
-    if (imm == 0) return 1;
-    return emit_lea_reg_disp(b, dst, dst, (int32_t)imm, width);
+    /* Prefer a stable frame slot of i (sret): gp_home may already have been
+     * overwritten by earlier stack-arg setup. */
+    if (alloca_off) {
+        const IRInst *ld = &fn->insts.data[def[base]];
+        int off = 0;
+        if ((ld->op == IR_LOAD || ld->op == IR_LOAD_PTR)
+            && fold_ptr_off(fn, def, alloca_off, ld->a, &off, 0) && off != 0) {
+            int lw = ld->width > 0 ? ld->width : width;
+            emit_load_disp(b, dst, REG_RBP, off, lw, ld->is_unsigned);
+            if (imm == 0) return 1;
+            return emit_lea_reg_disp(b, dst, dst, (int32_t)imm, width);
+        }
+    }
+    /* ADD(param, imm): remat lea from the param's GP home.  Safe when the
+     * caller materializes stack args before placing reg args, and does not
+     * overwrite the param home while rematerializing other ADD(param,*)
+     * args (combine_stack 9-arg sink). */
+    {
+        IRValue bcur = base;
+        const IRInst *bd = &fn->insts.data[def[bcur]];
+        for (int peel = 0; peel < 4 && bd->op == IR_COPY && bd->a >= 0
+             && bd->a < fn->next_value_id && def[bd->a] >= 0
+             && value_unique_def(fn, bd->a); peel++) {
+            bcur = bd->a;
+            bd = &fn->insts.data[def[bcur]];
+        }
+        if (bd->op == IR_PARAM && !bd->force_stack) {
+            int ph = gp_home(ra, bcur);
+            if (ph < 0) return 0;
+            if (imm == 0) {
+                if (dst != ph) emit_mov_rr(b, dst, ph);
+                return 1;
+            }
+            return emit_lea_reg_disp(b, dst, ph, (int32_t)imm, width);
+        }
+    }
+    return 0;
 }
 
 /* GP stack-arg materialization: push/store from the value's home when live,
@@ -9873,9 +9898,107 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (cmp->b >= 0 && cmp->b < nvals_f && raw_uses[cmp->b] == 1)
                 needed[cmp->b] = 0;
         }
-        /* Sole-use spilled ADD+imm consumed only as a stack-passed call arg:
-         * skip the lea+spill and rematerialize at the push (sret i+3/i+4). */
-        {
+        /* Sole-use ADD+imm consumed only as a call arg (stack or GP reg):
+         * skip the early lea(+spill) and rematerialize at the call.  Covers
+         * frame-based sret (reload i) and PARAM-based combine_stack
+         * (lea from the param home after stack pushes, before reg moves). */
+        if (g_codegen_o1_mode) {
+            for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                const IRInst *c = &fn->insts.data[uj];
+                if (c->op != IR_CALL || skip_body[uj] || fused_skip[uj])
+                    continue;
+                int nargs = c->call_nargs;
+                if (nargs <= 0) continue;
+                if (nargs > IR_CALL_MAX_ARGS) nargs = IR_CALL_MAX_ARGS;
+                for (int k = 0; k < nargs; k++) {
+                    IRValue av = c->call_args[k];
+                    if (av < 0 || av >= nvals_f || raw_uses[av] != 1) continue;
+                    if (value_is_float_class(fn, av) || value_is_ld(fn, av))
+                        continue;
+                    if (!value_unique_def(fn, av) || ssa_def[av] < 0) continue;
+                    /* Only skip spilled temps.  Register-homed ADD(param,imm)
+                     * stay emitted — rematting them at every call site while
+                     * skipping the def miscompiled stage2 (param home still
+                     * live in RA but never written). */
+                    if (gp_home(ra, av) >= 0) continue;
+                    int di = ssa_def[av];
+                    if (skip_body[di] || fused_skip[di]) continue;
+                    const IRInst *d = &fn->insts.data[di];
+                    if (d->op != IR_ADD || d->is_float) continue;
+                    int64_t imm = 0;
+                    IRValue base = -1;
+                    if (ssa_const_imm(fn, ssa_def, d->b, &imm) && imm_fits_i32(imm))
+                        base = d->a;
+                    else if (ssa_const_imm(fn, ssa_def, d->a, &imm)
+                             && imm_fits_i32(imm))
+                        base = d->b;
+                    else
+                        continue;
+                    if (base < 0 || base >= nvals_f || ssa_def[base] < 0
+                        || !value_unique_def(fn, base))
+                        continue;
+                    int base_frame = 0, base_ldi = -1, base_param = 0;
+                    const IRInst *bd = &fn->insts.data[ssa_def[base]];
+                    IRValue bcur = base;
+                    for (int peel = 0; peel < 4 && bd->op == IR_COPY
+                         && bd->a >= 0 && bd->a < nvals_f
+                         && ssa_def[bd->a] >= 0
+                         && value_unique_def(fn, bd->a); peel++) {
+                        bcur = bd->a;
+                        bd = &fn->insts.data[ssa_def[bcur]];
+                    }
+                    if ((bd->op == IR_LOAD || bd->op == IR_LOAD_PTR)) {
+                        int off = 0;
+                        if (fold_ptr_off(fn, ssa_def, alloca_off, bd->a,
+                                         &off, 0) && off != 0) {
+                            base_frame = 1;
+                            base_ldi = ssa_def[base];
+                        }
+                    } else if (bd->op == IR_PARAM && !bd->force_stack
+                               && gp_home(ra, bcur) >= 0) {
+                        base_param = 1;
+                    }
+                    if (!base_frame && !base_param) continue;
+                    /* Only-call-arg: no other non-call use of av. */
+                    int only_call = 1;
+                    for (size_t ui = 0; ui < fn->insts.len && only_call; ui++) {
+                        const IRInst *u = &fn->insts.data[ui];
+                        if (u->op == IR_LABEL || u->op == IR_BR
+                            || u->op == IR_DBG_VALUE)
+                            continue;
+                        if ((u->op == IR_CALL || u->op == IR_ASM)
+                            && u->call_args) {
+                            int hit = 0;
+                            for (int ak = 0; ak < u->call_nargs; ak++)
+                                if (u->call_args[ak] == av) { hit = 1; break; }
+                            if (hit) continue;
+                        }
+                        if (u->op != IR_ADDR && u->a == av) only_call = 0;
+                        else if (u->op != IR_CBR && u->op != IR_CALL
+                                 && u->op != IR_ASM && u->b == av)
+                            only_call = 0;
+                        else if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                                 && u->c == av)
+                            only_call = 0;
+                    }
+                    if (!only_call) continue;
+                    fused_skip[di] = 1;
+                    if (base_frame && raw_uses[base] == 1) {
+                        needed[base] = 0;
+                        if (base_ldi >= 0) fused_skip[base_ldi] = 1;
+                    } else {
+                        mark_reg(needed, ssa_uses_f, nvals_f, base);
+                    }
+                    if (base == d->a && d->b >= 0 && d->b < nvals_f
+                        && raw_uses[d->b] == 1)
+                        needed[d->b] = 0;
+                    if (base == d->b && d->a >= 0 && d->a < nvals_f
+                        && raw_uses[d->a] == 1)
+                        needed[d->a] = 0;
+                }
+            }
+        } else {
+            /* O0: keep prior stack-only frame remat skip. */
             int is_win_sa = (target_current()->os == TOS_WINDOWS);
             for (size_t uj = 0; uj < fn->insts.len; uj++) {
                 const IRInst *c = &fn->insts.data[uj];
@@ -9926,12 +10049,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         base = d->b;
                     else
                         continue;
-                    /* Prefer dropping a sole-use frame LOAD of i: remat
-                     * reloads from the frame at the push (avoids a dead
-                     * mov into a private home).  Do not skip when the
-                     * only remat source is a GP home — later stack-arg
-                     * setup may clobber it, and lea cannot encode
-                     * r12/r13 (sret i+2 in a loop). */
                     int base_frame = 0;
                     int base_ldi = -1;
                     if (base >= 0 && base < nvals_f
@@ -9947,8 +10064,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                     if (!base_frame) continue;
                     fused_skip[di] = 1;
-                    if (base_frame && base >= 0 && base < nvals_f
-                        && raw_uses[base] == 1) {
+                    if (raw_uses[base] == 1) {
                         needed[base] = 0;
                         if (base_ldi >= 0) fused_skip[base_ldi] = 1;
                     } else {
@@ -10595,6 +10711,43 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                 }
                 if (sole_call && !other_use) fused_skip[gj] = 1;
+            }
+        }
+
+        /* Drop spill slots for fused-away SSA so omit-fp callers do not keep
+         * a dead sub $N for rematerialized call-arg ADD(param,imm). */
+        if (g_codegen_o1_mode && ra && ra->spill_slot) {
+            RAResult *mra = (RAResult *)ra; /* owned by fn during emit */
+            int freed = 0;
+            int old_spill_bytes = mra->stack_size;
+            for (size_t fj = 0; fj < fn->insts.len; fj++) {
+                if (!fused_skip[fj]) continue;
+                const IRInst *fi = &fn->insts.data[fj];
+                /* Only reclaim slots for rematerialized ADD+imm call args.
+                 * Other fused_skip ops (loads, zext, …) may still reload. */
+                if (fi->op != IR_ADD || fi->is_float) continue;
+                if (fi->dst < 0 || fi->dst >= mra->num_values) continue;
+                if (mra->spill_slot[fi->dst] < 0) continue;
+                mra->spill_slot[fi->dst] = -1;
+                freed = 1;
+            }
+            if (freed) {
+                int nsp = 0;
+                for (int v = 0; v < mra->num_values; v++) {
+                    if (mra->reg[v] < 0 && mra->spill_slot[v] >= 0)
+                        mra->spill_slot[v] = nsp++;
+                }
+                mra->num_spill_slots = nsp;
+                {
+                    int slots = nsp;
+                    if (slots % 2 != 0) slots++;
+                    mra->stack_size = 8 * slots;
+                }
+                int delta = old_spill_bytes - mra->stack_size;
+                if (delta > 0 && prologue_stack >= delta) {
+                    prologue_stack -= delta;
+                    curr_prologue_stack = prologue_stack;
+                }
             }
         }
 
@@ -15348,12 +15501,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                     ? ra_xmm->reg[inst->call_args[k]] : -1;
                             node_home[n] = (h >= 0 && h < 16) ? h : -1;
                         } else {
-                            /* Rematerializable GADDR: leave home unset so the
-                             * placer emits lea into the ABI reg and avoids
-                             * push/pop cycles (printf fmt vs value). */
+                            /* Rematerializable GADDR / fused-skip ADD(param,imm):
+                             * leave home unset so the placer remats into the
+                             * ABI reg (combine_stack lea→push / lea→arg). */
+                            int di = (inst->call_args[k] >= 0
+                                      && inst->call_args[k] < nvals_f)
+                                     ? ssa_def[inst->call_args[k]] : -1;
                             if (g_codegen_o1_mode
                                 && peel_gaddr_name_unique(fn, ssa_def,
                                                           inst->call_args[k]))
+                                node_home[n] = -1;
+                            else if (g_codegen_o1_mode && di >= 0
+                                     && fused_skip[di])
                                 node_home[n] = -1;
                             else
                                 node_home[n] = gp_home(ra, inst->call_args[k]);
@@ -15415,6 +15574,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                                 out, patch, R_X86_64_GOTPCREL,
                                                 gsym, -4);
                                         }
+                                    } else if (remat_add_imm(&out->text, fn,
+                                                             ssa_def, ra,
+                                                             alloca_off,
+                                                             node_val[k], t)) {
+                                        /* ADD(param/frame, imm) remat */
                                     } else {
                                         ensure_reg(&out->text, node_val[k], t,
                                                    ra);

@@ -13727,6 +13727,97 @@ static int opt_dup_latch_br(IRFunction *fn) {
     return changed;
 }
 
+
+
+/* Physical layout for a latch-duplicated diamond: move the non-fallthrough
+ * arm above the header so the fallthrough arm exits into the join without a
+ * cross-arm jmp (gcc -freorder-blocks shape).  Order becomes:
+ *   …; br header; arm_jmp; header; arm_fall; exit
+ * Only fires when both arms CBR back to the header vs the same exit, and the
+ * linear order is header → fallthrough-arm → jmp-arm → exit. */
+static int opt_layout_diamond_cross_jmp(IRFunction *fn) {
+    if (fn_has_nonlocal_cf(fn) || fn->insts.len == 0) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int changed = 0;
+    for (size_t hi = 0; hi < cfg.num && !changed; hi++) {
+        const CFGBlock *hb = &cfg.blocks[hi];
+        if (hb->end == 0 || hb->end <= hb->start) continue;
+        const IRInst *hcbr = &fn->insts.data[hb->end - 1];
+        if (hcbr->op != IR_CBR) continue;
+        int tlab = (int)hcbr->imm, flab = hcbr->b;
+        int ti = cfg_find_label(&cfg, tlab);
+        int fi = cfg_find_label(&cfg, flab);
+        if (ti < 0 || fi < 0 || ti == fi) continue;
+        int fall_i = -1, jmp_i = -1;
+        if ((size_t)ti < cfg.num && cfg.blocks[ti].start == hb->end)
+            { fall_i = ti; jmp_i = fi; }
+        else if ((size_t)fi < cfg.num && cfg.blocks[fi].start == hb->end)
+            { fall_i = fi; jmp_i = ti; }
+        else
+            continue;
+        if (fall_i < 0 || jmp_i < 0) continue;
+        const CFGBlock *fb = &cfg.blocks[fall_i];
+        const CFGBlock *jb = &cfg.blocks[jmp_i];
+        if (jb->start != fb->end) continue;
+        if (fb->end == 0 || jb->end == 0) continue;
+        const IRInst *fcbr = &fn->insts.data[fb->end - 1];
+        const IRInst *jcbr = &fn->insts.data[jb->end - 1];
+        if (fcbr->op != IR_CBR || jcbr->op != IR_CBR) continue;
+        int hlab = hb->label;
+        if (hlab < 0) continue;
+        int f_to_h = ((int)fcbr->imm == hlab) || (fcbr->b == hlab);
+        int j_to_h = ((int)jcbr->imm == hlab) || (jcbr->b == hlab);
+        if (!f_to_h || !j_to_h) continue;
+        int f_exit = ((int)fcbr->imm == hlab) ? fcbr->b : (int)fcbr->imm;
+        int j_exit = ((int)jcbr->imm == hlab) ? jcbr->b : (int)jcbr->imm;
+        if (f_exit < 0 || f_exit != j_exit) continue;
+        int ei = cfg_find_label(&cfg, f_exit);
+        if (ei < 0) continue;
+        if (cfg.blocks[ei].start != jb->end) continue;
+        if (fn->insts.data[hb->start].op != IR_LABEL) continue;
+        if (fn->insts.data[jb->start].op != IR_LABEL) continue;
+        if (fn->insts.data[fb->start].op != IR_LABEL) continue;
+        /* Both arms must be small (body+latch only) — avoids rewriting
+         * complex CFG that previously broke stage1 SSA/labels. */
+        if (fb->end - fb->start > 24 || jb->end - jb->start > 24) continue;
+
+        IRInstArray out;
+        out.cap = fn->insts.len + 4;
+        out.len = 0;
+        out.data = xmalloc(out.cap * sizeof(IRInst));
+        for (size_t i = 0; i < hb->start; i++)
+            opt_push_inst(&out, fn->insts.data[i]);
+        int need_br = 1;
+        if (out.len > 0) {
+            const IRInst *last = &out.data[out.len - 1];
+            if (last->op == IR_BR && (int)last->imm == hlab)
+                need_br = 0;
+            else if (last->op == IR_CBR || last->op == IR_RETURN
+                     || last->op == IR_BR_TABLE)
+                need_br = 0;
+        }
+        if (need_br) {
+            opt_push_inst(&out,
+                opt_make_inst(IR_BR, -1, -1, -1, hlab, 0, 0, 0,
+                              fn->insts.data[hb->start].loc));
+        }
+        for (size_t i = jb->start; i < jb->end; i++)
+            opt_push_inst(&out, fn->insts.data[i]);
+        for (size_t i = hb->start; i < hb->end; i++)
+            opt_push_inst(&out, fn->insts.data[i]);
+        for (size_t i = fb->start; i < fb->end; i++)
+            opt_push_inst(&out, fn->insts.data[i]);
+        for (size_t i = cfg.blocks[ei].start; i < fn->insts.len; i++)
+            opt_push_inst(&out, fn->insts.data[i]);
+        free(fn->insts.data);
+        fn->insts = out;
+        changed = 1;
+    }
+    cfg_free(&cfg);
+    return changed;
+}
+
 static int opt_reorder_blocks(IRFunction *fn) {
     int changed = 0;
     for (size_t i = 0; i + 1 < fn->insts.len; i++) {
@@ -14021,6 +14112,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_allocation_dce(fn))
             scalar_opt_o1(fn);
         if (opt_dup_latch_br(fn))
+            scalar_opt_o1(fn);
+        if (opt_layout_diamond_cross_jmp(fn))
             scalar_opt_o1(fn);
         if (opt_reorder_blocks(fn))
             scalar_opt_o1(fn);
