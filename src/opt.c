@@ -16603,30 +16603,71 @@ static int opt_lftr_to_pointer(IRFunction *fn) {
             }
             if (pre < 0) continue;
 
-            /* Find pointer IV (width 8, const step 4 or 8) and step-1 index. */
+            /* Find pointer IV (width 8, const step 4 or 8) and either a
+             * step-1 upward index or a countdown (SUB 1) trip IV. */
             IRValue ptr = -1, idx = -1;
             int64_t pstep = 0, idx_init = -1, bound = -1;
             size_t ptr_copy = (size_t)-1, idx_copy = (size_t)-1;
             int cmp_is[8], ncmp = 0;
+            int countdown = 0;
 
             for (size_t i = cfg.blocks[latch].start; i < cfg.blocks[latch].end; i++) {
                 IRInst *cp = &fn->insts.data[i];
+                /* In-place SUB countdown: dst = dst - 1 (def_cnt 2). */
+                if (cp->op == IR_SUB && !cp->is_float && cp->dst >= 0
+                    && cp->dst < nv && def_cnt[cp->dst] == 2
+                    && !opt_val_float(fn, cp->dst)
+                    && opt_val_width(fn, cp->dst) == 4
+                    && cp->a == cp->dst && cp->b >= 0 && cp->b < nv
+                    && is_const[cp->b] && cval[cp->b] == 1) {
+                    idx = cp->dst; idx_copy = i; countdown = 1;
+                    for (size_t j = cfg.blocks[pre].start;
+                         j < cfg.blocks[pre].end; j++) {
+                        IRInst *in = &fn->insts.data[j];
+                        if (in->op == IR_COPY && in->dst == idx && in->a >= 0
+                            && in->a < nv && is_const[in->a])
+                            idx_init = cval[in->a];
+                        else if (in->op == IR_CONST && in->dst == idx)
+                            idx_init = in->imm;
+                    }
+                    continue;
+                }
                 if (cp->op != IR_COPY || cp->dst < 0 || cp->dst >= nv) continue;
                 if (def_cnt[cp->dst] != 2 || opt_val_float(fn, cp->dst)) continue;
                 IRValue nxt = cp->a;
                 if (nxt < 0 || nxt >= nv || udef[nxt] < 0) continue;
                 IRInst *ad = &fn->insts.data[udef[nxt]];
-                if (ad->op != IR_ADD || ad->is_float) continue;
+                if (ad->is_float) continue;
                 int64_t st = 0;
-                if (ad->a == cp->dst && ad->b >= 0 && ad->b < nv && is_const[ad->b])
-                    st = cval[ad->b];
-                else if (ad->b == cp->dst && ad->a >= 0 && ad->a < nv && is_const[ad->a])
-                    st = cval[ad->a];
-                else continue;
+                if (ad->op == IR_ADD) {
+                    if (ad->a == cp->dst && ad->b >= 0 && ad->b < nv
+                        && is_const[ad->b])
+                        st = cval[ad->b];
+                    else if (ad->b == cp->dst && ad->a >= 0 && ad->a < nv
+                             && is_const[ad->a])
+                        st = cval[ad->a];
+                    else continue;
+                } else if (ad->op == IR_SUB && ad->a == cp->dst && ad->b >= 0
+                           && ad->b < nv && is_const[ad->b]
+                           && cval[ad->b] == 1
+                           && opt_val_width(fn, cp->dst) == 4) {
+                    /* COPY form of countdown: t = iv - 1; iv = t. */
+                    idx = cp->dst; idx_copy = i; countdown = 1;
+                    for (size_t j = cfg.blocks[pre].start;
+                         j < cfg.blocks[pre].end; j++) {
+                        IRInst *in = &fn->insts.data[j];
+                        if (in->op == IR_COPY && in->dst == idx && in->a >= 0
+                            && in->a < nv && is_const[in->a])
+                            idx_init = cval[in->a];
+                        else if (in->op == IR_CONST && in->dst == idx)
+                            idx_init = in->imm;
+                    }
+                    continue;
+                } else continue;
                 int w = opt_val_width(fn, cp->dst);
                 if (w == 8 && (st == 4 || st == 8)) {
                     ptr = cp->dst; pstep = st; ptr_copy = i;
-                } else if (w == 4 && st == 1) {
+                } else if (w == 4 && st == 1 && !countdown) {
                     idx = cp->dst; idx_copy = i;
                     for (size_t j = cfg.blocks[pre].start; j < cfg.blocks[pre].end; j++) {
                         IRInst *in = &fn->insts.data[j];
@@ -16640,8 +16681,48 @@ static int opt_lftr_to_pointer(IRFunction *fn) {
             }
             if (ptr < 0 || idx < 0 || idx_init < 0 || pstep < 1) continue;
             (void)ptr_copy; (void)idx_copy;
+            /* Trip test must live in the latch or header.  Preheader copies
+             * of the same compare (while-form entry) are rewritten only after
+             * that controlling test is found — otherwise a leftover index
+             * compare from an already-LFTR'd sibling loop steals the rewrite
+             * and blocks other loops in the same function. */
+            int ctrl = 0;
+            for (int pass = 0; pass < 2 && !ctrl; pass++) {
+                size_t bs = (pass == 0) ? cfg.blocks[latch].start
+                                        : cfg.blocks[header].start;
+                size_t be = (pass == 0) ? cfg.blocks[latch].end
+                                        : cfg.blocks[header].end;
+                if (pass == 1 && header == (int)latch) continue;
+                for (size_t i = bs; i < be; i++) {
+                    IRInst *in = &fn->insts.data[i];
+                    if ((in->op != IR_LT && in->op != IR_NE) || in->is_float)
+                        continue;
+                    IRValue lhs = in->a;
+                    int peel = 0;
+                    while (lhs >= 0 && lhs < nv && lhs != idx && peel++ < 4
+                           && udef[lhs] >= 0 && def_cnt[lhs] == 1) {
+                        IRInst *d = &fn->insts.data[udef[lhs]];
+                        if (d->op != IR_COPY) break;
+                        lhs = d->a;
+                    }
+                    if (lhs != idx) continue;
+                    if (in->b < 0 || in->b >= nv || !is_const[in->b]) continue;
+                    int64_t b = cval[in->b];
+                    if (countdown) {
+                        if (b != 0 || in->op != IR_NE) continue;
+                        if (idx_init < 1) continue;
+                        bound = idx_init;
+                    } else {
+                        if (b <= idx_init) continue;
+                        bound = b;
+                    }
+                    ctrl = 1;
+                    break;
+                }
+            }
+            if (!ctrl || bound < 0) continue;
 
-            /* Collect LT/NE of idx vs const bound (header and/or latch). */
+            /* Collect all same-bound idx compares (latch, header, preheader). */
             for (size_t i = 0; i < fn->insts.len && ncmp < 8; i++) {
                 IRInst *in = &fn->insts.data[i];
                 if ((in->op != IR_LT && in->op != IR_NE) || in->is_float) continue;
@@ -16656,12 +16737,17 @@ static int opt_lftr_to_pointer(IRFunction *fn) {
                 if (lhs != idx) continue;
                 if (in->b < 0 || in->b >= nv || !is_const[in->b]) continue;
                 int64_t b = cval[in->b];
-                if (b <= idx_init) continue;
-                if (bound < 0) bound = b;
-                else if (bound != b) { ncmp = 0; break; }
+                if (countdown) {
+                    if (b != 0 || in->op != IR_NE) continue;
+                } else {
+                    if (b != bound) continue;
+                }
                 cmp_is[ncmp++] = (int)i;
             }
-            if (ncmp < 1 || bound < 0) continue;
+            if (ncmp < 1) continue;
+            /* Countdown: nbytes = init * step; upward: (bound-init)*step. */
+            if (countdown)
+                idx_init = 0; /* so nbytes = (bound - 0) * pstep below */
 
             /* Pointer init in pre: COPY ptr = base_addr. */
             IRValue base = -1;
@@ -20326,7 +20412,9 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (has_loop && opt_empty_loop_countdown(fn))
             scalar_opt_o1(fn);
-        if (has_loop && opt_lftr_to_pointer(fn)) {
+        /* Multiple loops in one function each need a turn: a prior sibling
+         * may still carry a real index trip test that LFTR rewrites first. */
+        for (int lp = 0; lp < 4 && has_loop && opt_lftr_to_pointer(fn); lp++) {
             scalar_opt_o1(fn);
             if (opt_skip_known_trip(fn))
                 scalar_opt_o1(fn);
