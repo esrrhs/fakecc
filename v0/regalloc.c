@@ -3717,6 +3717,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
             if (u < 0 || u >= n || w < 0 || w >= n || u == w) continue;
             int cu = colors[u], cw = colors[w];
             if (cu < 0 || cw < 0 || cu == cw) continue;
+            if (in->b >= 0 && in->b < n && colors[in->b] == cu) continue;
             if (forbid_mask[u] & (1u << cw)) continue;
             int ok = 1;
             for (size_t j = 0; j < g->nodes[u].degree; j++) {

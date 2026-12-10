@@ -20007,6 +20007,88 @@ static int opt_coalesce_inplace_phi_add(IRFunction *fn) {
     return 1;
 }
 
+/* Coalesce `phi = COPY (phi ^ tmp)` into in-place `phi ^= tmp`.
+ * After retarget_dying, the shape is often `t = MUL/BAND…; t = BXOR t, phi;
+ * phi = COPY t`.  Rewriting the BXOR onto phi drops the trailing mov
+ * (store_imm_ptr acc ^= words[i]*(i+1)).  Also handles a distinct xor
+ * temp with sole use COPY into a multi-def phi. */
+static int opt_coalesce_inplace_phi_bxor(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    opt_build_def_counts(fn, def_cnt, NULL, NULL, NULL);
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    char *kill = xmalloc(fn->insts.len);
+    memset(kill, 0, fn->insts.len);
+    int changed = 0;
+    for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        for (size_t i = blk->start; i < blk->end; i++) {
+            IRInst *cp = &fn->insts.data[i];
+            if (cp->op != IR_COPY) continue;
+            IRValue d = cp->dst, t = cp->a;
+            if (d < 0 || d >= nv || t < 0 || t >= nv || d == t) continue;
+            if (def_cnt[d] < 2) continue;
+            /* Find BXOR defining t in this block (latest before COPY). */
+            size_t xi = (size_t)-1;
+            for (size_t k = i; k > blk->start; ) {
+                k--;
+                IRInst *u = &fn->insts.data[k];
+                if (u->dst != t) continue;
+                if (u->op == IR_BXOR && !u->is_float)
+                    xi = k;
+                break; /* first def of t walking back */
+            }
+            if (xi == (size_t)-1) continue;
+            IRInst *xr = &fn->insts.data[xi];
+            /* One operand must be the phi. */
+            if (xr->a != d && xr->b != d) continue;
+            /* External uses of t: allow BXOR reading t as the retargeted
+             * dying operand (a or b == t && dst == t), and this COPY only. */
+            int bad_use = 0;
+            for (size_t j = 0; j < fn->insts.len && !bad_use; j++) {
+                if (j == i || j == xi) continue;
+                IRInst *u = &fn->insts.data[j];
+                if (u->a == t) bad_use = 1;
+                if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                    && u->b == t)
+                    bad_use = 1;
+                if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == t)
+                    bad_use = 1;
+                if (u->op == IR_CALL || u->op == IR_ASM) {
+                    for (int k = 0; k < u->call_nargs; k++)
+                        if (u->call_args[k] == t) bad_use = 1;
+                }
+            }
+            if (bad_use) continue;
+            /* No redef of phi between xor and copy. */
+            int clash = 0;
+            for (size_t j = xi + 1; j < i; j++)
+                if (fn->insts.data[j].dst == d) { clash = 1; break; }
+            if (clash) continue;
+            /* Retarget BXOR onto phi.  If a/b was the old xor temp (retarget
+             * chain t = BXOR t, phi), leave that operand as t — the prior
+             * MUL/BAND still defines t once BXOR no longer writes it. */
+            xr->dst = d;
+            kill[i] = 1;
+            changed = 1;
+            break;
+        }
+    }
+    free(def_cnt); cfg_free(&cfg);
+    if (!changed) { free(kill); return 0; }
+    size_t w = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        if (kill[i]) continue;
+        if (w != i) fn->insts.data[w] = fn->insts.data[i];
+        w++;
+    }
+    fn->insts.len = w;
+    free(kill);
+    return 1;
+}
+
 /* When `d = XOR/ADD s, x` (or swapped) and s is a same-block single-def
  * BAND/etc used only here, retarget that def onto d so isel does
  * `mov d,i; and; xor` without a temp (gcc ifconv even arm). */
@@ -20665,10 +20747,14 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         for (int rt = 0; rt < 4 && opt_retarget_dying_operand_def(fn); rt++)
             ;
+        for (int cx = 0; cx < 4 && opt_coalesce_inplace_phi_bxor(fn); cx++)
+            scalar_opt_o1(fn);
         for (int sx = 0; sx < 4 && opt_select_xor1(fn); sx++)
             scalar_opt_o1(fn);
         for (int rt = 0; rt < 4 && opt_retarget_dying_operand_def(fn); rt++)
             ;
+        for (int cx = 0; cx < 4 && opt_coalesce_inplace_phi_bxor(fn); cx++)
+            scalar_opt_o1(fn);
         if (has_loop && opt_end_add_use_ptr_iv(fn))
             scalar_opt_o1(fn);
         /* After arm COPY fold, re-commute so ifconv BXOR keeps the dying

@@ -3114,7 +3114,11 @@ static void greedy_color(const InterfGraph *g, const int *order,
 
 /* Final bitwise 2-addr: after COPY affinity has glued a BXOR result
      * onto a phi, re-home it onto the dying lhs operand (BAND/imm) so
-     * isel is `and; xor` without a setup mov into the phi (gcc ifconv). */
+     * isel is `and; xor` without a setup mov into the phi (gcc ifconv).
+     * Skip when the result already shares the other operand's color —
+     * that is the accumulator form `acc ^= tmp` (store_imm_ptr), where
+     * re-homing onto tmp yields `xor acc, tmp; mov tmp, acc` instead of
+     * in-place `xor tmp, acc`. */
     if (pref_color && fn) {
         for (size_t i = 0; i < fn->insts.len; i++) {
             const IRInst *in = &fn->insts.data[i];
@@ -3124,6 +3128,8 @@ static void greedy_color(const InterfGraph *g, const int *order,
             if (u < 0 || u >= n || w < 0 || w >= n || u == w) continue;
             int cu = colors[u], cw = colors[w];
             if (cu < 0 || cw < 0 || cu == cw) continue;
+            /* Already coalesced onto the long-lived peer (operand b). */
+            if (in->b >= 0 && in->b < n && colors[in->b] == cu) continue;
             if (forbid_mask[u] & (1u << cw)) continue;
             int ok = 1;
             for (size_t j = 0; j < g->nodes[u].degree; j++) {
