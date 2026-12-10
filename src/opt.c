@@ -16169,6 +16169,149 @@ static int opt_dse_unloaded_static(IRModule *ir) {
     return changed;
 }
 
+/* True when `sym` appears in GNU asm template `tmpl` as a C identifier
+ * token (not a substring of a longer identifier). */
+static int opt_asm_mentions_sym(const char *tmpl, const char *sym) {
+    if (!tmpl || !sym || !sym[0]) return 0;
+    size_t n = strlen(sym);
+    for (const char *p = tmpl; *p; p++) {
+        if ((unsigned char)p[0] != (unsigned char)sym[0]) continue;
+        if (strncmp(p, sym, n) != 0) continue;
+        if (p > tmpl) {
+            unsigned char c = (unsigned char)p[-1];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '_')
+                continue;
+        }
+        {
+            unsigned char r = (unsigned char)p[n];
+            if ((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+                || (r >= '0' && r <= '9') || r == '_')
+                continue;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* Does `fn` reference symbol `sym` via CALL/FADDR name or asm token? */
+static int opt_fn_refs_sym(const IRFunction *fn, const char *sym) {
+    if (!fn || !sym) return 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if ((in->op == IR_CALL || in->op == IR_FADDR) && in->call_name
+            && strcmp(in->call_name, sym) == 0)
+            return 1;
+        if (in->op == IR_ASM && opt_asm_mentions_sym(in->call_name, sym))
+            return 1;
+    }
+    return 0;
+}
+
+/* Module-level reference to `sym`, ignoring function `skip_fi` (self). */
+static int opt_module_refs_sym(const IRModule *ir, const char *sym,
+                               size_t skip_fi) {
+    if (!ir || !sym) return 0;
+    for (size_t fi = 0; fi < ir->functions.len; fi++) {
+        if (fi == skip_fi) continue;
+        if (opt_fn_refs_sym(&ir->functions.data[fi], sym))
+            return 1;
+    }
+    for (size_t ai = 0; ai < ir->aliases.len; ai++) {
+        const IRAlias *al = &ir->aliases.data[ai];
+        if (al->name && strcmp(al->name, sym) == 0) return 1;
+        if (al->target && strcmp(al->target, sym) == 0) return 1;
+    }
+    for (size_t gi = 0; gi < ir->globals.len; gi++) {
+        const IRGlobal *g = &ir->globals.data[gi];
+        for (int f = 0; f < g->num_fixups; f++) {
+            const GlobalFixup *fx = &g->fixups[f];
+            if (fx->sym && strcmp(fx->sym, sym) == 0) return 1;
+            if (fx->sub && strcmp(fx->sub, sym) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Free one IRFunction's owned storage the same way ir_module_free does. */
+static void opt_free_function_contents(IRFunction *fn) {
+    if (!fn) return;
+    free(fn->name);
+    fn->name = NULL;
+    for (size_t j = 0; j < fn->insts.len; j++)
+        opt_free_inst_aux(&fn->insts.data[j]);
+    free(fn->insts.data);
+    fn->insts.data = NULL;
+    fn->insts.len = 0;
+    fn->insts.cap = 0;
+    free(fn->value_width);
+    free(fn->value_is_unsigned);
+    free(fn->value_is_float);
+    fn->value_width = NULL;
+    fn->value_is_unsigned = NULL;
+    fn->value_is_float = NULL;
+    fn->value_meta_cap = 0;
+    for (size_t d = 0; d < fn->num_dbg_vars; d++) {
+        IRDebugVar *dv = &fn->dbg_vars[d];
+        free(dv->name);
+        free(dv->const_bytes);
+        free(dv->struct_tag);
+        for (int mi = 0; mi < dv->num_members; mi++)
+            free(dv->members[mi].name);
+        free(dv->members);
+    }
+    free(fn->dbg_vars);
+    fn->dbg_vars = NULL;
+    fn->num_dbg_vars = 0;
+    fn->cap_dbg_vars = 0;
+    if (fn->ra) {
+        ra_result_free(fn->ra);
+        fn->ra = NULL;
+    }
+    if (fn->ra_xmm) {
+        ra_result_free(fn->ra_xmm);
+        fn->ra_xmm = NULL;
+    }
+}
+
+/* Drop unreferenced `static` functions after inlining (gcc unit-at-a-time).
+ * Roots kept: non-static, main, used, weak, naked, ctor/dtor.  Iterate to a
+ * fixed point so a static referenced only by another unused static goes too.
+ * Must run before register allocation. */
+static int opt_remove_unref_static(IRModule *ir) {
+    if (!ir) return 0;
+    int any = 0;
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (size_t fi = 0; fi < ir->functions.len; ) {
+            IRFunction *fn = &ir->functions.data[fi];
+            if (!fn->is_static || !fn->name
+                || fn->is_used || fn->is_weak || fn->is_naked
+                || fn->is_constructor || fn->is_destructor
+                || strcmp(fn->name, "main") == 0) {
+                fi++;
+                continue;
+            }
+            if (opt_module_refs_sym(ir, fn->name, fi)) {
+                fi++;
+                continue;
+            }
+            opt_free_function_contents(fn);
+            if (fi + 1 < ir->functions.len) {
+                memmove(&ir->functions.data[fi],
+                        &ir->functions.data[fi + 1],
+                        (ir->functions.len - fi - 1) * sizeof(IRFunction));
+            }
+            ir->functions.len--;
+            changed = 1;
+            any = 1;
+        }
+    }
+    return any;
+}
+
+
 /* Allocation DCE: remove ALLOCA whose address is never used
  * (gcc -fallocation-dce). */
 static int opt_allocation_dce(IRFunction *fn) {
@@ -18099,6 +18242,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (fn_has_potential_loop(fn) && opt_empty_loop_countdown(fn))
             scalar_opt_o1(fn);
     }
+
+    /* Module-level: drop unreferenced static functions once calls are
+     * inlined (gcc unit-at-a-time).  Before RA so removed bodies never
+     * allocate registers. */
+    opt_remove_unref_static(ir);
 
     /* -O1 Phase 3: register allocation per function.
      * Reserve R11 only when the function needs it as codegen scratch
