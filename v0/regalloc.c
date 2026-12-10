@@ -2828,19 +2828,8 @@ static int compute_spill_cost(int v, const LiveInfo *liv, const CFG *cfg,
             int dop = fn->insts.data[def_at[v]].op;
             if (dop == IR_CONST && !fn->insts.data[def_at[v]].is_float)
                 cost = 1;
-            else if (dop == IR_GADDR || dop == IR_GADDR_TLS || dop == IR_ADDR) {
-                int cross = 0;
-                if (l->def_point >= 0 && (size_t)l->def_point < fn->insts.len) {
-                    int db = inst_blk[l->def_point];
-                    for (size_t ui = 0; ui < l->num_uses; ui++) {
-                        int pt = l->use_points[ui];
-                        int ub = (pt >= 0 && (size_t)pt < fn->insts.len)
-                                 ? inst_blk[pt] : db;
-                        if (ub != db) { cross = 1; break; }
-                    }
-                }
-                if (!cross) cost = 1;
-            }
+            else if (dop == IR_GADDR || dop == IR_GADDR_TLS || dop == IR_ADDR)
+                cost = 1;
         }
         if (cost <= 0) cost = 1;
         if (cost > 0x3fffffff) cost = 0x3fffffff;
