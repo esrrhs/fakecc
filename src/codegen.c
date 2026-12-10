@@ -11102,6 +11102,27 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 break;
             }
         }
+        /* Width-4 ZEXT after a real 32-bit ALU def: that isel emits a
+         * 32-bit op (and/add/…), which zero-extends the GP home.  Safe to
+         * nop the ZEXT when coalesced onto the same home (pun i&3 index);
+         * unlike the withdrawn blanket rule, require an ALU def that is
+         * still emitted (not fused_skip / mask_nop). */
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            if (skip_body[uj] || fused_skip[uj] || mask_nop[uj]) continue;
+            const IRInst *zx = &fn->insts.data[uj];
+            if (zx->op != IR_ZEXT || (int)zx->imm != 4) continue;
+            if (zx->a < 0 || zx->a >= nvals_f || ssa_def[zx->a] < 0) continue;
+            if (!value_unique_def(fn, zx->a)) continue;
+            int di = ssa_def[zx->a];
+            if (skip_body[di] || fused_skip[di] || mask_nop[di]) continue;
+            const IRInst *ad = &fn->insts.data[di];
+            if (ad->width != 4 || ad->is_float) continue;
+            /* Only bitwise: 32-bit and/or/xor clearly clears high bits.
+             * Broader ALU ZEXT-nop + affinity regressed sync CS count. */
+            if (ad->op != IR_BAND && ad->op != IR_BOR && ad->op != IR_BXOR)
+                continue;
+            mask_nop[uj] = 1;
+        }
         /* Width-4 unsigned ZEXT/TRUNC-as-nop after 32-bit LOAD/ALU was
          * removed: a width-4 IR producer does not guarantee the GP home is
          * already zero-extended (e.g. prior SEXT/movsxd), and skipping
@@ -11602,6 +11623,46 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (st_idx >= 0)
                     mark_reg(needed, ssa_uses_f, nvals_f, st_idx);
             } else if (st->width != 8 && raw_uses[other] >= 1 && commutative) {
+                /* reg form: addl/xorl %reg, mem.  Keep SUB as load/op/store.
+                 * Byte RMW only needs the low byte: peel sole-use
+                 * COPY/ZEXT/TRUNC so the operand is the live IV / ALU home
+                 * (gcc xor %cl, mem vs mov %r11,%rdi; xor %dil, mem). */
+                if (st->width == 1) {
+                    IRValue cur = other;
+                    for (int depth = 0; depth < 6 && cur >= 0 && cur < nvals_f;
+                         depth++) {
+                        if (raw_uses[cur] != 1 || !value_unique_def(fn, cur)
+                            || ssa_def[cur] < 0)
+                            break;
+                        int ci = ssa_def[cur];
+                        if (skip_body[ci] || fused_skip[ci]) break;
+                        const IRInst *d = &fn->insts.data[ci];
+                        if (d->op == IR_COPY || d->op == IR_ZEXT
+                            || d->op == IR_SEXT || d->op == IR_TRUNC) {
+                            fused_skip[ci] = 1;
+                            needed[cur] = 0;
+                            cur = d->a;
+                            continue;
+                        }
+                        /* x&0xff / movzbl: byte RMW only needs %xl of x. */
+                        if (d->op == IR_BAND) {
+                            int64_t mask = 0;
+                            IRValue base = -1;
+                            if (ssa_const_imm(fn, ssa_def, d->b, &mask))
+                                base = d->a;
+                            else if (ssa_const_imm(fn, ssa_def, d->a, &mask))
+                                base = d->b;
+                            if (base >= 0 && mask == 0xff) {
+                                fused_skip[ci] = 1;
+                                needed[cur] = 0;
+                                cur = base;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    if (cur >= 0) other = cur;
+                }
                 /* reg form: addl/xorl %reg, mem.  Keep SUB as load/op/store. */
                 mem_rmw[uj] = (char)(10 + (rop & 0x3f)); /* mark reg form */
                 mem_rmw_imm[uj] = other; /* reuse as IRValue */

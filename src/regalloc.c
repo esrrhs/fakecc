@@ -2357,7 +2357,17 @@ static void greedy_color(const InterfGraph *g, const int *order,
                                  && (fn->insts.data[aff_def[in->a]].op == IR_LOAD_PTR
                                      || fn->insts.data[aff_def[in->a]].op == IR_LOAD)
                                  && fn->insts.data[aff_def[in->a]].width <= 2);
-            if ((in->op == IR_COPY || is_narrow_ext)
+            /* Width-4 ZEXT of BAND/BOR/BXOR (i&3 → SIB index): glue onto
+             * the AND so isel writes the index home directly — no
+             * mov %and,%idx.  Broader ZEXT affinity bloated sync CS saves. */
+            int is_zext_aff = 0;
+            if (in->op == IR_ZEXT && (int)in->imm == 4
+                && in->a >= 0 && in->a < n && aff_def[in->a] >= 0) {
+                IROpcode aop = fn->insts.data[aff_def[in->a]].op;
+                if (aop == IR_BAND || aop == IR_BOR || aop == IR_BXOR)
+                    is_zext_aff = 1;
+            }
+            if ((in->op == IR_COPY || is_narrow_ext || is_zext_aff)
                 && in->dst >= 0 && in->dst < n
                 && in->a >= 0 && in->a < n && in->dst != in->a
                 && value_in_class(fn, in->dst, float_class, cls->exclude_16byte_ld)
@@ -2853,7 +2863,17 @@ static void greedy_color(const InterfGraph *g, const int *order,
                             || in->op == IR_SHL || in->op == IR_SHR || in->op == IR_ROL;
                 int comm = in->op == IR_ADD || in->op == IR_MUL
                         || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR;
-                if (in->op != IR_COPY && !two_addr) continue;
+                /* ZEXT i32→i64 after BAND/BOR/BXOR: pure rename onto the
+                 * AND home (SIB index).  Do not recolor every ZEXT — that
+                 * pulled extra CS saves in sync. */
+                int copyish = (in->op == IR_COPY);
+                if (!copyish && in->op == IR_ZEXT && (int)in->imm == 4
+                    && in->a >= 0 && in->a < n && re_def && re_def[in->a] >= 0) {
+                    IROpcode aop = fn->insts.data[re_def[in->a]].op;
+                    if (aop == IR_BAND || aop == IR_BOR || aop == IR_BXOR)
+                        copyish = 1;
+                }
+                if (!copyish && !two_addr) continue;
                 int u = in->dst, w = in->a;
                 if (u < 0 || u >= n || w < 0 || w >= n || u == w) continue;
                 int cu = colors[u], cw = colors[w];

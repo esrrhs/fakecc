@@ -10602,6 +10602,20 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 break;
             }
         }
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            if (skip_body[uj] || fused_skip[uj] || mask_nop[uj]) continue;
+            const IRInst *zx = &fn->insts.data[uj];
+            if (zx->op != IR_ZEXT || (int)zx->imm != 4) continue;
+            if (zx->a < 0 || zx->a >= nvals_f || ssa_def[zx->a] < 0) continue;
+            if (!value_unique_def(fn, zx->a)) continue;
+            int di = ssa_def[zx->a];
+            if (skip_body[di] || fused_skip[di] || mask_nop[di]) continue;
+            const IRInst *ad = &fn->insts.data[di];
+            if (ad->width != 4 || ad->is_float) continue;
+            if (ad->op != IR_BAND && ad->op != IR_BOR && ad->op != IR_BXOR)
+                continue;
+            mask_nop[uj] = 1;
+        }
         {
             int *dem = xmalloc((size_t)nvals_f * sizeof(int));
             runtime.memset(dem, 0, (size_t)nvals_f * sizeof(int));
@@ -11051,6 +11065,41 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (st_idx >= 0)
                     mark_reg(needed, ssa_uses_f, nvals_f, st_idx);
             } else if (st->width != 8 && raw_uses[other] >= 1 && commutative) {
+                if (st->width == 1) {
+                    IRValue cur = other;
+                    for (int depth = 0; depth < 6 && cur >= 0 && cur < nvals_f;
+                         depth++) {
+                        if (raw_uses[cur] != 1 || !value_unique_def(fn, cur)
+                            || ssa_def[cur] < 0)
+                            break;
+                        int ci = ssa_def[cur];
+                        if (skip_body[ci] || fused_skip[ci]) break;
+                        const IRInst *d = &fn->insts.data[ci];
+                        if (d->op == IR_COPY || d->op == IR_ZEXT
+                            || d->op == IR_SEXT || d->op == IR_TRUNC) {
+                            fused_skip[ci] = 1;
+                            needed[cur] = 0;
+                            cur = d->a;
+                            continue;
+                        }
+                        if (d->op == IR_BAND) {
+                            int64_t mask = 0;
+                            IRValue base = -1;
+                            if (ssa_const_imm(fn, ssa_def, d->b, &mask))
+                                base = d->a;
+                            else if (ssa_const_imm(fn, ssa_def, d->a, &mask))
+                                base = d->b;
+                            if (base >= 0 && mask == 0xff) {
+                                fused_skip[ci] = 1;
+                                needed[cur] = 0;
+                                cur = base;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    if (cur >= 0) other = cur;
+                }
                 mem_rmw[uj] = (char)(10 + (rop & 0x3f));
                 mem_rmw_imm[uj] = other;
                 mem_rmw_gname[uj] = st_gname;
