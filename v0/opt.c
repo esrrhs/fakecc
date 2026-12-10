@@ -15921,6 +15921,134 @@ static int opt_dse_unloaded_static(IRModule *ir) {
     }
     return changed;
 }
+static int opt_asm_mentions_sym(const char *tmpl, const char *sym) {
+    if (!tmpl || !sym || !sym[0]) return 0;
+    size_t n = runtime.strlen(sym);
+    for (const char *p = tmpl; *p; p++) {
+        if ((unsigned char)p[0] != (unsigned char)sym[0]) continue;
+        if (runtime.strncmp(p, sym, n) != 0) continue;
+        if (p > tmpl) {
+            unsigned char c = (unsigned char)p[-1];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '_')
+                continue;
+        }
+        {
+            unsigned char r = (unsigned char)p[n];
+            if ((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+                || (r >= '0' && r <= '9') || r == '_')
+                continue;
+        }
+        return 1;
+    }
+    return 0;
+}
+static int opt_fn_refs_sym(const IRFunction *fn, const char *sym) {
+    if (!fn || !sym) return 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if ((in->op == IR_CALL || in->op == IR_FADDR) && in->call_name
+            && runtime.strcmp(in->call_name, sym) == 0)
+            return 1;
+        if (in->op == IR_ASM && opt_asm_mentions_sym(in->call_name, sym))
+            return 1;
+    }
+    return 0;
+}
+static int opt_module_refs_sym(const IRModule *ir, const char *sym,
+                               size_t skip_fi) {
+    if (!ir || !sym) return 0;
+    for (size_t fi = 0; fi < ir->functions.len; fi++) {
+        if (fi == skip_fi) continue;
+        if (opt_fn_refs_sym(&ir->functions.data[fi], sym))
+            return 1;
+    }
+    for (size_t ai = 0; ai < ir->aliases.len; ai++) {
+        const IRAlias *al = &ir->aliases.data[ai];
+        if (al->name && runtime.strcmp(al->name, sym) == 0) return 1;
+        if (al->target && runtime.strcmp(al->target, sym) == 0) return 1;
+    }
+    for (size_t gi = 0; gi < ir->globals.len; gi++) {
+        const IRGlobal *g = &ir->globals.data[gi];
+        for (int f = 0; f < g->num_fixups; f++) {
+            const GlobalFixup *fx = &g->fixups[f];
+            if (fx->sym && runtime.strcmp(fx->sym, sym) == 0) return 1;
+            if (fx->sub && runtime.strcmp(fx->sub, sym) == 0) return 1;
+        }
+    }
+    return 0;
+}
+static void opt_free_function_contents(IRFunction *fn) {
+    if (!fn) return;
+    runtime.free(fn->name);
+    fn->name = ((void*)0);
+    for (size_t j = 0; j < fn->insts.len; j++)
+        opt_free_inst_aux(&fn->insts.data[j]);
+    runtime.free(fn->insts.data);
+    fn->insts.data = ((void*)0);
+    fn->insts.len = 0;
+    fn->insts.cap = 0;
+    runtime.free(fn->value_width);
+    runtime.free(fn->value_is_unsigned);
+    runtime.free(fn->value_is_float);
+    fn->value_width = ((void*)0);
+    fn->value_is_unsigned = ((void*)0);
+    fn->value_is_float = ((void*)0);
+    fn->value_meta_cap = 0;
+    for (size_t d = 0; d < fn->num_dbg_vars; d++) {
+        IRDebugVar *dv = &fn->dbg_vars[d];
+        runtime.free(dv->name);
+        runtime.free(dv->const_bytes);
+        runtime.free(dv->struct_tag);
+        for (int mi = 0; mi < dv->num_members; mi++)
+            runtime.free(dv->members[mi].name);
+        runtime.free(dv->members);
+    }
+    runtime.free(fn->dbg_vars);
+    fn->dbg_vars = ((void*)0);
+    fn->num_dbg_vars = 0;
+    fn->cap_dbg_vars = 0;
+    if (fn->ra) {
+        ra_result_free(fn->ra);
+        fn->ra = ((void*)0);
+    }
+    if (fn->ra_xmm) {
+        ra_result_free(fn->ra_xmm);
+        fn->ra_xmm = ((void*)0);
+    }
+}
+static int opt_remove_unref_static(IRModule *ir) {
+    if (!ir) return 0;
+    int any = 0;
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (size_t fi = 0; fi < ir->functions.len; ) {
+            IRFunction *fn = &ir->functions.data[fi];
+            if (!fn->is_static || !fn->name
+                || fn->is_used || fn->is_weak || fn->is_naked
+                || fn->is_constructor || fn->is_destructor
+                || runtime.strcmp(fn->name, "main") == 0) {
+                fi++;
+                continue;
+            }
+            if (opt_module_refs_sym(ir, fn->name, fi)) {
+                fi++;
+                continue;
+            }
+            opt_free_function_contents(fn);
+            if (fi + 1 < ir->functions.len) {
+                runtime.memmove(&ir->functions.data[fi],
+                        &ir->functions.data[fi + 1],
+                        (ir->functions.len - fi - 1) * sizeof(IRFunction));
+            }
+            ir->functions.len--;
+            changed = 1;
+            any = 1;
+        }
+    }
+    return any;
+}
 static int opt_allocation_dce(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
@@ -17548,6 +17676,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (fn_has_potential_loop(fn) && opt_empty_loop_countdown(fn))
             scalar_opt_o1(fn);
     }
+    opt_remove_unref_static(ir);
     ra_set_reserve_va_scratch(1);
     ra_set_callee_clobbers(((void*)0), ((void*)0), ((void*)0), 0);
     for (size_t i = 0; i < ir->functions.len; i++) {
