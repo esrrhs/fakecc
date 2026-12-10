@@ -17937,7 +17937,7 @@ static int opt_allocation_dce(IRFunction *fn) {
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *in = &fn->insts.data[i];
         if (in->op == IR_ALLOCA) continue;
-        if (in->op != IR_ADDR && in->a >= 0 && in->a < nv) used[in->a] = 1;
+        if (in->a >= 0 && in->a < nv) used[in->a] = 1;
         if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
             && in->b >= 0 && in->b < nv) used[in->b] = 1;
         if ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c >= 0 && in->c < nv)
@@ -17953,8 +17953,7 @@ static int opt_allocation_dce(IRFunction *fn) {
     size_t w = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *in = &fn->insts.data[i];
-        if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv && !used[in->dst]
-            && in->alloca_bytes == 0) {
+        if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv && !used[in->dst]) {
             changed = 1;
             continue;
         }

@@ -3921,6 +3921,11 @@ static int gp_home(const RAResult *ra, IRValue v) {
     int r = ra->reg[v];
     return (r >= 0 && r < 16) ? r : -1;
 }
+static int store_val_reg(const RAResult *ra, IRValue v) {
+    if (v == trunc_fwd_v && trunc_fwd_reg >= 0 && trunc_fwd_reg != REG_RSP)
+        return trunc_fwd_reg;
+    return gp_home(ra, v);
+}
 static int gp_reg_is_home(const RAResult *ra, int r) {
     if (!ra || r < 0) return 0;
     for (int v = 0; v < ra->num_values; v++)
@@ -12860,10 +12865,54 @@ int add_r;
                     break;
                 }
                 if (dr >= 0) {
+                    if (trunc_nop) {
+                        int sh = gp_home(ra, inst->a);
+                        int store_at = -1;
+                        if (sh >= 0 && sh != REG_RSP && inst->dst >= 0) {
+                            for (size_t uj = (size_t)j + 1; uj < fn->insts.len;
+                                 uj++) {
+                                if (skip_body[uj] || fused_skip[uj]) continue;
+                                const IRInst *u = &fn->insts.data[uj];
+                                if ((u->op == IR_STORE_PTR || u->op == IR_STORE)
+                                    && u->b == inst->dst
+                                    && (u->width == 1 || u->width == 2)
+                                    && cg_real_delta(fn, j, uj) == 0)
+                                    store_at = (int)uj;
+                                break;
+                            }
+                        }
+                        if (store_at >= 0) {
+                            trunc_fwd_v = inst->dst;
+                            trunc_fwd_reg = sh;
+                            break;
+                        }
+                    }
                     ensure_reg(&out->text, inst->a, dr, ra);
                     if (!trunc_nop)
                         mask_to_width(&out->text, dr, inst->width, trunc_u);
                 } else {
+                    if (trunc_nop) {
+                        int sh = gp_home(ra, inst->a);
+                        int store_at = -1;
+                        if (sh >= 0 && sh != REG_RSP && inst->dst >= 0) {
+                            for (size_t uj = (size_t)j + 1; uj < fn->insts.len;
+                                 uj++) {
+                                if (skip_body[uj] || fused_skip[uj]) continue;
+                                const IRInst *u = &fn->insts.data[uj];
+                                if ((u->op == IR_STORE_PTR || u->op == IR_STORE)
+                                    && u->b == inst->dst
+                                    && (u->width == 1 || u->width == 2)
+                                    && cg_real_delta(fn, j, uj) == 0)
+                                    store_at = (int)uj;
+                                break;
+                            }
+                        }
+                        if (store_at >= 0) {
+                            trunc_fwd_v = inst->dst;
+                            trunc_fwd_reg = sh;
+                            break;
+                        }
+                    }
                     ensure_reg(&out->text, inst->a, REG_RAX, ra);
                     if (!trunc_nop)
                         mask_to_width(&out->text, REG_RAX, inst->width,
@@ -13733,7 +13782,7 @@ int add_r;
                 } else if (af_kind == AF_RBP_IDX) {
                     int idx_r = af_idx >= 0
                                 ? ensure_index(&out->text, af_idx, ra) : -1;
-                    int bhome = gp_home(ra, inst->b);
+                    int bhome = store_val_reg(ra, inst->b);
                     int val_r;
                     if (bhome >= 0 && bhome != REG_RSP && bhome != idx_r)
                         val_r = bhome;
@@ -13776,7 +13825,7 @@ int add_r;
                         emit_module_add_reloc(out, patch, 11,
                                               gsym, af_disp);
                     } else {
-                        int bhome = gp_home(ra, inst->b);
+                        int bhome = store_val_reg(ra, inst->b);
                         if (abs_ok) {
                             int val_r;
                             if (bhome >= 0 && bhome != REG_RSP && bhome != idx_r) {
@@ -13913,7 +13962,7 @@ int add_r;
                     emit_module_add_reloc(out, patch, 23,
                                           tls_sym, 0);
                 } else if (rip_sym >= 0) {
-                    int bhome = gp_home(ra, inst->b);
+                    int bhome = store_val_reg(ra, inst->b);
                     int vr = (bhome >= 0 && bhome != REG_RSP) ? bhome : REG_RAX;
                     if (vr != bhome) ensure_reg(&out->text, inst->b, vr, ra);
                     size_t patch = emit_store_rip_w(&out->text, vr,
@@ -13927,7 +13976,7 @@ int add_r;
                     emit_module_add_reloc(out, patch, 23,
                                           tls_sym, 0);
                 } else {
-                    int bhome = gp_home(ra, inst->b);
+                    int bhome = store_val_reg(ra, inst->b);
                     int val_r;
                     if (bhome >= 0 && bhome != REG_RSP && (folded || bhome != ptr_r))
                         val_r = bhome;

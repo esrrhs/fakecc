@@ -3243,6 +3243,14 @@ static int gp_home(const RAResult *ra, IRValue v) {
     return (r >= 0 && r < 16) ? r : -1;
 }
 
+/* Prefer a live trunc_fwd alias for a sole-use narrow TRUNC: the store
+ * can encode the source's low byte directly (r11b / r12b / …). */
+static int store_val_reg(const RAResult *ra, IRValue v) {
+    if (v == trunc_fwd_v && trunc_fwd_reg >= 0 && trunc_fwd_reg != REG_RSP)
+        return trunc_fwd_reg;
+    return gp_home(ra, v);
+}
+
 /* True if some SSA value's allocated GP home is register `r`. */
 static int gp_reg_is_home(const RAResult *ra, int r) {
     if (!ra || r < 0) return 0;
@@ -13628,6 +13636,33 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     break;
                 }
                 if (dr >= 0) {
+                    /* Sole-use narrow TRUNC before a width-1/2 store
+                     * (mask_nop): keep the source register and let the
+                     * store read its low byte when the store is adjacent.
+                     * Non-adjacent stores must copy: the source home may
+                     * be clobbered before the store (runtime printf). */
+                    if (trunc_nop) {
+                        int sh = gp_home(ra, inst->a);
+                        int store_at = -1;
+                        if (sh >= 0 && sh != REG_RSP && inst->dst >= 0) {
+                            for (size_t uj = (size_t)j + 1; uj < fn->insts.len;
+                                 uj++) {
+                                if (skip_body[uj] || fused_skip[uj]) continue;
+                                const IRInst *u = &fn->insts.data[uj];
+                                if ((u->op == IR_STORE_PTR || u->op == IR_STORE)
+                                    && u->b == inst->dst
+                                    && (u->width == 1 || u->width == 2)
+                                    && cg_real_delta(fn, j, uj) == 0)
+                                    store_at = (int)uj;
+                                break;
+                            }
+                        }
+                        if (store_at >= 0) {
+                            trunc_fwd_v = inst->dst;
+                            trunc_fwd_reg = sh;
+                            break;
+                        }
+                    }
                     ensure_reg(&out->text, inst->a, dr, ra);
                     if (!trunc_nop)
                         mask_to_width(&out->text, dr, inst->width, trunc_u);
@@ -13637,6 +13672,28 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * -8*(a+1), which under register allocation is usually
                      * outside the frame entirely (the frame is sized for the
                      * spill slots, not one slot per SSA value). */
+                    if (trunc_nop) {
+                        int sh = gp_home(ra, inst->a);
+                        int store_at = -1;
+                        if (sh >= 0 && sh != REG_RSP && inst->dst >= 0) {
+                            for (size_t uj = (size_t)j + 1; uj < fn->insts.len;
+                                 uj++) {
+                                if (skip_body[uj] || fused_skip[uj]) continue;
+                                const IRInst *u = &fn->insts.data[uj];
+                                if ((u->op == IR_STORE_PTR || u->op == IR_STORE)
+                                    && u->b == inst->dst
+                                    && (u->width == 1 || u->width == 2)
+                                    && cg_real_delta(fn, j, uj) == 0)
+                                    store_at = (int)uj;
+                                break;
+                            }
+                        }
+                        if (store_at >= 0) {
+                            trunc_fwd_v = inst->dst;
+                            trunc_fwd_reg = sh;
+                            break;
+                        }
+                    }
                     ensure_reg(&out->text, inst->a, REG_RAX, ra);
                     if (!trunc_nop)
                         mask_to_width(&out->text, REG_RAX, inst->width,
@@ -14628,7 +14685,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 } else if (af_kind == AF_RBP_IDX) {
                     int idx_r = af_idx >= 0
                                 ? ensure_index(&out->text, af_idx, ra) : -1;
-                    int bhome = gp_home(ra, inst->b);
+                    int bhome = store_val_reg(ra, inst->b);
                     int val_r;
                     if (bhome >= 0 && bhome != REG_RSP && bhome != idx_r)
                         val_r = bhome;
@@ -14671,7 +14728,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         emit_module_add_reloc(out, patch, R_X86_64_32S,
                                               gsym, af_disp);
                     } else {
-                        int bhome = gp_home(ra, inst->b);
+                        int bhome = store_val_reg(ra, inst->b);
                         if (abs_ok) {
                             int val_r;
                             if (bhome >= 0 && bhome != REG_RSP && bhome != idx_r) {
@@ -14811,7 +14868,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     emit_module_add_reloc(out, patch, R_X86_64_TPOFF32,
                                           tls_sym, 0);
                 } else if (rip_sym >= 0) {
-                    int bhome = gp_home(ra, inst->b);
+                    int bhome = store_val_reg(ra, inst->b);
                     int vr = (bhome >= 0 && bhome != REG_RSP) ? bhome : REG_RAX;
                     if (vr != bhome) ensure_reg(&out->text, inst->b, vr, ra);
                     size_t patch = emit_store_rip_w(&out->text, vr,
@@ -14827,7 +14884,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 } else {
                     /* Prefer the value's GP home so `add; mov home; store`
                      * does not bounce through %rax (init hot loop). */
-                    int bhome = gp_home(ra, inst->b);
+                    int bhome = store_val_reg(ra, inst->b);
                     int val_r;
                     if (bhome >= 0 && bhome != REG_RSP && (folded || bhome != ptr_r))
                         val_r = bhome;

@@ -18487,7 +18487,11 @@ static int opt_remove_unref_static(IRModule *ir) {
 
 
 /* Allocation DCE: remove ALLOCA whose address is never used
- * (gcc -fallocation-dce). */
+ * (gcc -fallocation-dce).  Unpinned (bytes==0) and pinned frame slots
+ * are both fair game when nothing references the address — leftover
+ * temps after aggregate-copy bypass still reserved omit-fp prologue
+ * space (agg_copy sub $0x10 with no %rsp access).  IR_ADDR.a is a use:
+ * dropping a live &local would leave a dangling ADDR. */
 static int opt_allocation_dce(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
@@ -18496,7 +18500,7 @@ static int opt_allocation_dce(IRFunction *fn) {
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *in = &fn->insts.data[i];
         if (in->op == IR_ALLOCA) continue;
-        if (in->op != IR_ADDR && in->a >= 0 && in->a < nv) used[in->a] = 1;
+        if (in->a >= 0 && in->a < nv) used[in->a] = 1;
         if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
             && in->b >= 0 && in->b < nv) used[in->b] = 1;
         if ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c >= 0 && in->c < nv)
@@ -18512,9 +18516,7 @@ static int opt_allocation_dce(IRFunction *fn) {
     size_t w = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *in = &fn->insts.data[i];
-        if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv && !used[in->dst]
-            && in->alloca_bytes == 0) {
-            /* Only unpinned scalar allocas (bytes==0); pinned may be ABI. */
+        if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv && !used[in->dst]) {
             changed = 1;
             continue;
         }
