@@ -24,6 +24,7 @@ static int spill_fwd_reg = -1;
 static int spill_fwd_off = 0;
 static int spill_fwd_hold = 0;
 static int last_mov_dst = -1, last_mov_src = -1, last_mov_hold = 0;
+static int trunc_fwd_v = -1, trunc_fwd_reg = -1;
 
 static void spill_fwd_clear(void) {
     if (!spill_fwd_hold) spill_fwd_reg = -1;
@@ -88,6 +89,7 @@ static void emit_rex_w(Buffer *b) { emit_byte(b, 0x48); }
 static void emit_mov_rr(Buffer *b, int dst, int src) {
     if (dst == src) return;
     if (last_mov_dst == dst && last_mov_src == src) return;
+    if (trunc_fwd_reg == dst) trunc_fwd_v = -1;
     last_mov_hold = 1;
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x89);
@@ -3166,6 +3168,11 @@ static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
     if (v == g_rax_holder) {
         if (dst_reg == REG_RAX) return;
         emit_mov_rr(b, dst_reg, REG_RAX);
+        return;
+    }
+    if (v == trunc_fwd_v && trunc_fwd_reg >= 0) {
+        if (dst_reg == trunc_fwd_reg) return;
+        emit_mov_rr(b, dst_reg, trunc_fwd_reg);
         return;
     }
     int vr = ra->reg[v];
@@ -8371,6 +8378,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         curr_fn = fn;
         spill_fwd_reg = -1;
         last_mov_dst = -1;
+        trunc_fwd_v = -1;
+        trunc_fwd_reg = -1;
         /* XMM spill stride follows -mavx512f (ZMM) vs default YMM. */
         curr_xmm_spill = host_has_avx512f() ? 64 : 32;
         size_t start_offset = out->text.len;
@@ -13607,7 +13616,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     if (!trunc_nop)
                         mask_to_width(&out->text, REG_RAX, inst->width,
                                       trunc_u);
-                    spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
+                    if (trunc_nop) {
+                        trunc_fwd_v = inst->dst;
+                        trunc_fwd_reg = REG_RAX;
+                    } else {
+                        spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
+                    }
                 }
                 break;
             }
@@ -15224,6 +15238,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_LABEL: {
+                trunc_fwd_v = -1;
                 /* Keep residency only at loop headers (backedge targets).
                  * Other joins flush so diamond/abs paths stay in sync. */
                 int keep_lbl = (inst->imm >= 0 && inst->imm < nlabels
@@ -15536,6 +15551,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 break;
 
             case IR_CALL: {
+                trunc_fwd_v = -1;
                 x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 /* Arm64 memory barrier.  x86 keeps the historical no-op. */
                 if (inst->call_name && strcmp(inst->call_name, "__fakecc_dmb") == 0)

@@ -6659,6 +6659,56 @@ static int opt_skip_known_trip(IRFunction *fn) {
             continue;
         }
 
+        /* Integer EQ/NE with a known-const IV vs known limit in a
+         * preheader: fold a provably-false entry EQ (or true NE) so the
+         * duplicated latch test is the only exit (agg_copy i==256 at i=0). */
+        if (cmp->op == IR_EQ || cmp->op == IR_NE) {
+            int64_t lim = 0, init = -1;
+            IRValue iv = -1;
+            if (is_const[cmp->b] && !is_const[cmp->a]) {
+                lim = cval[cmp->b]; iv = cmp->a;
+            } else if (is_const[cmp->a] && !is_const[cmp->b]) {
+                lim = cval[cmp->a]; iv = cmp->b;
+            }
+            if (iv >= 0 && iv < nv) {
+                if (is_const[iv]) init = cval[iv];
+                else if (udef[iv] >= 0 && def_cnt[iv] == 1) {
+                    const IRInst *d = &fn->insts.data[udef[iv]];
+                    if (d->op == IR_CONST) init = d->imm;
+                    else if (d->op == IR_COPY && d->a >= 0 && d->a < nv
+                             && is_const[d->a])
+                        init = cval[d->a];
+                }
+                if (init < 0) {
+                    for (size_t j = i; j > 0; ) {
+                        j--;
+                        const IRInst *d = &fn->insts.data[j];
+                        if (d->op == IR_LABEL || d->op == IR_BR || d->op == IR_CBR)
+                            break;
+                        if (d->op == IR_COPY && d->dst == iv && d->a >= 0
+                            && d->a < nv && is_const[d->a]) {
+                            init = cval[d->a]; break;
+                        }
+                        if (d->op == IR_CONST && d->dst == iv) {
+                            init = d->imm; break;
+                        }
+                    }
+                }
+                if (init >= 0 && init != lim) {
+                    /* Prove unequal. EQ → take false edge; NE → true edge. */
+                    if (cmp->op == IR_EQ) {
+                        int ft = (int)cbr->b;
+                        cbr->imm = ft;
+                    }
+                    cbr->op = IR_BR;
+                    cbr->a = -1;
+                    cbr->b = -1;
+                    changed = 1;
+                    continue;
+                }
+            }
+        }
+
         /* EQ/NE of ptr vs end in a preheader: if the compare is provably
          * unequal and this block is outside the loop (not a latch/header
          * test), fold the entry guard to the loop body (gcc do-while).
@@ -16106,15 +16156,47 @@ static int opt_iv_to_pointer(IRFunction *fn) {
                                 ix = c->a;
                             }
                             if (ix != piv) continue;
-                            /* mem-only uses of address */
+                            /* mem-only uses of address: LOAD/STORE, or
+                             * ADD(addr, const) whose result is itself only
+                             * used by LOAD/STORE (struct field at base+k). */
                             int mem_only = 1, nmem = 0;
                             for (size_t ui = 0; ui < fn->insts.len; ui++) {
                                 IRInst *u = &fn->insts.data[ui];
                                 if (!iv_ptr_uses(u, ad->dst)) continue;
-                                if (u->op != IR_LOAD_PTR && u->op != IR_STORE_PTR) {
-                                    mem_only = 0; break;
+                                if (u->op == IR_LOAD_PTR || u->op == IR_STORE_PTR) {
+                                    nmem++;
+                                    continue;
                                 }
-                                nmem++;
+                                if (u->op == IR_ADD && !u->is_float && u->width == 8
+                                    && u->dst >= 0 && u->dst < nv
+                                    && def_cnt[u->dst] == 1) {
+                                    int64_t disp = 0;
+                                    int ok_disp = 0;
+                                    if (u->a == ad->dst && u->b >= 0 && u->b < nv
+                                        && is_const[u->b]) {
+                                        disp = cval[u->b]; ok_disp = 1;
+                                    } else if (u->b == ad->dst && u->a >= 0
+                                               && u->a < nv && is_const[u->a]) {
+                                        disp = cval[u->a]; ok_disp = 1;
+                                    }
+                                    if (ok_disp && disp >= 0 && disp <= 4096) {
+                                        int child_ok = 1, cn = 0;
+                                        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                                            IRInst *w = &fn->insts.data[uj];
+                                            if (!iv_ptr_uses(w, u->dst)) continue;
+                                            if (w->op != IR_LOAD_PTR
+                                                && w->op != IR_STORE_PTR) {
+                                                child_ok = 0; break;
+                                            }
+                                            cn++;
+                                        }
+                                        if (child_ok && cn >= 1) {
+                                            nmem += cn;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                mem_only = 0; break;
                             }
                             if (!mem_only || nmem < 1) continue;
                             /* Only global-array bases for now: arbitrary
