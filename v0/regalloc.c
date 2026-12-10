@@ -3358,7 +3358,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
             if (c < k) {
                 colors[v] = c;
-                spill_slots[v] = 0;
+                spill_slots[v] = -1;
                 recovered = 1;
             }
         }
@@ -3591,6 +3591,51 @@ static void greedy_color(const InterfGraph *g, const int *order,
         ig_free(&copy_aff);
         ig_free(&alu_aff);
         runtime.free(pref_color);
+    }
+    if (fn) {
+        char *live_id = xmalloc((size_t)n);
+        runtime.memset(live_id, 0, (size_t)n);
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->dst >= 0 && in->dst < n) live_id[in->dst] = 1;
+            if (in->op != IR_ADDR && in->a >= 0 && in->a < n) live_id[in->a] = 1;
+            if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                && in->b >= 0 && in->b < n)
+                live_id[in->b] = 1;
+            if ((in->op == IR_SELECT || in->op == IR_RETURN) && in->c >= 0
+                && in->c < n)
+                live_id[in->c] = 1;
+            if (in->op == IR_CALL || in->op == IR_ASM) {
+                if (in->op == IR_CALL && in->call_callee >= 0
+                    && in->call_callee < n)
+                    live_id[in->call_callee] = 1;
+                for (int k = 0; k < in->call_nargs; k++) {
+                    IRValue a = in->call_args[k];
+                    if (a >= 0 && a < n) live_id[a] = 1;
+                }
+            }
+        }
+        int compacted = 0;
+        for (int v = 0; v < n; v++) {
+            if (colors[v] != -2) continue;
+            if (live_id[v]) continue;
+            spill_slots[v] = -1;
+            colors[v] = -1;
+            compacted = 1;
+        }
+        runtime.free(live_id);
+        if (compacted) {
+            next_spill = 0;
+            for (int v = 0; v < n; v++) {
+                if (colors[v] != -2) continue;
+                if (spill_slots[v] < 0) continue;
+                spill_slots[v] = next_spill++;
+            }
+        }
+    }
+    for (int v = 0; v < n; v++) {
+        if (colors[v] >= 0 && spill_slots[v] >= 0)
+            spill_slots[v] = -1;
     }
     *num_spills = next_spill;
     runtime.free(spill_cost);

@@ -8531,6 +8531,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if ((cs_count & 1) != 0) stack_size += 8;
         }
 
+
         int frame_down = cs_save_area + stack_size;
         int apply_args_rbp_off = (apply_args_rsp_off >= 0)
             ? -(frame_down - apply_args_rsp_off) : 0;
@@ -10916,8 +10917,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
 
         /* Drop callee-saved pushes for registers that only color fused-away
-         * SSA.  Keep the original CS hole in the frame so rbp offsets stay
-         * valid; extra space is absorbed into the `sub %rsp`. */
+         * SSA.  With a frame pointer, keep the original CS hole so rbp
+         * offsets stay valid (absorbed into `sub %rsp`).  omit-fp uses
+         * rsp-relative addressing: shrink to the refined CS count instead
+         * of leaving an unused hole (ifconv/ccp/forwprop were sub $0x18
+         * with no spills of that pad). */
         {
             int layout_cs = cs_count;
             if (!naked && (skip_body || fused_skip)) {
@@ -10929,7 +10933,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                               + refined[6];
                 if (refined_n <= layout_cs) {
                     for (int ci = 0; ci < 7; ci++) cs_used[ci] = refined[ci];
-                    prologue_stack += 8 * (layout_cs - refined_n);
+                    if (omit_fp) {
+                        curr_cs_count = refined_n;
+                        curr_prologue_stack = prologue_stack;
+                    } else {
+                        prologue_stack += 8 * (layout_cs - refined_n);
+                        curr_prologue_stack = prologue_stack;
+                    }
                     if (target_current()->os == TOS_WINDOWS) {
                         win_npushed = 0;
                         memset(win_pushed, -1, sizeof win_pushed);

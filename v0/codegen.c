@@ -10478,7 +10478,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                               + refined[6];
                 if (refined_n <= layout_cs) {
                     for (int ci = 0; ci < 7; ci++) cs_used[ci] = refined[ci];
-                    prologue_stack += 8 * (layout_cs - refined_n);
+                    if (omit_fp) {
+                        curr_cs_count = refined_n;
+                        curr_prologue_stack = prologue_stack;
+                    } else {
+                        prologue_stack += 8 * (layout_cs - refined_n);
+                        curr_prologue_stack = prologue_stack;
+                    }
                     if (target_current()->os == TOS_WINDOWS) {
                         win_npushed = 0;
                         runtime.memset(win_pushed, -1, sizeof win_pushed);
