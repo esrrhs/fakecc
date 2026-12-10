@@ -1784,11 +1784,19 @@ static int emit_lea_reg_disp(Buffer *b, int dst, int base, int32_t disp, int wid
     return 1;
 }
 
-/* lea dst, (r1, r2, 1) — 3-operand register add when dst != r1 && dst != r2. */
+/* lea dst, (r1, r2, 1) — 3-operand register add when dst != r1 && dst != r2.
+ * Width-4 matches 32-bit ADD: 0x67 so only the low halves participate
+ * (same rationale as emit_lea_sib). */
 static int emit_lea_reg_reg(Buffer *b, int dst, int r1, int r2, int width) {
     if (r1 == REG_RSP || r2 == REG_RSP) return 0;
     if ((r1 & 7) == 5 && (r2 & 7) != 5) { int t = r1; r1 = r2; r2 = t; }
     int w64 = alu_w64(width);
+    int addr32 = (width == 4);
+    int hold = (spill_fwd_reg >= 0 && dst != spill_fwd_reg);
+    int saved_hold = spill_fwd_hold;
+    if (hold) spill_fwd_hold = 1;
+    if (addr32)
+        emit_byte(b, 0x67);
     emit_rex_if(b, w64, dst, r2, r1);
     emit_byte(b, 0x8D);
     if ((r1 & 7) == 5) {
@@ -1799,6 +1807,8 @@ static int emit_lea_reg_reg(Buffer *b, int dst, int r1, int r2, int width) {
         emit_modrm(b, 0, dst, 4);
         emit_byte(b, (uint8_t)(((r2 & 7) << 3) | (r1 & 7)));
     }
+    spill_fwd_hold = saved_hold;
+    if (dst == spill_fwd_reg) spill_fwd_reg = -1;
     return 1;
 }
 
@@ -3827,11 +3837,12 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
             if (aa >= 0) ahome = aa;
             if (ba >= 0) bhome = ba;
         }
-        /* i32 `a+b` into a third reg: prefer `add` (gcc -O1 cfg/sroa) over
-         * `lea`.  Keep lea for pointer-width address arithmetic. */
+        /* Three-reg ADD → lea (a,b) when dst differs from both homes.
+         * In-place `add` (dr == ahome) still covers gcc cfg acc+i.
+         * Width 4 uses address-size override in emit_lea_reg_reg. */
         if (!is_mul && !need_flags && inst->op == IR_ADD && dr >= 0 && ahome >= 0 && bhome >= 0
             && dr != ahome && dr != bhome
-            && width == 8
+            && (width == 4 || width == 8)
             && emit_lea_reg_reg(b, dr, ahome, bhome, width)) {
             return;
         }
