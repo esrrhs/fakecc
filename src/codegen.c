@@ -11037,50 +11037,75 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
         }
         /* Adjacent LOAD_PTR(p) + ALU(acc, v) -> single memory-source ALU
-         * `add/sub/and/or/xor (%base,%idx,scale), %acc` (stencil, flex, narrow). */
+         * `add/sub/and/or/xor (%base,%idx,scale), %acc` (stencil, flex, narrow).
+         * One sole-use same-width TRUNC/COPY may sit between them (agg_copy
+         * `(unsigned)ins.sbx`).  Do not widen across a ZEXT to i64 — that
+         * miscompiled ftell/runtime when fused. */
         for (size_t uj = 0; uj + 1 < fn->insts.len; uj++) {
             if (skip_body[uj] || fused_skip[uj]) continue;
-            if (skip_body[uj + 1] || fused_skip[uj + 1]) continue;
             const IRInst *ld = &fn->insts.data[uj];
-            const IRInst *al = &fn->insts.data[uj + 1];
             if (ld->op != IR_LOAD_PTR || ld->is_volatile) continue;
             if (ld->width != 4 && ld->width != 8) continue;
             if (value_is_ld(fn, ld->dst)) continue;
             if (ld->dst < 0 || ld->dst >= nvals_f || raw_uses[ld->dst] != 1) continue;
+            size_t aj = uj + 1;
+            int mid = -1;
+            IRValue alu_in = ld->dst;
+            while (aj < fn->insts.len) {
+                if (skip_body[aj] || fused_skip[aj]) { aj++; continue; }
+                if (fn->insts.data[aj].op == IR_DBG_VALUE) { aj++; continue; }
+                break;
+            }
+            if (aj >= fn->insts.len) continue;
+            const IRInst *bridge = &fn->insts.data[aj];
+            if ((bridge->op == IR_COPY
+                 || (bridge->op == IR_TRUNC && bridge->width == ld->width))
+                && bridge->a == ld->dst
+                && bridge->dst >= 0 && bridge->dst < nvals_f
+                && raw_uses[bridge->dst] == 1
+                && !value_is_float_class(fn, bridge->dst)
+                && !value_is_ld(fn, bridge->dst)) {
+                mid = (int)aj;
+                alu_in = bridge->dst;
+                aj++;
+                while (aj < fn->insts.len) {
+                    if (skip_body[aj] || fused_skip[aj]) { aj++; continue; }
+                    if (fn->insts.data[aj].op == IR_DBG_VALUE) { aj++; continue; }
+                    break;
+                }
+                if (aj >= fn->insts.len) continue;
+            }
+            if (skip_body[aj] || fused_skip[aj]) continue;
+            const IRInst *al = &fn->insts.data[aj];
             if (al->dst < 0 || al->dst >= nvals_f || !needed[al->dst]) continue;
             if (al->width != ld->width) continue;
             int is_fp_ld = value_is_float_class(fn, ld->dst);
             if (is_fp_ld) {
+                if (mid >= 0) continue;
                 if (!al->is_float || value_is_ld(fn, al->dst)) continue;
                 if (al->op != IR_FADD && al->op != IR_FSUB
                     && al->op != IR_FMUL && al->op != IR_FDIV)
                     continue;
                 int fp_comm = (al->op == IR_FADD || al->op == IR_FMUL);
-                int side_ok = (al->b == ld->dst && al->a != ld->dst)
-                              || (fp_comm && al->a == ld->dst && al->b != ld->dst);
+                int side_ok = (al->b == alu_in && al->a != alu_in)
+                              || (fp_comm && al->a == alu_in && al->b != alu_in);
                 if (!side_ok) continue;
             } else {
                 if (al->is_float) continue;
-                if (carry_hi_at[uj + 1] >= 0 || alu_mem_side[uj + 1] != 0) continue;
+                if (carry_hi_at[aj] >= 0 || alu_mem_side[aj] != 0) continue;
                 if (al->op != IR_ADD && al->op != IR_SUB && al->op != IR_BAND
                     && al->op != IR_BOR && al->op != IR_BXOR)
                     continue;
-                int side_ok = (al->b == ld->dst && al->a != ld->dst)
-                              || (al->op != IR_SUB && al->a == ld->dst && al->b != ld->dst);
+                int side_ok = (al->b == alu_in && al->a != alu_in)
+                              || (al->op != IR_SUB && al->a == alu_in && al->b != alu_in);
                 if (!side_ok) continue;
-                IRValue other = (al->a == ld->dst) ? al->b : al->a;
+                IRValue other = (al->a == alu_in) ? al->b : al->a;
                 int64_t dummy_c = 0;
                 if (ssa_const_imm_chain(fn, ssa_def, other, &dummy_c)) continue;
-                /* Never fuse LOAD_PTR into an 8-byte ADD that may be peeled
-                 * by fold_gep (fold_gep would read the skipped load's reg).
-                 * gep_last is the latest such use; the ADD's own dest is
-                 * not an input of itself, so a later use is >= uj+2. */
                 if (al->op == IR_ADD && al->width == 8
-                    && gep_last[al->dst] >= (int)uj + 2)
+                    && gep_last[al->dst] >= (int)aj + 1)
                     continue;
             }
-            /* Exclude bare RIP/TLS addresses here; handle local_abs_af,
-             * AF_SIB, AF_RBP_IDX, folded [rbp+off], and plain (%ptr). */
             const char *gn = peel_gaddr_name_unique(fn, ssa_def, ld->a);
             if (gn && gaddr_is_local_abs(ir, gn)) continue;
             const char *tgn = peel_gaddr_tls_name_unique(fn, ssa_def, ld->a);
@@ -11091,8 +11116,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (local_abs_af(ir, fn, ssa_def, alloca_off, ld->a, &tb, &ti, &tsc, &tdisp))
                     continue;
             }
-            alu_ld_at[uj + 1] = (int)uj;
+            alu_ld_at[aj] = (int)uj;
             fused_skip[uj] = 1;
+            if (mid >= 0) fused_skip[mid] = 1;
         }
 
         /* Sole-use GADDR fed only into a GP call-arg slot: skip the early
@@ -12782,13 +12808,31 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 } else if (j < ninst_f && alu_ld_at[j] >= 0) {
                     size_t ldi = (size_t)alu_ld_at[j];
                     const IRInst *ld = &fn->insts.data[ldi];
-                    int width = inst->width > 0 ? inst->width : 8;
+                    int width = ld->width > 0 ? ld->width
+                                              : (inst->width > 0 ? inst->width : 8);
                     uint8_t rr_op = 0x01;
                     if (inst->op == IR_SUB) rr_op = 0x29;
                     else if (inst->op == IR_BAND) rr_op = 0x21;
                     else if (inst->op == IR_BOR) rr_op = 0x09;
                     else if (inst->op == IR_BXOR) rr_op = 0x31;
-                    IRValue other = (inst->a == ld->dst) ? inst->b : inst->a;
+                    IRValue other = -1;
+                    if (inst->a == ld->dst) other = inst->b;
+                    else if (inst->b == ld->dst) other = inst->a;
+                    else {
+                        for (int side = 0; side < 2; side++) {
+                            IRValue cand = side ? inst->b : inst->a;
+                            if (cand < 0 || cand >= fn->next_value_id
+                                || ssa_def[cand] < 0)
+                                continue;
+                            const IRInst *br = &fn->insts.data[ssa_def[cand]];
+                            if ((br->op == IR_COPY || br->op == IR_TRUNC)
+                                && br->a == ld->dst) {
+                                other = side ? inst->a : inst->b;
+                                break;
+                            }
+                        }
+                        if (other < 0) other = inst->a;
+                    }
                     int ptr_off = 0;
                     int lfolded = fold_ptr_off(fn, ssa_def, alloca_off, ld->a, &ptr_off, 0);
                     IRValue af_base = -1, af_idx = -1;
