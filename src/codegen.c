@@ -12395,11 +12395,24 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             width = 4;
                     }
                     int oh = gp_home(ra, other);
+                    /* (1) other already in result home: `add %eax, %dst`.
+                     * (2) result home is the retreg: `add %other, %eax`
+                     *     (gcc shrink_wrap: a + sink(a) keeps eax). */
                     int in_place = (inst->op == IR_ADD && dr >= 0 && oh == dr);
+                    int keep_ret = (inst->op == IR_ADD && dr >= 0
+                                    && dr == REG_RAX && oh >= 0
+                                    && oh != REG_RAX);
                     if (in_place) {
                         emit_arith_rr_w(&out->text, 0x01, dr, REG_RAX, width);
                         finish_gp_dst(&out->text, dr, dr, inst->dst, ra, width,
                                       inst->is_unsigned);
+                        rax_holder = -1;
+                        break;
+                    }
+                    if (keep_ret) {
+                        emit_arith_rr_w(&out->text, 0x01, REG_RAX, oh, width);
+                        finish_gp_dst(&out->text, REG_RAX, dr, inst->dst, ra,
+                                      width, inst->is_unsigned);
                         rax_holder = -1;
                         break;
                     }
