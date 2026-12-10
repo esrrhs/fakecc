@@ -7073,20 +7073,53 @@ static int opt_ifconv_rare_mask_condition(const IRFunction *fn,
                                           const int64_t *cval,
                                           IRValue cond) {
     if (cond < 0 || cond >= fn->next_value_id || udef[cond] < 0) return 0;
-    const IRInst *cmp = &fn->insts.data[udef[cond]];
-    if (cmp->op != IR_EQ && cmp->op != IR_NE) return 0;
+    /* Peel COPY/ZEXT/SEXT/TRUNC so bool widen/narrow and compare-elim's
+     * CBR(BAND) still match (i & mask) == 0. */
+    IRValue c = cond;
+    const IRInst *node = &fn->insts.data[udef[c]];
+    for (int hop = 0; hop < 4 && c >= 0 && c < fn->next_value_id
+         && udef[c] >= 0; hop++) {
+        const IRInst *d = &fn->insts.data[udef[c]];
+        if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+            || d->op == IR_TRUNC) {
+            c = d->a;
+            continue;
+        }
+        node = d;
+        break;
+    }
     IRValue mask_side = -1;
-    if (cmp->a >= 0 && cmp->a < fn->next_value_id && is_const[cmp->a]
-        && cval[cmp->a] == 0)
-        mask_side = cmp->b;
-    else if (cmp->b >= 0 && cmp->b < fn->next_value_id && is_const[cmp->b]
-             && cval[cmp->b] == 0)
-        mask_side = cmp->a;
+    if (node->op == IR_BAND) {
+        /* CBR(BAND(x,m)) after compare-elim — true when nonzero. */
+        mask_side = c;
+    } else if (node->op == IR_EQ || node->op == IR_NE) {
+        if (node->a >= 0 && node->a < fn->next_value_id && is_const[node->a]
+            && cval[node->a] == 0)
+            mask_side = node->b;
+        else if (node->b >= 0 && node->b < fn->next_value_id && is_const[node->b]
+                 && cval[node->b] == 0)
+            mask_side = node->a;
+        else
+            return 0;
+        for (int hop = 0; hop < 4 && mask_side >= 0
+             && mask_side < fn->next_value_id && udef[mask_side] >= 0; hop++) {
+            const IRInst *d = &fn->insts.data[udef[mask_side]];
+            if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                || d->op == IR_TRUNC) {
+                mask_side = d->a;
+                continue;
+            }
+            break;
+        }
+    } else {
+        return 0;
+    }
     if (mask_side < 0 || mask_side >= fn->next_value_id
         || udef[mask_side] < 0)
         return 0;
     const IRInst *band = &fn->insts.data[udef[mask_side]];
-    if (band->op != IR_BAND || band->width != 4) return 0;
+    if (band->op != IR_BAND || (band->width != 4 && band->width != 8))
+        return 0;
     IRValue mask = -1;
     if (band->a >= 0 && band->a < fn->next_value_id && is_const[band->a])
         mask = band->a;
@@ -11540,8 +11573,8 @@ static int opt_bit_mask_ifconv(IRFunction *fn) {
 /* Compare-elim (gcc -fcompare-elim / tree reassoc on predicates):
  *   (a-b)==0 → a==b
  *   EQ/NE(ADD(x,u), ADD(x,v)) → EQ/NE(u,v)  (cancel common addend)
- *   CBR(EQ/NE(BAND(x,1), 0|1)) → CBR(BAND) [swap when true on zero]
- *   so BAND+CBR fuses to `test $1, %reg`. */
+ *   CBR(EQ/NE(BAND(x,m), 0|1)) → CBR(BAND) [swap when true on zero]
+ *   so BAND+CBR fuses to `test $m, %reg` (any imm mask; peel TRUNC). */
 static int opt_compare_elim(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 2) return 0;
@@ -11608,14 +11641,27 @@ static int opt_compare_elim(IRFunction *fn) {
         }
     }
 
-    /* CBR(EQ/NE(BAND(x,1), 0|1)) → CBR(BAND); swap targets when the
-     * compare is true for a zero band (EQ 0 / NE 1).  BAND is 0 or 1, so
-     * codegen can fuse to `test $1, %reg`. */
+    /* CBR(EQ/NE(BAND(x,m), 0|1)) → CBR(BAND); swap when true on zero.
+     * Peel TRUNC/ZEXT/SEXT/COPY on the cond (bool widen/narrow).  Any
+     * constant mask: codegen fuses BAND+CBR to `test $m, %reg` (gcc sink). */
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *cbr = &fn->insts.data[i];
         if (cbr->op != IR_CBR || cbr->a < 0 || cbr->a >= nv) continue;
-        if (udef[cbr->a] < 0 || def_cnt[cbr->a] != 1 || use_cnt[cbr->a] != 1) continue;
-        IRInst *cmp = &fn->insts.data[udef[cbr->a]];
+        IRValue cv = cbr->a;
+        for (int hop = 0; hop < 4 && cv >= 0 && cv < nv && udef[cv] >= 0
+             && def_cnt[cv] == 1 && use_cnt[cv] == 1; hop++) {
+            IRInst *d = &fn->insts.data[udef[cv]];
+            if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                || d->op == IR_TRUNC) {
+                cv = d->a;
+                continue;
+            }
+            break;
+        }
+        if (cv < 0 || cv >= nv || udef[cv] < 0 || def_cnt[cv] != 1
+            || use_cnt[cv] != 1)
+            continue;
+        IRInst *cmp = &fn->insts.data[udef[cv]];
         if ((cmp->op != IR_EQ && cmp->op != IR_NE) || cmp->is_float) continue;
         IRValue bandv = -1;
         int64_t k = 0;
@@ -11632,12 +11678,22 @@ static int opt_compare_elim(IRFunction *fn) {
             continue;
         IRInst *band = &fn->insts.data[udef[bandv]];
         if (band->op != IR_BAND || band->is_float) continue;
-        int mask1 = 0;
-        if (band->b >= 0 && band->b < nv && is_const[band->b] && cval[band->b] == 1)
-            mask1 = 1;
-        else if (band->a >= 0 && band->a < nv && is_const[band->a] && cval[band->a] == 1)
-            mask1 = 1;
-        if (!mask1) continue;
+        int has_mask = 0;
+        if (band->b >= 0 && band->b < nv && is_const[band->b]
+            && cval[band->b] != 0)
+            has_mask = 1;
+        else if (band->a >= 0 && band->a < nv && is_const[band->a]
+                 && cval[band->a] != 0)
+            has_mask = 1;
+        if (!has_mask) continue;
+        /* For mask!=1, only fold EQ/NE against 0 (band==0 / !=0).  Against 1
+         * is only sound when band is boolean (mask==1). */
+        int64_t mask_imm = 0;
+        if (band->b >= 0 && band->b < nv && is_const[band->b])
+            mask_imm = cval[band->b];
+        else
+            mask_imm = cval[band->a];
+        if (mask_imm != 1 && k != 0) continue;
         /* Truth of CBR(BAND) ≡ band != 0.  Swap when cmp is true for band==0. */
         int true_when_zero = (cmp->op == IR_EQ && k == 0)
                           || (cmp->op == IR_NE && k == 1);
