@@ -16669,6 +16669,153 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
 }
 
 
+
+
+/* Coalesce phi update `d = COPY t` onto `t = ADD d, m` (peeling COPY).
+ * Rewrites to `d = ADD d, m` and drops the COPY chain (ifconv odd:
+ * `a = a + (i & 7)` without a trailing mov).  ADD dst must be single-def;
+ * m must be single-def and non-const (skip mem2reg-style phi+phi adds).
+ * Mid COPY names may be multi-def across sibling arms — walk nearest
+ * in-block defs and only require add_dst uses to stay in-block. */
+static int opt_coalesce_inplace_phi_add(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, NULL, is_const, cval);
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    char *kill = xmalloc(fn->insts.len);
+    memset(kill, 0, fn->insts.len);
+    int changed = 0;
+    for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        for (size_t i = blk->start; i < blk->end; i++) {
+            IRInst *cp = &fn->insts.data[i];
+            if (cp->op != IR_COPY) continue;
+            IRValue d = cp->dst, t0 = cp->a;
+            if (d < 0 || d >= nv || t0 < 0 || t0 >= nv || d == t0) continue;
+            if (def_cnt[d] < 2) continue;
+            IRValue cur = t0;
+            size_t di = (size_t)-1;
+            IRInst *ad = NULL;
+            int peel_ok = 0;
+            size_t scan_before = i;
+            for (int hop = 0; hop < 6; hop++) {
+                if (cur < 0 || cur >= nv) break;
+                size_t ui = (size_t)-1;
+                for (size_t k = scan_before; k > blk->start; ) {
+                    k--;
+                    if (fn->insts.data[k].dst == cur) { ui = k; break; }
+                }
+                if (ui == (size_t)-1) break;
+                IRInst *u = &fn->insts.data[ui];
+                if (u->op == IR_COPY) {
+                    cur = u->a;
+                    scan_before = ui;
+                    continue;
+                }
+                if (u->op == IR_ADD && !u->is_float
+                    && (u->a == d || u->b == d)) {
+                    if (def_cnt[u->dst] != 1) break;
+                    di = ui;
+                    ad = u;
+                    peel_ok = 1;
+                }
+                break;
+            }
+            if (!peel_ok || !ad) continue;
+            IRValue m = (ad->a == d) ? ad->b : ad->a;
+            if (m < 0 || m >= nv || m == d) continue;
+            if (is_const[m] || def_cnt[m] != 1) continue;
+            /* m peels to BAND (ifconv odd: a += (i & K)). */
+            {
+                IRValue cur = m;
+                int saw_band = 0;
+                for (int hop = 0; hop < 6 && cur >= 0 && cur < nv; hop++) {
+                    size_t ui = (size_t)-1;
+                    for (size_t k = di + 1; k > blk->start; ) {
+                        k--;
+                        if (fn->insts.data[k].dst == cur) { ui = k; break; }
+                    }
+                    if (ui == (size_t)-1 && def_cnt[cur] == 1) {
+                        for (size_t k = 0; k < fn->insts.len; k++)
+                            if (fn->insts.data[k].dst == cur) { ui = k; break; }
+                    }
+                    if (ui == (size_t)-1) break;
+                    IRInst *md = &fn->insts.data[ui];
+                    if (md->op == IR_BAND && !md->is_float) {
+                        saw_band = 1; break;
+                    }
+                    if (md->op == IR_COPY) { cur = md->a; continue; }
+                    break;
+                }
+                if (!saw_band) continue;
+            }
+            IRValue add_dst = ad->dst;
+            /* Single-def add_dst: every use must be in this block. */
+            int bad = 0;
+            for (size_t j = 0; j < fn->insts.len && !bad; j++) {
+                if (j == i || j == di) continue;
+                IRInst *u = &fn->insts.data[j];
+                int hit = (u->a == add_dst);
+                if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                    && u->b == add_dst)
+                    hit = 1;
+                if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == add_dst)
+                    hit = 1;
+                if (hit && (j < blk->start || j >= blk->end)) bad = 1;
+            }
+            if (bad) continue;
+            int clash = 0;
+            for (size_t j = di + 1; j < i; j++)
+                if (fn->insts.data[j].dst == d) { clash = 1; break; }
+            if (clash) continue;
+            for (size_t j = di + 1; j < blk->end; j++) {
+                if (j == i) continue;
+                IRInst *u = &fn->insts.data[j];
+                if (u->a == add_dst || u->a == t0) u->a = d;
+                if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                    && (u->b == add_dst || u->b == t0))
+                    u->b = d;
+                if ((u->op == IR_SELECT || u->op == IR_RETURN)
+                    && (u->c == add_dst || u->c == t0))
+                    u->c = d;
+            }
+            if (ad->a != d) {
+                IRValue tmp = ad->a;
+                ad->a = ad->b;
+                ad->b = tmp;
+            }
+            ad->dst = d;
+            kill[i] = 1;
+            if (t0 != add_dst) {
+                for (size_t k = i; k > blk->start; ) {
+                    k--;
+                    IRInst *u = &fn->insts.data[k];
+                    if (u->dst != t0) continue;
+                    if (u->op == IR_COPY) kill[k] = 1;
+                    break;
+                }
+            }
+            changed = 1;
+            break;
+        }
+    }
+    free(def_cnt); free(is_const); free(cval); cfg_free(&cfg);
+    if (!changed) { free(kill); return 0; }
+    size_t w = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        if (kill[i]) continue;
+        if (w != i) fn->insts.data[w] = fn->insts.data[i];
+        w++;
+    }
+    fn->insts.len = w;
+    free(kill);
+    return 1;
+}
+
 /* When `d = XOR/ADD s, x` (or swapped) and s is a same-block single-def
  * BAND/etc used only here, retarget that def onto d so isel does
  * `mov d,i; and; xor` without a temp (gcc ifconv even arm). */
@@ -17281,6 +17428,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         for (int sc = 0; sc < 4 && opt_sink_cbr_block_copies(fn); sc++)
             scalar_opt_o1(fn);
         if (opt_fold_arm_header_copies(fn))
+            scalar_opt_o1(fn);
+        for (int ca = 0; ca < 4 && opt_coalesce_inplace_phi_add(fn); ca++)
             scalar_opt_o1(fn);
         for (int rt = 0; rt < 4 && opt_retarget_dying_operand_def(fn); rt++)
             ;
