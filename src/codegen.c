@@ -3704,9 +3704,11 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
         IRValue op_a = inst->a, op_b = inst->b;
         int ahome = gp_home(ra, op_a);
         int bhome = gp_home(ra, op_b);
+        /* i32 `a+b` into a third reg: prefer `add` (gcc -O1 cfg/sroa) over
+         * `lea`.  Keep lea for pointer-width address arithmetic. */
         if (!is_mul && !need_flags && inst->op == IR_ADD && dr >= 0 && ahome >= 0 && bhome >= 0
             && dr != ahome && dr != bhome
-            && (width == 4 || width == 8)
+            && width == 8
             && emit_lea_reg_reg(b, dr, ahome, bhome, width)) {
             return;
         }

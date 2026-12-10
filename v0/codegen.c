@@ -4319,7 +4319,7 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
         int bhome = gp_home(ra, op_b);
         if (!is_mul && !need_flags && inst->op == IR_ADD && dr >= 0 && ahome >= 0 && bhome >= 0
             && dr != ahome && dr != bhome
-            && (width == 4 || width == 8)
+            && width == 8
             && emit_lea_reg_reg(b, dr, ahome, bhome, width)) {
             return;
         }
