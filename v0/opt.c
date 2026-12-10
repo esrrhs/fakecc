@@ -11555,6 +11555,114 @@ static int opt_bit_ccp(IRFunction *fn) {
         }
         break;
     }
+    for (size_t bi = 0; !changed && bi < cfg.num; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        if (blk->end == 0) continue;
+        IRInst *term = &fn->insts.data[blk->end - 1];
+        if (term->op != IR_CBR || term->a < 0 || term->a >= nv) continue;
+        IRValue tval = term->a;
+        int bi_def = udef[tval];
+        int peel = 0;
+        while (bi_def >= 0 && peel++ < 4) {
+            const IRInst *d = &fn->insts.data[bi_def];
+            if (d->op == IR_COPY && d->a >= 0 && d->a < nv) {
+                tval = d->a;
+                bi_def = udef[tval];
+                continue;
+            }
+            break;
+        }
+        if (bi_def < 0) continue;
+        const IRInst *band = &fn->insts.data[bi_def];
+        if (band->op != IR_BAND || band->is_float) continue;
+        int64_t mask = 0;
+        int have_m = 0;
+        if (band->b >= 0 && band->b < nv && is_const[band->b]) {
+            mask = cval[band->b]; have_m = 1;
+        } else if (band->a >= 0 && band->a < nv && is_const[band->a]) {
+            mask = cval[band->a]; have_m = 1;
+        }
+        if (!have_m || mask != 1) continue;
+        int zblk = cfg_find_label(&cfg, term->b);
+        if (zblk < 0 || cfg.blocks[zblk].num_preds != 1) continue;
+        const CFGBlock *eb = &cfg.blocks[zblk];
+        IRValue band_dst = band->dst;
+        IRValue reps[2];
+        int nrep = 0;
+        reps[nrep++] = band_dst;
+        if (term->a != band_dst) reps[nrep++] = term->a;
+        int any = 0;
+        for (size_t i = eb->start; i < eb->end; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            for (int r = 0; r < nrep; r++) {
+                IRValue tv = reps[r];
+                if (in->dst == tv) continue;
+                if ((in->op != IR_LABEL && in->op != IR_BR && in->op != IR_ADDR
+                     && in->a == tv)
+                    || (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                        && in->b == tv)
+                    || ((in->op == IR_RETURN || in->op == IR_SELECT)
+                        && in->c == tv))
+                    any = 1;
+                if (in->op == IR_CALL || in->op == IR_ASM) {
+                    if (in->op == IR_CALL && in->call_callee == tv) any = 1;
+                    for (int k = 0; k < in->call_nargs; k++)
+                        if (in->call_args[k] == tv) any = 1;
+                }
+            }
+        }
+        {
+            int folded = 0;
+            for (size_t i = blk->start; i + 1 < blk->end; i++) {
+                IRInst *ad = &fn->insts.data[i];
+                if (ad->op != IR_ADD || ad->is_float) continue;
+                IRValue y = -1;
+                if (ad->a == band_dst) y = ad->b;
+                else if (ad->b == band_dst) y = ad->a;
+                else continue;
+                if (y < 0) continue;
+                int ok = 1, saw = 0;
+                for (size_t ui = 0; ui < fn->insts.len; ui++) {
+                    const IRInst *u = &fn->insts.data[ui];
+                    int uses = 0;
+                    if (u->op != IR_LABEL && u->op != IR_BR && u->op != IR_ADDR
+                        && u->a == ad->dst) uses = 1;
+                    if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                        && u->b == ad->dst) uses = 1;
+                    if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                        && u->c == ad->dst) uses = 1;
+                    if (u->op == IR_CALL || u->op == IR_ASM) {
+                        for (int k = 0; k < u->call_nargs; k++)
+                            if (u->call_args[k] == ad->dst) uses = 1;
+                    }
+                    if (!uses) continue;
+                    saw = 1;
+                    if (ui < eb->start || ui >= eb->end) { ok = 0; break; }
+                }
+                if (!ok || !saw) continue;
+                ad->op = IR_COPY;
+                ad->a = y;
+                ad->b = -1;
+                folded = 1;
+                changed = 1;
+            }
+            if (folded) break;
+        }
+        if (!any) continue;
+        size_t ins = eb->start;
+        if (ins < fn->insts.len && fn->insts.data[ins].op == IR_LABEL) ins++;
+        int w = opt_val_width(fn, band_dst);
+        IRValue z = o1_insert_const(fn, 0, w, 0, fn->loc, ins);
+        size_t endb = eb->end + 1;
+        if (endb > fn->insts.len) endb = fn->insts.len;
+        for (size_t i = ins + 1; i < endb; i++) {
+            for (int r = 0; r < nrep; r++) {
+                if (o1_replace_use_val(&fn->insts.data[i], reps[r], z))
+                    changed = 1;
+            }
+        }
+        break;
+    }
     runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
     cfg_free(&cfg);
     return changed;
@@ -11747,14 +11855,16 @@ static int opt_compare_elim(IRFunction *fn) {
         IRInst *cmp = &fn->insts.data[udef[cbr->a]];
         if ((cmp->op != IR_EQ && cmp->op != IR_NE) || cmp->is_float) continue;
         IRValue bandv = -1;
+        int64_t k = 0;
+        int have_k = 0;
         if (cmp->a >= 0 && cmp->a < nv && cmp->b >= 0 && cmp->b < nv
-            && is_const[cmp->b] && cval[cmp->b] == 1)
-            bandv = cmp->a;
-        else if (cmp->a >= 0 && cmp->a < nv && cmp->b >= 0 && cmp->b < nv
-                 && is_const[cmp->a] && cval[cmp->a] == 1)
-            bandv = cmp->b;
-        else
-            continue;
+            && is_const[cmp->b] && (cval[cmp->b] == 0 || cval[cmp->b] == 1)) {
+            bandv = cmp->a; k = cval[cmp->b]; have_k = 1;
+        } else if (cmp->a >= 0 && cmp->a < nv && cmp->b >= 0 && cmp->b < nv
+                   && is_const[cmp->a] && (cval[cmp->a] == 0 || cval[cmp->a] == 1)) {
+            bandv = cmp->b; k = cval[cmp->a]; have_k = 1;
+        }
+        if (!have_k) continue;
         if (bandv < 0 || bandv >= nv || udef[bandv] < 0 || def_cnt[bandv] != 1)
             continue;
         IRInst *band = &fn->insts.data[udef[bandv]];
@@ -11765,8 +11875,10 @@ static int opt_compare_elim(IRFunction *fn) {
         else if (band->a >= 0 && band->a < nv && is_const[band->a] && cval[band->a] == 1)
             mask1 = 1;
         if (!mask1) continue;
+        int true_when_zero = (cmp->op == IR_EQ && k == 0)
+                          || (cmp->op == IR_NE && k == 1);
         cbr->a = bandv;
-        if (cmp->op == IR_NE) {
+        if (true_when_zero) {
             int tmp = cbr->b;
             cbr->b = (int)cbr->imm;
             cbr->imm = tmp;

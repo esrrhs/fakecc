@@ -332,6 +332,15 @@ static void emit_test_r_w(Buffer *b, int r, int width) {
 }
 
 static void emit_test_imm_w(Buffer *b, int r, int32_t imm, int width) {
+    /* gcc compare-elim: `testb $1, %reg` for the common odd/even mask.
+     * Restrict to legacy low-byte regs (al/cl/dl/bl) — no REX.B/SIL/DIL. */
+    if (width >= 4 && imm == 1
+        && (r == REG_RAX || r == REG_RCX || r == REG_RDX || r == REG_RBX)) {
+        emit_byte(b, 0xF6);
+        emit_modrm(b, 3, 0, r);
+        emit_byte(b, 1);
+        return;
+    }
     emit_rex_if(b, alu_w64(width), 0, 0, r);
     emit_byte(b, 0xF7);
     emit_modrm(b, 3, 0, r);
@@ -9080,7 +9089,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int ai = -1;
             int inv = 0;
             if (fused_cmp_at[uj] < 0) {
-                if (cb->a >= 0 && cb->a < nvals_f && raw_uses[cb->a] == 1
+                /* Allow multi-use BAND(x,imm): still emit test $imm on x for
+                 * the CBR; only fused_skip the BAND when it is sole-use. */
+                if (cb->a >= 0 && cb->a < nvals_f && raw_uses[cb->a] >= 1
                     && value_unique_def(fn, cb->a) && ssa_def[cb->a] >= 0) {
                     int cand_ai = ssa_def[cb->a];
                     /* Allow trailing IR_COPY / IR_CONST (phi copies) between
@@ -9154,7 +9165,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             fused_cmp_at[uj] = -1;
             fused_test_at[uj] = ai;
             fused_inv_at[uj] = (char)inv;
-            fused_skip[ai] = 1;
+            /* Skip BAND only when the test fully replaces it. */
+            if (band->dst >= 0 && band->dst < nvals_f
+                && raw_uses[band->dst] == 1)
+                fused_skip[ai] = 1;
         }
         /* ADDO/SUBO/MULO → CBR: keep CF/OF and jcc (skip setcc+test when
          * the overflow bit only feeds the branch).  STORE of the wrapped
