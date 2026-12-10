@@ -14098,7 +14098,7 @@ static int opt_ivcanon(IRFunction *fn) {
     return changed;
 }
 
-/* Counted-loop with trip-only IV → countdown (gcc ivcanon / doloop).
+/* Trip-count loop → countdown (gcc ivcanon/doloop); non-empty single-block OK.
  * When a natural loop's only real work is `iv = iv + 1` with a const trip
  * count and the IV is otherwise unused, rewrite to `iv = N; iv = iv - 1;
  * cmp/jne` shape so codegen can emit sub/jne like gcc -O1. */
@@ -14115,6 +14115,17 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
     char *is_const = xmalloc((size_t)nv);
     int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
     opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int *use_cnt = xmalloc((size_t)nv * sizeof(int));
+    memset(use_cnt, 0, (size_t)nv * sizeof(int));
+    for (size_t ui = 0; ui < fn->insts.len; ui++) {
+        const IRInst *u = &fn->insts.data[ui];
+        if (u->op == IR_LABEL || u->op == IR_BR || u->op == IR_DBG_VALUE) continue;
+        if (u->op != IR_ADDR && u->a >= 0 && u->a < nv) use_cnt[u->a]++;
+        if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+            && u->b >= 0 && u->b < nv) use_cnt[u->b]++;
+        if ((u->op == IR_RETURN || u->op == IR_SELECT) && u->c >= 0 && u->c < nv)
+            use_cnt[u->c]++;
+    }
 
     /* Pre-find a sole-def CONST 0 width-4 to retarget compares. */
     int zero_v = -1;
@@ -14255,31 +14266,29 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
              * retarget to an existing sole-def zero CONST. */
             if (bound_const_i < 0 && zero_v < 0) { free(in_loop); continue; }
 
-            /* Allow a non-empty body when the IV is a pure trip counter:
-             * no body op (other than the IV add/copy/cmp/cbr) may read iv/nxt.
-             * Empty loops still qualify.  Matches gcc -O1 doloop on mem2reg. */
+            /* Non-empty body OK if IV is trip-only and the loop is a single
+             * block (header==latch).  Multi-block non-empty forms have been
+             * observed to miscompile stage2 when rewritten. */
+            int empty_ok = 1;
             int trip_only = 1;
-            for (size_t bi = 0; bi < cfg.num && trip_only; bi++) {
+            for (size_t bi = 0; bi < cfg.num; bi++) {
                 if (!in_loop[bi]) continue;
-                for (size_t i = cfg.blocks[bi].start;
-                     i < cfg.blocks[bi].end && trip_only; i++) {
+                for (size_t i = cfg.blocks[bi].start; i < cfg.blocks[bi].end; i++) {
                     const IRInst *in = &fn->insts.data[i];
-                    if (in->op == IR_LABEL || in->op == IR_BR
+                    if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_CBR
                         || in->op == IR_DBG_VALUE || in->op == IR_CONST)
                         continue;
                     if ((int)i == add_i || (int)i == copy_i || (int)i == cmp_i
                         || (int)i == cbr_i)
                         continue;
-                    if (in->op == IR_COPY && (in->dst == iv || in->a == iv
-                                              || in->a == nxt))
-                        continue;
+                    if (in->op == IR_COPY) continue;
                     if (in->op == IR_LT || in->op == IR_NE || in->op == IR_EQ)
                         continue;
-                    if (in->op == IR_CBR) continue;
-                    /* Body instruction: reject if it reads the trip IV. */
+                    empty_ok = 0;
+                    /* Body op: must not read iv/nxt for trip-only. */
                     if (in->op != IR_ADDR && (in->a == iv || in->a == nxt))
                         trip_only = 0;
-                    if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                    if (in->op != IR_CALL && in->op != IR_ASM
                         && (in->b == iv || in->b == nxt))
                         trip_only = 0;
                     if ((in->op == IR_SELECT || in->op == IR_RETURN)
@@ -14292,7 +14301,11 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
                     }
                 }
             }
-            if (!trip_only) { free(in_loop); continue; }
+            if (!empty_ok) {
+                if (!trip_only || header != (int)latch) {
+                    free(in_loop); continue;
+                }
+            }
 
             int iv_escapes = 0;
             for (size_t i = 0; i < fn->insts.len && !iv_escapes; i++) {
@@ -14318,12 +14331,15 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
             }
             if (iv_escapes) { free(in_loop); continue; }
 
-            /* Apply rewrite: init=N; latch becomes `iv = iv - 1` (SUB
-             * redefines iv, latch COPY removed); compare iv != 0. */
+            /* Apply rewrite: init=N; latch `iv = iv - 1`; compare iv != 0.
+             * Refuse to mutate a CONST that still has other uses. */
             {
                 IRInst *ic = &fn->insts.data[init_const_i];
-                if (ic->op == IR_CONST) ic->imm = bound;
-                else { free(in_loop); continue; }
+                if (ic->op != IR_CONST || ic->dst < 0 || ic->dst >= nv
+                    || use_cnt[ic->dst] != 1) {
+                    free(in_loop); continue;
+                }
+                ic->imm = bound;
             }
             {
                 IRInst *ad = &fn->insts.data[add_i];
@@ -14361,24 +14377,26 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
                 IRInst *cmp = &fn->insts.data[cmp_i];
                 cmp->a = iv;
                 cmp->op = IR_NE;
+                int ok = 0;
                 if (bound_const_i >= 0 && bound_const_i < (int)fn->insts.len) {
                     IRInst *bc = &fn->insts.data[bound_const_i];
-                    if (bc->op == IR_CONST) bc->imm = 0;
-                    else if (zero_v >= 0) cmp->b = zero_v;
-                } else if (zero_v >= 0) {
-                    cmp->b = zero_v;
-                } else if (cmp->b >= 0 && cmp->b < nv && udef[cmp->b] >= 0
-                           && udef[cmp->b] < (int)fn->insts.len) {
-                    IRInst *bc = &fn->insts.data[udef[cmp->b]];
-                    if (bc->op == IR_CONST && def_cnt[cmp->b] == 1)
+                    if (bc->op == IR_CONST && bc->dst >= 0 && bc->dst < nv
+                        && use_cnt[bc->dst] == 1) {
                         bc->imm = 0;
+                        ok = 1;
+                    }
                 }
+                if (!ok && zero_v >= 0) {
+                    cmp->b = zero_v;
+                    ok = 1;
+                }
+                if (!ok) { free(in_loop); continue; }
             }
             changed = 1;
             free(in_loop);
         }
     }
-    free(def_cnt); free(udef); free(is_const); free(cval);
+    free(use_cnt); free(def_cnt); free(udef); free(is_const); free(cval);
     domtree_free(&dt); cfg_free(&cfg);
     return changed;
 }
