@@ -18,18 +18,84 @@
 /* x86-64 machine-code emission primitives                             */
 /* ================================================================== */
 
-/* If the last instruction stored a spill slot from a register and nothing
- * has been emitted since, that register still holds the value. */
-static int spill_fwd_reg = -1;
-static int spill_fwd_off = 0;
+/* Spill-slot forward: after store_spill r → slot, r still holds the value
+ * until r is overwritten or the slot is stored again.  Multi-slot so a
+ * later store to another spill home does not drop an earlier forward.
+ * emit_byte still clears when !hold (safety net); helpers that write a GP
+ * dest hold across their own bytes then clobber only that dest. */
+#define SPILL_FWD_MAX 8
+static struct { int reg; int off; } spill_fwd[SPILL_FWD_MAX];
+static int spill_fwd_n = 0;
 static int spill_fwd_hold = 0;
 static int last_mov_dst = -1, last_mov_src = -1, last_mov_hold = 0;
 static size_t last_mov_at = 0;
 static int trunc_fwd_v = -1, trunc_fwd_reg = -1;
 
 static void spill_fwd_clear(void) {
-    if (!spill_fwd_hold) spill_fwd_reg = -1;
+    if (!spill_fwd_hold) spill_fwd_n = 0;
     if (!last_mov_hold) last_mov_dst = -1;
+}
+
+static void spill_fwd_clobber(int reg) {
+    if (reg < 0 || spill_fwd_n <= 0) return;
+    int w = 0;
+    for (int i = 0; i < spill_fwd_n; i++) {
+        if (spill_fwd[i].reg != reg)
+            spill_fwd[w++] = spill_fwd[i];
+    }
+    spill_fwd_n = w;
+}
+
+static void spill_fwd_note_store(int reg, int off) {
+    for (int i = 0; i < spill_fwd_n; i++) {
+        if (spill_fwd[i].off == off) {
+            spill_fwd[i].reg = reg;
+            return;
+        }
+    }
+    if (spill_fwd_n < SPILL_FWD_MAX) {
+        spill_fwd[spill_fwd_n].reg = reg;
+        spill_fwd[spill_fwd_n].off = off;
+        spill_fwd_n++;
+    } else {
+        /* Drop oldest; keep room for the new home. */
+        for (int i = 1; i < SPILL_FWD_MAX; i++)
+            spill_fwd[i - 1] = spill_fwd[i];
+        spill_fwd[SPILL_FWD_MAX - 1].reg = reg;
+        spill_fwd[SPILL_FWD_MAX - 1].off = off;
+    }
+}
+
+static int spill_fwd_find(int off) {
+    for (int i = 0; i < spill_fwd_n; i++) {
+        if (spill_fwd[i].off == off)
+            return spill_fwd[i].reg;
+    }
+    return -1;
+}
+
+/* Hold emit_byte's clear across a GP write, then drop forwards for dst. */
+static int spill_fwd_begin_dst(int dst) {
+    (void)dst;
+    int saved = spill_fwd_hold;
+    if (spill_fwd_n > 0) spill_fwd_hold = 1;
+    return saved;
+}
+
+static void spill_fwd_end_dst(int saved, int dst) {
+    spill_fwd_hold = saved;
+    spill_fwd_clobber(dst);
+}
+
+/* Hold across a flags-only / memory-only emit that does not write a GP. */
+static int spill_fwd_begin_keep(void) {
+    int saved = spill_fwd_hold;
+    if (spill_fwd_n > 0) spill_fwd_hold = 1;
+    return saved;
+}
+
+static void spill_fwd_end_keep(int saved) {
+    spill_fwd_hold = saved;
 }
 
 static void emit_byte(Buffer *b, uint8_t val) {
@@ -93,9 +159,17 @@ static void emit_mov_rr(Buffer *b, int dst, int src) {
     if (trunc_fwd_reg == dst) trunc_fwd_v = -1;
     last_mov_at = b->len;
     last_mov_hold = 1;
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x89);
     emit_modrm(b, 3, src, dst);
+    spill_fwd_end_dst(sf, dst);
+    /* Pure copy: retarget spill forwards from src to dst so a later
+     * clobber of src (common after store+copy) keeps the forward. */
+    for (int i = 0; i < spill_fwd_n; i++) {
+        if (spill_fwd[i].reg == src)
+            spill_fwd[i].reg = dst;
+    }
     last_mov_hold = 0;
     last_mov_dst = dst;
     last_mov_src = src;
@@ -111,6 +185,10 @@ static int peep_narrow_store_src(Buffer *b, int src, int width) {
         return src;
     if (last_mov_at <= b->len)
         b->len = last_mov_at;
+    /* Rewinding the mov undoes its clobber/retarget; drop forwards rather
+     * than try to reconstruct the pre-mov table. */
+    spill_fwd_hold = 0;
+    spill_fwd_n = 0;
     src = last_mov_src;
     last_mov_dst = -1;
     last_mov_src = -1;
@@ -119,32 +197,40 @@ static int peep_narrow_store_src(Buffer *b, int src, int width) {
 
 /* add %src, %dst  →  REX 01 [ModRM: reg=src, rm=dst, mod=11] */
 static void emit_add_rr(Buffer *b, int dst, int src) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x01);
     emit_modrm(b, 3, src, dst);
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* sub %src, %dst  →  REX 29 [ModRM: reg=src, rm=dst, mod=11] */
 static void emit_sub_rr(Buffer *b, int dst, int src) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x29);
     emit_modrm(b, 3, src, dst);
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* imul %src, %dst →  REX 0F AF [ModRM: reg=dst, rm=src, mod=11] */
 static void emit_imul_rr(Buffer *b, int dst, int src) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, dst, src);
     emit_byte(b, 0x0F);
     emit_byte(b, 0xAF);
     emit_modrm(b, 3, dst, src);
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* mov $imm32, %dst */
 static void emit_mov_imm(Buffer *b, int dst_reg, int32_t imm) {
+    int sf = spill_fwd_begin_dst(dst_reg);
     emit_rex_wrb(b, 1, 0, dst_reg);
     emit_byte(b, 0xC7);
     emit_modrm(b, 3, 0, dst_reg);
     emit_int32(b, imm);
+    spill_fwd_end_dst(sf, dst_reg);
 }
 
 /* movabs $imm64, %dst  →  REX.W B8+rd imm64.  The imm32 form sign-extends,
@@ -155,31 +241,39 @@ static void emit_mov_imm64(Buffer *b, int dst_reg, int64_t imm) {
         emit_mov_imm(b, dst_reg, (int32_t)imm);
         return;
     }
+    int sf = spill_fwd_begin_dst(dst_reg);
     emit_rex_wrb(b, 1, 0, dst_reg);
     emit_byte(b, (uint8_t)(0xB8 + (dst_reg & 7)));
     for (int i = 0; i < 8; i++)
         emit_byte(b, (uint8_t)(imm >> (i * 8)));
+    spill_fwd_end_dst(sf, dst_reg);
 }
 
 /* and %src, %dst  →  REX 21 [ModRM: reg=src, rm=dst, mod=11] */
 static void emit_and_rr(Buffer *b, int dst, int src) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x21);
     emit_modrm(b, 3, src, dst);
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* or %src, %dst  →  REX 09 [ModRM: reg=src, rm=dst, mod=11] */
 static void emit_or_rr(Buffer *b, int dst, int src) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x09);
     emit_modrm(b, 3, src, dst);
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* xor %src, %dst  →  REX 31 [ModRM: reg=src, rm=dst, mod=11] */
 static void emit_bitxor_rr(Buffer *b, int dst, int src) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x31);
     emit_modrm(b, 3, src, dst);
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* REX only when W is set or a high register is used.  gcc -O0 32-bit ops
@@ -197,20 +291,24 @@ static int alu_w64(int width) { return width >= 8 ? 1 : 0; }
 /* movl %src, %dst — 32-bit, zero-extends; REX for r8-r15. */
 static void emit_movl_rr(Buffer *b, int dst, int src) {
     if (dst == src) return;
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, 0, src, 0, dst);
     emit_byte(b, 0x89);
     emit_modrm(b, 3, src, dst);
+    spill_fwd_end_dst(sf, dst);
 }
 
 
 /* rol %cl, %dst — rotate through the native width, not a 64-bit shl/shr pair.
  * width 4 uses the 32-bit encoding so bits wrap at 32 (REX.W would wrap at 64). */
 static void emit_rol_rcx(Buffer *b, int dst, int width) {
+    int sf = spill_fwd_begin_dst(dst);
     if (width == 1) {
         uint8_t rex = 0x40 | ((dst & 8) >> 3);
         emit_byte(b, rex);
         emit_byte(b, 0xD2);
         emit_modrm(b, 3, 0, dst); /* /0 = ROL r/m8 */
+        spill_fwd_end_dst(sf, dst);
         return;
     }
     if (width == 2) emit_byte(b, 0x66);
@@ -218,14 +316,17 @@ static void emit_rol_rcx(Buffer *b, int dst, int width) {
     emit_rex_if(b, w64, 0, 0, dst);
     emit_byte(b, 0xD3);
     emit_modrm(b, 3, 0, dst); /* /0 = ROL */
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* Group-1 ALU: add/or/and/sub/xor r/m, r.  op is the primary opcode
  * (0x01 add, 0x09 or, 0x21 and, 0x29 sub, 0x31 xor). */
 static void emit_arith_rr_w(Buffer *b, uint8_t op, int dst, int src, int width) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, alu_w64(width), src, 0, dst);
     emit_byte(b, op);
     emit_modrm(b, 3, src, dst);
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* Group-1 ALU with sign-extended imm8 or imm32.  ext is the /digit
@@ -234,6 +335,7 @@ static void emit_arith_rr_w(Buffer *b, uint8_t op, int dst, int src, int width) 
  * byte alone (high bits unchanged), so emit xorb/orb like gcc -O1.  AND
  * must not use the byte form — it would clear bits 8+. */
 static void emit_arith_imm_w(Buffer *b, int ext, int dst, int32_t imm, int width) {
+    int sf = spill_fwd_begin_dst(dst);
     if ((ext == 6 || ext == 1) && width >= 4
         && (uint32_t)imm <= 0xffu) {
         /* 0x80 /ext ib on the low byte of dst. */
@@ -244,6 +346,7 @@ static void emit_arith_imm_w(Buffer *b, int ext, int dst, int32_t imm, int width
         emit_byte(b, 0x80);
         emit_modrm(b, 3, ext, dst);
         emit_byte(b, (uint8_t)imm);
+        spill_fwd_end_dst(sf, dst);
         return;
     }
     emit_rex_if(b, alu_w64(width), 0, 0, dst);
@@ -256,16 +359,20 @@ static void emit_arith_imm_w(Buffer *b, int ext, int dst, int32_t imm, int width
         emit_modrm(b, 3, ext, dst);
         emit_int32(b, imm);
     }
+    spill_fwd_end_dst(sf, dst);
 }
 
 static void emit_imul_rr_w(Buffer *b, int dst, int src, int width) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, alu_w64(width), dst, 0, src);
     emit_byte(b, 0x0F);
     emit_byte(b, 0xAF);
     emit_modrm(b, 3, dst, src);
+    spill_fwd_end_dst(sf, dst);
 }
 
 static void emit_imul_rri_w(Buffer *b, int dst, int src, int32_t imm, int width) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, alu_w64(width), dst, 0, src);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x6B);
@@ -276,6 +383,7 @@ static void emit_imul_rri_w(Buffer *b, int dst, int src, int32_t imm, int width)
         emit_modrm(b, 3, dst, src);
         emit_int32(b, imm);
     }
+    spill_fwd_end_dst(sf, dst);
 }
 
 static void emit_imul_imm_w(Buffer *b, int dst, int32_t imm, int width) {
@@ -283,19 +391,24 @@ static void emit_imul_imm_w(Buffer *b, int dst, int32_t imm, int width) {
 }
 
 static void emit_unary_f7_w(Buffer *b, int ext, int dst, int width) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, alu_w64(width), 0, 0, dst);
     emit_byte(b, 0xF7);
     emit_modrm(b, 3, ext, dst);
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* Shift/rotate r/m, %cl.  ext: 0 rol, 4 shl, 5 shr, 7 sar. */
 static void emit_shift_cl_w(Buffer *b, int ext, int dst, int width) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, alu_w64(width), 0, 0, dst);
     emit_byte(b, 0xD3);
     emit_modrm(b, 3, ext, dst);
+    spill_fwd_end_dst(sf, dst);
 }
 
 static void emit_shift_imm_w(Buffer *b, int ext, int dst, int imm, int width) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, alu_w64(width), 0, 0, dst);
     int mask = alu_w64(width) ? 63 : 31;
     imm &= mask;
@@ -307,6 +420,7 @@ static void emit_shift_imm_w(Buffer *b, int ext, int dst, int imm, int width) {
         emit_modrm(b, 3, ext, dst);
         emit_byte(b, (uint8_t)imm);
     }
+    spill_fwd_end_dst(sf, dst);
 }
 
 static void emit_cmp_rr_w(Buffer *b, int dst, int src, int width) {
@@ -368,43 +482,58 @@ static void emit_test_imm_w(Buffer *b, int r, int32_t imm, int width) {
 }
 
 static void emit_cmov_rr_w(Buffer *b, uint8_t cc, int dst, int src, int width) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, alu_w64(width), dst, 0, src);
     emit_byte(b, 0x0F);
     emit_byte(b, (uint8_t)(0x40 | (cc & 0x0F)));
     emit_modrm(b, 3, dst, src);
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* movl $imm32, %dst — 5 bytes, zero-extends to 64.  gcc -O0 form for int. */
 static void emit_mov_imm32(Buffer *b, int dst, int32_t imm) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, 0, 0, 0, dst);
     emit_byte(b, (uint8_t)(0xB8 + (dst & 7)));
     emit_int32(b, imm);
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* cqto */
-static void emit_cqto(Buffer *b) { emit_rex_w(b); emit_byte(b, 0x99); }
+static void emit_cqto(Buffer *b) {
+    int sf = spill_fwd_begin_dst(REG_RDX);
+    emit_rex_w(b); emit_byte(b, 0x99);
+    spill_fwd_end_dst(sf, REG_RDX);
+}
 
 /* idiv %rcx */
 static void emit_idiv_rcx(Buffer *b) {
+    int sf = spill_fwd_begin_dst(REG_RAX);
     emit_rex_w(b);
     emit_byte(b, 0xF7);
     emit_byte(b, 0xF9);
+    spill_fwd_end_dst(sf, REG_RAX);
+    spill_fwd_clobber(REG_RDX);
 }
 
 /* cmp $imm32, %reg  →  REX 81 [ModRM: /7, mod=11, rm=reg] imm32 */
 static void emit_cmp_imm32(Buffer *b, int reg, int32_t imm) {
+    int sfk = spill_fwd_begin_keep();
     emit_rex_wrb(b, 1, 0, reg);
     emit_byte(b, 0x81);
     emit_modrm(b, 3, 7, reg);
     emit_int32(b, imm);
+    spill_fwd_end_keep(sfk);
 }
 
 /* add $imm32, %reg  →  REX 81 [ModRM: /0, mod=11, rm=reg] imm32 */
 static void emit_add_imm32(Buffer *b, int reg, int32_t imm) {
+    int sf = spill_fwd_begin_dst(reg);
     emit_rex_wrb(b, 1, 0, reg);
     emit_byte(b, 0x81);
     emit_modrm(b, 3, 0, reg);
     emit_int32(b, imm);
+    spill_fwd_end_dst(sf, reg);
 }
 
 /* Emit `movq %fs:0, %dst` — load the thread pointer from %fs segment base.
@@ -560,28 +689,34 @@ static void patch_rel32(Buffer *b, size_t patch_off, size_t target_off) {
 
 /* test %r, %r  →  REX 85 [ModRM: reg=r, rm=r, mod=11] — sets ZF if r == 0 */
 static void emit_test_rr(Buffer *b, int r) {
+    int sfk = spill_fwd_begin_keep();
     emit_rex_wrb(b, 1, r, r);
     emit_byte(b, 0x85);
     emit_modrm(b, 3, r, r);
+    spill_fwd_end_keep(sfk);
 }
 
 /* setcc %r (low 8 bits).  Encoded: 0F 9x [ModRM: mod=11, reg=0, rm=r].
  * Uses no REX-W (byte op); needs REX (no W) if r >= 4 to avoid AH/BH/CH/DH.
  * We emit REX (0x40) unconditionally for low-8 regs, and REX.B (0x41) for r8-r15. */
 static void emit_setcc_r(Buffer *b, uint8_t cc_opcode, int r) {
+    int sf = spill_fwd_begin_dst(r);
     /* Need REX to force sil/dil/bpl/spl for regs 4-7, and REX.B for r8-r15. */
     uint8_t rex = 0x40 | ((r & 8) >> 3);
     emit_byte(b, rex);
     emit_byte(b, 0x0F);
     emit_byte(b, cc_opcode);
     emit_modrm(b, 3, 0, r & 7);
+    spill_fwd_end_dst(sf, r);
 }
 
 /* xor %r, %r  →  REX 31 [ModRM: reg=r, rm=r, mod=11] — zero r */
 static void emit_xor_rr(Buffer *b, int r) {
+    int sf = spill_fwd_begin_dst(r);
     emit_rex_wrb(b, 1, r, r);
     emit_byte(b, 0x31);
     emit_modrm(b, 3, r, r);
+    spill_fwd_end_dst(sf, r);
 }
 
 /* ---- SSE scalar emitters ---------------------------------------- */
@@ -1043,8 +1178,10 @@ static void emit_push_r(Buffer *b, int r) {
 
 /* pop %r  →  58+r  (with REX.B for r8-r15) */
 static void emit_pop_r(Buffer *b, int r) {
+    int sf = spill_fwd_begin_dst(r);
     if (r >= 8) emit_byte(b, 0x41);
     emit_byte(b, (uint8_t)(0x58 | (r & 7)));
+    spill_fwd_end_dst(sf, r);
     curr_rsp_delta -= 8;
 }
 
@@ -1101,6 +1238,8 @@ static void emit_xmm_pop(Buffer *b, int xmm, int nbytes) {
 
 /* call rel32  →  E8 rel32.  Returns offset of the rel32 field for patching. */
 static size_t emit_call_rel32(Buffer *b) {
+    spill_fwd_hold = 0;
+    spill_fwd_n = 0;
     emit_byte(b, 0xE8);
     size_t patch = b->len;
     emit_int32(b, 0);
@@ -1110,6 +1249,8 @@ static size_t emit_call_rel32(Buffer *b) {
 /* call *%reg  →  FF /2 [ModRM: mod=11, reg=2, rm=reg].  Indirect call through
  * a register holding a function pointer.  REX.B (0x41) for reg >= 8. */
 static void emit_indirect_call(Buffer *b, int reg) {
+    spill_fwd_hold = 0;
+    spill_fwd_n = 0;
     if (reg >= 8) emit_byte(b, 0x41);  /* REX.B */
     emit_byte(b, 0xFF);
     emit_modrm(b, 3, 2, reg & 7);
@@ -1601,18 +1742,22 @@ static void emit_lea_rsp0(Buffer *b, int dst) {
 
 /* shr $imm8, %dst  →  REX C1 /5 ib */
 static void emit_shr_imm8(Buffer *b, int dst, uint8_t imm) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, 0, dst);
     emit_byte(b, 0xC1);
     emit_modrm(b, 3, 5, dst);
     emit_byte(b, imm);
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* and $imm32, %dst  →  REX 81 /4 id */
 static void emit_and_imm32(Buffer *b, int dst, int32_t imm) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, 0, dst);
     emit_byte(b, 0x81);
     emit_modrm(b, 3, 4, dst);
     emit_int32(b, imm);
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* Load the integer in GP register `src` into long-double value `dst`'s slot
@@ -1713,40 +1858,44 @@ static int frame_reg_for(int *off) {
 static void emit_store_spill(Buffer *b, int reg, int off) {
     int base = REG_RBP, aoff = off;
     frame_base_off(&base, &aoff);
-    spill_fwd_hold = 1;
+    int sf = spill_fwd_begin_keep();
     emit_rex_wrb(b, 1, reg, base);
     emit_byte(b, 0x89);
     emit_modrm_disp(b, reg, base, aoff);
-    spill_fwd_hold = 0;
-    spill_fwd_reg = reg;
-    spill_fwd_off = off;
+    spill_fwd_end_keep(sf);
+    spill_fwd_note_store(reg, off);
 }
 
 static void emit_load_spill(Buffer *b, int reg, int off) {
-    if (spill_fwd_reg >= 0 && spill_fwd_off == off) {
-        int src = spill_fwd_reg;
+    int src = spill_fwd_find(off);
+    if (src >= 0) {
         if (reg != src) {
             emit_mov_rr(b, reg, src);
             /* Both src and reg hold the value; track reg so a later
              * ensure into the same temp is a no-op after a non-clobbering
              * lea (held below). */
-            spill_fwd_reg = reg;
+            spill_fwd_note_store(reg, off);
         }
         return;
     }
     int base = REG_RBP, aoff = off;
     frame_base_off(&base, &aoff);
+    int sf = spill_fwd_begin_dst(reg);
     emit_rex_wrb(b, 1, reg, base);
     emit_byte(b, 0x8B);
     emit_modrm_disp(b, reg, base, aoff);
+    spill_fwd_end_dst(sf, reg);
+    spill_fwd_note_store(reg, off);
 }
 
 static void emit_lea_rbp(Buffer *b, int dst, int off) {
     int base = REG_RBP;
     frame_base_off(&base, &off);
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, dst, base);
     emit_byte(b, 0x8D);
     emit_modrm_disp(b, dst, base, off);
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* lea dst, disp(base) — 32-bit/64-bit address math for x+imm when dst != base.
@@ -1755,6 +1904,7 @@ static void emit_lea_rbp(Buffer *b, int dst, int off) {
 static int emit_lea_reg_disp(Buffer *b, int dst, int base, int32_t disp, int width) {
     if (base == REG_RSP || base == REG_RBP) return 0;
     int w64 = alu_w64(width);
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, w64, dst, 0, base);
     emit_byte(b, 0x8D);
     if ((base & 7) == 4) { /* r12: needs SIB byte 0x24 */
@@ -1770,6 +1920,7 @@ static int emit_lea_reg_disp(Buffer *b, int dst, int base, int32_t disp, int wid
             emit_byte(b, 0x24);
             emit_int32(b, disp);
         }
+        spill_fwd_end_dst(sf, dst);
         return 1;
     }
     if (disp == 0 && (base & 7) != 5) {
@@ -1781,6 +1932,7 @@ static int emit_lea_reg_disp(Buffer *b, int dst, int base, int32_t disp, int wid
         emit_modrm(b, 2, dst, base);
         emit_int32(b, disp);
     }
+    spill_fwd_end_dst(sf, dst);
     return 1;
 }
 
@@ -1792,9 +1944,7 @@ static int emit_lea_reg_reg(Buffer *b, int dst, int r1, int r2, int width) {
     if ((r1 & 7) == 5 && (r2 & 7) != 5) { int t = r1; r1 = r2; r2 = t; }
     int w64 = alu_w64(width);
     int addr32 = (width == 4);
-    int hold = (spill_fwd_reg >= 0 && dst != spill_fwd_reg);
-    int saved_hold = spill_fwd_hold;
-    if (hold) spill_fwd_hold = 1;
+    int sf = spill_fwd_begin_dst(dst);
     if (addr32)
         emit_byte(b, 0x67);
     emit_rex_if(b, w64, dst, r2, r1);
@@ -1807,8 +1957,7 @@ static int emit_lea_reg_reg(Buffer *b, int dst, int r1, int r2, int width) {
         emit_modrm(b, 0, dst, 4);
         emit_byte(b, (uint8_t)(((r2 & 7) << 3) | (r1 & 7)));
     }
-    spill_fwd_hold = saved_hold;
-    if (dst == spill_fwd_reg) spill_fwd_reg = -1;
+    spill_fwd_end_dst(sf, dst);
     return 1;
 }
 
@@ -1826,16 +1975,13 @@ static int emit_lea_sib(Buffer *b, int dst, int base, int index, int scale2,
      * address-size override so the SIB sum is eax+ecx-style. */
     int w64 = alu_w64(width);
     int addr32 = (width == 4);
-    int hold = (spill_fwd_reg >= 0 && dst != spill_fwd_reg);
-    int saved_hold = spill_fwd_hold;
-    if (hold) spill_fwd_hold = 1;
+    int sf = spill_fwd_begin_dst(dst);
     if (addr32)
         emit_byte(b, 0x67);
     emit_rex_if(b, w64, dst, index, base);
     emit_byte(b, 0x8D);
     emit_modrm_sib_disp(b, dst, base, index, scale2, (int)disp);
-    spill_fwd_hold = saved_hold;
-    if (dst == spill_fwd_reg) spill_fwd_reg = -1;
+    spill_fwd_end_dst(sf, dst);
     return 1;
 }
 
@@ -1843,11 +1989,13 @@ static int emit_lea_sib(Buffer *b, int dst, int base, int index, int scale2,
 /* lea dst_reg, [rip + disp32]  →  REX.W 8D [ModRM: mod=00 reg=dst rm=5] disp32.
  * Returns the file offset of the rel32 slot (caller records for later patch). */
 static size_t emit_lea_rip(Buffer *b, int dst) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, dst, 0 /* B doesn't matter — rm=5 encodes RIP */);
     emit_byte(b, 0x8D);
     emit_modrm(b, 0, dst & 7, 5);
     size_t patch = b->len;
     emit_int32(b, 0);
+    spill_fwd_end_dst(sf, dst);
     return patch;
 }
 
@@ -2050,6 +2198,7 @@ static void emit_sse_psrlw8(Buffer *b, int xmm) {
 /* mov [ptr_reg], src_reg — store `width` low bytes of src to memory pointed by ptr. */
 static void emit_store_via_ptr(Buffer *b, int ptr, int src, int width) {
     src = peep_narrow_store_src(b, src, width);
+    int sfk = spill_fwd_begin_keep();
     switch (width) {
     case 1: {
         uint8_t rex = 0x40 | ((src & 8) >> 1) | ((ptr & 8) >> 3);
@@ -2076,6 +2225,7 @@ static void emit_store_via_ptr(Buffer *b, int ptr, int src, int width) {
         emit_modrm_indirect(b, src, ptr);
         break;
     }
+    spill_fwd_end_keep(sfk);
 }
 
 /* ModRM for [base+off]. Always uses a displacement (mod=01/10) so rbp
@@ -2098,6 +2248,7 @@ static void emit_modrm_disp(Buffer *b, int reg_field, int base, int off) {
  * into a gcc-O0-style `mov eax, [rbp-4]`. */
 static void emit_load_disp(Buffer *b, int dst, int base, int off, int width, int is_unsigned) {
     frame_base_off(&base, &off);
+    int sf = spill_fwd_begin_dst(dst);
     switch (width) {
     case 1:
         emit_rex_wrb(b, 1, dst, base);
@@ -2125,11 +2276,13 @@ static void emit_load_disp(Buffer *b, int dst, int base, int off, int width, int
         emit_modrm_disp(b, dst, base, off);
         break;
     }
+    spill_fwd_end_dst(sf, dst);
 }
 
 static void emit_store_disp(Buffer *b, int base, int src, int off, int width) {
     src = peep_narrow_store_src(b, src, width);
     frame_base_off(&base, &off);
+    int sfk = spill_fwd_begin_keep();
     switch (width) {
     case 1: {
         uint8_t rex = 0x40 | ((src & 8) >> 1) | ((base & 8) >> 3);
@@ -2156,12 +2309,14 @@ static void emit_store_disp(Buffer *b, int base, int src, int off, int width) {
         emit_modrm_disp(b, src, base, off);
         break;
     }
+    spill_fwd_end_keep(sfk);
 }
 
 /* addl/subl/… $imm, off(%rbp) for 32-bit stack slots (gcc -O0 i++). */
 static void emit_arith_imm32_disp(Buffer *b, int ext, int base, int32_t imm,
                                   int off) {
     frame_base_off(&base, &off);
+    int sfk = spill_fwd_begin_keep();
     if (base >= 8) emit_byte(b, 0x41);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -2172,6 +2327,7 @@ static void emit_arith_imm32_disp(Buffer *b, int ext, int base, int32_t imm,
         emit_modrm_disp(b, ext, base, off);
         emit_int32(b, imm);
     }
+    spill_fwd_end_keep(sfk);
 }
 
 /* addl/xorl %src, off(%base) — 32-bit.  op: 0x01 add, 0x31 xor. */
@@ -2588,6 +2744,7 @@ static void emit_x87_fstpt_disp(Buffer *b, int base, int off) {
 
 /* Load from [ptr_reg] into dst_reg. If width < 8, sign/zero-extend. */
 static void emit_load_via_ptr(Buffer *b, int dst, int ptr, int width, int is_unsigned) {
+    int sf = spill_fwd_begin_dst(dst);
     switch (width) {
     case 1:
         emit_rex_wrb(b, 1, dst, ptr);
@@ -2613,6 +2770,7 @@ static void emit_load_via_ptr(Buffer *b, int dst, int ptr, int width, int is_uns
         emit_modrm_indirect(b, dst, ptr);
         break;
     }
+    spill_fwd_end_dst(sf, dst);
 }
 
 /* SIB [base+index*2^scale+off].  r13/rbp (rm=5) always take a disp. */
@@ -2629,9 +2787,11 @@ static void emit_modrm_sib_disp(Buffer *b, int reg_field, int base, int index,
     else if (mod == 2) emit_int32(b, off);
 }
 
+
 static void emit_load_sib(Buffer *b, int dst, int base, int index, int scale2,
                           int off, int width, int is_unsigned) {
     frame_base_off(&base, &off);
+    int sf = spill_fwd_begin_dst(dst);
     switch (width) {
     case 1:
         emit_rex_if(b, 1, dst, index, base);
@@ -2657,12 +2817,14 @@ static void emit_load_sib(Buffer *b, int dst, int base, int index, int scale2,
         emit_modrm_sib_disp(b, dst, base, index, scale2, off);
         break;
     }
+    spill_fwd_end_dst(sf, dst);
 }
 
 static void emit_store_sib(Buffer *b, int base, int index, int scale2,
                            int off, int src, int width) {
     src = peep_narrow_store_src(b, src, width);
     frame_base_off(&base, &off);
+    int sfk = spill_fwd_begin_keep();
     switch (width) {
     case 1: {
         uint8_t rex = 0x40 | ((src & 8) >> 1) | ((index & 8) >> 2) | ((base & 8) >> 3);
@@ -2689,6 +2851,7 @@ static void emit_store_sib(Buffer *b, int base, int index, int scale2,
         emit_modrm_sib_disp(b, src, base, index, scale2, off);
         break;
     }
+    spill_fwd_end_keep(sfk);
 }
 
 /* movsd/ss xmm, [base+index*2^scale+off] — gcc -O0 stack-array float load. */
@@ -2766,9 +2929,7 @@ static size_t emit_sse_store_abs32(Buffer *b, int src, int index, int scale2,
 /* lea dst, symb(%index) / symb(,%index,2^scale2) / symb — same forms as
  * emit_load_abs32 but with opcode 8D.  Returns disp32 patch offset. */
 static size_t emit_lea_abs32(Buffer *b, int dst, int index, int scale2) {
-    int hold = (spill_fwd_reg >= 0 && dst != spill_fwd_reg);
-    int saved_hold = spill_fwd_hold;
-    if (hold) spill_fwd_hold = 1;
+    int sf = spill_fwd_begin_dst(dst);
     if (index >= 0 && scale2 == 0 && (index & 7) != 4) {
         emit_rex_if(b, 1, dst, 0, index);
         emit_byte(b, 0x8D);
@@ -2783,8 +2944,7 @@ static size_t emit_lea_abs32(Buffer *b, int dst, int index, int scale2) {
     }
     size_t patch = b->len;
     emit_int32(b, 0);
-    spill_fwd_hold = saved_hold;
-    if (dst == spill_fwd_reg) spill_fwd_reg = -1;
+    spill_fwd_end_dst(sf, dst);
     return patch;
 }
 
@@ -2796,6 +2956,7 @@ static size_t emit_load_abs32(Buffer *b, int dst, int index, int scale2,
      * emit_load_disp.  Narrowing to movsbl/movswl when the SSA dest is
      * 1-4 bytes leaves the upper 32 bits zero, which is wrong when that
      * value is later used as i64 (e.g. (unsigned long long)(signed char)). */
+    int sf = spill_fwd_begin_dst(dst);
     int op_w = (width == 1 || width == 2) ? (is_unsigned ? 0 : 1)
                                           : (width >= 8 ? 1 : 0);
     uint8_t op = 0x8B;
@@ -2829,6 +2990,7 @@ static size_t emit_load_abs32(Buffer *b, int dst, int index, int scale2,
     }
     size_t patch = b->len;
     emit_int32(b, 0);
+    spill_fwd_end_dst(sf, dst);
     return patch;
 }
 
@@ -8455,7 +8617,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         const RAResult *ra_xmm = (const RAResult *)fn->ra_xmm;
         curr_fn = fn;
         curr_out = out;
-        spill_fwd_reg = -1;
+        spill_fwd_n = 0;
+        spill_fwd_hold = 0;
         last_mov_dst = -1;
         trunc_fwd_v = -1;
         trunc_fwd_reg = -1;
