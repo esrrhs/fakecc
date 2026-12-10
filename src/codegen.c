@@ -24,6 +24,7 @@ static int spill_fwd_reg = -1;
 static int spill_fwd_off = 0;
 static int spill_fwd_hold = 0;
 static int last_mov_dst = -1, last_mov_src = -1, last_mov_hold = 0;
+static size_t last_mov_at = 0;
 static int trunc_fwd_v = -1, trunc_fwd_reg = -1;
 
 static void spill_fwd_clear(void) {
@@ -90,6 +91,7 @@ static void emit_mov_rr(Buffer *b, int dst, int src) {
     if (dst == src) return;
     if (last_mov_dst == dst && last_mov_src == src) return;
     if (trunc_fwd_reg == dst) trunc_fwd_v = -1;
+    last_mov_at = b->len;
     last_mov_hold = 1;
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x89);
@@ -97,6 +99,22 @@ static void emit_mov_rr(Buffer *b, int dst, int src) {
     last_mov_hold = 0;
     last_mov_dst = dst;
     last_mov_src = src;
+}
+
+/* mov A,B ; mov Bl, mem  →  mov Al, mem when the mov is still the last
+ * emitted instruction (ADDR between TRUNC and STORE was folded into the
+ * store addressing mode). Safer than widening IR-level trunc_fwd across
+ * non-adjacent ops. */
+static int peep_narrow_store_src(Buffer *b, int src, int width) {
+    if ((width != 1 && width != 2) || last_mov_dst < 0 || src != last_mov_dst
+        || last_mov_src < 0 || last_mov_src == src)
+        return src;
+    if (last_mov_at <= b->len)
+        b->len = last_mov_at;
+    src = last_mov_src;
+    last_mov_dst = -1;
+    last_mov_src = -1;
+    return src;
 }
 
 /* add %src, %dst  →  REX 01 [ModRM: reg=src, rm=dst, mod=11] */
@@ -1708,8 +1726,11 @@ static void emit_load_spill(Buffer *b, int reg, int off) {
     if (spill_fwd_reg >= 0 && spill_fwd_off == off) {
         int src = spill_fwd_reg;
         if (reg != src) {
-            spill_fwd_reg = -1;
             emit_mov_rr(b, reg, src);
+            /* Both src and reg hold the value; track reg so a later
+             * ensure into the same temp is a no-op after a non-clobbering
+             * lea (held below). */
+            spill_fwd_reg = reg;
         }
         return;
     }
@@ -1795,11 +1816,16 @@ static int emit_lea_sib(Buffer *b, int dst, int base, int index, int scale2,
      * address-size override so the SIB sum is eax+ecx-style. */
     int w64 = alu_w64(width);
     int addr32 = (width == 4);
+    int hold = (spill_fwd_reg >= 0 && dst != spill_fwd_reg);
+    int saved_hold = spill_fwd_hold;
+    if (hold) spill_fwd_hold = 1;
     if (addr32)
         emit_byte(b, 0x67);
     emit_rex_if(b, w64, dst, index, base);
     emit_byte(b, 0x8D);
     emit_modrm_sib_disp(b, dst, base, index, scale2, (int)disp);
+    spill_fwd_hold = saved_hold;
+    if (dst == spill_fwd_reg) spill_fwd_reg = -1;
     return 1;
 }
 
@@ -2013,6 +2039,7 @@ static void emit_sse_psrlw8(Buffer *b, int xmm) {
 
 /* mov [ptr_reg], src_reg — store `width` low bytes of src to memory pointed by ptr. */
 static void emit_store_via_ptr(Buffer *b, int ptr, int src, int width) {
+    src = peep_narrow_store_src(b, src, width);
     switch (width) {
     case 1: {
         uint8_t rex = 0x40 | ((src & 8) >> 1) | ((ptr & 8) >> 3);
@@ -2091,6 +2118,7 @@ static void emit_load_disp(Buffer *b, int dst, int base, int off, int width, int
 }
 
 static void emit_store_disp(Buffer *b, int base, int src, int off, int width) {
+    src = peep_narrow_store_src(b, src, width);
     frame_base_off(&base, &off);
     switch (width) {
     case 1: {
@@ -2623,6 +2651,7 @@ static void emit_load_sib(Buffer *b, int dst, int base, int index, int scale2,
 
 static void emit_store_sib(Buffer *b, int base, int index, int scale2,
                            int off, int src, int width) {
+    src = peep_narrow_store_src(b, src, width);
     frame_base_off(&base, &off);
     switch (width) {
     case 1: {
@@ -2727,6 +2756,9 @@ static size_t emit_sse_store_abs32(Buffer *b, int src, int index, int scale2,
 /* lea dst, symb(%index) / symb(,%index,2^scale2) / symb — same forms as
  * emit_load_abs32 but with opcode 8D.  Returns disp32 patch offset. */
 static size_t emit_lea_abs32(Buffer *b, int dst, int index, int scale2) {
+    int hold = (spill_fwd_reg >= 0 && dst != spill_fwd_reg);
+    int saved_hold = spill_fwd_hold;
+    if (hold) spill_fwd_hold = 1;
     if (index >= 0 && scale2 == 0 && (index & 7) != 4) {
         emit_rex_if(b, 1, dst, 0, index);
         emit_byte(b, 0x8D);
@@ -2741,6 +2773,8 @@ static size_t emit_lea_abs32(Buffer *b, int dst, int index, int scale2) {
     }
     size_t patch = b->len;
     emit_int32(b, 0);
+    spill_fwd_hold = saved_hold;
+    if (dst == spill_fwd_reg) spill_fwd_reg = -1;
     return patch;
 }
 
@@ -2834,6 +2868,7 @@ static size_t emit_store_imm_abs32(Buffer *b, int32_t imm, int index,
 
 static size_t emit_store_abs32(Buffer *b, int src, int index, int scale2,
                                int width) {
+    src = peep_narrow_store_src(b, src, width);
     if (index >= 0 && scale2 == 0 && (index & 7) != 4) {
         switch (width) {
         case 1: {
