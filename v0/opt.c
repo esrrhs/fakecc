@@ -5877,6 +5877,21 @@ static int opt_licm_pure_call(IRModule *ir, IRFunction *fn) {
                     IRInst *call = &fn->insts.data[ii];
                     if (call->op != IR_CALL) continue;
                     if (call->is_volatile) continue;
+                    const char *cname = call->call_name;
+                    int did_devirt = 0;
+                    if (call->call_callee >= 0) {
+                        const char *resolved = licm_resolve_static_fp(
+                            ir, fn, udef, is_const, cval, call->call_callee);
+                        if (!resolved) continue;
+                        if (call->call_name) runtime.free(call->call_name);
+                        call->call_name = xstrdup(resolved);
+                        call->call_callee = -1;
+                        cname = call->call_name;
+                        did_devirt = 1;
+                        pass_changed = 1;
+                        total_changed = 1;
+                    }
+                    if (!cname) continue;
                     if (call->dst >= 0) {
                         if (opt_val_float(fn, call->dst) || opt_val_is_ld(fn, call->dst))
                             continue;
@@ -5885,16 +5900,6 @@ static int opt_licm_pure_call(IRModule *ir, IRFunction *fn) {
                     }
                     if (call->dst < 0 && (call->a >= 0 || call->x87_pair || call->imm != 0))
                         continue;
-                    const char *cname = call->call_name;
-                    int did_devirt = 0;
-                    if (call->call_callee >= 0) {
-                        const char *resolved = licm_resolve_static_fp(
-                            ir, fn, udef, is_const, cval, call->call_callee);
-                        if (!resolved) continue;
-                        cname = resolved;
-                        did_devirt = 1;
-                    }
-                    if (!cname) continue;
                     const IRFunction *callee = licm_find_fn(ir, cname);
                     if (!callee || !licm_fn_is_pure(callee)) continue;
                     char *need_hoist = xmalloc(fn->insts.len);

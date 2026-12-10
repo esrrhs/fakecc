@@ -4614,8 +4614,9 @@ static int64_t opt_loop_latch_trips(IRFunction *fn, const CFG *cfg, const DomTre
 /* gcc -O1 runs -ftree-loop-im with -fipa-pure-const: a call whose    */
 /* callee is pure and whose arguments are loop-invariant moves to the */
 /* preheader.  A call through a static function pointer that is       */
-/* initialized to a function and never stored is first converted to a */
-/* direct call.  When the call result is only accumulated by integer  */
+/* initialized to a function and never stored is converted to a       */
+/* direct call in place even when args vary (so the call stays in the */
+/* loop).  When the call result is only accumulated by integer        */
 /* addition into a loop-carried sum, the trip count is a known        */
 /* constant, the loop has a single exit edge, and no other            */
 /* loop-defined value is live outside, replace the repeated add with  */
@@ -5050,27 +5051,40 @@ static int opt_licm_pure_call(IRModule *ir, IRFunction *fn) {
                     IRInst *call = &fn->insts.data[ii];
                     if (call->op != IR_CALL) continue;
                     if (call->is_volatile) continue;
-                    /* Only scalar integer/pointer results (or void). */
-                    if (call->dst >= 0) {
-                        if (opt_val_float(fn, call->dst) || opt_val_is_ld(fn, call->dst))
-                            continue;
-                        int w = call->width > 0 ? call->width : opt_val_width(fn, call->dst);
-                        if (w != 4 && w != 8) continue;
-                    }
-                    /* Skip struct-return-through-pointer forms for now. */
-                    if (call->dst < 0 && (call->a >= 0 || call->x87_pair || call->imm != 0))
-                        continue;
 
+                    /* Devirtualize a never-stored static function pointer
+                     * in place first.  This does not require purity,
+                     * hoistable args, or a scalar result — gcc -O1 turns
+                     * `fp(...)` into a direct call even when the call must
+                     * stay in the loop (varying args / aggregate return). */
                     const char *cname = call->call_name;
                     int did_devirt = 0;
                     if (call->call_callee >= 0) {
                         const char *resolved = licm_resolve_static_fp(
                             ir, fn, udef, is_const, cval, call->call_callee);
                         if (!resolved) continue;
-                        cname = resolved;
+                        if (call->call_name) free(call->call_name);
+                        call->call_name = xstrdup(resolved);
+                        call->call_callee = -1;
+                        cname = call->call_name;
                         did_devirt = 1;
+                        pass_changed = 1;
+                        total_changed = 1;
                     }
                     if (!cname) continue;
+
+                    /* Optional LICM: only scalar integer/pointer results
+                     * (or void) with a pure callee and invariant args. */
+                    if (call->dst >= 0) {
+                        if (opt_val_float(fn, call->dst) || opt_val_is_ld(fn, call->dst))
+                            continue;
+                        int w = call->width > 0 ? call->width : opt_val_width(fn, call->dst);
+                        if (w != 4 && w != 8) continue;
+                    }
+                    /* Skip struct-return-through-pointer forms for hoist. */
+                    if (call->dst < 0 && (call->a >= 0 || call->x87_pair || call->imm != 0))
+                        continue;
+
                     const IRFunction *callee = licm_find_fn(ir, cname);
                     if (!callee || !licm_fn_is_pure(callee)) continue;
 

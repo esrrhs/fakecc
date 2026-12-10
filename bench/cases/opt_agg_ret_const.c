@@ -1,3 +1,7 @@
+/* Aggregate return through a never-stored static function pointer.
+ * O1 should turn the indirect call into a direct call to make_pair even
+ * though the second argument varies with the induction variable (so the
+ * call itself cannot be hoisted). */
 package main;
 import runtime;
 
