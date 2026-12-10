@@ -10706,6 +10706,53 @@ static int opt_forwprop(IRFunction *fn) {
     return changed;
 }
 
+/* Commute commutative ALU so a dying sole-use operand sits in `a`.
+ * Lets 2-addr isel overwrite the BAND/imm result (`mov i; and; xor b`)
+ * instead of copying the long-lived peer (`mov b; xor mask`) — gcc ifconv. */
+static int opt_commute_dying_lhs(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    int *use_cnt = xmalloc((size_t)nv * sizeof(int));
+    memset(use_cnt, 0, (size_t)nv * sizeof(int));
+    opt_build_def_counts(fn, def_cnt, udef, NULL, NULL);
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+            continue;
+        if (in->a >= 0 && in->a < nv) use_cnt[in->a]++;
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+            && in->b >= 0 && in->b < nv)
+            use_cnt[in->b]++;
+        if ((in->op == IR_SELECT || in->op == IR_RETURN) && in->c >= 0
+            && in->c < nv)
+            use_cnt[in->c]++;
+    }
+    int changed = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *in = &fn->insts.data[i];
+        if (in->is_float) continue;
+        if (in->op != IR_BXOR && in->op != IR_BAND && in->op != IR_BOR
+            && in->op != IR_ADD)
+            continue;
+        if (in->a < 0 || in->b < 0 || in->a >= nv || in->b >= nv) continue;
+        if (udef[in->b] < 0 || use_cnt[in->b] != 1) continue;
+        if (use_cnt[in->a] == 1 && udef[in->a] >= 0) continue; /* both dying */
+        const IRInst *db = &fn->insts.data[udef[in->b]];
+        if (db->op != IR_BAND && db->op != IR_BOR && db->op != IR_ADD
+            && db->op != IR_MUL && db->op != IR_SHL)
+            continue;
+        /* Prefer overwriting the sole-use def on the left. */
+        IRValue t = in->a;
+        in->a = in->b;
+        in->b = t;
+        changed = 1;
+    }
+    free(def_cnt); free(udef); free(use_cnt);
+    return changed;
+}
+
 /* Code sinking (gcc -ftree-sink). */
 static int opt_sink(IRFunction *fn) {
     int nv = fn->next_value_id;
@@ -14303,7 +14350,10 @@ static int opt_iv_expand_lea_sr(IRFunction *fn) {
             int64_t A = ivs[sec].step;
             int uns = ivs[pri].uns;
 
-            /* Every non-IV use of siv must be a simple ALU operand. */
+            /* Every non-IV use of siv must be a simple ALU/COPY operand.
+             * Peel path COPYs (v11=COPY v5) so lea-friendly i*3/i*5 IVs
+             * demote even when the use is behind a COPY — gcc remats with
+             * lea (%rax,%rax,2/4) on the path instead of keeping +3/+5 IVs. */
             int ok = 1;
             size_t use_is[16];
             int nuse = 0;
@@ -14311,21 +14361,22 @@ static int opt_iv_expand_lea_sr(IRFunction *fn) {
                 IRInst *in = &fn->insts.data[i];
                 if (!o1_inst_uses_val(in, siv)) continue;
                 if (i == ivs[sec].step_i) continue;
+                /* Header/latch phi: COPY dst=siv (may also read siv). */
                 if (in->op == IR_COPY && in->dst == siv) continue;
-                if (in->op == IR_COPY && in->a == siv && in->dst == siv) continue;
                 if (in->op == IR_ADD || in->op == IR_SUB || in->op == IR_BXOR
                     || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_MUL
                     || in->op == IR_EQ || in->op == IR_NE || in->op == IR_LT
-                    || in->op == IR_LE || in->op == IR_GT || in->op == IR_GE) {
+                    || in->op == IR_LE || in->op == IR_GT || in->op == IR_GE
+                    || (in->op == IR_COPY && in->a == siv && in->dst != siv)) {
                     if (nuse < 16) use_is[nuse++] = i;
                     else ok = 0;
                     continue;
                 }
                 ok = 0;
             }
-            /* gcc keeps a multi-use derived IV (e.g. i*3+1 with step 3).
-             * Only demote when a single ALU use would become one lea. */
-            if (!ok || nuse != 1) continue;
+            /* Pure i*A (init linked, A in {3,5,9}): demote all ALU/COPY
+             * uses to MUL(pri,A) so isel emits path lea; multi-use OK. */
+            if (!ok || nuse < 1) continue;
 
             /* Rebuild: drop secondary IV chain; rewrite uses to MUL(pri,A). */
             IRInstArray out;
@@ -15650,6 +15701,178 @@ static int opt_layout_diamond_cross_jmp(IRFunction *fn) {
     return changed;
 }
 
+
+
+
+/* Prefer fallthrough after CBR(BAND(x,m)) the way gcc -O1 lays out
+ * latch-duplicated diamonds:
+ *   mask==1 (parity): even/false falls through (`test $1; jne odd`)
+ *   larger lowbit masks: (==0) rare, nonzero/common falls through
+ *     (`test $m; je rare`)
+ * Shape: [pre][header][post][exit] with pre adjacent before header.
+ *   (A) post ends BR→header, pre has optional latch CBR (sink)
+ *   (B) post ends latch CBR↔header/exit, pre falls into header (phiopt)
+ * Swap arms when fallthrough polarity mismatches the mask preference.
+ */
+static int opt_layout_band_fallthrough(IRFunction *fn) {
+    if (fn_has_nonlocal_cf(fn) || fn->insts.len == 0) return 0;
+    int nv = fn->next_value_id;
+    if (nv <= 0) return 0;
+
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+
+    int changed = 0;
+    for (size_t hi = 0; hi < cfg.num && !changed; hi++) {
+        const CFGBlock *hb = &cfg.blocks[hi];
+        if (hb->end == 0 || hb->end <= hb->start) continue;
+        if (fn->insts.data[hb->start].op != IR_LABEL) continue;
+        IRInst *hcbr = &fn->insts.data[hb->end - 1];
+        if (hcbr->op != IR_CBR) continue;
+        if (hcbr->a < 0 || hcbr->a >= nv || udef[hcbr->a] < 0) continue;
+
+        IRValue cond = hcbr->a;
+        const IRInst *band = NULL;
+        for (int hop = 0; hop < 4 && cond >= 0 && cond < nv && udef[cond] >= 0;
+             hop++) {
+            const IRInst *d = &fn->insts.data[udef[cond]];
+            if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                || d->op == IR_TRUNC) {
+                cond = d->a;
+                continue;
+            }
+            if (d->op == IR_BAND) band = d;
+            break;
+        }
+        if (!band) continue;
+        int64_t mval = -1;
+        if (band->a >= 0 && band->a < nv && is_const[band->a])
+            mval = cval[band->a];
+        else if (band->b >= 0 && band->b < nv && is_const[band->b])
+            mval = cval[band->b];
+        if (mval <= 0) continue;
+        uint64_t m = (uint64_t)mval;
+        if ((m & (m + 1)) != 0) continue;
+
+        int tlab = (int)hcbr->imm, flab = hcbr->b;
+        int ti = cfg_find_label(&cfg, tlab);
+        int fi = cfg_find_label(&cfg, flab);
+        if (ti < 0 || fi < 0 || ti == fi) continue;
+
+        int post_i = -1;
+        if ((size_t)ti < cfg.num && cfg.blocks[ti].start == hb->end)
+            post_i = ti;
+        else if ((size_t)fi < cfg.num && cfg.blocks[fi].start == hb->end)
+            post_i = fi;
+        else
+            continue;
+        int pre_i = (post_i == ti) ? fi : ti;
+        if (pre_i < 0) continue;
+        const CFGBlock *pre = &cfg.blocks[pre_i];
+        const CFGBlock *post = &cfg.blocks[post_i];
+        if (pre->end == 0 || post->end == 0) continue;
+        if (pre->end != hb->start) continue;
+        if (fn->insts.data[pre->start].op != IR_LABEL) continue;
+        if (fn->insts.data[post->start].op != IR_LABEL) continue;
+        if (pre->end - pre->start > 24 || post->end - post->start > 24)
+            continue;
+
+        const IRInst *post_last = &fn->insts.data[post->end - 1];
+        const IRInst *pre_last = &fn->insts.data[pre->end - 1];
+        int shape = 0; /* 1 = post BR header; 2 = post latch CBR */
+        int exit_lab = -1;
+        if (post_last->op == IR_BR && (int)post_last->imm == hb->label) {
+            shape = 1;
+            if (pre_last->op == IR_CBR) {
+                int pt = (int)pre_last->imm, pf = pre_last->b;
+                if (pt == hb->label) exit_lab = pf;
+                else if (pf == hb->label) exit_lab = pt;
+                else continue;
+            }
+        } else if (post_last->op == IR_CBR) {
+            int pt = (int)post_last->imm, pf = post_last->b;
+            if (pt == hb->label) exit_lab = pf;
+            else if (pf == hb->label) exit_lab = pt;
+            else continue;
+            /* pre must fall into header (no BR/CBR away). */
+            if (pre_last->op == IR_BR || pre_last->op == IR_CBR
+                || pre_last->op == IR_RETURN || pre_last->op == IR_BR_TABLE)
+                continue;
+            shape = 2;
+        } else {
+            continue;
+        }
+
+        int ei = -1;
+        if (exit_lab >= 0) {
+            ei = cfg_find_label(&cfg, exit_lab);
+            if (ei < 0) continue;
+            if (shape == 1 && cfg.blocks[ei].start != post->end) continue;
+            if (shape == 2 && cfg.blocks[ei].start != post->end) continue;
+        } else if (post->end >= fn->insts.len) {
+            continue;
+        }
+
+        int want_true_fall = (m > 1);
+        int true_is_fall = (post_i == ti);
+        if (want_true_fall == true_is_fall) continue;
+
+        IRInstArray out;
+        out.cap = fn->insts.len + 4;
+        out.len = 0;
+        out.data = xmalloc(out.cap * sizeof(IRInst));
+        for (size_t i = 0; i < pre->start; i++)
+            opt_push_inst(&out, fn->insts.data[i]);
+
+        if (shape == 1) {
+            /* post without final BR header — falls into header. */
+            for (size_t i = post->start; i + 1 < post->end; i++)
+                opt_push_inst(&out, fn->insts.data[i]);
+        } else {
+            /* post with latch CBR — keep as-is; placed before header so
+             * continue-to-header becomes fallthrough after invert. */
+            for (size_t i = post->start; i < post->end; i++)
+                opt_push_inst(&out, fn->insts.data[i]);
+        }
+
+        for (size_t i = hb->start; i < hb->end; i++)
+            opt_push_inst(&out, fn->insts.data[i]);
+
+        if (shape == 1) {
+            /* pre keeps latch CBR (targets unchanged by label). */
+            for (size_t i = pre->start; i < pre->end; i++)
+                opt_push_inst(&out, fn->insts.data[i]);
+            if (pre_last->op != IR_CBR) {
+                opt_push_inst(&out,
+                    opt_make_inst(IR_BR, -1, -1, -1, hb->label, 0, 0, 0,
+                                  pre_last->loc));
+            }
+        } else {
+            /* pre previously fell into header — now needs BR header. */
+            for (size_t i = pre->start; i < pre->end; i++)
+                opt_push_inst(&out, fn->insts.data[i]);
+            opt_push_inst(&out,
+                opt_make_inst(IR_BR, -1, -1, -1, hb->label, 0, 0, 0,
+                              pre_last->loc));
+        }
+
+        size_t tail = (ei >= 0) ? cfg.blocks[ei].start : post->end;
+        for (size_t i = tail; i < fn->insts.len; i++)
+            opt_push_inst(&out, fn->insts.data[i]);
+        free(fn->insts.data);
+        fn->insts = out;
+        changed = 1;
+    }
+    free(def_cnt); free(udef); free(is_const); free(cval);
+    cfg_free(&cfg);
+    return changed;
+}
+
 static int opt_reorder_blocks(IRFunction *fn) {
     int changed = 0;
     for (size_t i = 0; i + 1 < fn->insts.len; i++) {
@@ -15957,7 +16180,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_form_xor_ab_sum(fn))
             scalar_opt_o1(fn);
-        if (has_loop && opt_iv_expand_lea_sr(fn))
+        /* Expand each lea-friendly secondary (i*3 and i*5) to path MUL/lea. */
+        for (int ex = 0; ex < 4 && has_loop && opt_iv_expand_lea_sr(fn); ex++)
+            scalar_opt_o1(fn);
+        if (opt_commute_dying_lhs(fn))
             scalar_opt_o1(fn);
         if (opt_compare_elim(fn))
             scalar_opt_o1(fn);
@@ -15993,6 +16219,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_layout_diamond_cross_jmp(fn))
             scalar_opt_o1(fn);
         if (opt_diamond_elide_impossible_exit(fn))
+            scalar_opt_o1(fn);
+        if (opt_layout_band_fallthrough(fn))
             scalar_opt_o1(fn);
         if (opt_reorder_blocks(fn))
             scalar_opt_o1(fn);
