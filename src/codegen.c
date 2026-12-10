@@ -2375,6 +2375,71 @@ static void emit_arith_r_via_ptr(Buffer *b, uint8_t op, int ptr, int src,
     emit_modrm_indirect(b, src, ptr);
 }
 
+
+/* lock <op> %src, (ptr) — full-barrier RMW.  `op` is the 16/32/64 form
+ * (0x01 add, 0x09 or, 0x21 and, 0x31 xor); width 1 uses op & ~1. */
+static void emit_lock_arith_r_via_ptr(Buffer *b, uint8_t op, int ptr, int src,
+                                      int width) {
+    emit_byte(b, 0xF0);
+    if (width == 1) {
+        int need_rex = (src >= 4 && src <= 7) || src >= 8 || ptr >= 8;
+        if (need_rex) emit_rex_wrb(b, 0, src, ptr);
+        emit_byte(b, (uint8_t)(op & ~1));
+        emit_modrm_indirect(b, src, ptr);
+        return;
+    }
+    if (width == 2) emit_byte(b, 0x66);
+    emit_rex_if(b, alu_w64(width), src, 0, ptr);
+    emit_byte(b, op);
+    emit_modrm_indirect(b, src, ptr);
+}
+
+/* lock xadd %reg, (ptr) — reg becomes the previous memory value. */
+static void emit_lock_xadd_via_ptr(Buffer *b, int reg, int ptr, int width) {
+    emit_byte(b, 0xF0);
+    if (width == 1) {
+        int need_rex = (reg >= 4 && reg <= 7) || reg >= 8 || ptr >= 8;
+        if (need_rex) emit_rex_wrb(b, 0, reg, ptr);
+        emit_byte(b, 0x0F);
+        emit_byte(b, 0xC0);
+        emit_modrm_indirect(b, reg, ptr);
+        return;
+    }
+    if (width == 2) emit_byte(b, 0x66);
+    emit_rex_if(b, alu_w64(width), reg, 0, ptr);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0xC1);
+    emit_modrm_indirect(b, reg, ptr);
+}
+
+/* lock cmpxchg %reg, (ptr) — expected in AL/AX/EAX/RAX. */
+static void emit_lock_cmpxchg_via_ptr(Buffer *b, int reg, int ptr, int width) {
+    emit_byte(b, 0xF0);
+    if (width == 1) {
+        int need_rex = (reg >= 4 && reg <= 7) || reg >= 8 || ptr >= 8;
+        if (need_rex) emit_rex_wrb(b, 0, reg, ptr);
+        emit_byte(b, 0x0F);
+        emit_byte(b, 0xB0);
+        emit_modrm_indirect(b, reg, ptr);
+        return;
+    }
+    if (width == 2) emit_byte(b, 0x66);
+    emit_rex_if(b, alu_w64(width), reg, 0, ptr);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0xB1);
+    emit_modrm_indirect(b, reg, ptr);
+}
+
+/* lock orq $0, (%rsp) — gcc's __sync_synchronize / mfence substitute. */
+static void emit_lock_or0_rsp(Buffer *b) {
+    emit_byte(b, 0xF0);
+    emit_byte(b, 0x48);
+    emit_byte(b, 0x83);
+    emit_byte(b, 0x0C); /* /1 OR, rm=SIB */
+    emit_byte(b, 0x24); /* [rsp] */
+    emit_byte(b, 0x00);
+}
+
 /* andb/orb/… $imm8, off(%base) — byte RMW (sieve bit clear, bitfields). */
 static void emit_arith_imm8_disp(Buffer *b, int ext, int base, int32_t imm,
                                  int off) {
@@ -17250,9 +17315,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             case IR_CALL: {
                 trunc_fwd_v = -1;
                 x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
-                /* Arm64 memory barrier.  x86 keeps the historical no-op. */
-                if (inst->call_name && strcmp(inst->call_name, "__fakecc_dmb") == 0)
+                /* Arm64 memory barrier.  x86 uses lock orq $0,(%rsp)
+                 * like gcc -O1 for __sync_synchronize (full barrier). */
+                if (inst->call_name && strcmp(inst->call_name, "__fakecc_dmb") == 0) {
+                    emit_lock_or0_rsp(&out->text);
                     break;
+                }
                 /* Arm64 uses SWP.  x86 keeps a plain swap of the same width. */
                 if (inst->call_name && strcmp(inst->call_name, "__fakecc_swp") == 0
                     && inst->call_nargs >= 2) {
@@ -17299,7 +17367,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                     break;
                 }
-                /* Arm64 uses LDADD.  x86 adds in a register and stores the low bytes. */
+                /* Arm64 uses LDADD/LDCLR/….  x86 emits lock RMW like gcc -O1:
+                 * xadd when the old value is used, lock and/or/xor/add when not,
+                 * and a lock cmpxchg loop when a bitwise fetch needs the old. */
                 if (inst->call_name && inst->call_nargs >= 2 &&
                     (strcmp(inst->call_name, "__fakecc_ldadd") == 0 ||
                      strcmp(inst->call_name, "__fakecc_ldclr") == 0 ||
@@ -17307,31 +17377,90 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      strcmp(inst->call_name, "__fakecc_ldset") == 0)) {
                     int w = inst->width;
                     if (w != 1 && w != 2 && w != 4 && w != 8) w = 4;
-                    ensure_reg(&out->text, inst->call_args[0], REG_RCX, ra);
-                    emit_push_r(&out->text, REG_RCX);
-                    ensure_reg(&out->text, inst->call_args[1], REG_RAX, ra);
-                    emit_push_r(&out->text, REG_RAX);
-                    emit_pop_r(&out->text, REG_RDX);
-                    emit_pop_r(&out->text, REG_RCX);
-                    emit_load_via_ptr(&out->text, REG_RAX, REG_RCX, w, inst->is_unsigned);
-                    if (strcmp(inst->call_name, "__fakecc_ldclr") == 0)
-                        emit_and_rr(&out->text, REG_RDX, REG_RAX);
-                    else if (strcmp(inst->call_name, "__fakecc_ldeor") == 0)
-                        emit_bitxor_rr(&out->text, REG_RDX, REG_RAX);
-                    else if (strcmp(inst->call_name, "__fakecc_ldset") == 0)
-                        emit_or_rr(&out->text, REG_RDX, REG_RAX);
-                    else
-                        emit_add_rr(&out->text, REG_RDX, REG_RAX);
-                    emit_store_via_ptr(&out->text, REG_RCX, REG_RDX, w);
-                    if (inst->dst >= 0) {
+                    int is_add = strcmp(inst->call_name, "__fakecc_ldadd") == 0;
+                    int is_clr = strcmp(inst->call_name, "__fakecc_ldclr") == 0;
+                    int is_eor = strcmp(inst->call_name, "__fakecc_ldeor") == 0;
+                    int is_set = strcmp(inst->call_name, "__fakecc_ldset") == 0;
+                    uint8_t mem_op = is_clr ? 0x21 : is_eor ? 0x31
+                                     : is_set ? 0x09 : 0x01;
+                    int need_old = inst->dst >= 0 && raw_uses
+                                   && inst->dst < nvals_f
+                                   && raw_uses[inst->dst] > 0;
+                    int ptr_home = gp_home(ra, inst->call_args[0]);
+                    int val_home = gp_home(ra, inst->call_args[1]);
+                    if (!need_old) {
+                        /* lock and/or/xor/add %val, (ptr) — old unused. */
+                        int vr = val_home;
+                        if (vr < 0 || vr == REG_RSP || (ptr_home >= 0 && vr == ptr_home)) {
+                            vr = pick_gp_scratch(ra, ptr_home, REG_RSP, -1);
+                            if (ptr_home >= 0 && vr == ptr_home)
+                                vr = (ptr_home == REG_RAX) ? REG_RCX : REG_RAX;
+                            ensure_reg(&out->text, inst->call_args[1], vr, ra);
+                        }
+                        int ptr_r = ptr_home;
+                        if (ptr_r < 0 || ptr_r == REG_RSP || ptr_r == vr) {
+                            ptr_r = pick_gp_scratch(ra, vr, REG_RSP, -1);
+                            if (ptr_r == vr)
+                                ptr_r = (vr == REG_RCX) ? REG_RDX : REG_RCX;
+                            ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
+                        }
+                        emit_lock_arith_r_via_ptr(&out->text, mem_op, ptr_r, vr, w);
+                    } else if (is_add) {
+                        /* lock xadd %ar, (ptr) — ar receives the previous value. */
+                        int ar = (dr >= 0 && dr != REG_RSP) ? dr : REG_RAX;
+                        if (ptr_home >= 0 && ar == ptr_home) ar = REG_RAX;
+                        if (ptr_home >= 0 && ar == ptr_home) ar = REG_RDX;
+                        if (val_home != ar)
+                            ensure_reg(&out->text, inst->call_args[1], ar, ra);
+                        int ptr_r = ptr_home;
+                        if (ptr_r < 0 || ptr_r == REG_RSP || ptr_r == ar) {
+                            ptr_r = pick_gp_scratch(ra, ar, REG_RSP, -1);
+                            if (ptr_r == ar)
+                                ptr_r = (ar == REG_RCX) ? REG_RDX : REG_RCX;
+                            ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
+                        }
+                        emit_lock_xadd_via_ptr(&out->text, ar, ptr_r, w);
                         if (dr >= 0) {
-                            if (dr != REG_RAX) emit_mov_rr(&out->text, dr, REG_RAX);
+                            if (dr != ar) emit_mov_rr(&out->text, dr, ar);
+                        } else {
+                            spill_if_needed(&out->text, inst->dst, ar, ra);
+                        }
+                    } else {
+                        /* Bitwise fetch with used old: lock cmpxchg loop. */
+                        int vr = val_home;
+                        if (vr < 0 || vr == REG_RSP || vr == REG_RAX
+                            || (ptr_home >= 0 && vr == ptr_home)) {
+                            vr = pick_gp_scratch(ra, ptr_home, REG_RAX, REG_RSP);
+                            ensure_reg(&out->text, inst->call_args[1], vr, ra);
+                        }
+                        int ptr_r = ptr_home;
+                        if (ptr_r < 0 || ptr_r == REG_RSP || ptr_r == REG_RAX
+                            || ptr_r == vr) {
+                            ptr_r = pick_gp_scratch(ra, vr, REG_RAX, REG_RSP);
+                            if (ptr_r == vr || ptr_r == REG_RAX)
+                                ptr_r = REG_RDX;
+                            if (ptr_r == vr || ptr_r == REG_RAX)
+                                ptr_r = REG_RCX;
+                            ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
+                        }
+                        int neu = pick_gp_scratch(ra, ptr_r, vr, REG_RAX);
+                        size_t loop = out->text.len;
+                        emit_load_via_ptr(&out->text, REG_RAX, ptr_r, w, 1);
+                        emit_mov_rr(&out->text, neu, REG_RAX);
+                        emit_arith_rr_w(&out->text, mem_op, neu, vr, w >= 4 ? w : 4);
+                        emit_lock_cmpxchg_via_ptr(&out->text, neu, ptr_r, w);
+                        size_t jne = emit_jcc_rel32(&out->text, 0x85);
+                        patch_rel32(&out->text, jne, loop);
+                        if (dr >= 0) {
+                            if (dr != REG_RAX)
+                                emit_mov_rr(&out->text, dr, REG_RAX);
                         } else {
                             spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
                         }
                     }
                     break;
                 }
+
                 /* Float add/sub retries with CAS on arm64.  x86 does one
                  * plain load, add, and store so a single thread matches. */
                 if (inst->call_name && strcmp(inst->call_name, "__fakecc_fadd") == 0
@@ -17365,75 +17494,104 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                     break;
                 }
-                /* Arm64 uses CAS.  x86 compares and stores the low bytes. */
+                /* Arm64 uses CAS.  x86: lock cmpxchg; on failure store the
+                 * observed value through exp_ptr; return 0/1. */
                 if (inst->call_name && strcmp(inst->call_name, "__fakecc_cas") == 0
                     && inst->call_nargs >= 3) {
                     int w = inst->width;
                     if (w != 1 && w != 2 && w != 4 && w != 8) w = 4;
-                    ensure_reg(&out->text, inst->call_args[0], REG_RCX, ra);
-                    emit_push_r(&out->text, REG_RCX);
-                    ensure_reg(&out->text, inst->call_args[1], REG_RCX, ra);
-                    emit_push_r(&out->text, REG_RCX);
-                    if ((w == 4 || w == 8) && inst->call_args[2] >= 0
-                        && value_is_float_class(fn, inst->call_args[2]) == 1) {
+                    int ptr_home = gp_home(ra, inst->call_args[0]);
+                    int exp_home = gp_home(ra, inst->call_args[1]);
+                    int des_home = -1;
+                    int des_r;
+                    int fp_des = (w == 4 || w == 8) && inst->call_args[2] >= 0
+                                 && value_is_float_class(fn, inst->call_args[2]) == 1;
+                    if (!fp_des)
+                        des_home = gp_home(ra, inst->call_args[2]);
+                    des_r = (des_home >= 0 && des_home != REG_RSP
+                             && des_home != REG_RAX) ? des_home : -1;
+                    int ptr_r = (ptr_home >= 0 && ptr_home != REG_RSP
+                                 && ptr_home != REG_RAX) ? ptr_home : -1;
+                    int exp_r = (exp_home >= 0 && exp_home != REG_RSP
+                                 && exp_home != REG_RAX) ? exp_home : -1;
+                    if (des_r < 0)
+                        des_r = pick_gp_scratch(ra, ptr_r, exp_r, REG_RAX);
+                    if (ptr_r < 0 || ptr_r == des_r) {
+                        ptr_r = pick_gp_scratch(ra, des_r, exp_r, REG_RAX);
+                        if (ptr_r == des_r)
+                            ptr_r = (des_r == REG_RCX) ? REG_RDX : REG_RCX;
+                    }
+                    if (exp_r < 0 || exp_r == des_r || exp_r == ptr_r) {
+                        exp_r = pick_gp_scratch(ra, des_r, ptr_r, REG_RAX);
+                        if (exp_r == des_r || exp_r == ptr_r)
+                            exp_r = REG_R8;
+                        if (exp_r == des_r || exp_r == ptr_r)
+                            exp_r = REG_R9;
+                    }
+                    if (ptr_home != ptr_r)
+                        ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
+                    if (exp_home != exp_r)
+                        ensure_reg(&out->text, inst->call_args[1], exp_r, ra);
+                    if (fp_des) {
                         ensure_reg_xmm(&out->text, inst->call_args[2], 0,
                                        ra_xmm, gp_spill_area);
-                        if (w == 8) emit_movq_gp_xmm(&out->text, REG_RAX, 0);
-                        else emit_movd_gp_xmm(&out->text, REG_RAX, 0);
-                    } else {
-                        ensure_reg(&out->text, inst->call_args[2], REG_RAX, ra);
+                        if (w == 8) emit_movq_gp_xmm(&out->text, des_r, 0);
+                        else emit_movd_gp_xmm(&out->text, des_r, 0);
+                    } else if (des_home != des_r) {
+                        ensure_reg(&out->text, inst->call_args[2], des_r, ra);
                     }
-                    emit_push_r(&out->text, REG_RAX);
-                    emit_pop_r(&out->text, REG_RDX);
-                    emit_pop_r(&out->text, REG_R10);
-                    emit_pop_r(&out->text, REG_RCX);
-                    emit_load_via_ptr(&out->text, REG_RAX, REG_R10, w, 1);
-                    emit_push_r(&out->text, REG_RAX);
-                    emit_load_via_ptr(&out->text, REG_RAX, REG_RCX, w, 1);
-                    emit_pop_r(&out->text, REG_R8);
-                    emit_cmp_rr_w(&out->text, REG_RAX, REG_R8, w >= 8 ? 8 : 4);
+                    emit_load_via_ptr(&out->text, REG_RAX, exp_r, w, 1);
+                    emit_lock_cmpxchg_via_ptr(&out->text, des_r, ptr_r, w);
                     size_t je = emit_jcc_rel32(&out->text, 0x84);
-                    emit_store_via_ptr(&out->text, REG_R10, REG_RAX, w);
+                    emit_store_via_ptr(&out->text, exp_r, REG_RAX, w);
                     emit_xor_rr(&out->text, REG_RAX);
                     size_t jmp = emit_jmp_rel32(&out->text);
                     patch_rel32(&out->text, je, out->text.len);
-                    emit_store_via_ptr(&out->text, REG_RCX, REG_RDX, w);
                     emit_mov_imm(&out->text, REG_RAX, 1);
                     patch_rel32(&out->text, jmp, out->text.len);
                     if (inst->dst >= 0) {
                         if (dr >= 0) {
-                            if (dr != REG_RAX) emit_mov_rr(&out->text, dr, REG_RAX);
+                            if (dr != REG_RAX)
+                                emit_mov_rr(&out->text, dr, REG_RAX);
                         } else {
                             spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
                         }
                     }
                     break;
                 }
-                /* Expected is a value.  The result is the previous memory
-                 * contents; a match stores the desired value. */
+
+                /* Expected is a value.  lock cmpxchg leaves the previous
+                 * memory contents in RAX (success or failure). */
                 if (inst->call_name && strcmp(inst->call_name, "__fakecc_cas_old") == 0
                     && inst->call_nargs >= 3) {
                     int w = inst->width;
                     if (w != 1 && w != 2 && w != 4 && w != 8) w = 4;
-                    ensure_reg(&out->text, inst->call_args[0], REG_RCX, ra);
-                    emit_push_r(&out->text, REG_RCX);
-                    ensure_reg(&out->text, inst->call_args[1], REG_RCX, ra);
-                    emit_push_r(&out->text, REG_RCX);
-                    ensure_reg(&out->text, inst->call_args[2], REG_RAX, ra);
-                    emit_push_r(&out->text, REG_RAX);
-                    emit_pop_r(&out->text, REG_RDX);
-                    emit_pop_r(&out->text, REG_R10);
-                    emit_pop_r(&out->text, REG_RCX);
-                    emit_load_via_ptr(&out->text, REG_RAX, REG_RCX, w, 1);
-                    emit_cmp_rr_w(&out->text, REG_RAX, REG_R10, w >= 8 ? 8 : 4);
-                    size_t je = emit_jcc_rel32(&out->text, 0x84);
-                    size_t jmp = emit_jmp_rel32(&out->text);
-                    patch_rel32(&out->text, je, out->text.len);
-                    emit_store_via_ptr(&out->text, REG_RCX, REG_RDX, w);
-                    patch_rel32(&out->text, jmp, out->text.len);
+                    int ptr_home = gp_home(ra, inst->call_args[0]);
+                    int exp_home = gp_home(ra, inst->call_args[1]);
+                    int des_home = gp_home(ra, inst->call_args[2]);
+                    int des_r = (des_home >= 0 && des_home != REG_RSP
+                                 && des_home != REG_RAX) ? des_home : -1;
+                    int ptr_r = (ptr_home >= 0 && ptr_home != REG_RSP
+                                 && ptr_home != REG_RAX) ? ptr_home : -1;
+                    if (des_r < 0)
+                        des_r = pick_gp_scratch(ra, ptr_r, REG_RAX, REG_RSP);
+                    if (ptr_r < 0 || ptr_r == des_r) {
+                        ptr_r = pick_gp_scratch(ra, des_r, REG_RAX, REG_RSP);
+                        if (ptr_r == des_r)
+                            ptr_r = (des_r == REG_RCX) ? REG_RDX : REG_RCX;
+                    }
+                    /* Move ptr/desired before overwriting RAX with expected. */
+                    if (ptr_home != ptr_r)
+                        ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
+                    if (des_home != des_r)
+                        ensure_reg(&out->text, inst->call_args[2], des_r, ra);
+                    if (exp_home != REG_RAX)
+                        ensure_reg(&out->text, inst->call_args[1], REG_RAX, ra);
+                    emit_lock_cmpxchg_via_ptr(&out->text, des_r, ptr_r, w);
                     if (inst->dst >= 0) {
                         if (dr >= 0) {
-                            if (dr != REG_RAX) emit_mov_rr(&out->text, dr, REG_RAX);
+                            if (dr != REG_RAX)
+                                emit_mov_rr(&out->text, dr, REG_RAX);
                         } else {
                             spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
                         }
