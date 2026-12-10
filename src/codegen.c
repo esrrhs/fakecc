@@ -2709,6 +2709,43 @@ static void emit_store_imm_disp(Buffer *b, int base, int32_t imm, int off,
     }
 }
 
+/* mov{b,w,l,q} $imm, (ptr) — constant store through a GP-held pointer.
+ * Uses emit_modrm_indirect so rbp/r13 get disp0 and rsp/r12 get SIB,
+ * matching gcc -O1 `movb $0xff, (%rax)` on pointer IVs. */
+static void emit_store_imm_via_ptr(Buffer *b, int ptr, int32_t imm, int width) {
+    switch (width) {
+    case 1: {
+        if (ptr >= 8) emit_byte(b, 0x41);
+        emit_byte(b, 0xC6);
+        emit_modrm_indirect(b, 0, ptr);
+        emit_byte(b, (uint8_t)imm);
+        break;
+    }
+    case 2:
+        emit_byte(b, 0x66);
+        if (ptr >= 8) emit_byte(b, 0x41);
+        emit_byte(b, 0xC7);
+        emit_modrm_indirect(b, 0, ptr);
+        emit_byte(b, (uint8_t)imm);
+        emit_byte(b, (uint8_t)(imm >> 8));
+        break;
+    case 4:
+        if (ptr >= 8) emit_byte(b, 0x41);
+        emit_byte(b, 0xC7);
+        emit_modrm_indirect(b, 0, ptr);
+        emit_int32(b, imm);
+        break;
+    case 8:
+    default:
+        /* movq $imm32, mem sign-extends — fine for small constants. */
+        emit_rex_wrb(b, 1, 0, ptr);
+        emit_byte(b, 0xC7);
+        emit_modrm_indirect(b, 0, ptr);
+        emit_int32(b, imm);
+        break;
+    }
+}
+
 static void emit_sse_load_disp(Buffer *b, int dst, int base, int off, int is_float) {
     frame_base_off(&base, &off);
     emit_byte(b, is_float ? 0xF3 : 0xF2);
@@ -9660,20 +9697,39 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (value_is_float_class(fn, st->b) || value_is_ld(fn, st->b))
                 continue;
             int poff = 0;
+            /* addr_in_insn: frame/abs32/rip encode the address in the store
+             * itself, so a sole-use pointer def can be fused_skip'd.  A
+             * GP-held pointer must stay live for ensure_ptr. */
+            int addr_in_insn = 0;
             if (fold_ptr_off(fn, ssa_def, alloca_off, st->a, &poff, 0)) {
                 /* frame: any width 1/2/4/8 */
+                addr_in_insn = 1;
             } else if (local_abs_af(ir, fn, ssa_def, alloca_off, st->a,
                                     NULL, NULL, NULL, NULL)
                        && (st->width == 1 || st->width == 4)) {
                 /* abs32 imm store only for byte/int (emit_store_imm_abs32).
                  * Width 8 must keep the CONST live for a GP store. */
+                addr_in_insn = 1;
             } else if (st->width == 1 || st->width == 4) {
                 const char *rg = peel_gaddr_name_unique(fn, ssa_def, st->a);
-                if (!rg || !gaddr_is_local_abs(ir, rg))
+                if (rg && gaddr_is_local_abs(ir, rg)) {
+                    /* movl $imm, local(%rip) (bumps = 0). */
+                    addr_in_insn = 1;
+                } else if (peel_gaddr_tls_name_unique(fn, ssa_def, st->a)) {
+                    /* TLS keeps CONST for the non-imm fs:tpoff path unless
+                     * width 4 store_imm is already wired; do not claim it. */
                     continue;
-                /* movl $imm, local(%rip) (bumps = 0). */
+                }
+                /* else: GP-held pointer — movb/movl $imm, (%reg). */
             } else {
-                continue;
+                /* Width 2/8 through a GP-held pointer.  Unique local/TLS
+                 * GADDR stay on the register-value rip/tls paths (imm
+                 * forms there only cover width 1/4). */
+                const char *rg = peel_gaddr_name_unique(fn, ssa_def, st->a);
+                if (rg && gaddr_is_local_abs(ir, rg))
+                    continue;
+                if (peel_gaddr_tls_name_unique(fn, ssa_def, st->a))
+                    continue;
             }
             IRValue cur = st->b;
             int skip_chain[4];
@@ -9735,8 +9791,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             store_imm[uj] = 1;
             for (int k = 0; k < nskip; k++)
                 fused_skip[skip_chain[k]] = 1;
-            if (st->a >= 0 && st->a < nvals_f && ssa_def[st->a] >= 0
-                && raw_uses[st->a] <= 1)
+            /* Only elide the pointer when its address is baked into the
+             * store insn.  GP-held *(reg) still needs ensure_ptr. */
+            if (addr_in_insn && st->a >= 0 && st->a < nvals_f
+                && ssa_def[st->a] >= 0 && raw_uses[st->a] <= 1)
                 fused_skip[ssa_def[st->a]] = 1;
             (void)poff;
         }
@@ -15231,6 +15289,23 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                                        inst->width);
                     emit_module_add_reloc(out, patch, R_X86_64_TPOFF32,
                                           tls_sym, 0);
+                } else if (!folded && store_imm[j]) {
+                    /* Constant into *(GP ptr): movb/w/l/q $imm, (%ptr).
+                     * Skips materializing the CONST into a scratch. */
+                    int64_t immv = 0;
+                    IRValue cur = inst->b;
+                    for (int depth = 0; depth < 4; depth++) {
+                        if (ssa_const_imm(fn, ssa_def, cur, &immv)) break;
+                        if (cur < 0 || cur >= fn->next_value_id
+                            || ssa_def[cur] < 0) break;
+                        const IRInst *d = &fn->insts.data[ssa_def[cur]];
+                        if (d->op != IR_ZEXT && d->op != IR_SEXT
+                            && d->op != IR_TRUNC && d->op != IR_COPY)
+                            break;
+                        cur = d->a;
+                    }
+                    emit_store_imm_via_ptr(&out->text, ptr_r, (int32_t)immv,
+                                           inst->width);
                 } else {
                     /* Prefer the value's GP home so `add; mov home; store`
                      * does not bounce through %rax (init hot loop). */

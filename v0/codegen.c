@@ -3478,6 +3478,38 @@ static void emit_store_imm_disp(Buffer *b, int base, int32_t imm, int off,
         break;
     }
 }
+static void emit_store_imm_via_ptr(Buffer *b, int ptr, int32_t imm, int width) {
+    switch (width) {
+    case 1: {
+        if (ptr >= 8) emit_byte(b, 0x41);
+        emit_byte(b, 0xC6);
+        emit_modrm_indirect(b, 0, ptr);
+        emit_byte(b, (uint8_t)imm);
+        break;
+    }
+    case 2:
+        emit_byte(b, 0x66);
+        if (ptr >= 8) emit_byte(b, 0x41);
+        emit_byte(b, 0xC7);
+        emit_modrm_indirect(b, 0, ptr);
+        emit_byte(b, (uint8_t)imm);
+        emit_byte(b, (uint8_t)(imm >> 8));
+        break;
+    case 4:
+        if (ptr >= 8) emit_byte(b, 0x41);
+        emit_byte(b, 0xC7);
+        emit_modrm_indirect(b, 0, ptr);
+        emit_int32(b, imm);
+        break;
+    case 8:
+    default:
+        emit_rex_wrb(b, 1, 0, ptr);
+        emit_byte(b, 0xC7);
+        emit_modrm_indirect(b, 0, ptr);
+        emit_int32(b, imm);
+        break;
+    }
+}
 static void emit_sse_load_disp(Buffer *b, int dst, int base, int off, int is_float) {
     frame_base_off(&base, &off);
     emit_byte(b, is_float ? 0xF3 : 0xF2);
@@ -9333,16 +9365,26 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (value_is_float_class(fn, st->b) || value_is_ld(fn, st->b))
                 continue;
             int poff = 0;
+            int addr_in_insn = 0;
             if (fold_ptr_off(fn, ssa_def, alloca_off, st->a, &poff, 0)) {
+                addr_in_insn = 1;
             } else if (local_abs_af(ir, fn, ssa_def, alloca_off, st->a,
                                     ((void*)0), ((void*)0), ((void*)0), ((void*)0))
                        && (st->width == 1 || st->width == 4)) {
+                addr_in_insn = 1;
             } else if (st->width == 1 || st->width == 4) {
                 const char *rg = peel_gaddr_name_unique(fn, ssa_def, st->a);
-                if (!rg || !gaddr_is_local_abs(ir, rg))
+                if (rg && gaddr_is_local_abs(ir, rg)) {
+                    addr_in_insn = 1;
+                } else if (peel_gaddr_tls_name_unique(fn, ssa_def, st->a)) {
                     continue;
+                }
             } else {
-                continue;
+                const char *rg = peel_gaddr_name_unique(fn, ssa_def, st->a);
+                if (rg && gaddr_is_local_abs(ir, rg))
+                    continue;
+                if (peel_gaddr_tls_name_unique(fn, ssa_def, st->a))
+                    continue;
             }
             IRValue cur = st->b;
             int skip_chain[4];
@@ -9386,8 +9428,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             store_imm[uj] = 1;
             for (int k = 0; k < nskip; k++)
                 fused_skip[skip_chain[k]] = 1;
-            if (st->a >= 0 && st->a < nvals_f && ssa_def[st->a] >= 0
-                && raw_uses[st->a] <= 1)
+            if (addr_in_insn && st->a >= 0 && st->a < nvals_f
+                && ssa_def[st->a] >= 0 && raw_uses[st->a] <= 1)
                 fused_skip[ssa_def[st->a]] = 1;
             (void)poff;
         }
@@ -14277,6 +14319,21 @@ int add_r;
                                                        inst->width);
                     emit_module_add_reloc(out, patch, 23,
                                           tls_sym, 0);
+                } else if (!folded && store_imm[j]) {
+                    int64_t immv = 0;
+                    IRValue cur = inst->b;
+                    for (int depth = 0; depth < 4; depth++) {
+                        if (ssa_const_imm(fn, ssa_def, cur, &immv)) break;
+                        if (cur < 0 || cur >= fn->next_value_id
+                            || ssa_def[cur] < 0) break;
+                        const IRInst *d = &fn->insts.data[ssa_def[cur]];
+                        if (d->op != IR_ZEXT && d->op != IR_SEXT
+                            && d->op != IR_TRUNC && d->op != IR_COPY)
+                            break;
+                        cur = d->a;
+                    }
+                    emit_store_imm_via_ptr(&out->text, ptr_r, (int32_t)immv,
+                                           inst->width);
                 } else {
                     int bhome = store_val_reg(ra, inst->b);
                     int val_r;
