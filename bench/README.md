@@ -68,6 +68,7 @@ bench/
     ├── opt_inline_called_once.c # inline a large static function called once
     ├── opt_unused_param_copy.c # skip prologue copy of an unread incoming parameter
     ├── opt_agg_ret_const.c # rematerialize a constant aggregate-return low half into rax
+    ├── opt_agg_copy.c # bypass a temporary aggregate copy through a local
     ├── opt_peephole.c # peephole folds
     ├── opt_cfg.c # CFG simplify
     ├── opt_dse.c # dead store elimination

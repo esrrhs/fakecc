@@ -3422,6 +3422,719 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
 }
 
 /* ================================================================== */
+/* opt_bypass_agg_copy — O1: bypass a temporary aggregate copy        */
+/*                                                                     */
+/* A non-escaping local aggregate is sometimes filled field by field  */
+/* and then copied out as one wide chunk, or copied in as one wide    */
+/* chunk and then read field by field.  gcc -O1 stores/loads the     */
+/* fields at the other object directly.  This pass does that when    */
+/* the local is only a bounce buffer for one wide copy.              */
+/* ================================================================== */
+
+static int agg_same_object(const MemKey *a, const MemKey *b) {
+    if (a->obj_kind != b->obj_kind) return 0;
+    if (a->idx_v != b->idx_v || a->idx_scale != b->idx_scale) return 0;
+    if (a->obj_kind == 1)
+        return a->gname && b->gname && strcmp(a->gname, b->gname) == 0;
+    return a->base_v >= 0 && a->base_v == b->base_v;
+}
+
+static int agg_contained(const MemKey *inner, int iw, const MemKey *outer, int ow) {
+    if (!agg_same_object(inner, outer)) return 0;
+    if (iw <= 0 || ow <= 0) return 0;
+    if (inner->off < outer->off) return 0;
+    if (inner->off + iw > outer->off + ow) return 0;
+    return 1;
+}
+
+static int agg_is_load(IROpcode op) {
+    return op == IR_LOAD || op == IR_LOAD_PTR;
+}
+static int agg_is_store(IROpcode op) {
+    return op == IR_STORE || op == IR_STORE_PTR;
+}
+
+static void agg_key_of_access(const IRFunction *fn, const int *udef,
+                              const char *is_const, const int64_t *cval,
+                              const IRInst *in, MemKey *out) {
+    if (in->op == IR_LOAD || in->op == IR_STORE) {
+        memset(out, 0, sizeof(*out));
+        out->obj_kind = 2;
+        out->base_v = in->a;
+        out->idx_v = -1;
+        out->idx_scale = 0;
+        out->off = 0;
+        return;
+    }
+    mem_decompose_ptr(fn, udef, is_const, cval, in->a, out);
+}
+
+static int agg_next_real(const IRFunction *fn, size_t i) {
+    size_t j = i + 1;
+    while (j < fn->insts.len && fn->insts.data[j].op == IR_DBG_VALUE)
+        j++;
+    if (j >= fn->insts.len) return -1;
+    return (int)j;
+}
+
+/* Walk forward from just after `from_idx` and see whether any instruction
+ * classified by `is_clobber` lies on a path to `to_idx` before `to_idx`.
+ * Reaching `stop_idx` (usually the refreshing copy) ends that path.
+ * Returns 1 if a clobber is on some path, 0 if every path to `to_idx` is clean.
+ * If `to_idx` is never reached, returns 0 and sets *reached = 0. */
+static int agg_path_has_clobber(const IRFunction *fn, const CFG *cfg,
+                                const int *inst_blk,
+                                int from_idx, int to_idx, int stop_idx,
+                                int (*is_clobber)(void *, int), void *ctx,
+                                int *reached) {
+    size_t n = fn->insts.len;
+    if (reached) *reached = 0;
+    if (n == 0 || from_idx < 0 || to_idx < 0) return 0;
+    char *vis = xmalloc(n * 2);
+    memset(vis, 0, n * 2);
+    int *q = xmalloc(n * 2 * sizeof(int));
+    int qh = 0, qt = 0;
+    int bad = 0;
+
+    /* seed: instruction after from_idx */
+    int b = inst_blk[from_idx];
+    if (b >= 0 && (size_t)b < cfg->num) {
+        if ((size_t)from_idx + 1 < cfg->blocks[b].end) {
+            int nx = from_idx + 1;
+            vis[nx * 2] = 1;
+            q[qt++] = nx * 2;
+        } else {
+            for (size_t s = 0; s < cfg->blocks[b].num_succs; s++) {
+                int sb = cfg->blocks[b].succs[s];
+                if (sb < 0 || (size_t)sb >= cfg->num) continue;
+                if (cfg->blocks[sb].start < cfg->blocks[sb].end) {
+                    int nx = (int)cfg->blocks[sb].start;
+                    vis[nx * 2] = 1;
+                    q[qt++] = nx * 2;
+                }
+            }
+        }
+    }
+
+    while (qh < qt && !bad) {
+        int st = q[qh++];
+        int idx = st / 2;
+        int seen = st & 1;
+        if (idx < 0 || (size_t)idx >= n) continue;
+        if (idx == stop_idx && idx != to_idx) continue;
+        int cl = seen;
+        if (idx != to_idx && is_clobber(ctx, idx)) cl = 1;
+        if (idx == to_idx) {
+            if (reached) *reached = 1;
+            if (cl) bad = 1;
+            continue;
+        }
+        int bb = inst_blk[idx];
+        if (bb < 0 || (size_t)bb >= cfg->num) continue;
+        if ((size_t)idx + 1 < cfg->blocks[bb].end) {
+            int nx = idx + 1;
+            if (!vis[nx * 2 + cl]) {
+                vis[nx * 2 + cl] = 1;
+                q[qt++] = nx * 2 + cl;
+            }
+        } else {
+            for (size_t s = 0; s < cfg->blocks[bb].num_succs; s++) {
+                int sb = cfg->blocks[bb].succs[s];
+                if (sb < 0 || (size_t)sb >= cfg->num) continue;
+                if (cfg->blocks[sb].start < cfg->blocks[sb].end) {
+                    int nx = (int)cfg->blocks[sb].start;
+                    if (!vis[nx * 2 + cl]) {
+                        vis[nx * 2 + cl] = 1;
+                        q[qt++] = nx * 2 + cl;
+                    }
+                }
+            }
+        }
+    }
+    free(vis);
+    free(q);
+    return bad;
+}
+
+typedef struct AggClobCtx {
+    const IRModule *ir;
+    const IRFunction *fn;
+    const int *udef;
+    const char *is_const;
+    const int64_t *cval;
+    MemKey obj;
+    int obj_w;
+    int mode; /* 1 = writes to obj, 2 = reads or writes to obj */
+    const char *local_nonescape; /* indexed by alloca id, 1 if non-escaping */
+    int nv;
+} AggClobCtx;
+
+static int agg_inst_clobbers(void *vctx, int idx) {
+    AggClobCtx *c = vctx;
+    const IRInst *in = &c->fn->insts.data[idx];
+    if (in->op == IR_CALL || in->op == IR_ASM) {
+        if (c->obj.obj_kind == 2 && c->obj.base_v >= 0 && c->obj.base_v < c->nv
+            && c->local_nonescape && c->local_nonescape[c->obj.base_v])
+            return 0;
+        return 1;
+    }
+    if ((c->mode != 3 && agg_is_store(in->op)) || ((c->mode == 2 || c->mode == 3) && agg_is_load(in->op))) {
+        if (in->is_volatile) return 1;
+        MemKey k;
+        agg_key_of_access(c->fn, c->udef, c->is_const, c->cval, in, &k);
+        int w = in->width > 0 ? in->width : 8;
+        if (mem_alias(c->ir, &k, w, &c->obj, c->obj_w) != 0) return 1;
+    }
+    return 0;
+}
+
+static int agg_def_dominates_inst(const IRFunction *fn, const CFG *cfg,
+                                  const DomTree *dt, const int *inst_blk,
+                                  const int *udef, IRValue v, int use_idx) {
+    int nv = fn->next_value_id;
+    if (v < 0 || v >= nv) return 0;
+    int di = udef[v];
+    if (di < 0) {
+        /* Parameters are defined at entry.  Treat as dominating if the value
+         * is a parameter; otherwise unknown. */
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            if (fn->insts.data[i].op == IR_PARAM && fn->insts.data[i].dst == v)
+                return 1;
+        }
+        return 0;
+    }
+    int db = inst_blk[di];
+    int ub = inst_blk[use_idx];
+    if (db < 0 || ub < 0) return 0;
+    if (db == ub) return di < use_idx;
+    return domtree_dominates(dt, db, ub);
+}
+
+
+typedef struct AggPrefix {
+    int n;
+    IRInst ins[24];
+} AggPrefix;
+
+static void agg_set_prefix_addr(IRFunction *fn, AggPrefix *pre, IRValue base_ptr,
+                                int64_t delta, IRValue *out_ptr, SourceLoc loc) {
+    if (delta == 0) {
+        *out_ptr = base_ptr;
+        return;
+    }
+    if (pre->n + 2 > 24) {
+        *out_ptr = -1;
+        return;
+    }
+    IRValue c = fn->next_value_id++;
+    IRValue p = fn->next_value_id++;
+    opt_set_value_meta(fn, c, 8, 1, 0);
+    opt_set_value_meta(fn, p, 8, 1, 0);
+    pre->ins[pre->n++] = opt_make_inst(IR_CONST, c, -1, -1, delta, 8, 1, 0, loc);
+    pre->ins[pre->n++] = opt_make_inst(IR_ADD, p, base_ptr, c, 0, 8, 1, 0, loc);
+    *out_ptr = p;
+}
+
+
+static int agg_pure_addr_op(IROpcode op) {
+    return op == IR_CONST || op == IR_ADD || op == IR_SUB || op == IR_MUL
+        || op == IR_SHL || op == IR_SEXT || op == IR_ZEXT || op == IR_GADDR
+        || op == IR_COPY;
+}
+
+/* If `ptr` is computed after `before_idx` but from values that already exist
+ * before `before_idx`, clone that pure address chain into `pre` and return the
+ * cloned pointer.  Returns -1 if the chain cannot be hoisted. */
+static IRValue agg_hoist_ptr(IRFunction *fn, const int *udef, const int *def_cnt,
+                             int ptr, int before_idx, int limit_idx,
+                             AggPrefix *pre) {
+    int nv = fn->next_value_id;
+    if (ptr < 0 || ptr >= nv) return -1;
+    int di = udef[ptr];
+    if (di < 0 || di >= (int)fn->insts.len) return -1;
+    if (di < before_idx) return ptr;
+    if (di >= limit_idx) return -1;
+
+    char *mark = xmalloc(fn->insts.len);
+    memset(mark, 0, fn->insts.len);
+    int stack[64];
+    int sp = 0;
+    stack[sp++] = di;
+    mark[di] = 1;
+    int ok = 1;
+    while (sp > 0 && ok) {
+        int ii = stack[--sp];
+        const IRInst *in = &fn->insts.data[ii];
+        if (!agg_pure_addr_op(in->op)) { ok = 0; break; }
+        IRValue ops[2] = { in->a, in->b };
+        if (in->op == IR_GADDR || in->op == IR_CONST) continue;
+        for (int k = 0; k < 2; k++) {
+            IRValue v = ops[k];
+            if (v < 0 || v >= nv) continue;
+            int vd = udef[v];
+            if (vd == -2) {
+                /* Multiple definitions: reject if any def lies in
+                 * [before_idx, ii). */
+                for (size_t z = (size_t)before_idx; z < (size_t)ii; z++) {
+                    const IRInst *d = &fn->insts.data[z];
+                    if (d->dst == v) { ok = 0; break; }
+                }
+                continue;
+            }
+            if (vd < 0) continue;
+            if (vd < before_idx) continue;
+            if (vd >= limit_idx) { ok = 0; break; }
+            if (!mark[vd]) {
+                if (sp >= 64) { ok = 0; break; }
+                mark[vd] = 1;
+                stack[sp++] = vd;
+            }
+        }
+    }
+    if (!ok) { free(mark); return -1; }
+
+    int *remap = xmalloc((size_t)nv * sizeof(int));
+    for (int v = 0; v < nv; v++) remap[v] = v;
+    for (size_t ii = 0; ii < fn->insts.len; ii++) {
+        if (!mark[ii]) continue;
+        if (pre->n >= 24) { ok = 0; break; }
+        IRInst cp = fn->insts.data[ii];
+        if (cp.call_name) cp.call_name = xstrdup(cp.call_name);
+        if (cp.call_args || cp.asm_constraints || cp.asm_clobbers) {
+            ok = 0;
+            break;
+        }
+        if (cp.dst >= 0 && cp.dst < nv) {
+            IRValue nd = fn->next_value_id++;
+            opt_set_value_meta(fn, nd, opt_val_width(fn, cp.dst),
+                               opt_val_unsigned(fn, cp.dst),
+                               opt_val_float(fn, cp.dst));
+            remap[cp.dst] = nd;
+            cp.dst = nd;
+        }
+        if (cp.a >= 0 && cp.a < nv) cp.a = remap[cp.a];
+        if (cp.b >= 0 && cp.b < nv) cp.b = remap[cp.b];
+        pre->ins[pre->n++] = cp;
+    }
+    IRValue outp = (ptr >= 0 && ptr < nv) ? remap[ptr] : -1;
+    free(remap);
+    free(mark);
+    if (!ok) return -1;
+    return outp;
+}
+
+static int opt_bypass_agg_copy(const IRModule *ir, IRFunction *fn, int want_debug) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0) return 0;
+    if (want_debug) return 0;
+    if (fn_has_setjmp_or_asm(fn)) return 0;
+
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    DomTree dt;
+    domtree_build(&dt, &cfg);
+
+    int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
+    for (size_t b = 0; b < cfg.num; b++) {
+        for (size_t ii = cfg.blocks[b].start; ii < cfg.blocks[b].end; ii++)
+            inst_blk[ii] = (int)b;
+    }
+
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+
+    /* Pointers derived from allocas, and whether the alloca escapes. */
+    int *alloca_of = xmalloc((size_t)nv * sizeof(int)); /* value -> alloca, or -1 */
+    char *nonesc = xmalloc((size_t)nv);
+    memset(nonesc, 0, (size_t)nv);
+    for (int v = 0; v < nv; v++) alloca_of[v] = -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv
+            && in->alloca_bytes > 0 && in->alloca_bytes <= 64) {
+            nonesc[in->dst] = 1;
+            alloca_of[in->dst] = in->dst;
+        }
+    }
+    for (int pass = 0; pass < 6; pass++) {
+        int ch = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->dst < 0 || in->dst >= nv) continue;
+            if (in->op == IR_ADDR && in->a >= 0 && in->a < nv && nonesc[in->a]) {
+                if (alloca_of[in->dst] != in->a) { alloca_of[in->dst] = in->a; ch = 1; }
+            } else if (in->op == IR_COPY && in->a >= 0 && in->a < nv && alloca_of[in->a] >= 0) {
+                if (alloca_of[in->dst] != alloca_of[in->a]) {
+                    alloca_of[in->dst] = alloca_of[in->a];
+                    ch = 1;
+                }
+            } else if ((in->op == IR_ADD || in->op == IR_SUB) && !in->is_float) {
+                int ca = (in->a >= 0 && in->a < nv) ? alloca_of[in->a] : -1;
+                int cb = (in->b >= 0 && in->b < nv) ? alloca_of[in->b] : -1;
+                int src = -1;
+                if (ca >= 0 && in->b >= 0 && in->b < nv && is_const[in->b]) src = ca;
+                else if (in->op == IR_ADD && cb >= 0 && in->a >= 0 && in->a < nv && is_const[in->a]) src = cb;
+                if (src >= 0 && alloca_of[in->dst] != src) {
+                    alloca_of[in->dst] = src;
+                    ch = 1;
+                }
+            }
+        }
+        if (!ch) break;
+    }
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ADDR || in->op == IR_ALLOCA || in->op == IR_LABEL
+            || in->op == IR_DBG_VALUE)
+            continue;
+        /* Address operand of a memory access does not escape. */
+        if (agg_is_load(in->op) || agg_is_store(in->op)) {
+            if (in->op == IR_STORE || in->op == IR_STORE_PTR) {
+                if (in->b >= 0 && in->b < nv && alloca_of[in->b] >= 0)
+                    nonesc[alloca_of[in->b]] = 0; /* stored the pointer */
+            }
+            if (in->op == IR_LOAD || in->op == IR_STORE) continue;
+            continue;
+        }
+        if (in->op == IR_COPY || in->op == IR_ADD || in->op == IR_SUB) {
+            /* derived pointer itself may be checked at its uses */
+            continue;
+        }
+        if (in->op == IR_CBR || in->op == IR_BR || in->op == IR_BR_TABLE) {
+            /* b / call_args of branches are label ids, not SSA values. */
+            if (in->op == IR_CBR && in->a >= 0 && in->a < nv && alloca_of[in->a] >= 0)
+                nonesc[alloca_of[in->a]] = 0;
+            continue;
+        }
+        IRValue ops[4] = { in->a, in->b, in->c, in->d };
+        for (int k = 0; k < 4; k++) {
+            IRValue v = ops[k];
+            if (v >= 0 && v < nv && alloca_of[v] >= 0)
+                nonesc[alloca_of[v]] = 0;
+        }
+        if (in->op == IR_CALL || in->op == IR_ASM) {
+            for (int k = 0; k < in->call_nargs; k++) {
+                IRValue av = in->call_args[k];
+                if (av >= 0 && av < nv && alloca_of[av] >= 0)
+                    nonesc[alloca_of[av]] = 0;
+            }
+        }
+    }
+
+    char *dead = xmalloc(fn->insts.len);
+    memset(dead, 0, fn->insts.len);
+    AggPrefix *prefix = xmalloc(fn->insts.len * sizeof(AggPrefix));
+    memset(prefix, 0, fn->insts.len * sizeof(AggPrefix));
+    char *retarget = xmalloc(fn->insts.len);
+    memset(retarget, 0, fn->insts.len);
+    IRValue *new_addr = xmalloc(fn->insts.len * sizeof(IRValue));
+    for (size_t i = 0; i < fn->insts.len; i++) new_addr[i] = -1;
+
+    int changed = 0;
+
+    /* Find adjacent wide load/store copies. */
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *ld = &fn->insts.data[i];
+        if (dead[i]) continue;
+        if (!agg_is_load(ld->op) || ld->is_volatile) continue;
+        if (ld->width != 8 && ld->width != 4) continue;
+        if (ld->dst < 0) continue;
+        if (opt_val_float(fn, ld->dst) || opt_val_is_ld(fn, ld->dst)) continue;
+        int sj = agg_next_real(fn, i);
+        if (sj < 0) continue;
+        IRInst *st = &fn->insts.data[sj];
+        if (!agg_is_store(st->op) || st->is_volatile) continue;
+        if (st->width != ld->width) continue;
+        if (st->b != ld->dst) continue;
+
+        /* loaded value used only by this store? */
+        int uses = 0;
+        for (size_t u = 0; u < fn->insts.len; u++) {
+            const IRInst *in = &fn->insts.data[u];
+            if (in->a == ld->dst) uses++;
+            if (in->op != IR_CBR && in->b == ld->dst) uses++;
+            if (in->c == ld->dst) uses++;
+            if (in->d == ld->dst) uses++;
+            if (in->op == IR_CALL || in->op == IR_ASM) {
+                for (int k = 0; k < in->call_nargs; k++)
+                    if (in->call_args[k] == ld->dst) uses++;
+            }
+        }
+        if (uses != 1) continue;
+
+        MemKey ksrc, kdst;
+        agg_key_of_access(fn, udef, is_const, cval, ld, &ksrc);
+        agg_key_of_access(fn, udef, is_const, cval, st, &kdst);
+        int src_local = (ksrc.obj_kind == 2 && ksrc.base_v >= 0 && ksrc.base_v < nv
+                         && nonesc[ksrc.base_v]);
+        int dst_local = (kdst.obj_kind == 2 && kdst.base_v >= 0 && kdst.base_v < nv
+                         && nonesc[kdst.base_v]);
+        if (src_local == dst_local) continue; /* neither or both */
+
+        int wide_w = ld->width;
+
+        if (dst_local && !src_local) {
+            /* Copy-in: local := source.  Redirect later narrow loads of local
+             * to source+delta, then drop the copy if local has no other use. */
+            if (ld->op != IR_LOAD_PTR) continue; /* need a pointer to source */
+            IRValue src_ptr = ld->a;
+            int local = kdst.base_v;
+            int nload = 0, nbad = 0;
+            int load_idx[64];
+            int nli = 0;
+            for (size_t u = 0; u < fn->insts.len; u++) {
+                const IRInst *in = &fn->insts.data[u];
+                if ((int)u == (int)i || (int)u == sj) continue;
+                if (!agg_is_load(in->op) && !agg_is_store(in->op)) continue;
+                MemKey k;
+                agg_key_of_access(fn, udef, is_const, cval, in, &k);
+                if (!(k.obj_kind == 2 && k.base_v == local)) continue;
+                int w = in->width;
+                if (agg_is_store(in->op)) { nbad = 1; break; }
+                if (in->is_volatile) { nbad = 1; break; }
+                if (!agg_contained(&k, w, &kdst, wide_w)) { nbad = 1; break; }
+                if (w >= wide_w) { nbad = 1; break; }
+                if (nli < 64) load_idx[nli++] = (int)u;
+                nload++;
+            }
+            if (nbad || nload == 0) continue;
+
+            int all_ok = 1;
+            for (int t = 0; t < nli; t++) {
+                int ui = load_idx[t];
+                /* copy store must dominate the narrow load */
+                int cb = inst_blk[sj];
+                int ub = inst_blk[ui];
+                int dom = 0;
+                if (cb >= 0 && ub >= 0) {
+                    if (cb == ub) dom = sj < ui;
+                    else dom = domtree_dominates(&dt, cb, ub);
+                }
+                if (!dom) { all_ok = 0; break; }
+                if (!agg_def_dominates_inst(fn, &cfg, &dt, inst_blk, udef, src_ptr, ui)) {
+                    all_ok = 0; break;
+                }
+                AggClobCtx ctx;
+                memset(&ctx, 0, sizeof(ctx));
+                ctx.ir = ir;
+                ctx.fn = fn;
+                ctx.udef = udef;
+                ctx.is_const = is_const;
+                ctx.cval = cval;
+                ctx.local_nonescape = nonesc;
+                ctx.nv = nv;
+                ctx.obj = kdst;
+                ctx.obj_w = wide_w;
+                ctx.mode = 1; /* writes to local */
+                int reached = 0;
+                if (agg_path_has_clobber(fn, &cfg, inst_blk, sj, ui, sj,
+                                         agg_inst_clobbers, &ctx, &reached) || !reached) {
+                    all_ok = 0; break;
+                }
+                ctx.obj = ksrc;
+                ctx.obj_w = wide_w;
+                ctx.mode = 1; /* writes to source */
+                reached = 0;
+                if (agg_path_has_clobber(fn, &cfg, inst_blk, sj, ui, sj,
+                                         agg_inst_clobbers, &ctx, &reached) || !reached) {
+                    all_ok = 0; break;
+                }
+            }
+            if (!all_ok) continue;
+
+            {
+            int saved_n[64];
+            int pok = 1;
+            for (int t = 0; t < nli; t++) saved_n[t] = prefix[load_idx[t]].n;
+            for (int t = 0; t < nli; t++) {
+                int ui = load_idx[t];
+                IRInst *in = &fn->insts.data[ui];
+                MemKey k;
+                agg_key_of_access(fn, udef, is_const, cval, in, &k);
+                int64_t delta = k.off - ksrc.off;
+                IRValue np;
+                agg_set_prefix_addr(fn, &prefix[ui], src_ptr, delta, &np, in->loc);
+                if (np < 0) { pok = 0; break; }
+                new_addr[ui] = np;
+                retarget[ui] = 1;
+            }
+            if (!pok) {
+                for (int t = 0; t < nli; t++) {
+                    int ui = load_idx[t];
+                    prefix[ui].n = saved_n[t];
+                    retarget[ui] = 0;
+                    new_addr[ui] = -1;
+                }
+                continue;
+            }
+            dead[i] = 1;
+            dead[sj] = 1;
+            changed = 1;
+            }
+        } else if (src_local && !dst_local) {
+            /* Copy-out: fields stored into local, then local copied to dest.
+             * Redirect those field stores to dest and drop the copy. */
+            if (st->op != IR_STORE_PTR) continue;
+            IRValue dst_ptr = st->a;
+            int local = ksrc.base_v;
+            int store_idx[64];
+            int nsi = 0;
+            int nbad = 0;
+            unsigned cover = 0;
+            for (size_t u = 0; u < fn->insts.len; u++) {
+                const IRInst *in = &fn->insts.data[u];
+                if ((int)u == (int)i || (int)u == sj) continue;
+                if (!agg_is_load(in->op) && !agg_is_store(in->op)) continue;
+                MemKey k;
+                agg_key_of_access(fn, udef, is_const, cval, in, &k);
+                if (!(k.obj_kind == 2 && k.base_v == local)) continue;
+                if (agg_is_load(in->op)) { nbad = 1; break; }
+                if (in->is_volatile) { nbad = 1; break; }
+                int w = in->width;
+                if (!agg_contained(&k, w, &ksrc, wide_w)) { nbad = 1; break; }
+                if (w >= wide_w) { nbad = 1; break; }
+                if (nsi < 64) store_idx[nsi++] = (int)u;
+                int64_t rel = k.off - ksrc.off;
+                for (int b = 0; b < w; b++) {
+                    int bit = (int)rel + b;
+                    if (bit >= 0 && bit < 32) cover |= (1u << bit);
+                }
+            }
+            if (nbad || nsi == 0) continue;
+            unsigned need = (wide_w >= 32) ? 0xffffffffu : ((1u << wide_w) - 1u);
+            if ((cover & need) != need) continue;
+
+            int earliest = store_idx[0];
+            for (int t = 1; t < nsi; t++)
+                if (store_idx[t] < earliest) earliest = store_idx[t];
+            IRValue use_dst_ptr = dst_ptr;
+            if (!agg_def_dominates_inst(fn, &cfg, &dt, inst_blk, udef, dst_ptr, earliest)) {
+                IRValue hp = agg_hoist_ptr(fn, udef, def_cnt, dst_ptr, earliest, (int)i, &prefix[earliest]);
+                if (hp < 0) continue;
+                use_dst_ptr = hp;
+            }
+
+            int all_ok = 1;
+            for (int t = 0; t < nsi; t++) {
+                int ui = store_idx[t];
+                /* The field store must reach this copy, and dest pointer must
+                 * dominate the field store. */
+                if (use_dst_ptr == dst_ptr && !agg_def_dominates_inst(fn, &cfg, &dt, inst_blk, udef, dst_ptr, ui)) {
+                    all_ok = 0; break;
+                }
+                AggClobCtx ctx;
+                memset(&ctx, 0, sizeof(ctx));
+                ctx.ir = ir;
+                ctx.fn = fn;
+                ctx.udef = udef;
+                ctx.is_const = is_const;
+                ctx.cval = cval;
+                ctx.local_nonescape = nonesc;
+                ctx.nv = nv;
+                /* reads or writes of dest between field store and copy */
+                ctx.obj = kdst;
+                ctx.obj_w = wide_w;
+                ctx.mode = 2;
+                int reached = 0;
+                if (agg_path_has_clobber(fn, &cfg, inst_blk, ui, (int)i, -1,
+                                         agg_inst_clobbers, &ctx, &reached) || !reached) {
+                    all_ok = 0; break;
+                }
+                /* reads of local between field store and copy.  Other field
+                 * stores to the local are redirected too, so they are not
+                 * clobbers; only a load of the local would observe it. */
+                ctx.obj = ksrc;
+                ctx.obj_w = wide_w;
+                ctx.mode = 3;
+                reached = 0;
+                if (agg_path_has_clobber(fn, &cfg, inst_blk, ui, (int)i, -1,
+                                         agg_inst_clobbers, &ctx, &reached) || !reached) {
+                    all_ok = 0; break;
+                }
+            }
+            if (!all_ok) continue;
+
+            {
+            int saved_n[64];
+            int pok = 1;
+            for (int t = 0; t < nsi; t++) saved_n[t] = prefix[store_idx[t]].n;
+            for (int t = 0; t < nsi; t++) {
+                int ui = store_idx[t];
+                IRInst *in = &fn->insts.data[ui];
+                MemKey k;
+                agg_key_of_access(fn, udef, is_const, cval, in, &k);
+                int64_t delta = k.off - kdst.off;
+                IRValue np;
+                agg_set_prefix_addr(fn, &prefix[ui], use_dst_ptr, delta, &np, in->loc);
+                if (np < 0) { pok = 0; break; }
+                new_addr[ui] = np;
+                retarget[ui] = 2;
+            }
+            if (!pok) {
+                for (int t = 0; t < nsi; t++) {
+                    int ui = store_idx[t];
+                    prefix[ui].n = saved_n[t];
+                    retarget[ui] = 0;
+                    new_addr[ui] = -1;
+                }
+                continue;
+            }
+            dead[i] = 1;
+            dead[sj] = 1;
+            changed = 1;
+            }
+        }
+    }
+
+    if (changed) {
+        size_t extra = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) extra += (size_t)prefix[i].n;
+        IRInstArray out;
+        memset(&out, 0, sizeof(out));
+        out.data = xmalloc((fn->insts.len + extra + 1) * sizeof(IRInst));
+        out.cap = fn->insts.len + extra + 1;
+        out.len = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            for (int p = 0; p < prefix[i].n; p++)
+                opt_push_inst(&out, prefix[i].ins[p]);
+            if (dead[i]) {
+                opt_free_inst_aux(&fn->insts.data[i]);
+                continue;
+            }
+            IRInst cp = fn->insts.data[i];
+            if (retarget[i]) {
+                if (cp.op == IR_LOAD) cp.op = IR_LOAD_PTR;
+                if (cp.op == IR_STORE) cp.op = IR_STORE_PTR;
+                cp.a = new_addr[i];
+            }
+            opt_push_inst(&out, cp);
+        }
+        free(fn->insts.data);
+        fn->insts = out;
+    }
+
+    free(inst_blk);
+    free(def_cnt);
+    free(udef);
+    free(is_const);
+    free(cval);
+    free(alloca_of);
+    free(nonesc);
+    free(dead);
+    free(prefix);
+    free(retarget);
+    free(new_addr);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return changed;
+}
+
+
+/* ================================================================== */
 /* opt_loop_scalar_promote — Register-promote non-aliased scalar      */
 /* globals accessed inside call-free natural loops                    */
 /* ================================================================== */
@@ -17966,6 +18679,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             ch = 1;
         }
         if (opt_local_mem(ir, fn)) { scalar_opt_o1(fn); ch = 1; }
+        if (opt_bypass_agg_copy(ir, fn, want_debug)) { scalar_opt_o1(fn); ch = 1; }
         if (opt_gvn(fn))           { scalar_opt_o1(fn); ch = 1; }
         if (has_loop && opt_licm(ir, fn)) {
             opt_gvn(fn);
