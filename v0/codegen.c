@@ -2843,12 +2843,21 @@ static int emit_lea_reg_reg(Buffer *b, int dst, int r1, int r2, int width) {
 static int emit_lea_sib(Buffer *b, int dst, int base, int index, int scale2,
                         int32_t disp, int width) {
     if (index == REG_RSP || scale2 < 0 || scale2 > 3) return 0;
-    if (base == REG_RSP) return 0;
+    if (base >= 0 && base == REG_RSP) return 0;
     int w64 = alu_w64(width);
     int addr32 = (width == 4);
     int sf = spill_fwd_begin_dst(dst);
     if (addr32)
         emit_byte(b, 0x67);
+    if (base < 0) {
+        emit_rex_if(b, w64, dst, index, 0);
+        emit_byte(b, 0x8D);
+        emit_modrm(b, 0, dst, 4);
+        emit_byte(b, (uint8_t)(((scale2 & 3) << 6) | ((index & 7) << 3) | 5));
+        emit_int32(b, (int)disp);
+        spill_fwd_end_dst(sf, dst);
+        return 1;
+    }
     emit_rex_if(b, w64, dst, index, base);
     emit_byte(b, 0x8D);
     emit_modrm_sib_disp(b, dst, base, index, scale2, (int)disp);
@@ -4703,7 +4712,7 @@ static void isel_shift(Buffer *b, const IRInst *inst, const IRFunction *fn,
     int64_t imm = 0;
     int acc;
     if (ssa_const_imm_chain(fn, def, inst->b, &imm) && imm >= 0 && imm < 64) {
-        if (g_codegen_o1_mode && ext == 4 && imm == 1
+        if (g_codegen_o1_mode && ext == 4 && imm >= 1 && imm <= 3
             && (width == 4 || width == 8)) {
             int src = gp_home(ra, inst->a);
             int dst = dr >= 0 ? dr : pick_alu_acc(-1, -1);
@@ -4712,7 +4721,12 @@ static void isel_shift(Buffer *b, const IRInst *inst, const IRFunction *fn,
                 if (!remat_sole_frame_load(b, fn, def, alloca_off, inst->a, src))
                     ensure_reg(b, inst->a, src, ra);
             }
-            if (emit_lea_sib(b, dst, src, src, 0, 0, width)) {
+            int ok = 0;
+            if (imm == 1)
+                ok = emit_lea_sib(b, dst, src, src, 0, 0, width);
+            else
+                ok = emit_lea_sib(b, dst, -1, src, (int)imm, 0, width);
+            if (ok) {
                 finish_gp_dst(b, dst, dr, inst->dst, ra, width, inst->is_unsigned);
                 return;
             }
