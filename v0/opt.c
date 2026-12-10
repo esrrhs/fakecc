@@ -11702,21 +11702,75 @@ static int opt_compare_elim(IRFunction *fn) {
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *cmp = &fn->insts.data[i];
         if ((cmp->op != IR_EQ && cmp->op != IR_NE) || cmp->is_float) continue;
-        IRValue t = -1;
-        if (cmp->a >= 0 && cmp->a < nv && cmp->b >= 0 && cmp->b < nv && is_const[cmp->b]
-            && cval[cmp->b] == 0)
-            t = cmp->a;
-        else if (cmp->b >= 0 && cmp->b < nv && cmp->a >= 0 && cmp->a < nv && is_const[cmp->a]
-                 && cval[cmp->a] == 0)
-            t = cmp->b;
+        {
+            IRValue t = -1;
+            if (cmp->a >= 0 && cmp->a < nv && cmp->b >= 0 && cmp->b < nv && is_const[cmp->b]
+                && cval[cmp->b] == 0)
+                t = cmp->a;
+            else if (cmp->b >= 0 && cmp->b < nv && cmp->a >= 0 && cmp->a < nv && is_const[cmp->a]
+                     && cval[cmp->a] == 0)
+                t = cmp->b;
+            if (t >= 0 && udef[t] >= 0 && def_cnt[t] == 1 && use_cnt[t] == 1) {
+                IRInst *sub = &fn->insts.data[udef[t]];
+                if (sub->op == IR_SUB && !sub->is_float && sub->a >= 0 && sub->b >= 0) {
+                    cmp->a = sub->a;
+                    cmp->b = sub->b;
+                    changed = 1;
+                }
+            }
+        }
+        if (cmp->a >= 0 && cmp->a < nv && cmp->b >= 0 && cmp->b < nv
+            && udef[cmp->a] >= 0 && udef[cmp->b] >= 0
+            && def_cnt[cmp->a] == 1 && def_cnt[cmp->b] == 1
+            && use_cnt[cmp->a] == 1 && use_cnt[cmp->b] == 1) {
+            IRInst *da = &fn->insts.data[udef[cmp->a]];
+            IRInst *db = &fn->insts.data[udef[cmp->b]];
+            if (da->op == IR_ADD && db->op == IR_ADD && !da->is_float && !db->is_float
+                && da->a >= 0 && da->b >= 0 && db->a >= 0 && db->b >= 0) {
+                IRValue na = -1, nb = -1;
+                if (da->a == db->a) { na = da->b; nb = db->b; }
+                else if (da->a == db->b) { na = da->b; nb = db->a; }
+                else if (da->b == db->a) { na = da->a; nb = db->b; }
+                else if (da->b == db->b) { na = da->a; nb = db->a; }
+                if (na >= 0 && nb >= 0 && na != nb) {
+                    cmp->a = na;
+                    cmp->b = nb;
+                    changed = 1;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *cbr = &fn->insts.data[i];
+        if (cbr->op != IR_CBR || cbr->a < 0 || cbr->a >= nv) continue;
+        if (udef[cbr->a] < 0 || def_cnt[cbr->a] != 1 || use_cnt[cbr->a] != 1) continue;
+        IRInst *cmp = &fn->insts.data[udef[cbr->a]];
+        if ((cmp->op != IR_EQ && cmp->op != IR_NE) || cmp->is_float) continue;
+        IRValue bandv = -1;
+        if (cmp->a >= 0 && cmp->a < nv && cmp->b >= 0 && cmp->b < nv
+            && is_const[cmp->b] && cval[cmp->b] == 1)
+            bandv = cmp->a;
+        else if (cmp->a >= 0 && cmp->a < nv && cmp->b >= 0 && cmp->b < nv
+                 && is_const[cmp->a] && cval[cmp->a] == 1)
+            bandv = cmp->b;
         else
             continue;
-        if (udef[t] < 0 || def_cnt[t] != 1 || use_cnt[t] != 1) continue;
-        IRInst *sub = &fn->insts.data[udef[t]];
-        if (sub->op != IR_SUB || sub->is_float) continue;
-        if (sub->a < 0 || sub->b < 0) continue;
-        cmp->a = sub->a;
-        cmp->b = sub->b;
+        if (bandv < 0 || bandv >= nv || udef[bandv] < 0 || def_cnt[bandv] != 1)
+            continue;
+        IRInst *band = &fn->insts.data[udef[bandv]];
+        if (band->op != IR_BAND || band->is_float) continue;
+        int mask1 = 0;
+        if (band->b >= 0 && band->b < nv && is_const[band->b] && cval[band->b] == 1)
+            mask1 = 1;
+        else if (band->a >= 0 && band->a < nv && is_const[band->a] && cval[band->a] == 1)
+            mask1 = 1;
+        if (!mask1) continue;
+        cbr->a = bandv;
+        if (cmp->op == IR_NE) {
+            int tmp = cbr->b;
+            cbr->b = (int)cbr->imm;
+            cbr->imm = tmp;
+        }
         changed = 1;
     }
     runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval); runtime.free(use_cnt);
