@@ -11103,6 +11103,53 @@ int cop;
             arith_lea_disp[uj] = (int32_t)kimm;
         }
         for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
+            const IRInst *add, *mul;
+            int64_t kimm = 0, mimm = 0;
+            IRValue other = -1, xv = -1;
+int mi;
+int sc;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (arith_lea_sc[uj] >= 0) continue;
+            add = &fn->insts.data[uj];
+            if (add->op != IR_ADD || add->is_float || add->width != 4) continue;
+            if (ssa_const_imm(fn, ssa_def, add->b, &kimm) && imm_fits_i32(kimm))
+                other = add->a;
+            else if (ssa_const_imm(fn, ssa_def, add->a, &kimm) && imm_fits_i32(kimm))
+                other = add->b;
+            else
+                continue;
+            if (other < 0 || other >= nvals_f || raw_uses[other] != 1) continue;
+            if (!value_unique_def(fn, other) || ssa_def[other] < 0) continue;
+            mi = ssa_def[other];
+            if (skip_body[mi] || fused_skip[mi]) continue;
+            if (fn_no_ptr_mem) {
+                if (!cg_lea_gap_ok(fn, mi, uj)) continue;
+            } else if (cg_real_delta(fn, mi, uj) != 0) {
+                continue;
+            }
+            mul = &fn->insts.data[mi];
+            if (mul->op != IR_MUL || mul->is_float || mul->width != 4) continue;
+            if (ssa_const_imm(fn, ssa_def, mul->b, &mimm) && mul->a >= 0)
+                xv = mul->a;
+            else if (ssa_const_imm(fn, ssa_def, mul->a, &mimm) && mul->b >= 0)
+                xv = mul->b;
+            else
+                continue;
+            if (mimm == 3) sc = 1;
+            else if (mimm == 5) sc = 2;
+            else if (mimm == 9) sc = 3;
+            else continue;
+            {
+                int64_t ignore = 0;
+                if (ssa_const_imm(fn, ssa_def, xv, &ignore)) continue;
+            }
+            fused_skip[mi] = 1;
+            arith_lea_base[uj] = xv;
+            arith_lea_idx[uj] = xv;
+            arith_lea_sc[uj] = sc;
+            arith_lea_disp[uj] = (int32_t)kimm;
+        }
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
             const IRInst *add;
             if (skip_body[uj] || fused_skip[uj]) continue;
             if (arith_lea_sc[uj] >= 0) continue;
