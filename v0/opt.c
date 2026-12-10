@@ -13949,7 +13949,9 @@ static int opt_combine_acc_adds(IRFunction *fn) {
     if (nv <= 0 || fn->insts.len < 4) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
     int *udef = xmalloc((size_t)nv * sizeof(int));
-    opt_build_def_counts(fn, def_cnt, udef, ((void*)0), ((void*)0));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
     int *use_cnt = xmalloc((size_t)nv * sizeof(int));
     runtime.memset(use_cnt, 0, (size_t)nv * sizeof(int));
     for (size_t i = 0; i < fn->insts.len; i++) {
@@ -14001,6 +14003,7 @@ static int opt_combine_acc_adds(IRFunction *fn) {
             } else continue;
             if (x < 0 || x >= nv || y < 0 || y >= nv || acc0 < 0) continue;
             if (x == acc0 || y == acc0 || x == acc1 || y == acc1) continue;
+            if (is_const[x] || is_const[y]) continue;
             int bad = 0;
             for (size_t k = ai + 1; k < i; k++) {
                 IRValue d = fn->insts.data[k].dst;
@@ -14017,6 +14020,7 @@ static int opt_combine_acc_adds(IRFunction *fn) {
         }
     }
     runtime.free(inst_blk); runtime.free(use_cnt); runtime.free(def_cnt); runtime.free(udef);
+    runtime.free(is_const); runtime.free(cval);
     return changed;
 }
 static int opt_form_xor_ab_sum(IRFunction *fn) {

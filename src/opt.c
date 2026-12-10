@@ -13939,7 +13939,9 @@ static int opt_combine_acc_adds(IRFunction *fn) {
 
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
     int *udef = xmalloc((size_t)nv * sizeof(int));
-    opt_build_def_counts(fn, def_cnt, udef, NULL, NULL);
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
     int *use_cnt = xmalloc((size_t)nv * sizeof(int));
     memset(use_cnt, 0, (size_t)nv * sizeof(int));
     for (size_t i = 0; i < fn->insts.len; i++) {
@@ -13996,6 +13998,9 @@ static int opt_combine_acc_adds(IRFunction *fn) {
             } else continue;
             if (x < 0 || x >= nv || y < 0 || y >= nv || acc0 < 0) continue;
             if (x == acc0 || y == acc0 || x == acc1 || y == acc1) continue;
+            /* Keep `(acc + i) + C` for codegen `lea C(%acc,%i)`.  Pulling a
+             * constant into `t = i + C; acc + t` undoes reassoc and blocks lea. */
+            if (is_const[x] || is_const[y]) continue;
             /* x and y must not be redefined between a1 and a2, and not be acc1 */
             int bad = 0;
             for (size_t k = ai + 1; k < i; k++) {
@@ -14015,6 +14020,7 @@ static int opt_combine_acc_adds(IRFunction *fn) {
         }
     }
     free(inst_blk); free(use_cnt); free(def_cnt); free(udef);
+    free(is_const); free(cval);
     return changed;
 }
 
