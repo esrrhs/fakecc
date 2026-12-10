@@ -16071,6 +16071,99 @@ static int opt_layout_diamond_cross_jmp(IRFunction *fn) {
 
 
 
+
+/* Sink COPYs that sit in a CBR block (ahead of band/test) into the unique
+ * successor arm that uses them.  Keeps the shared test path free of
+ * arm-private setup (gcc sink: rare `mov`+xor stays in the rare arm;
+ * common can then fold its COPY of the trip IV into `add`). */
+static int opt_sink_cbr_block_copies(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    opt_build_def_counts(fn, def_cnt, udef, NULL, NULL);
+    int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
+    for (size_t b = 0; b < cfg.num; b++)
+        for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++)
+            inst_blk[i] = (int)b;
+
+    int changed = 0;
+    for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        if (blk->end <= blk->start || blk->num_succs != 2) continue;
+        IRInst *last = &fn->insts.data[blk->end - 1];
+        if (last->op != IR_CBR) continue;
+        int s0 = blk->succs[0], s1 = blk->succs[1];
+        if (s0 < 0 || s1 < 0 || (size_t)s0 >= cfg.num || (size_t)s1 >= cfg.num)
+            continue;
+        if (s0 == (int)bi || s1 == (int)bi) continue;
+
+        for (size_t i = blk->start; i + 1 < blk->end; i++) {
+            IRInst *cp = &fn->insts.data[i];
+            if (cp->op != IR_COPY) continue;
+            IRValue d = cp->dst, s = cp->a;
+            if (d < 0 || d >= nv || s < 0 || s >= nv || d == s) continue;
+            /* Do not sink the condition materialization. */
+            if (d == last->a || s == last->a) continue;
+            if (def_cnt[d] != 1) continue; /* only single-def temps */
+
+            int use0 = 0, use1 = 0, use_else = 0;
+            for (size_t j = 0; j < fn->insts.len; j++) {
+                if (j == i) continue;
+                IRInst *u = &fn->insts.data[j];
+                int hit = 0;
+                if (u->op != IR_ADDR && u->a == d) hit = 1;
+                if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                    && u->b == d) hit = 1;
+                if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == d)
+                    hit = 1;
+                if (u->op == IR_CALL || u->op == IR_ASM) {
+                    if (u->op == IR_CALL && u->call_callee == d) hit = 1;
+                    for (int k = 0; k < u->call_nargs; k++)
+                        if (u->call_args[k] == d) hit = 1;
+                }
+                if (!hit) continue;
+                int ub = inst_blk[j];
+                if (ub == s0) use0++;
+                else if (ub == s1) use1++;
+                else use_else++;
+            }
+            if (use_else || (use0 && use1) || (!use0 && !use1)) continue;
+            int dest_blk = use0 ? s0 : s1;
+            /* Insert COPY at the start of dest arm (after LABEL). */
+            size_t dest_at = cfg.blocks[dest_blk].start;
+            if (dest_at < fn->insts.len
+                && fn->insts.data[dest_at].op == IR_LABEL)
+                dest_at++;
+            IRInst saved = *cp;
+            /* Remove from CBR block. */
+            memmove(&fn->insts.data[i], &fn->insts.data[i + 1],
+                    (fn->insts.len - i - 1) * sizeof(IRInst));
+            fn->insts.len--;
+            if (dest_at > i) dest_at--;
+            /* Grow and insert. */
+            if (fn->insts.len + 1 > fn->insts.cap) {
+                size_t ncap = fn->insts.cap ? fn->insts.cap * 2 : 32;
+                while (ncap < fn->insts.len + 1) ncap *= 2;
+                fn->insts.cap = ncap;
+                fn->insts.data = xrealloc(fn->insts.data, ncap * sizeof(IRInst));
+            }
+            memmove(&fn->insts.data[dest_at + 1], &fn->insts.data[dest_at],
+                    (fn->insts.len - dest_at) * sizeof(IRInst));
+            fn->insts.data[dest_at] = saved;
+            fn->insts.len++;
+            changed = 1;
+            break;
+        }
+    }
+    free(inst_blk); free(def_cnt); free(udef);
+    cfg_free(&cfg);
+    return changed;
+}
+
 /* Fold phi-resolution COPYs on diamond arms: `t = COPY s` where t is
  * multi-def and s is single-def (header lea or arm-local).  Substitute t→s
  * into same-block ALU uses only (not CALL/parallel COPYs).  When s is
@@ -16085,6 +16178,8 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
     opt_build_def_counts(fn, def_cnt, udef, NULL, NULL);
     CFG cfg;
     cfg_build(&cfg, &fn->insts);
+    char *kill_copy = xmalloc(fn->insts.len);
+    memset(kill_copy, 0, fn->insts.len);
     int changed = 0;
     for (size_t bi = 0; bi < cfg.num; bi++) {
         const CFGBlock *blk = &cfg.blocks[bi];
@@ -16093,17 +16188,30 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
             if (cp->op != IR_COPY) continue;
             IRValue d = cp->dst, s = cp->a;
             if (d < 0 || d >= nv || s < 0 || s >= nv || d == s) continue;
-            if (def_cnt[d] < 2 || def_cnt[s] != 1) continue;
-            if (udef[s] < 0) continue;
-            /* s must dominate the COPY: header, or earlier in this arm. */
-            if ((size_t)udef[s] >= blk->start && (size_t)udef[s] < blk->end
-                && (size_t)udef[s] >= i)
+            /* Phi COPY (multi-def d + single-def s) or sunk/IV COPY
+             * (single-def d, or multi-def d with dominating IV source). */
+            if (def_cnt[d] < 1 || def_cnt[s] < 1) continue;
+            if (udef[s] == -1) continue;
+            int sunk = (def_cnt[d] == 1);
+            int phi_copy = (def_cnt[d] >= 2 && def_cnt[s] == 1 && udef[s] >= 0);
+            int phi_iv = (def_cnt[d] >= 2 && udef[s] == -2);
+            int iv_src = (udef[s] == -2);
+            if (!sunk && !phi_copy && !phi_iv) continue;
+            if (sunk && !iv_src && !(def_cnt[s] == 1 && udef[s] >= 0))
                 continue;
-            /* Skip fold only when the bitwise def's register operand is a
-             * multi-def phi: folding then lets 2-addr coalesce onto that peer
-             * (ifconv: xor into b).  Sink rare BXORs a single-def arm/header
-             * copy, so it still folds and drops both arms' phi COPYs. */
-            {
+            /* s must dominate the COPY. */
+            if (udef[s] >= 0) {
+                if ((size_t)udef[s] >= blk->start && (size_t)udef[s] < blk->end
+                    && (size_t)udef[s] >= i)
+                    continue;
+            } else {
+                int redef = 0;
+                for (size_t j = blk->start; j < i; j++) {
+                    if (fn->insts.data[j].dst == s) { redef = 1; break; }
+                }
+                if (redef) continue;
+            }
+            if (udef[s] >= 0) {
                 IRInst *sd = &fn->insts.data[udef[s]];
                 IROpcode sop = sd->op;
                 if (sop == IR_BAND || sop == IR_BOR || sop == IR_BXOR) {
@@ -16130,17 +16238,79 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
                 if (u->a == d) { u->a = s; subbed = 1; }
                 if (u->b == d) { u->b = s; subbed = 1; }
             }
-            if (subbed) changed = 1;
+            if (!subbed) continue;
+            changed = 1;
+            /* Kill COPY when arm-local uses are gone AND every remaining use
+             * of d sits in a block that defines d before that use (sibling
+             * phi arm).  Join uses without a local def keep the COPY. */
+            int local_use = 0;
+            for (size_t j = i + 1; j < blk->end; j++) {
+                IRInst *u = &fn->insts.data[j];
+                if (u->a == d || (u->op != IR_CBR && u->op != IR_CALL
+                                  && u->op != IR_ASM && u->b == d)) {
+                    local_use = 1; break;
+                }
+                if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == d) {
+                    local_use = 1; break;
+                }
+                if (u->op == IR_CALL || u->op == IR_ASM) {
+                    if (u->op == IR_CALL && u->call_callee == d) {
+                        local_use = 1; break;
+                    }
+                    for (int k = 0; k < u->call_nargs; k++)
+                        if (u->call_args[k] == d) { local_use = 1; break; }
+                    if (local_use) break;
+                }
+            }
+            if (!local_use) {
+                int unsafe = 0;
+                for (size_t j = 0; j < fn->insts.len && !unsafe; j++) {
+                    if (j == i) continue;
+                    IRInst *u = &fn->insts.data[j];
+                    int hit = 0;
+                    if (u->op != IR_ADDR && u->a == d) hit = 1;
+                    if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                        && u->b == d) hit = 1;
+                    if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == d)
+                        hit = 1;
+                    if (u->op == IR_CALL || u->op == IR_ASM) {
+                        if (u->op == IR_CALL && u->call_callee == d) hit = 1;
+                        for (int k = 0; k < u->call_nargs; k++)
+                            if (u->call_args[k] == d) hit = 1;
+                    }
+                    if (!hit) continue;
+                    if (j >= blk->start && j < blk->end) continue;
+                    /* Find block of use; require a def of d earlier in it. */
+                    size_t ub_start = 0, ub_end = 0;
+                    int found = 0;
+                    for (size_t b = 0; b < cfg.num; b++) {
+                        if (j >= cfg.blocks[b].start && j < cfg.blocks[b].end) {
+                            ub_start = cfg.blocks[b].start;
+                            ub_end = cfg.blocks[b].end;
+                            found = 1;
+                            break;
+                        }
+                    }
+                    if (!found) { unsafe = 1; break; }
+                    int has_def = 0;
+                    for (size_t k = ub_start; k < j && k < ub_end; k++) {
+                        if (fn->insts.data[k].dst == d) { has_def = 1; break; }
+                    }
+                    if (!has_def) unsafe = 1;
+                }
+                if (!unsafe)
+                    kill_copy[i] = 1;
+            }
         }
     }
     free(def_cnt); free(udef);
     cfg_free(&cfg);
-    if (!changed) return 0;
-    /* Drop multi-def COPYs whose dest has no remaining uses (DCE keeps
-     * multi-def defs when any sibling arm still defines the same value). */
+    if (!changed) { free(kill_copy); return 0; }
+    /* Also drop any remaining multi-def COPYs with no uses at all. */
     int *use_cnt = xmalloc((size_t)nv * sizeof(int));
     memset(use_cnt, 0, (size_t)nv * sizeof(int));
     for (size_t i = 0; i < fn->insts.len; i++) {
+        if (kill_copy[i]) continue;
         const IRInst *in = &fn->insts.data[i];
         if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
             continue;
@@ -16164,16 +16334,15 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
     size_t w = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *in = &fn->insts.data[i];
+        if (kill_copy[i]) continue;
         if (in->op == IR_COPY && in->dst >= 0 && in->dst < nv
             && use_cnt[in->dst] == 0)
             continue;
         if (w != i) fn->insts.data[w] = *in;
         w++;
     }
-    if (w != fn->insts.len) {
-        fn->insts.len = w;
-        changed = 1;
-    }
+    if (w != fn->insts.len) fn->insts.len = w;
+    free(kill_copy);
     free(use_cnt);
     return changed;
 }
@@ -16715,6 +16884,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_diamond_elide_impossible_exit(fn))
             scalar_opt_o1(fn);
         if (opt_layout_band_fallthrough(fn))
+            scalar_opt_o1(fn);
+        for (int sc = 0; sc < 4 && opt_sink_cbr_block_copies(fn); sc++)
             scalar_opt_o1(fn);
         if (opt_fold_arm_header_copies(fn))
             scalar_opt_o1(fn);
