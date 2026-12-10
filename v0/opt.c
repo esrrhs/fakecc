@@ -11075,11 +11075,17 @@ static int opt_commute_dying_lhs(IRFunction *fn) {
             continue;
         if (in->a < 0 || in->b < 0 || in->a >= nv || in->b >= nv) continue;
         if (udef[in->b] < 0 || use_cnt[in->b] != 1) continue;
-        if (use_cnt[in->a] == 1 && udef[in->a] >= 0) continue;
         const IRInst *db = &fn->insts.data[udef[in->b]];
         if (db->op != IR_BAND && db->op != IR_BOR && db->op != IR_ADD
             && db->op != IR_MUL && db->op != IR_SHL)
             continue;
+        if (use_cnt[in->a] == 1 && udef[in->a] >= 0) {
+            const IRInst *da = &fn->insts.data[udef[in->a]];
+            int a_local = da->op == IR_BAND || da->op == IR_BOR || da->op == IR_ADD
+                || da->op == IR_MUL || da->op == IR_SHL;
+            if (a_local)
+                continue;
+        }
         IRValue t = in->a;
         in->a = in->b;
         in->b = t;
@@ -15663,9 +15669,17 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
                 && (size_t)udef[s] >= i)
                 continue;
             {
-                IROpcode sop = fn->insts.data[udef[s]].op;
-                if (sop == IR_BAND || sop == IR_BOR || sop == IR_BXOR)
-                    continue;
+                IRInst *sd = &fn->insts.data[udef[s]];
+                IROpcode sop = sd->op;
+                if (sop == IR_BAND || sop == IR_BOR || sop == IR_BXOR) {
+                    int peer_phi = 0;
+                    if (sd->a >= 0 && sd->a < nv && def_cnt[sd->a] >= 2)
+                        peer_phi = 1;
+                    if (sd->b >= 0 && sd->b < nv && def_cnt[sd->b] >= 2)
+                        peer_phi = 1;
+                    if (peer_phi)
+                        continue;
+                }
             }
             int subbed = 0;
             for (size_t j = i + 1; j < blk->end; j++) {
@@ -16178,6 +16192,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_layout_band_fallthrough(fn))
             scalar_opt_o1(fn);
         if (opt_fold_arm_header_copies(fn))
+            scalar_opt_o1(fn);
+        if (opt_commute_dying_lhs(fn))
             scalar_opt_o1(fn);
         if (opt_reorder_blocks(fn))
             scalar_opt_o1(fn);

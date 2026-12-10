@@ -10706,6 +10706,7 @@ static int opt_forwprop(IRFunction *fn) {
     return changed;
 }
 
+
 /* Commute commutative ALU so a dying sole-use operand sits in `a`.
  * Lets 2-addr isel overwrite the BAND/imm result (`mov i; and; xor b`)
  * instead of copying the long-lived peer (`mov b; xor mask`) — gcc ifconv. */
@@ -10738,12 +10739,20 @@ static int opt_commute_dying_lhs(IRFunction *fn) {
             continue;
         if (in->a < 0 || in->b < 0 || in->a >= nv || in->b >= nv) continue;
         if (udef[in->b] < 0 || use_cnt[in->b] != 1) continue;
-        if (use_cnt[in->a] == 1 && udef[in->a] >= 0) continue; /* both dying */
         const IRInst *db = &fn->insts.data[udef[in->b]];
         if (db->op != IR_BAND && db->op != IR_BOR && db->op != IR_ADD
             && db->op != IR_MUL && db->op != IR_SHL)
             continue;
-        /* Prefer overwriting the sole-use def on the left. */
+        /* Prefer overwriting the sole-use BAND/etc on the left.  When both
+         * operands die (ifconv: and-result and peer phi b), still swap so
+         * 2-addr coalesces onto the local and-result, not onto b. */
+        if (use_cnt[in->a] == 1 && udef[in->a] >= 0) {
+            const IRInst *da = &fn->insts.data[udef[in->a]];
+            int a_local = da->op == IR_BAND || da->op == IR_BOR || da->op == IR_ADD
+                || da->op == IR_MUL || da->op == IR_SHL;
+            if (a_local)
+                continue; /* already have local dying def on lhs */
+        }
         IRValue t = in->a;
         in->a = in->b;
         in->b = t;
@@ -15917,11 +15926,11 @@ static int opt_layout_diamond_cross_jmp(IRFunction *fn) {
 
 
 /* Fold phi-resolution COPYs on diamond arms: `t = COPY s` where t is
- * multi-def and s is single-def (header or arm-local lea).  Substitute t→s
- * into same-block ALU uses only (not CALL/parallel COPYs) so gcc-style
- * `add %lea,%acc` needs no mov.  Skip when s is defined by BAND/BOR/BXOR:
- * dropping that COPY lets 2-addr coalesce the bitwise result with a sibling
- * phi (ifconv even: xor into b).  Runs after band fallthrough layout. */
+ * multi-def and s is single-def (header lea or arm-local).  Substitute t→s
+ * into same-block ALU uses only (not CALL/parallel COPYs).  When s is
+ * BAND/BOR/BXOR of a multi-def peer phi, skip — folding lets 2-addr coalesce
+ * onto that peer (ifconv xor-into-b).  Sink's BXOR of a single-def copy still
+ * folds.  Runs after band fallthrough; commute_dying_lhs re-runs after. */
 static int opt_fold_arm_header_copies(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
@@ -15944,10 +15953,22 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
             if ((size_t)udef[s] >= blk->start && (size_t)udef[s] < blk->end
                 && (size_t)udef[s] >= i)
                 continue;
+            /* Skip fold only when the bitwise def's register operand is a
+             * multi-def phi: folding then lets 2-addr coalesce onto that peer
+             * (ifconv: xor into b).  Sink rare BXORs a single-def arm/header
+             * copy, so it still folds and drops both arms' phi COPYs. */
             {
-                IROpcode sop = fn->insts.data[udef[s]].op;
-                if (sop == IR_BAND || sop == IR_BOR || sop == IR_BXOR)
-                    continue;
+                IRInst *sd = &fn->insts.data[udef[s]];
+                IROpcode sop = sd->op;
+                if (sop == IR_BAND || sop == IR_BOR || sop == IR_BXOR) {
+                    int peer_phi = 0;
+                    if (sd->a >= 0 && sd->a < nv && def_cnt[sd->a] >= 2)
+                        peer_phi = 1;
+                    if (sd->b >= 0 && sd->b < nv && def_cnt[sd->b] >= 2)
+                        peer_phi = 1;
+                    if (peer_phi)
+                        continue;
+                }
             }
             int subbed = 0;
             for (size_t j = i + 1; j < blk->end; j++) {
@@ -16548,6 +16569,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_layout_band_fallthrough(fn))
             scalar_opt_o1(fn);
         if (opt_fold_arm_header_copies(fn))
+            scalar_opt_o1(fn);
+        /* After arm COPY fold, re-commute so ifconv BXOR keeps the dying
+         * BAND result on lhs (xor into and-result, not into peer phi b). */
+        if (opt_commute_dying_lhs(fn))
             scalar_opt_o1(fn);
         if (opt_reorder_blocks(fn))
             scalar_opt_o1(fn);

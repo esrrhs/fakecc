@@ -3402,6 +3402,8 @@ static void greedy_color(const InterfGraph *g, const int *order,
                         int cb = colors[in->b];
                         if (cb >= 0 && cb != cu) peers[np++] = in->b;
                     }
+                    int prefer_local = (in->op == IR_BXOR || in->op == IR_BAND
+                                        || in->op == IR_BOR || in->op == IR_ADD);
                     for (int p = 0; p < np; p++) {
                         int peer = peers[p];
                         int cp = colors[peer];
@@ -3412,7 +3414,8 @@ static void greedy_color(const InterfGraph *g, const int *order,
                         }
                         if (ok) {
                             if (pref_color[u] >= 0 && pref_color[u] == cu
-                                && cp != cu)
+                                && cp != cu
+                                && !(prefer_local && peer == w))
                                 continue;
                             colors[u] = cp; ch = 1; break;
                         }
@@ -3436,6 +3439,23 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 }
             }
             if (!ch) break;
+        }
+    }
+    if (pref_color && fn) {
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op != IR_BXOR && in->op != IR_BAND && in->op != IR_BOR)
+                continue;
+            int u = in->dst, w = in->a;
+            if (u < 0 || u >= n || w < 0 || w >= n || u == w) continue;
+            int cu = colors[u], cw = colors[w];
+            if (cu < 0 || cw < 0 || cu == cw) continue;
+            if (forbid_mask[u] & (1u << cw)) continue;
+            int ok = 1;
+            for (size_t j = 0; j < g->nodes[u].degree; j++) {
+                if (colors[g->nodes[u].neighbors[j]] == cw) { ok = 0; break; }
+            }
+            if (ok) colors[u] = cw;
         }
     }
     if (pref_color && fn) {
