@@ -2828,8 +2828,19 @@ static int compute_spill_cost(int v, const LiveInfo *liv, const CFG *cfg,
             int dop = fn->insts.data[def_at[v]].op;
             if (dop == IR_CONST && !fn->insts.data[def_at[v]].is_float)
                 cost = 1;
-            else if (dop == IR_GADDR || dop == IR_GADDR_TLS || dop == IR_ADDR)
-                cost = 1;
+            else if (dop == IR_GADDR || dop == IR_GADDR_TLS || dop == IR_ADDR) {
+                int cross = 0;
+                if (l->def_point >= 0 && (size_t)l->def_point < fn->insts.len) {
+                    int db = inst_blk[l->def_point];
+                    for (size_t ui = 0; ui < l->num_uses; ui++) {
+                        int pt = l->use_points[ui];
+                        int ub = (pt >= 0 && (size_t)pt < fn->insts.len)
+                                 ? inst_blk[pt] : db;
+                        if (ub != db) { cross = 1; break; }
+                    }
+                }
+                if (!cross) cost = 1;
+            }
         }
         if (cost <= 0) cost = 1;
         if (cost > 0x3fffffff) cost = 0x3fffffff;
@@ -3447,6 +3458,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
         }
     }
     if (pref_color && fn) {
+        int *re_def = build_def_index(fn);
         for (int pass = 0; pass < 3; pass++) {
             int ch = 0;
             for (size_t i = 0; i < fn->insts.len; i++) {
@@ -3479,6 +3491,18 @@ static void greedy_color(const InterfGraph *g, const int *order,
                         for (size_t j = 0; j < g->nodes[u].degree; j++) {
                             if (colors[g->nodes[u].neighbors[j]] == cp) { ok = 0; break; }
                         }
+                        if (ok && liv && re_def
+                            && (in->op == IR_ADD || in->op == IR_SUB)) {
+                            for (int gv = 0; gv < n && ok; gv++) {
+                                if (colors[gv] != cp || re_def[gv] < 0)
+                                    continue;
+                                IROpcode dop = fn->insts.data[re_def[gv]].op;
+                                if (dop != IR_GADDR && dop != IR_FADDR
+                                    && dop != IR_ADDR)
+                                    continue;
+                                if (liv[gv].live_end > (int)i) ok = 0;
+                            }
+                        }
                         if (ok) {
                             if (pref_color[u] >= 0 && pref_color[u] == cu
                                 && cp != cu
@@ -3507,6 +3531,37 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
             if (!ch) break;
         }
+        if (liv) {
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_ADD && in->op != IR_SUB) continue;
+                int u = in->dst;
+                if (u < 0 || u >= n || colors[u] < 0) continue;
+                int cu = colors[u];
+                for (int gv = 0; gv < n; gv++) {
+                    if (colors[gv] != cu || re_def[gv] < 0 || gv == u)
+                        continue;
+                    IROpcode dop = fn->insts.data[re_def[gv]].op;
+                    if (dop != IR_GADDR && dop != IR_FADDR && dop != IR_ADDR)
+                        continue;
+                    if (liv[gv].live_end <= (int)i) continue;
+                    uint32_t used = forbid_mask[u];
+                    for (size_t j = 0; j < g->nodes[u].degree; j++) {
+                        int w = g->nodes[u].neighbors[j];
+                        if (colors[w] >= 0 && colors[w] < k)
+                            used |= (1u << colors[w]);
+                    }
+                    used |= (1u << cu);
+                    int nc = -1;
+                    for (int c = 0; c < k; c++)
+                        if (!(used & (1u << c))) { nc = c; break; }
+                    if (nc < 0) continue;
+                    colors[u] = nc;
+                    break;
+                }
+            }
+        }
+        runtime.free(re_def);
     }
     if (pref_color && fn) {
         int *sdc = xmalloc((size_t)(n ? n : 1) * sizeof(int));
