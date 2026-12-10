@@ -16347,6 +16347,76 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
     return changed;
 }
 
+
+/* When `d = XOR/ADD s, x` (or swapped) and s is a same-block single-def
+ * BAND/etc used only here, retarget that def onto d so isel does
+ * `mov d,i; and; xor` without a temp (gcc ifconv even arm). */
+static int opt_retarget_dying_operand_def(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    int *use_cnt = xmalloc((size_t)nv * sizeof(int));
+    memset(use_cnt, 0, (size_t)nv * sizeof(int));
+    opt_build_def_counts(fn, def_cnt, udef, NULL, NULL);
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+            continue;
+        if (in->a >= 0 && in->a < nv) use_cnt[in->a]++;
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+            && in->b >= 0 && in->b < nv)
+            use_cnt[in->b]++;
+        if ((in->op == IR_SELECT || in->op == IR_RETURN) && in->c >= 0
+            && in->c < nv)
+            use_cnt[in->c]++;
+    }
+    int changed = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *in = &fn->insts.data[i];
+        /* Only BXOR: ifconv even arm `a = xor m, b` with m = and.
+         * ADD `a = add a, m` must keep m separate so isel does
+         * `add a, m` (gcc odd arm), not and+add into a temp then mov. */
+        if (in->op != IR_BXOR)
+            continue;
+        IRValue d = in->dst;
+        if (d < 0 || d >= nv) continue;
+        if (in->a == d || in->b == d) continue;
+        for (int side = 0; side < 2; side++) {
+            IRValue s = side ? in->b : in->a;
+            if (s < 0 || s >= nv || s == d) continue;
+            if (def_cnt[s] != 1 || udef[s] < 0 || use_cnt[s] != 1) continue;
+            size_t di = (size_t)udef[s];
+            if (di >= i) continue;
+            IRInst *sd = &fn->insts.data[di];
+            if (sd->op != IR_BAND && sd->op != IR_BOR && sd->op != IR_ADD
+                && sd->op != IR_SUB && sd->op != IR_SHL && sd->op != IR_SHR
+                && sd->op != IR_MUL)
+                continue;
+            int clash = 0;
+            for (size_t j = di + 1; j < i; j++) {
+                IRInst *u = &fn->insts.data[j];
+                if (u->dst == d) { clash = 1; break; }
+                if (u->a == d || (u->op != IR_CBR && u->op != IR_CALL
+                                  && u->op != IR_ASM && u->b == d)) {
+                    clash = 1; break;
+                }
+            }
+            if (clash) continue;
+            /* Retarget: sd defines d; in reads d on this side. */
+            sd->dst = d;
+            if (side) in->b = d;
+            else in->a = d;
+            changed = 1;
+            /* Refresh use/def for safety on next candidates — one per call. */
+            free(def_cnt); free(udef); free(use_cnt);
+            return 1;
+        }
+    }
+    free(def_cnt); free(udef); free(use_cnt);
+    return changed;
+}
+
 /* Prefer fallthrough after CBR(BAND(x,m)) the way gcc -O1 lays out
  * latch-duplicated diamonds. Shape: [pre][header][post][exit].
  * Rare masks: nonzero/common falls through (`test $m; je rare`).
@@ -16889,6 +16959,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_fold_arm_header_copies(fn))
             scalar_opt_o1(fn);
+        for (int rt = 0; rt < 4 && opt_retarget_dying_operand_def(fn); rt++)
+            ;
         /* After arm COPY fold, re-commute so ifconv BXOR keeps the dying
          * BAND result on lhs (xor into and-result, not into peer phi b). */
         if (opt_commute_dying_lhs(fn))
