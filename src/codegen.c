@@ -10854,6 +10854,150 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
          * removed: a width-4 IR producer does not guarantee the GP home is
          * already zero-extended (e.g. prior SEXT/movsxd), and skipping
          * mask_to_width left high bits set (fuzz seed 167 g6). */
+        /* Demanded low bytes: narrow ZEXT / unsigned TRUNC are nops when
+         * every later use only reads bits the source already has in place
+         * (opt_test_mem_byte fill: `(unsigned char)(0xa5u ^ (unsigned char)i)`
+         * is byte xor + byte store — gcc keeps no movzx).  Width-4 ZEXT is
+         * intentionally not covered (fuzz seed 167). */
+        {
+            int *dem = xmalloc((size_t)nvals_f * sizeof(int));
+            memset(dem, 0, (size_t)nvals_f * sizeof(int));
+            for (int pass = 0; pass < 8; pass++) {
+                int changed = 0;
+                for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                    if (skip_body[uj] || fused_skip[uj]) continue;
+                    const IRInst *in = &fn->insts.data[uj];
+                    switch (in->op) {
+                    case IR_COPY:
+                        if (in->a >= 0 && in->a < nvals_f && in->dst >= 0
+                            && in->dst < nvals_f && dem[in->dst] > dem[in->a]) {
+                            dem[in->a] = dem[in->dst];
+                            changed = 1;
+                        }
+                        break;
+                    case IR_TRUNC:
+                        if (in->a >= 0 && in->a < nvals_f && in->dst >= 0
+                            && in->dst < nvals_f) {
+                            int need = dem[in->dst];
+                            if (need > in->width) need = in->width;
+                            if (need > dem[in->a]) {
+                                dem[in->a] = need;
+                                changed = 1;
+                            }
+                        }
+                        break;
+                    case IR_ZEXT:
+                        if (in->a >= 0 && in->a < nvals_f && in->dst >= 0
+                            && in->dst < nvals_f) {
+                            int src_w = (int)in->imm;
+                            int need = dem[in->dst];
+                            if (need > src_w) need = src_w;
+                            if (need > dem[in->a]) {
+                                dem[in->a] = need;
+                                changed = 1;
+                            }
+                        }
+                        break;
+                    case IR_BAND:
+                    case IR_BOR:
+                    case IR_BXOR:
+                        if (in->dst >= 0 && in->dst < nvals_f && dem[in->dst] > 0) {
+                            int need = dem[in->dst];
+                            if (in->a >= 0 && in->a < nvals_f && need > dem[in->a]) {
+                                dem[in->a] = need;
+                                changed = 1;
+                            }
+                            if (in->b >= 0 && in->b < nvals_f && need > dem[in->b]) {
+                                dem[in->b] = need;
+                                changed = 1;
+                            }
+                        }
+                        break;
+                    case IR_STORE:
+                    case IR_STORE_PTR:
+                        if (in->b >= 0 && in->b < nvals_f) {
+                            int need = in->width > 0 ? in->width : 8;
+                            if (need > dem[in->b]) {
+                                dem[in->b] = need;
+                                changed = 1;
+                            }
+                        }
+                        if (in->a >= 0 && in->a < nvals_f && dem[in->a] < 8) {
+                            dem[in->a] = 8;
+                            changed = 1;
+                        }
+                        break;
+                    case IR_CBR:
+                        /* a = cond; imm/b are label ids, not SSA values. */
+                        if (in->a >= 0 && in->a < nvals_f && dem[in->a] < 8) {
+                            dem[in->a] = 8;
+                            changed = 1;
+                        }
+                        break;
+                    case IR_BR_TABLE:
+                        /* a = index; call_args[] are label ids. */
+                        if (in->a >= 0 && in->a < nvals_f && dem[in->a] < 8) {
+                            dem[in->a] = 8;
+                            changed = 1;
+                        }
+                        break;
+                    case IR_DBG_VALUE:
+                    case IR_LABEL:
+                    case IR_BR:
+                    case IR_CONST:
+                        break;
+                    default: {
+                        IRValue ops[4];
+                        int nop = 0;
+                        if (in->a >= 0) ops[nop++] = in->a;
+                        if (in->b >= 0) ops[nop++] = in->b;
+                        if (in->c >= 0) ops[nop++] = in->c;
+                        if (in->d >= 0) ops[nop++] = in->d;
+                        if (in->op == IR_CALL && in->call_args) {
+                            for (int ai = 0; ai < in->call_nargs; ai++) {
+                                IRValue av = in->call_args[ai];
+                                if (av >= 0 && av < nvals_f && dem[av] < 8) {
+                                    dem[av] = 8;
+                                    changed = 1;
+                                }
+                            }
+                        }
+                        if (in->op == IR_CALL && in->call_callee >= 0
+                            && in->call_callee < nvals_f
+                            && dem[in->call_callee] < 8) {
+                            dem[in->call_callee] = 8;
+                            changed = 1;
+                        }
+                        for (int k = 0; k < nop; k++) {
+                            if (ops[k] >= 0 && ops[k] < nvals_f
+                                && dem[ops[k]] < 8) {
+                                dem[ops[k]] = 8;
+                                changed = 1;
+                            }
+                        }
+                        break;
+                    }
+                    }
+                }
+                if (!changed) break;
+            }
+            for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                if (skip_body[uj] || fused_skip[uj] || mask_nop[uj]) continue;
+                const IRInst *ex = &fn->insts.data[uj];
+                if (ex->dst < 0 || ex->dst >= nvals_f || dem[ex->dst] <= 0)
+                    continue;
+                if (ex->op == IR_ZEXT) {
+                    int src_w = (int)ex->imm;
+                    if ((src_w == 1 || src_w == 2) && dem[ex->dst] <= src_w)
+                        mask_nop[uj] = 1;
+                } else if (ex->op == IR_TRUNC && ex->is_unsigned) {
+                    if ((ex->width == 1 || ex->width == 2)
+                        && dem[ex->dst] <= ex->width)
+                        mask_nop[uj] = 1;
+                }
+            }
+            free(dem);
+        }
         /* x = x + imm / x = x ^ y into a folded stack slot → addl/xorl mem. */
         char *mem_rmw = xmalloc(ninst_f ? ninst_f : 1);
         memset(mem_rmw, 0, ninst_f ? ninst_f : 1);
