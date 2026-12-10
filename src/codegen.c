@@ -15977,9 +15977,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     if (trunc_nop) {
                         trunc_fwd_v = inst->dst;
                         trunc_fwd_reg = REG_RAX;
-                    } else {
-                        spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
                     }
+                    spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
                 }
                 break;
             }
