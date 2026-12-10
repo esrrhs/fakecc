@@ -5188,13 +5188,49 @@ static void spill_if_needed_xmm(Buffer *b, int v, int src_xmm,
                          spill_offset_xmm(ra_xmm->spill_slot[v], gp_spill_area),
                          nbytes);
 }
-static void emit_float_const(Buffer *b, int xmm_dst, int64_t bits) {
+static int emit_rodata_fp_sym(EmitModule *out, uint64_t bits, int nbytes) {
+    char sname[40];
+    runtime.snprintf(sname, sizeof(sname), "__fp_%d_%016llx", nbytes,
+             (unsigned long long)bits);
+    int gsym = emit_module_find_symbol(out, sname);
+    if (gsym >= 0) return gsym;
+    while (out->rodata.len % (size_t)nbytes) {
+        char z = 0;
+        buffer_append(&out->rodata, &z, 1);
+    }
+    size_t off = out->rodata.len;
+    buffer_append(&out->rodata, (const char *)&bits, (size_t)nbytes);
+    if (out->rodata_align < (size_t)nbytes) out->rodata_align = (size_t)nbytes;
+    return emit_module_add_symbol(out, sname, 0 , 1, 2,
+                                  off, (uint64_t)nbytes);
+}
+static size_t emit_sse_load_rip(Buffer *b, int dst, int is_float) {
+    emit_byte(b, is_float ? 0xF3 : 0xF2);
+    emit_rex_if(b, 0, dst, 0, 0);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0x10);
+    emit_modrm(b, 0, dst & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
+static void emit_float_const(Buffer *b, EmitModule *out, int xmm_dst,
+                             int64_t bits, int is_float) {
     if (bits == 0) {
         emit_byte(b, 0x66);
         emit_rex_wrb(b, 0, xmm_dst, xmm_dst);
         emit_byte(b, 0x0F);
         emit_byte(b, 0xEF);
         emit_modrm(b, 3, xmm_dst & 7, xmm_dst & 7);
+        return;
+    }
+    if (out) {
+        int nbytes = is_float ? 4 : 8;
+        uint64_t stored = (uint64_t)bits;
+        if (is_float) stored &= 0xffffffffu;
+        int sym = emit_rodata_fp_sym(out, stored, nbytes);
+        size_t patch = emit_sse_load_rip(b, xmm_dst, is_float);
+        emit_module_add_reloc(out, patch, 2, sym, -4);
         return;
     }
     emit_rex_w(b);
@@ -13517,9 +13553,9 @@ int sc;
                 if (value_is_ld(fn, inst->dst)) {
                 } else if (inst->is_float) {
                     if (dr >= 0) {
-                        emit_float_const(&out->text, dr, inst->float_imm);
+                        emit_float_const(&out->text, out, dr, inst->float_imm, inst->width == 4);
                     } else {
-                        emit_float_const(&out->text, 14, inst->float_imm);
+                        emit_float_const(&out->text, out, 14, inst->float_imm, inst->width == 4);
                         spill_if_needed_xmm(&out->text, inst->dst, 14,
                                             ra_xmm, gp_spill_area);
                     }
@@ -19070,7 +19106,7 @@ int add_r;
                 if (inst->is_unsigned && inst->width == 8) {
                     int64_t bias = src_float ? (int64_t)0x5F000000
                                              : (int64_t)0x43E0000000000000LL;
-                    emit_float_const(&out->text, 15, bias);
+                    emit_float_const(&out->text, out, 15, bias, src_float);
                     emit_sse_ucomi(&out->text, 14, 15, src_float);
                     size_t j_big = emit_jcc_rel32(&out->text, 0x83);
                     if (src_float)

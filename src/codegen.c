@@ -4731,11 +4731,40 @@ static void spill_if_needed_xmm(Buffer *b, int v, int src_xmm,
                          nbytes);
 }
 
-/* Materialize a float/double constant into xmm_dst.  The IEEE-754 bit
- * pattern lives in inst->float_imm (an int64).  Load it via RAX:
- *   movabs rax, <bits>; movq xmm, rax
- * Works for both float (bits in low 32) and double (all 64 bits). */
-static void emit_float_const(Buffer *b, int xmm_dst, int64_t bits) {
+static int emit_rodata_fp_sym(EmitModule *out, uint64_t bits, int nbytes) {
+    char sname[40];
+    snprintf(sname, sizeof(sname), "__fp_%d_%016llx", nbytes,
+             (unsigned long long)bits);
+    int gsym = emit_module_find_symbol(out, sname);
+    if (gsym >= 0) return gsym;
+    while (out->rodata.len % (size_t)nbytes) {
+        char z = 0;
+        buffer_append(&out->rodata, &z, 1);
+    }
+    size_t off = out->rodata.len;
+    buffer_append(&out->rodata, (const char *)&bits, (size_t)nbytes);
+    if (out->rodata_align < (size_t)nbytes) out->rodata_align = (size_t)nbytes;
+    return emit_module_add_symbol(out, sname, 0 /* STB_LOCAL */, 1, SECT_RODATA,
+                                  off, (uint64_t)nbytes);
+}
+
+/* movss/movsd xmm, [rip+disp32]. */
+static size_t emit_sse_load_rip(Buffer *b, int dst, int is_float) {
+    emit_byte(b, is_float ? 0xF3 : 0xF2);
+    emit_rex_if(b, 0, dst, 0, 0);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0x10);
+    emit_modrm(b, 0, dst & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
+
+/* Materialize a float/double constant into xmm_dst.
+ * +0.0 uses pxor.  Other constants load from .rodata with movss/movsd
+ * [rip+disp], matching gcc -O1 (one instruction, and %rax is not clobbered). */
+static void emit_float_const(Buffer *b, EmitModule *out, int xmm_dst,
+                             int64_t bits, int is_float) {
     /* +0.0: pxor xmm, xmm (gcc -O0).  Avoids movabs+movq. */
     if (bits == 0) {
         emit_byte(b, 0x66);
@@ -4743,6 +4772,15 @@ static void emit_float_const(Buffer *b, int xmm_dst, int64_t bits) {
         emit_byte(b, 0x0F);
         emit_byte(b, 0xEF);
         emit_modrm(b, 3, xmm_dst & 7, xmm_dst & 7);
+        return;
+    }
+    if (out) {
+        int nbytes = is_float ? 4 : 8;
+        uint64_t stored = (uint64_t)bits;
+        if (is_float) stored &= 0xffffffffu;
+        int sym = emit_rodata_fp_sym(out, stored, nbytes);
+        size_t patch = emit_sse_load_rip(b, xmm_dst, is_float);
+        emit_module_add_reloc(out, patch, R_X86_64_PC32, sym, -4);
         return;
     }
     /* movabs rax, imm64  →  REX.W B8+0 */
@@ -14433,9 +14471,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     /* Float constant: bit pattern in float_imm.  Materialize via
                      * RAX (movabs) then movq into the XMM file. */
                     if (dr >= 0) {
-                        emit_float_const(&out->text, dr, inst->float_imm);
+                        emit_float_const(&out->text, out, dr, inst->float_imm, inst->width == 4);
                     } else {
-                        emit_float_const(&out->text, XMM_SCRATCH0, inst->float_imm);
+                        emit_float_const(&out->text, out, XMM_SCRATCH0, inst->float_imm, inst->width == 4);
                         spill_if_needed_xmm(&out->text, inst->dst, XMM_SCRATCH0,
                                             ra_xmm, gp_spill_area);
                     }
@@ -20629,7 +20667,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * subtract 2^63, convert, and put the top bit back. */
                     int64_t bias = src_float ? (int64_t)0x5F000000
                                              : (int64_t)0x43E0000000000000LL;
-                    emit_float_const(&out->text, XMM_SCRATCH1, bias);
+                    emit_float_const(&out->text, out, XMM_SCRATCH1, bias, src_float);
                     emit_sse_ucomi(&out->text, XMM_SCRATCH0, XMM_SCRATCH1, src_float);
                     size_t j_big = emit_jcc_rel32(&out->text, 0x83); /* jae */
                     if (src_float)
