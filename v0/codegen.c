@@ -16135,8 +16135,10 @@ int add_r;
                     emit_module_add_reloc(out, patch, 2,
                                           rip_sym, -4);
                 } else if (tls_sym >= 0) {
-                    ensure_reg(&out->text, inst->b, REG_RAX, ra);
-                    size_t patch = emit_store_fs_tpoff(&out->text, REG_RAX,
+                    int bhome = store_val_reg(ra, inst->b);
+                    int vr = (bhome >= 0 && bhome != REG_RSP) ? bhome : REG_RAX;
+                    if (vr != bhome) ensure_reg(&out->text, inst->b, vr, ra);
+                    size_t patch = emit_store_fs_tpoff(&out->text, vr,
                                                        inst->width);
                     emit_module_add_reloc(out, patch, 23,
                                           tls_sym, 0);

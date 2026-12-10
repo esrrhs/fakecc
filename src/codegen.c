@@ -17315,8 +17315,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     emit_module_add_reloc(out, patch, R_X86_64_PC32,
                                           rip_sym, -4);
                 } else if (tls_sym >= 0) {
-                    ensure_reg(&out->text, inst->b, REG_RAX, ra);
-                    size_t patch = emit_store_fs_tpoff(&out->text, REG_RAX,
+                    /* Store from the value's GP home.  Bouncing through
+                     * %rax added a mov before every local-exec TLS store. */
+                    int bhome = store_val_reg(ra, inst->b);
+                    int vr = (bhome >= 0 && bhome != REG_RSP) ? bhome : REG_RAX;
+                    if (vr != bhome) ensure_reg(&out->text, inst->b, vr, ra);
+                    size_t patch = emit_store_fs_tpoff(&out->text, vr,
                                                        inst->width);
                     emit_module_add_reloc(out, patch, R_X86_64_TPOFF32,
                                           tls_sym, 0);
