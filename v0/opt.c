@@ -15641,6 +15641,86 @@ static int opt_layout_diamond_cross_jmp(IRFunction *fn) {
     cfg_free(&cfg);
     return changed;
 }
+static int opt_fold_arm_header_copies(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    opt_build_def_counts(fn, def_cnt, udef, ((void*)0), ((void*)0));
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int changed = 0;
+    for (size_t bi = 0; bi < cfg.num; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        for (size_t i = blk->start; i < blk->end; i++) {
+            IRInst *cp = &fn->insts.data[i];
+            if (cp->op != IR_COPY) continue;
+            IRValue d = cp->dst, s = cp->a;
+            if (d < 0 || d >= nv || s < 0 || s >= nv || d == s) continue;
+            if (def_cnt[d] < 2 || def_cnt[s] != 1) continue;
+            if (udef[s] < 0) continue;
+            if ((size_t)udef[s] >= blk->start && (size_t)udef[s] < blk->end
+                && (size_t)udef[s] >= i)
+                continue;
+            int subbed = 0;
+            for (size_t j = i + 1; j < blk->end; j++) {
+                IRInst *u = &fn->insts.data[j];
+                if (u->dst == d || u->dst == s) break;
+                if (u->op == IR_COPY || u->op == IR_CALL || u->op == IR_CBR
+                    || u->op == IR_BR || u->op == IR_RETURN || u->op == IR_ASM)
+                    continue;
+                if (u->op != IR_ADD && u->op != IR_SUB && u->op != IR_BXOR
+                    && u->op != IR_BAND && u->op != IR_BOR && u->op != IR_MUL
+                    && u->op != IR_SHL && u->op != IR_SHR)
+                    continue;
+                if (u->a == d) { u->a = s; subbed = 1; }
+                if (u->b == d) { u->b = s; subbed = 1; }
+            }
+            if (subbed) changed = 1;
+        }
+    }
+    runtime.free(def_cnt); runtime.free(udef);
+    cfg_free(&cfg);
+    if (!changed) return 0;
+    int *use_cnt = xmalloc((size_t)nv * sizeof(int));
+    runtime.memset(use_cnt, 0, (size_t)nv * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+            continue;
+        if (in->a >= 0 && in->a < nv) use_cnt[in->a]++;
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+            && in->b >= 0 && in->b < nv)
+            use_cnt[in->b]++;
+        if ((in->op == IR_SELECT || in->op == IR_RETURN) && in->c >= 0
+            && in->c < nv)
+            use_cnt[in->c]++;
+        if (in->op == IR_CALL || in->op == IR_ASM) {
+            if (in->op == IR_CALL && in->call_callee >= 0
+                && in->call_callee < nv)
+                use_cnt[in->call_callee]++;
+            for (int k = 0; k < in->call_nargs; k++) {
+                IRValue a = in->call_args[k];
+                if (a >= 0 && a < nv) use_cnt[a]++;
+            }
+        }
+    }
+    size_t w = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_COPY && in->dst >= 0 && in->dst < nv
+            && use_cnt[in->dst] == 0)
+            continue;
+        if (w != i) fn->insts.data[w] = *in;
+        w++;
+    }
+    if (w != fn->insts.len) {
+        fn->insts.len = w;
+        changed = 1;
+    }
+    runtime.free(use_cnt);
+    return changed;
+}
 static int opt_layout_band_fallthrough(IRFunction *fn) {
     if (fn_has_nonlocal_cf(fn) || fn->insts.len == 0) return 0;
     int nv = fn->next_value_id;
@@ -16091,6 +16171,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_diamond_elide_impossible_exit(fn))
             scalar_opt_o1(fn);
         if (opt_layout_band_fallthrough(fn))
+            scalar_opt_o1(fn);
+        if (opt_fold_arm_header_copies(fn))
             scalar_opt_o1(fn);
         if (opt_reorder_blocks(fn))
             scalar_opt_o1(fn);
