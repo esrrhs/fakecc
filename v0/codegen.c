@@ -12614,6 +12614,107 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (!blocked) call_cbr_rax[ov] = 1;
             }
         }
+        char *cas_exp_rax = xmalloc(nvals_f ? nvals_f : 1);
+        char *cas_old_rax = xmalloc(nvals_f ? nvals_f : 1);
+        runtime.memset(cas_exp_rax, 0, nvals_f ? nvals_f : 1);
+        runtime.memset(cas_old_rax, 0, nvals_f ? nvals_f : 1);
+        if (g_codegen_o1_mode && nvals_f > 0) {
+            for (size_t cj = 0; cj < fn->insts.len; cj++) {
+                if (skip_body[cj] || fused_skip[cj]) continue;
+                const IRInst *cas = &fn->insts.data[cj];
+                if (!is_lock_rmw_atomic_call(cas) || !cas->call_name
+                    || cas->call_nargs < 2 || !cas->call_args)
+                    continue;
+                const char *cn = cas->call_name;
+                int is_bool = runtime.strcmp(cn, "__fakecc_cas_bool") == 0;
+                int is_old = runtime.strcmp(cn, "__fakecc_cas_old") == 0;
+                int is_void = runtime.strcmp(cn, "__fakecc_cas") == 0;
+                if (!is_bool && !is_old && !is_void) continue;
+                IRValue exp = cas->call_args[1];
+                if (exp < 0 || exp >= nvals_f) continue;
+                if (value_is_float_class(fn, exp) || value_is_ld(fn, exp))
+                    continue;
+                if (ssa_def[exp] < 0) continue;
+                int def_i = ssa_def[exp];
+                if (def_i >= (int)cj) continue;
+                IROpcode dop = fn->insts.data[def_i].op;
+                if (dop != IR_LOAD_PTR && dop != IR_LOAD) continue;
+                int blocked = 0, saw_cas_use = 0;
+                for (size_t k = (size_t)def_i + 1; k < fn->insts.len; k++) {
+                    if (skip_body[k] || fused_skip[k]) continue;
+                    const IRInst *u = &fn->insts.data[k];
+                    if (u->op == IR_DBG_VALUE || u->op == IR_LABEL)
+                        continue;
+                    if ((int)k == (int)cj) {
+                        if (u->call_args && u->call_nargs >= 2
+                            && u->call_args[1] == exp)
+                            saw_cas_use = 1;
+                        continue;
+                    }
+                    if ((int)k > (int)cj) {
+                        int hit = 0;
+                        if (u->op != IR_ADDR && u->a == exp) hit = 1;
+                        if (u->op != IR_CBR && u->op != IR_CALL
+                            && u->op != IR_ASM && u->b == exp)
+                            hit = 1;
+                        if (u->op == IR_SELECT && u->c == exp) hit = 1;
+                        if (u->op == IR_CALL) {
+                            if (u->call_callee == exp) hit = 1;
+                            for (int ak = 0; ak < u->call_nargs; ak++)
+                                if (u->call_args[ak] == exp) hit = 1;
+                        }
+                        if (hit) { blocked = 1; break; }
+                        continue;
+                    }
+                    if (u->op == IR_COPY && u->a == exp
+                        && u->dst >= 0 && u->dst != exp)
+                        continue;
+                    if ((u->op == IR_ADD || u->op == IR_SUB
+                         || u->op == IR_BAND || u->op == IR_BOR
+                         || u->op == IR_BXOR)
+                        && u->dst >= 0 && u->dst != exp
+                        && (u->a == exp || u->b == exp))
+                        continue;
+                    blocked = 1;
+                    break;
+                }
+                if (!blocked && saw_cas_use)
+                    cas_exp_rax[exp] = 1;
+                if (is_old && cas->dst >= 0 && cas->dst < nvals_f
+                    && !value_is_float_class(fn, cas->dst)
+                    && !value_is_ld(fn, cas->dst)) {
+                    int post = 0, only_ok = 1, use_i = -1;
+                    for (size_t k = cj + 1; k < fn->insts.len; k++) {
+                        if (skip_body[k] || fused_skip[k]) continue;
+                        const IRInst *u = &fn->insts.data[k];
+                        if (u->op == IR_DBG_VALUE || u->op == IR_LABEL
+                            || u->op == IR_BR)
+                            continue;
+                        int hit = 0;
+                        if (u->op != IR_ADDR && u->a == cas->dst) hit = 1;
+                        if (u->op != IR_CBR && u->op != IR_CALL
+                            && u->op != IR_ASM && u->b == cas->dst)
+                            hit = 1;
+                        if (u->op == IR_SELECT && u->c == cas->dst) hit = 1;
+                        if (u->op == IR_CALL) {
+                            if (u->call_callee == cas->dst) hit = 1;
+                            for (int ak = 0; ak < u->call_nargs; ak++)
+                                if (u->call_args[ak] == cas->dst) hit = 1;
+                        }
+                        if (!hit) continue;
+                        post++;
+                        use_i = (int)k;
+                        if (!(u->op == IR_BXOR || u->op == IR_BAND
+                              || u->op == IR_BOR || u->op == IR_ADD
+                              || u->op == IR_SUB)
+                            || u->dst == cas->dst)
+                            only_ok = 0;
+                    }
+                    if (post == 1 && only_ok && use_i >= 0)
+                        cas_old_rax[cas->dst] = 1;
+                }
+            }
+        }
         int rax_holder = -1;
         int n_returns = 0, last_ret = -1, needs_ret = 0;
         if (fn->insts.len == 0) {
@@ -13176,6 +13277,22 @@ int sc;
                          && (inst->op == IR_ADD || inst->op == IR_SUB))
                     leave_in_rax = 1;
             }
+            if (!leave_in_rax && inst->dst >= 0 && inst->dst < nvals_f
+                && cas_exp_rax[inst->dst]
+                && ssa_def[inst->dst] == (int)j
+                && (inst->op == IR_LOAD_PTR || inst->op == IR_LOAD))
+                leave_in_rax = 1;
+            int cas_keeps_exp = 0;
+            if (inst->op == IR_CALL && is_lock_rmw_atomic_call(inst)
+                && inst->call_name && inst->call_nargs >= 2 && inst->call_args
+                && rax_holder >= 0
+                && inst->call_args[1] == rax_holder) {
+                const char *cn = inst->call_name;
+                if (runtime.strcmp(cn, "__fakecc_cas") == 0
+                    || runtime.strcmp(cn, "__fakecc_cas_bool") == 0
+                    || runtime.strcmp(cn, "__fakecc_cas_old") == 0)
+                    cas_keeps_exp = 1;
+            }
             g_rax_holder = rax_holder;
             if (leave_in_rax)
                 dr = REG_RAX;
@@ -13183,7 +13300,8 @@ int sc;
                      && inst->op != IR_ADD && inst->op != IR_SUB
                      && !((inst->op == IR_BAND || inst->op == IR_BOR
                            || inst->op == IR_BXOR)
-                          && (rax_holder == inst->a || rax_holder == inst->b))) {
+                          && (rax_holder == inst->a || rax_holder == inst->b))
+                     && !cas_keeps_exp) {
                 if (rax_holder >= 0) {
                     int h = gp_home(ra, rax_holder);
                     if (h >= 0 && h != REG_RAX)
@@ -13459,7 +13577,7 @@ int add_r;
                         rax_holder = -1;
                         break;
                     }
-                    {
+                    if (!(vh >= 0 && vh < nvals_f && cas_exp_rax[vh])) {
                         int h = gp_home(ra, vh);
                         if (h >= 0 && h != REG_RAX)
                             emit_mov_rr(&out->text, h, REG_RAX);
@@ -16890,6 +17008,8 @@ int add_r;
                     patch_rel32(&out->text, je, out->text.len);
                     emit_mov_imm(&out->text, REG_RAX, 1);
                     patch_rel32(&out->text, jmp, out->text.len);
+                    rax_holder = -1;
+                    g_rax_holder = -1;
                     if (inst->dst >= 0) {
                         if (dr >= 0) {
                             if (dr != REG_RAX)
@@ -16958,6 +17078,8 @@ int add_r;
                         emit_lock_cmpxchg_via_ptr(&out->text, des_r, ptr_r, w);
                     }
                     emit_setcc_r(&out->text, 0x94 , flag_r);
+                    rax_holder = -1;
+                    g_rax_holder = -1;
                     if (inst->dst >= 0) {
                         if (dr >= 0) {
                             if (dr != flag_r)
@@ -17013,12 +17135,20 @@ int add_r;
                     } else {
                         emit_lock_cmpxchg_via_ptr(&out->text, des_r, ptr_r, w);
                     }
-                    if (inst->dst >= 0) {
-                        if (dr >= 0) {
-                            if (dr != REG_RAX)
-                                emit_mov_rr(&out->text, dr, REG_RAX);
-                        } else {
-                            spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
+                    if (inst->dst >= 0 && inst->dst < nvals_f
+                        && cas_old_rax[inst->dst]) {
+                        rax_holder = inst->dst;
+                        g_rax_holder = rax_holder;
+                    } else {
+                        rax_holder = -1;
+                        g_rax_holder = -1;
+                        if (inst->dst >= 0) {
+                            if (dr >= 0) {
+                                if (dr != REG_RAX)
+                                    emit_mov_rr(&out->text, dr, REG_RAX);
+                            } else {
+                                spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
+                            }
                         }
                     }
                     break;
@@ -18939,6 +19069,8 @@ int dreg;
         runtime.free(call_store_w);
         runtime.free(call_cbr_rax);
         runtime.free(ret_only);
+        runtime.free(cas_exp_rax);
+        runtime.free(cas_old_rax);
         runtime.free(ovf_keep_flags);
         runtime.free(ovf_wrap_off);
         runtime.free(ovf_wrap_w);
