@@ -15617,7 +15617,8 @@ int add_r;
                     else if (ret_lo_f && !ret_hi_f) hi_src_gp = REG_RAX;
                     else hi_src_gp = REG_RDX;
                 }
-                if (inst->b >= 0) {
+                int defer_hi_gp = (inst->b >= 0 && hi_src_gp == REG_RDX && !ret_lo_f);
+                if (inst->b >= 0 && !defer_hi_gp) {
                     if (hi_src_xmm >= 0) {
                         emit_sub_rsp_imm32(&out->text, 8);
                         emit_sse_store_rsp(&out->text, hi_src_xmm);
@@ -15673,7 +15674,14 @@ int add_r;
                     } else {
                         int br = (ra && inst->b < ra->num_values)
                                  ? ra->reg[inst->b] : -1;
-                        if (br >= 0)
+                        if (defer_hi_gp) {
+                            if (br >= 0) {
+                                if (br != REG_RDX)
+                                    emit_mov_rr(&out->text, br, REG_RDX);
+                            } else {
+                                spill_if_needed(&out->text, inst->b, REG_RDX, ra);
+                            }
+                        } else if (br >= 0)
                             emit_pop_r(&out->text, br);
                         else {
                             emit_pop_r(&out->text, REG_RCX);

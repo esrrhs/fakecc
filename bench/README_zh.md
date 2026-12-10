@@ -67,6 +67,7 @@ bench/
     ├── opt_unused_param_copy.c # 跳过未读取的传入参数的入口拷贝
     ├── opt_agg_ret_const.c # 聚合返回的常量低八字节直接写入 rax
     ├── opt_licm_pure_call.c # 循环不变纯函数调用外提 / 静态函数指针去虚化
+    ├── opt_devirt_static_fp.c # 循环外经未写入的静态函数指针的调用去虚化
     ├── opt_agg_copy.c # 绕过经局部变量中转的聚合整块拷贝
     ├── opt_peephole.c # 窥孔优化
     ├── opt_cfg.c # CFG 简化
@@ -77,7 +78,7 @@ bench/
 ```
 
 ```bash
-# host fakecc（79 个微基准 + selfhost -O0 编译器自编译基准）
+# host fakecc（80 个微基准 + selfhost -O0 编译器自编译基准）
 bash bench/run_bench.sh ./build/fakecc
 
 # 开启红线门禁（-O0 几何平均 <= 1.15x，-O1/-O2 几何平均 <= 4.00x，selfhost -O0 <= 1.15x）

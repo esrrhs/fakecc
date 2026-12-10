@@ -4135,6 +4135,290 @@ static int opt_bypass_agg_copy(const IRModule *ir, IRFunction *fn, int want_debu
 
 
 /* ================================================================== */
+/* opt_forward_agg_call_ret — O1: keep a register-returned aggregate   */
+/* in registers instead of storing it to a local and reloading it.    */
+/*                                                                     */
+/* A call returning a 1-2 eightbyte INTEGER aggregate can write       */
+/* RAX(/RDX) straight into a caller slot (`dst < 0`, slot pointer in   */
+/* `a`, `imm` = eightbyte count).  When that slot is a non-escaping    */
+/* local whose only definition is this call and every access is an    */
+/* eightbyte load of one of the returned eightbytes that the call     */
+/* dominates with no intervening write, capture the eightbytes in SSA */
+/* (`dst` / `b`) and turn the loads into COPYs.  gcc -O1 uses rax/rdx  */
+/* directly after the call.                                           */
+/* ================================================================== */
+
+static int acr_is_slot_call(const IRInst *in) {
+    return in->op == IR_CALL && !in->x87_pair && in->dst < 0 && in->a >= 0
+        && in->imm >= 1 && in->imm <= 2;
+}
+
+typedef struct AcrClobCtx {
+    const IRModule *ir;
+    const IRFunction *fn;
+    const int *udef;
+    const char *is_const;
+    const int64_t *cval;
+    MemKey obj;       /* the local aggregate (whole alloca) */
+    int obj_w;
+    int def_idx;      /* the defining slot call, not a clobber */
+} AcrClobCtx;
+
+static int acr_inst_clobbers(void *vctx, int idx) {
+    AcrClobCtx *c = vctx;
+    const IRInst *in = &c->fn->insts.data[idx];
+    if (idx == c->def_idx) return 0;
+    if (in->op == IR_ASM) return 1;
+    if (in->op == IR_CALL) {
+        if (acr_is_slot_call(in)) {
+            MemKey k;
+            mem_decompose_ptr(c->fn, c->udef, c->is_const, c->cval, in->a, &k);
+            if (k.obj_kind == 2 && k.base_v == c->obj.base_v) return 1;
+        }
+        for (int k = 0; k < in->call_nargs; k++) {
+            IRValue av = in->call_args[k];
+            MemKey k2;
+            if (av < 0) continue;
+            mem_decompose_ptr(c->fn, c->udef, c->is_const, c->cval, av, &k2);
+            if (k2.obj_kind == 2 && k2.base_v == c->obj.base_v) return 1;
+        }
+        return 0;
+    }
+    if (agg_is_store(in->op)) {
+        MemKey k;
+        agg_key_of_access(c->fn, c->udef, c->is_const, c->cval, in, &k);
+        int w = in->width > 0 ? in->width : 8;
+        if (k.obj_kind == 2 && k.base_v == c->obj.base_v) return 1;
+        if (mem_alias(c->ir, &k, w, &c->obj, c->obj_w) != 0) return 1;
+    }
+    return 0;
+}
+
+static int opt_forward_agg_call_ret(const IRModule *ir, IRFunction *fn,
+                                    int want_debug) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0) return 0;
+    if (want_debug) return 0;
+    if (fn_has_setjmp_or_asm(fn)) return 0;
+
+    int has_cand = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        if (acr_is_slot_call(&fn->insts.data[i])) { has_cand = 1; break; }
+    }
+    if (!has_cand) return 0;
+
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    DomTree dt;
+    domtree_build(&dt, &cfg);
+
+    int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
+    for (size_t b = 0; b < cfg.num; b++) {
+        for (size_t ii = cfg.blocks[b].start; ii < cfg.blocks[b].end; ii++)
+            inst_blk[ii] = (int)b;
+    }
+
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+
+    /* Pointers derived from local allocas. */
+    int *alloca_of = xmalloc((size_t)nv * sizeof(int));
+    int *alloca_bytes = xmalloc((size_t)nv * sizeof(int));
+    for (int v = 0; v < nv; v++) { alloca_of[v] = -1; alloca_bytes[v] = 0; }
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv
+            && in->alloca_bytes > 0) {
+            alloca_of[in->dst] = in->dst;
+            alloca_bytes[in->dst] = in->alloca_bytes;
+        }
+    }
+    for (int pass = 0; pass < 6; pass++) {
+        int ch = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->dst < 0 || in->dst >= nv) continue;
+            if (in->op == IR_ADDR && in->a >= 0 && in->a < nv
+                && alloca_of[in->a] == in->a) {
+                if (alloca_of[in->dst] != in->a) { alloca_of[in->dst] = in->a; ch = 1; }
+            } else if (in->op == IR_COPY && in->a >= 0 && in->a < nv
+                       && alloca_of[in->a] >= 0) {
+                if (alloca_of[in->dst] != alloca_of[in->a]) {
+                    alloca_of[in->dst] = alloca_of[in->a];
+                    ch = 1;
+                }
+            } else if ((in->op == IR_ADD || in->op == IR_SUB) && !in->is_float) {
+                int ca = (in->a >= 0 && in->a < nv) ? alloca_of[in->a] : -1;
+                int cb = (in->b >= 0 && in->b < nv) ? alloca_of[in->b] : -1;
+                int src = -1;
+                if (ca >= 0 && in->b >= 0 && in->b < nv && is_const[in->b]) src = ca;
+                else if (in->op == IR_ADD && cb >= 0 && in->a >= 0 && in->a < nv
+                         && is_const[in->a]) src = cb;
+                if (src >= 0 && alloca_of[in->dst] != src) {
+                    alloca_of[in->dst] = src;
+                    ch = 1;
+                }
+            }
+        }
+        if (!ch) break;
+    }
+
+    /* Escape: the local's address is used other than as the address of a
+     * load/store or as the return slot of a register-returned call. */
+    char *esc = xmalloc((size_t)nv);
+    memset(esc, 0, (size_t)nv);
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ADDR || in->op == IR_ALLOCA || in->op == IR_LABEL
+            || in->op == IR_DBG_VALUE)
+            continue;
+        if (agg_is_load(in->op) || agg_is_store(in->op)) {
+            if (agg_is_store(in->op)) {
+                IRValue sv = in->b;
+                if (sv >= 0 && sv < nv && alloca_of[sv] >= 0)
+                    esc[alloca_of[sv]] = 1; /* stored the pointer */
+            }
+            continue;
+        }
+        if (in->op == IR_COPY || in->op == IR_ADD || in->op == IR_SUB)
+            continue;
+        if (in->op == IR_BR || in->op == IR_BR_TABLE) continue;
+        if (in->op == IR_CBR) {
+            if (in->a >= 0 && in->a < nv && alloca_of[in->a] >= 0)
+                esc[alloca_of[in->a]] = 1;
+            continue;
+        }
+        IRValue ops[4] = { in->a, in->b, in->c, in->d };
+        for (int k = 0; k < 4; k++) {
+            IRValue v = ops[k];
+            if (k == 0 && acr_is_slot_call(in)) continue;
+            if (v >= 0 && v < nv && alloca_of[v] >= 0)
+                esc[alloca_of[v]] = 1;
+        }
+        if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv
+            && alloca_of[in->call_callee] >= 0)
+            esc[alloca_of[in->call_callee]] = 1;
+        if (in->op == IR_CALL || in->op == IR_ASM) {
+            for (int k = 0; k < in->call_nargs; k++) {
+                IRValue av = in->call_args[k];
+                if (av >= 0 && av < nv && alloca_of[av] >= 0)
+                    esc[alloca_of[av]] = 1;
+            }
+        }
+    }
+
+    int changed = 0;
+    for (size_t ci = 0; ci < fn->insts.len; ci++) {
+        IRInst *call = &fn->insts.data[ci];
+        if (!acr_is_slot_call(call)) continue;
+        int nret = (int)call->imm;
+        MemKey ck;
+        mem_decompose_ptr(fn, udef, is_const, cval, call->a, &ck);
+        if (ck.obj_kind != 2 || ck.base_v < 0 || ck.base_v >= nv) continue;
+        if (ck.idx_v >= 0 || ck.off != 0) continue;
+        int local = ck.base_v;
+        if (alloca_of[local] != local) continue;
+        if (esc[local]) continue;
+        int lbytes = alloca_bytes[local];
+        if (lbytes < 8 * nret || lbytes > 16) continue;
+
+        /* Classify every access to the local. */
+        int bad = 0;
+        int load_idx[64];
+        int load_part[64];
+        int nload = 0;
+        for (size_t u = 0; u < fn->insts.len && !bad; u++) {
+            const IRInst *in = &fn->insts.data[u];
+            if (u != ci && acr_is_slot_call(in)) {
+                MemKey k;
+                mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
+                if (k.obj_kind == 2 && k.base_v == local) bad = 1;
+                continue;
+            }
+            if (!agg_is_load(in->op) && !agg_is_store(in->op)) continue;
+            MemKey k;
+            agg_key_of_access(fn, udef, is_const, cval, in, &k);
+            if (!(k.obj_kind == 2 && k.base_v == local)) continue;
+            if (agg_is_store(in->op)) { bad = 1; break; }
+            if (in->is_volatile || k.idx_v >= 0) { bad = 1; break; }
+            if (in->dst < 0 || in->width != 8) { bad = 1; break; }
+            if (opt_val_float(fn, in->dst) || opt_val_is_ld(fn, in->dst)) { bad = 1; break; }
+            if (k.off != 0 && !(k.off == 8 && nret == 2)) { bad = 1; break; }
+            if (nload >= 64) { bad = 1; break; }
+            load_idx[nload] = (int)u;
+            load_part[nload] = (k.off == 8) ? 1 : 0;
+            nload++;
+        }
+        if (bad || nload == 0) continue;
+
+        /* Each load: call dominates it, no clobber on any path between. */
+        int all_ok = 1;
+        for (int t = 0; t < nload && all_ok; t++) {
+            int ui = load_idx[t];
+            int cb = inst_blk[ci];
+            int ub = inst_blk[ui];
+            int dom = 0;
+            if (cb >= 0 && ub >= 0) {
+                if (cb == ub) dom = (int)ci < ui;
+                else dom = domtree_dominates(&dt, cb, ub);
+            }
+            if (!dom) { all_ok = 0; break; }
+            AcrClobCtx ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.ir = ir;
+            ctx.fn = fn;
+            ctx.udef = udef;
+            ctx.is_const = is_const;
+            ctx.cval = cval;
+            ctx.obj.obj_kind = 2;
+            ctx.obj.base_v = local;
+            ctx.obj.idx_v = -1;
+            ctx.obj_w = lbytes;
+            ctx.def_idx = (int)ci;
+            int reached = 0;
+            if (agg_path_has_clobber(fn, &cfg, inst_blk, (int)ci, ui, -1,
+                                     acr_inst_clobbers, &ctx, &reached) || !reached)
+                all_ok = 0;
+        }
+        if (!all_ok) continue;
+
+        /* Commit: capture eightbytes in SSA and rewrite the loads. */
+        IRValue lo = fn->next_value_id++;
+        IRValue hi = -1;
+        opt_set_value_meta(fn, lo, 8, 1, 0);
+        if (nret == 2) {
+            hi = fn->next_value_id++;
+            opt_set_value_meta(fn, hi, 8, 1, 0);
+        }
+        call->dst = lo;
+        call->b = hi;
+        call->a = -1;
+        call->imm = 0;
+        for (int t = 0; t < nload; t++) {
+            IRInst *ld = &fn->insts.data[load_idx[t]];
+            ld->op = IR_COPY;
+            ld->a = load_part[t] ? hi : lo;
+            ld->b = -1;
+            ld->imm = 0;
+        }
+        changed = 1;
+    }
+
+    free(inst_blk);
+    free(def_cnt); free(udef); free(is_const); free(cval);
+    free(alloca_of); free(alloca_bytes);
+    free(esc);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return changed;
+}
+
+
+/* ================================================================== */
 /* opt_loop_scalar_promote — Register-promote non-aliased scalar      */
 /* globals accessed inside call-free natural loops                    */
 /* ================================================================== */
@@ -4777,6 +5061,51 @@ static const char *licm_resolve_static_fp(const IRModule *ir, const IRFunction *
         if (bad) return NULL;
     }
     return fx->sym;
+}
+
+/* opt_devirt_static_fp — O1: in-place devirtualization of calls through a
+ * never-stored static function-pointer global, in or out of loops.
+ * gcc -O1 turns `fp(...)` into a direct `call target` wherever the static
+ * pointer is initialized to a function, never stored, and its address does
+ * not escape.  Unlike the LICM pure-call pass this needs no loop, no purity
+ * and no invariant arguments, and it never moves the call.  The now-dead
+ * load of the pointer is removed by the following scalar DCE. */
+static int opt_devirt_static_fp(IRModule *ir, IRFunction *fn) {
+    if (!ir || !fn || fn->next_value_id <= 0 || fn->insts.len == 0)
+        return 0;
+    int has_indirect = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_CALL && in->call_callee >= 0 && !in->is_volatile) {
+            has_indirect = 1;
+            break;
+        }
+    }
+    if (!has_indirect) return 0;
+
+    int nv = fn->next_value_id;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+
+    int changed = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *call = &fn->insts.data[i];
+        if (call->op != IR_CALL || call->call_callee < 0 || call->is_volatile)
+            continue;
+        const char *resolved = licm_resolve_static_fp(
+            ir, fn, udef, is_const, cval, call->call_callee);
+        if (!resolved) continue;
+        char *nn = xstrdup(resolved);
+        if (call->call_name) free(call->call_name);
+        call->call_name = nn;
+        call->call_callee = -1;
+        changed = 1;
+    }
+    free(def_cnt); free(udef); free(is_const); free(cval);
+    return changed;
 }
 
 /* True if defining opcode is a pure value that can move with a call. */
@@ -19673,7 +20002,13 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
         if (opt_local_mem(ir, fn)) { scalar_opt_o1(fn); ch = 1; }
         if (opt_bypass_agg_copy(ir, fn, want_debug)) { scalar_opt_o1(fn); ch = 1; }
+        if (opt_forward_agg_call_ret(ir, fn, want_debug)) { scalar_opt_o1(fn); ch = 1; }
         if (opt_gvn(fn))           { scalar_opt_o1(fn); ch = 1; }
+        if (opt_devirt_static_fp(ir, fn)) {
+            opt_gvn(fn);
+            scalar_opt_o1(fn);
+            ch = 1;
+        }
         if (has_loop && opt_licm_pure_call(ir, fn)) {
             opt_gvn(fn);
             scalar_opt_o1(fn);
