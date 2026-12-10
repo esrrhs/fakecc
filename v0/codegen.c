@@ -16402,6 +16402,54 @@ int add_r;
                     }
                     break;
                 }
+                if (inst->call_name && runtime.strcmp(inst->call_name, "__fakecc_cas_bool") == 0
+                    && inst->call_nargs >= 3) {
+                    int w = inst->width;
+                    if (w != 1 && w != 2 && w != 4 && w != 8) w = 4;
+                    int ptr_home = gp_home(ra, inst->call_args[0]);
+                    int exp_home = gp_home(ra, inst->call_args[1]);
+                    int des_home = gp_home(ra, inst->call_args[2]);
+                    int des_r = (des_home >= 0 && des_home != REG_RSP
+                                 && des_home != REG_RAX) ? des_home : -1;
+                    int ptr_r = (ptr_home >= 0 && ptr_home != REG_RSP
+                                 && ptr_home != REG_RAX) ? ptr_home : -1;
+                    if (des_r < 0)
+                        des_r = pick_gp_scratch(ra, ptr_r, REG_RAX, REG_RSP);
+                    if (ptr_r < 0 || ptr_r == des_r) {
+                        ptr_r = pick_gp_scratch(ra, des_r, REG_RAX, REG_RSP);
+                        if (ptr_r == des_r)
+                            ptr_r = (des_r == REG_RCX) ? REG_RDX : REG_RCX;
+                    }
+                    int flag_r = (dr >= 0 && dr != REG_RSP && dr != REG_RAX
+                                  && dr != ptr_r && dr != des_r) ? dr : -1;
+                    if (flag_r < 0) {
+                        flag_r = pick_gp_scratch(ra, ptr_r, des_r, REG_RAX);
+                        if (flag_r == ptr_r || flag_r == des_r || flag_r == REG_RAX)
+                            flag_r = REG_RDX;
+                        if (flag_r == ptr_r || flag_r == des_r || flag_r == REG_RAX)
+                            flag_r = REG_RCX;
+                        if (flag_r == ptr_r || flag_r == des_r || flag_r == REG_RAX)
+                            flag_r = REG_R8;
+                    }
+                    if (ptr_home != ptr_r)
+                        ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
+                    if (des_home != des_r)
+                        ensure_reg(&out->text, inst->call_args[2], des_r, ra);
+                    if (exp_home != REG_RAX)
+                        ensure_reg(&out->text, inst->call_args[1], REG_RAX, ra);
+                    emit_xor_rr(&out->text, flag_r);
+                    emit_lock_cmpxchg_via_ptr(&out->text, des_r, ptr_r, w);
+                    emit_setcc_r(&out->text, 0x94 , flag_r);
+                    if (inst->dst >= 0) {
+                        if (dr >= 0) {
+                            if (dr != flag_r)
+                                emit_mov_rr(&out->text, dr, flag_r);
+                        } else {
+                            spill_if_needed(&out->text, inst->dst, flag_r, ra);
+                        }
+                    }
+                    break;
+                }
                 if (inst->call_name && runtime.strcmp(inst->call_name, "__fakecc_cas_old") == 0
                     && inst->call_nargs >= 3) {
                     int w = inst->width;

@@ -590,6 +590,36 @@ static IRValue emit_fakecc_cas_old(IRFunction *fn, IRValue addr, IRValue expecte
     return dst;
 }
 
+/* Same CAS as cas_old, but the result is the success flag (0/1).  x86 keeps
+ * ZF from lock cmpxchg and emits sete; recomputing EQ(old, expected) would
+ * need a flag-clobbering xor before cmp. */
+static IRValue emit_fakecc_cas_bool(IRFunction *fn, IRValue addr, IRValue expected,
+                                   IRValue desired, int kind, int width,
+                                   SourceLoc loc) {
+    IRValue dst = new_value(fn);
+    IRInst inst;
+    memset(&inst, 0, sizeof(inst));
+    inst.c = -1;
+    inst.d = -1;
+    inst.op = IR_CALL;
+    inst.dst = dst;
+    inst.a = -1;
+    inst.b = -1;
+    inst.imm = kind;
+    inst.loc = loc;
+    inst.width = width;
+    inst.is_unsigned = 1;
+    inst.call_name = xstrdup("__fakecc_cas_bool");
+    inst.call_callee = -1;
+    ir_call_reserve_args(&inst, 3);
+    inst.call_args[0] = addr;
+    inst.call_args[1] = expected;
+    inst.call_args[2] = desired;
+    ir_inst_array_push(&fn->insts, inst);
+    set_value_type(fn, dst, 4, 0);
+    return dst;
+}
+
 static int get_value_width(const IRFunction *fn, IRValue v) {
     if (v < 0 || v >= fn->value_meta_cap) return 4;
     return fn->value_width[v];
@@ -7777,6 +7807,9 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                 /* __sync is a full barrier, so this is casal.  Float and
                  * odd sizes stay a plain pair. */
                 if (!is_f && (val_sz == 1 || val_sz == 2 || val_sz == 4 || val_sz == 8)) {
+                    if (is_bool)
+                        return emit_fakecc_cas_bool(fn, addr, old_expected, new_desired,
+                                                   3, val_sz, e->loc);
                     IRValue oldv = emit_fakecc_cas_old(fn, addr, old_expected, new_desired,
                                                       3, val_sz, val_u, e->loc);
                     if (val_sz < 8 && !(val_u && val_sz == 4)) {
@@ -7786,8 +7819,6 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                         set_value_type(fn, n, val_sz, val_u);
                         oldv = n;
                     }
-                    if (is_bool)
-                        return emit_bin_w(fn, IR_EQ, oldv, old_expected, 4, 0, e->loc);
                     return oldv;
                 }
                 IRValue cur_val = new_value(fn);
