@@ -3144,6 +3144,17 @@ static void emit_ld_addr(Buffer *b, int reg, int ld_off) {
 /* SSA value currently living in RAX via leave_in_rax (ret_only chain). */
 static int g_rax_holder = -1;
 
+/* Incoming ABI register that still holds a GP param because the prologue
+ * copy into its allocated home was skipped (RDX/RCX are scratch and not
+ * allocatable, so the home is often r10/r11). -1 = no alias. */
+static int *g_param_arrival = NULL;
+static int g_param_arrival_n = 0;
+
+static int param_arrival_reg(IRValue v) {
+    if (!g_param_arrival || v < 0 || v >= g_param_arrival_n) return -1;
+    return g_param_arrival[v];
+}
+
 static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
     if (!ra || v < 0 || v >= ra->num_values) {
         /* Fallback: old stack-slot path. */
@@ -3734,6 +3745,14 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
         IRValue op_a = inst->a, op_b = inst->b;
         int ahome = gp_home(ra, op_a);
         int bhome = gp_home(ra, op_b);
+        /* Prefer the still-live incoming ABI register for a GP param whose
+         * prologue home-copy was skipped (sink9: xor %edx/%ecx directly). */
+        if (bitwise && g_codegen_o1_mode) {
+            int aa = param_arrival_reg(op_a);
+            int ba = param_arrival_reg(op_b);
+            if (aa >= 0) ahome = aa;
+            if (ba >= 0) bhome = ba;
+        }
         /* i32 `a+b` into a third reg: prefer `add` (gcc -O1 cfg/sroa) over
          * `lea`.  Keep lea for pointer-width address arithmetic. */
         if (!is_mul && !need_flags && inst->op == IR_ADD && dr >= 0 && ahome >= 0 && bhome >= 0
@@ -8371,6 +8390,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
 
         /* ---- Prologue ---- */
+        free(g_param_arrival);
+        g_param_arrival = NULL;
+        g_param_arrival_n = 0;
         /* Count leading PARAMs and preview which get a frame home so the
          * first CS collect can omit unused rbx/r12/r13 and shrink the
          * save area before alloca offsets are assigned. */
@@ -11341,6 +11363,28 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             /* 2. Parallel-move GP register params using RAX for cycles. */
             {
                 int msrc[8], mdst[8], mn = 0;
+                free(g_param_arrival);
+                g_param_arrival = NULL;
+                g_param_arrival_n = 0;
+                int keep_arrival = 0;
+                if (g_codegen_o1_mode && nparams > 0) {
+                    int simple = 1;
+                    for (size_t j = 0; j < fn->insts.len; j++) {
+                        IROpcode op = fn->insts.data[j].op;
+                        if (op == IR_PARAM || op == IR_BXOR || op == IR_BAND
+                            || op == IR_BOR || op == IR_RETURN || op == IR_LABEL
+                            || op == IR_DBG_VALUE)
+                            continue;
+                        simple = 0;
+                        break;
+                    }
+                    keep_arrival = simple;
+                }
+                if (keep_arrival) {
+                    g_param_arrival_n = fn->next_value_id;
+                    g_param_arrival = xmalloc((size_t)(g_param_arrival_n ? g_param_arrival_n : 1) * sizeof(int));
+                    for (int v = 0; v < g_param_arrival_n; v++) g_param_arrival[v] = -1;
+                }
                 for (int p = 0; p < nparams && mn < 8; p++) {
                     if (param_home_off && param_home_off[p] != 0) continue;
                     if (arrive_reg[p] < 0 || arrive_is_xmm[p]) continue;
@@ -11348,6 +11392,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values)
                               ? ra->reg[pi->dst] : -1;
                     if (pdr >= 0 && pdr != arrive_reg[p]) {
+                        /* RDX/RCX are codegen scratch and not allocatable.
+                         * If the leaf only reads the param in bitwise ops,
+                         * leave it in the incoming register and xor from
+                         * there instead of copying to r10/r11. */
+                        if (keep_arrival
+                            && (arrive_reg[p] == REG_RDX || arrive_reg[p] == REG_RCX)
+                            && pi->dst >= 0 && pi->dst < g_param_arrival_n) {
+                            g_param_arrival[pi->dst] = arrive_reg[p];
+                            continue;
+                        }
                         msrc[mn] = arrive_reg[p];
                         mdst[mn] = pdr;
                         mn++;
