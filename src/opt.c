@@ -9880,6 +9880,164 @@ static IRValue opt_sca_peel_copy(const IRFunction *fn, const int *udef,
     return v;
 }
 
+/* Prove cond is exactly 0 or 1 (setcc, &1, const, or bool CAS). */
+static int opt_value_is_bool01(const IRFunction *fn, const int *udef,
+                               const int *def_cnt, IRValue cond) {
+    int nv = fn->next_value_id;
+    if (cond < 0 || cond >= nv) return 0;
+    int cdef = udef[cond];
+    for (int hop = 0; hop < 6 && cdef >= 0 && def_cnt[cond] == 1; hop++) {
+        const IRInst *cd0 = &fn->insts.data[cdef];
+        int pop = (int)cd0->op;
+        if ((pop == IR_COPY || pop == IR_TRUNC || pop == IR_ZEXT || pop == IR_SEXT)
+            && cd0->a >= 0 && cd0->a < nv) {
+            cond = cd0->a;
+            cdef = udef[cond];
+            continue;
+        }
+        break;
+    }
+    if (cdef < 0 || def_cnt[cond] != 1) return 0;
+    const IRInst *cd = &fn->insts.data[cdef];
+    int cop = (int)cd->op;
+    if (cop == IR_EQ || cop == IR_NE || cop == IR_LT || cop == IR_LE
+        || cop == IR_GT || cop == IR_GE) {
+        return !cd->is_float;
+    }
+    if (cop == IR_BAND && !cd->is_float) {
+        int64_t imm = 0;
+        int has_imm = 0;
+        if (cd->a >= 0 && cd->a < nv && udef[cd->a] >= 0
+            && fn->insts.data[udef[cd->a]].op == IR_CONST) {
+            imm = fn->insts.data[udef[cd->a]].imm;
+            has_imm = 1;
+        } else if (cd->b >= 0 && cd->b < nv && udef[cd->b] >= 0
+                   && fn->insts.data[udef[cd->b]].op == IR_CONST) {
+            imm = fn->insts.data[udef[cd->b]].imm;
+            has_imm = 1;
+        }
+        return has_imm && imm == 1;
+    }
+    if (cop == IR_CONST && (cd->imm == 0 || cd->imm == 1))
+        return 1;
+    /* Bool CAS lowers to sete / cset — result is exactly 0/1. */
+    if (cop == IR_CALL && cd->call_name
+        && strcmp(cd->call_name, "__fakecc_cas_bool") == 0)
+        return 1;
+    return 0;
+}
+
+/* Match unique-def BXOR(x, 1) / BXOR(1, x). */
+static int opt_match_bxor1(const IRFunction *fn, const int *udef,
+                           const int *def_cnt, const char *is_const,
+                           const int64_t *cval, IRValue v, IRValue *base_out) {
+    int nv = fn->next_value_id;
+    if (v < 0 || v >= nv || udef[v] < 0 || def_cnt[v] != 1) return 0;
+    const IRInst *x = &fn->insts.data[udef[v]];
+    if (x->op != IR_BXOR || x->is_float) return 0;
+    if (x->a < 0 || x->a >= nv || x->b < 0 || x->b >= nv) return 0;
+    if (is_const[x->b] && cval[x->b] == 1 && !is_const[x->a]) {
+        *base_out = x->a;
+        return 1;
+    }
+    if (is_const[x->a] && cval[x->a] == 1 && !is_const[x->b]) {
+        *base_out = x->b;
+        return 1;
+    }
+    return 0;
+}
+
+/* SELECT(c, x^1, x) → x^c ; SELECT(c, x, x^1) → x^(c^1).
+ * Requires a proven 0/1 condition.  Generalizes the sync bool-CAS cmov. */
+static int opt_select_xor1(IRFunction *fn) {
+    if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0) return 0;
+    int nv = fn->next_value_id;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+
+    int changed = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *sel = &fn->insts.data[i];
+        if (sel->op != IR_SELECT || sel->is_float) continue;
+        if (sel->width != 4 && sel->width != 8) continue;
+        if (sel->a < 0 || sel->b < 0 || sel->c < 0) continue;
+        if (sel->a >= nv || sel->b >= nv || sel->c >= nv) continue;
+        if (!opt_value_is_bool01(fn, udef, def_cnt, sel->c)) continue;
+
+        IRValue t = sel->a, f = sel->b;
+        IRValue tbase = -1, fbase = -1;
+        int t_xor1 = opt_match_bxor1(fn, udef, def_cnt, is_const, cval, t, &tbase);
+        int f_xor1 = opt_match_bxor1(fn, udef, def_cnt, is_const, cval, f, &fbase);
+
+        IRValue x = -1;
+        int invert = 0;
+        if (t_xor1 && !f_xor1) {
+            IRValue froot = opt_sca_peel_copy(fn, udef, def_cnt, f, 4);
+            IRValue tb = opt_sca_peel_copy(fn, udef, def_cnt, tbase, 4);
+            if (froot != tb && f != tbase && froot != tbase) continue;
+            x = tbase;
+            invert = 0;
+        } else if (f_xor1 && !t_xor1) {
+            IRValue troot = opt_sca_peel_copy(fn, udef, def_cnt, t, 4);
+            IRValue fb = opt_sca_peel_copy(fn, udef, def_cnt, fbase, 4);
+            if (troot != fb && t != fbase && troot != fbase) continue;
+            x = fbase;
+            invert = 1;
+        } else {
+            continue;
+        }
+
+        /* Cond may be narrower than SELECT; BXOR at SELECT width is fine
+         * when cond is 0/1 (zero-extends in the low bits). */
+        IRValue cond = sel->c;
+        SourceLoc loc = sel->loc;
+        int uns = sel->is_unsigned;
+        int w = sel->width;
+
+        if (!invert) {
+            sel->op = IR_BXOR;
+            sel->a = x;
+            sel->b = cond;
+            sel->c = -1;
+            sel->d = -1;
+            sel->imm = 0;
+            changed = 1;
+            break;
+        }
+
+        /* inverted: x ^ (c ^ 1) */
+        IRValue one = fn->next_value_id++;
+        IRValue ncond = fn->next_value_id++;
+        opt_set_value_meta(fn, one, w, uns, 0);
+        opt_set_value_meta(fn, ncond, w, uns, 0);
+        IRInstArray out;
+        out.cap = fn->insts.len + 4;
+        out.len = 0;
+        out.data = xmalloc(out.cap * sizeof(IRInst));
+        for (size_t j = 0; j < fn->insts.len; j++) {
+            if (j == i) {
+                opt_push_inst(&out, opt_make_inst(IR_CONST, one, -1, -1, 1,
+                                                  w, uns, 0, loc));
+                opt_push_inst(&out, opt_make_inst(IR_BXOR, ncond, cond, one, 0,
+                                                  w, uns, 0, loc));
+                opt_push_inst(&out, opt_make_inst(IR_BXOR, sel->dst, x, ncond, 0,
+                                                  w, uns, 0, loc));
+            } else {
+                opt_push_inst(&out, fn->insts.data[j]);
+            }
+        }
+        free(fn->insts.data);
+        fn->insts = out;
+        changed = 1;
+        break;
+    }
+    free(def_cnt); free(udef); free(is_const); free(cval);
+    return changed;
+}
+
 /* opt_select_cond_add — SELECT(ADD(base, addend), base, c) with c in {0,1}
  * becomes ADD(base, BAND(addend, NEG(c))) (gcc-style negl/and).  Accepts a
  * single COPY wrapper on the false arm or on either ADD operand so the
@@ -20374,11 +20532,15 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_select_abs(fn))
             scalar_opt_o1(fn);
+        if (opt_select_xor1(fn))
+            scalar_opt_o1(fn);
         if (ncbr >= 2 && opt_jump_thread(fn))
             scalar_opt_o1(fn);
         if (ncbr >= 1 && opt_if_convert(fn, 1))
             scalar_opt_o1(fn);
         if (opt_select_abs(fn))
+            scalar_opt_o1(fn);
+        if (opt_select_xor1(fn))
             scalar_opt_o1(fn);
         /* gcc -O1 tree-ccp / forwprop / sink / phiopt / move-loop-stores */
         if (opt_bit_disjoint_add(fn))
@@ -20395,6 +20557,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
          * becomes +52).  Re-run diamond if-conversion so the cheaper form
          * fits the -O1 real_ops budget and becomes IR_SELECT / cmov. */
         if (fn_count_cbr(fn) >= 1 && opt_if_convert(fn, 1))
+            scalar_opt_o1(fn);
+        if (opt_select_xor1(fn))
             scalar_opt_o1(fn);
         if (opt_bit_disjoint_add(fn))
             scalar_opt_o1(fn);
@@ -20495,7 +20659,13 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         for (int fb = 0; fb < 4 && opt_coalesce_fibonacci_add(fn); fb++)
             scalar_opt_o1(fn);
+        for (int sx = 0; sx < 4 && opt_select_xor1(fn); sx++)
+            scalar_opt_o1(fn);
         for (int ca = 0; ca < 4 && opt_coalesce_inplace_phi_add(fn); ca++)
+            scalar_opt_o1(fn);
+        for (int rt = 0; rt < 4 && opt_retarget_dying_operand_def(fn); rt++)
+            ;
+        for (int sx = 0; sx < 4 && opt_select_xor1(fn); sx++)
             scalar_opt_o1(fn);
         for (int rt = 0; rt < 4 && opt_retarget_dying_operand_def(fn); rt++)
             ;
@@ -20508,6 +20678,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_reorder_blocks(fn))
             scalar_opt_o1(fn);
         if (opt_cbr_same_target(fn))
+            scalar_opt_o1(fn);
+        for (int sx = 0; sx < 4 && opt_select_xor1(fn); sx++)
             scalar_opt_o1(fn);
         if (g_opt_o2_mode && opt_select_cond_add(fn))
             scalar_opt_o1(fn);
