@@ -5099,6 +5099,7 @@ typedef struct {
     int ret_kind;
     int64_t ret_imm;
     int ret_width; /* bytes of the returned CONST, or 0 for void */
+    int ret_pre_eax; /* 1: mov/xor eax already emitted before the gate */
 } ShrinkWrap;
 
 /* If lbl is an early-exit block that returns void or a single IR_CONST,
@@ -10943,6 +10944,19 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
             }
             if (!naked && sw.active) {
+                /* gcc -O1: materialize the early const in %eax before test so
+                 * the taken path is a bare ret (and skips CS push). */
+                if (sw.ret_kind == 1) {
+                    if (sw.ret_imm == 0 && sw.ret_width <= 4) {
+                        emit_byte(&out->text, 0x31); /* xor %eax,%eax */
+                        emit_byte(&out->text, 0xC0);
+                        sw.ret_pre_eax = 1;
+                    } else if (sw.ret_width <= 4
+                               && sw.ret_imm == (int64_t)(int32_t)sw.ret_imm) {
+                        emit_mov_imm32(&out->text, REG_RAX, (int32_t)sw.ret_imm);
+                        sw.ret_pre_eax = 1;
+                    }
+                }
                 sw_gate_ok = emit_shrink_wrap_gate(&out->text, fn, &sw, ra,
                                                    &sw_jcc_patch);
                 if (!sw_gate_ok) {
@@ -17347,8 +17361,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
              * still use the full epilogue (pop CS).  Materialize the same
              * early-return constant the IR would have returned. */
             size_t early_off = out->text.len;
-            if (sw.ret_kind == 0) {
-                /* void */
+            if (sw.ret_kind == 0 || sw.ret_pre_eax) {
+                /* void, or eax already holds the early const. */
             } else if (sw.ret_kind == 1) {
                 if (sw.ret_imm == 0 && sw.ret_width <= 4) {
                     emit_byte(&out->text, 0x31); /* xor %eax,%eax */

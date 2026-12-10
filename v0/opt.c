@@ -15032,12 +15032,16 @@ static int opt_dse_unloaded_static(IRModule *ir) {
                 IRInst *st = &fn->insts.data[i];
                 if (st->op != IR_STORE_PTR || st->is_volatile) continue;
                 int sb = inst_blk[i];
-                if (sb < 0 || !in_any_loop[sb]) continue;
+                if (sb < 0) continue;
                 MemKey k;
                 mem_decompose_ptr(fn, udef, is_const, cval, st->a, &k);
-                if (k.obj_kind == 1 && k.gname && runtime.strcmp(k.gname, g->name) == 0) {
-                    dead[i] = 1;
-                    local_ch = 1;
+                if (!(k.obj_kind == 1 && k.gname && runtime.strcmp(k.gname, g->name) == 0))
+                    continue;
+                if (in_any_loop[sb]) {
+                    dead[i] = 1; local_ch = 1; continue;
+                }
+                if (st->b >= 0 && st->b < nv && !is_const[st->b]) {
+                    dead[i] = 1; local_ch = 1;
                 }
             }
             runtime.free(inst_blk); runtime.free(in_any_loop);

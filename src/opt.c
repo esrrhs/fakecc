@@ -15109,10 +15109,11 @@ static int opt_dse_unloaded_static(IRModule *ir) {
             free(def_cnt); free(udef);
         }
         if (!ok) continue;
-        /* Delete STORE_PTRs to this global that sit inside a natural loop.
-         * Exit/preheader stores (e.g. move-loop-stores results) stay: the
-         * load may already have been forwarded to an SSA value, which would
-         * otherwise make a too-eager whole-function DSE drop them. */
+        /* Delete STORE_PTRs to this never-loaded static:
+         *  - any store inside a natural loop
+         *  - post-loop stores of a non-constant (gcc shrink_wrap `g=acc`)
+         * Keep post-loop constant stores: move-loop-stores often leaves an
+         * invariant STORE at the exit that should remain (store_motion). */
         for (size_t fi = 0; fi < ir->functions.len; fi++) {
             IRFunction *fn = &ir->functions.data[fi];
             int nv = fn->next_value_id;
@@ -15163,12 +15164,17 @@ static int opt_dse_unloaded_static(IRModule *ir) {
                 IRInst *st = &fn->insts.data[i];
                 if (st->op != IR_STORE_PTR || st->is_volatile) continue;
                 int sb = inst_blk[i];
-                if (sb < 0 || !in_any_loop[sb]) continue;
+                if (sb < 0) continue;
                 MemKey k;
                 mem_decompose_ptr(fn, udef, is_const, cval, st->a, &k);
-                if (k.obj_kind == 1 && k.gname && strcmp(k.gname, g->name) == 0) {
-                    dead[i] = 1;
-                    local_ch = 1;
+                if (!(k.obj_kind == 1 && k.gname && strcmp(k.gname, g->name) == 0))
+                    continue;
+                if (in_any_loop[sb]) {
+                    dead[i] = 1; local_ch = 1; continue;
+                }
+                /* Post-loop: drop non-const stores only. */
+                if (st->b >= 0 && st->b < nv && !is_const[st->b]) {
+                    dead[i] = 1; local_ch = 1;
                 }
             }
             free(inst_blk); free(in_any_loop);

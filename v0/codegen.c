@@ -5411,6 +5411,7 @@ struct ShrinkWrap {
     int ret_kind;
     int64_t ret_imm;
     int ret_width;
+    int ret_pre_eax;
 };typedef struct ShrinkWrap ShrinkWrap;
 static int sw_early_return_info(const IRFunction *fn, int lbl,
                                 int *kind, int64_t *imm, int *width) {
@@ -10492,6 +10493,17 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
             }
             if (!naked && sw.active) {
+                if (sw.ret_kind == 1) {
+                    if (sw.ret_imm == 0 && sw.ret_width <= 4) {
+                        emit_byte(&out->text, 0x31);
+                        emit_byte(&out->text, 0xC0);
+                        sw.ret_pre_eax = 1;
+                    } else if (sw.ret_width <= 4
+                               && sw.ret_imm == (int64_t)(int32_t)sw.ret_imm) {
+                        emit_mov_imm32(&out->text, REG_RAX, (int32_t)sw.ret_imm);
+                        sw.ret_pre_eax = 1;
+                    }
+                }
                 sw_gate_ok = emit_shrink_wrap_gate(&out->text, fn, &sw, ra,
                                                    &sw_jcc_patch);
                 if (!sw_gate_ok) {
@@ -16130,7 +16142,7 @@ int add_r;
         runtime.free(epi_jmps);
         if (sw.active && sw_gate_ok) {
             size_t early_off = out->text.len;
-            if (sw.ret_kind == 0) {
+            if (sw.ret_kind == 0 || sw.ret_pre_eax) {
             } else if (sw.ret_kind == 1) {
                 if (sw.ret_imm == 0 && sw.ret_width <= 4) {
                     emit_byte(&out->text, 0x31);
