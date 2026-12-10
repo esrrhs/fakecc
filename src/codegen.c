@@ -10245,11 +10245,19 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                 if (md->op == IR_SHL
                                     && ssa_const_imm(fn, ssa_def, md->a, &bimm)
                                     && bimm == 1 && md->b >= 0
-                                    && md->b < nvals_f)
+                                    && md->b < nvals_f) {
+                                    /* Remat emits `mov $1; shl %cl` at the
+                                     * test site.  Drop sole-use CONST 1 so it
+                                     * is not also materialized into a dead
+                                     * home (mov $1,%edi before mask setup). */
+                                    skip_const_imm_chain(fn, ssa_def, fused_skip,
+                                                         needed, raw_uses,
+                                                         nvals_f, md->a);
                                     fused_skip_testmem_index_tree(
                                         fused_skip, needed, fn, ssa_def,
                                         raw_uses, skip_body, ra, alloca_off,
                                         nvals_f, md->b, 0);
+                                }
                             }
                         }
                     }
@@ -10619,6 +10627,24 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (!safe) continue;
             mask_nop[uj] = 1;
             mask_nop[ti] = 1;
+        }
+        /* Sole-use ZEXT after unsigned TRUNC of the same narrow width:
+         * TRUNC's mask_to_width already emitted movzx; a second identical
+         * movzx is a no-op (opt_test_mem_byte fill: `(unsigned char)i`).
+         * Leave ZEXT alone when TRUNC is already mask_nop (neither would
+         * clear high bits).  Signed TRUNC uses movsx — do not nop ZEXT. */
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            if (skip_body[uj] || fused_skip[uj] || mask_nop[uj]) continue;
+            const IRInst *zx = &fn->insts.data[uj];
+            if (zx->op != IR_ZEXT || zx->a < 0 || zx->a >= nvals_f) continue;
+            if (raw_uses[zx->a] != 1 || ssa_def[zx->a] < 0) continue;
+            int ti = ssa_def[zx->a];
+            if (skip_body[ti] || fused_skip[ti] || mask_nop[ti]) continue;
+            const IRInst *tr = &fn->insts.data[ti];
+            if (tr->op != IR_TRUNC || tr->width != (int)zx->imm) continue;
+            if (tr->width != 1 && tr->width != 2) continue;
+            if (!tr->is_unsigned) continue;
+            mask_nop[uj] = 1;
         }
         /* Narrow store sole-use: TRUNC/ZEXT/SEXT can omit re-extend (still
          * copy into dst so the store reads it).  Width-4 ZEXT/unsigned TRUNC

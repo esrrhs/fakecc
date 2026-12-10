@@ -9871,11 +9871,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                 if (md->op == IR_SHL
                                     && ssa_const_imm(fn, ssa_def, md->a, &bimm)
                                     && bimm == 1 && md->b >= 0
-                                    && md->b < nvals_f)
+                                    && md->b < nvals_f) {
+                                    skip_const_imm_chain(fn, ssa_def, fused_skip,
+                                                         needed, raw_uses,
+                                                         nvals_f, md->a);
                                     fused_skip_testmem_index_tree(
                                         fused_skip, needed, fn, ssa_def,
                                         raw_uses, skip_body, ra, alloca_off,
                                         nvals_f, md->b, 0);
+                                }
                             }
                         }
                     }
@@ -10186,6 +10190,19 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (!safe) continue;
             mask_nop[uj] = 1;
             mask_nop[ti] = 1;
+        }
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            if (skip_body[uj] || fused_skip[uj] || mask_nop[uj]) continue;
+            const IRInst *zx = &fn->insts.data[uj];
+            if (zx->op != IR_ZEXT || zx->a < 0 || zx->a >= nvals_f) continue;
+            if (raw_uses[zx->a] != 1 || ssa_def[zx->a] < 0) continue;
+            int ti = ssa_def[zx->a];
+            if (skip_body[ti] || fused_skip[ti] || mask_nop[ti]) continue;
+            const IRInst *tr = &fn->insts.data[ti];
+            if (tr->op != IR_TRUNC || tr->width != (int)zx->imm) continue;
+            if (tr->width != 1 && tr->width != 2) continue;
+            if (!tr->is_unsigned) continue;
+            mask_nop[uj] = 1;
         }
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
             const IRInst *st = &fn->insts.data[uj];
