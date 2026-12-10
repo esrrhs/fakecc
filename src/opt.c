@@ -11295,22 +11295,110 @@ static int opt_bit_cbr_range(IRFunction *fn) {
         changed = 1;
     }
 
+    /* After compare-elim: CBR(BAND(x,K)) — false edge is band==0.  Same
+     * IV-range fact folds the branch before if-conversion. */
+    for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        if (blk->end == 0) continue;
+        IRInst *cbr = &fn->insts.data[blk->end - 1];
+        if (cbr->op != IR_CBR || cbr->a < 0 || cbr->a >= nv || udef[cbr->a] < 0)
+            continue;
+        IRValue cv = cbr->a;
+        const IRInst *band = NULL;
+        for (int hop = 0; hop < 4 && cv >= 0 && cv < nv && udef[cv] >= 0; hop++) {
+            const IRInst *d = &fn->insts.data[udef[cv]];
+            if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                || d->op == IR_TRUNC) {
+                cv = d->a;
+                continue;
+            }
+            if (d->op == IR_BAND && !d->is_float) band = d;
+            break;
+        }
+        if (!band) continue;
+        IRValue x = -1; int64_t K = 0;
+        if (band->b >= 0 && band->b < nv && is_const[band->b]) {
+            x = band->a; K = cval[band->b];
+        } else if (band->a >= 0 && band->a < nv && is_const[band->a]) {
+            x = band->b; K = cval[band->a];
+        } else continue;
+        if (x < 0 || K <= 0 || (K & (K - 1)) != 0) continue;
+        IRValue xv = x;
+        for (int g = 0; g < 8 && xv >= 0 && xv < nv && udef[xv] >= 0; g++) {
+            const IRInst *d = &fn->insts.data[udef[xv]];
+            if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                || d->op == IR_TRUNC) { xv = d->a; continue; }
+            break;
+        }
+        int64_t Nbound = -1;
+        for (size_t ci = 0; ci < fn->insts.len; ci++) {
+            const IRInst *c = &fn->insts.data[ci];
+            if ((c->op != IR_LT && c->op != IR_NE) || c->is_float) continue;
+            int64_t lim = 0; IRValue iv = -1;
+            if (c->b >= 0 && c->b < nv && is_const[c->b]) { iv = c->a; lim = cval[c->b]; }
+            else continue;
+            IRValue ivr = iv;
+            for (int g = 0; g < 8 && ivr >= 0 && ivr < nv && udef[ivr] >= 0; g++) {
+                const IRInst *d = &fn->insts.data[udef[ivr]];
+                if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                    || d->op == IR_TRUNC) { ivr = d->a; continue; }
+                break;
+            }
+            if (ivr == xv && lim > 0 && (Nbound < 0 || lim < Nbound))
+                Nbound = lim;
+        }
+        if (!(Nbound > 0 && Nbound <= K)) continue;
+        /* CBR(BAND): false = zero. */
+        {
+            int z_lab = cbr->b;
+            cbr->op = IR_BR;
+            cbr->a = -1;
+            cbr->b = -1;
+            cbr->imm = z_lab;
+        }
+        changed = 1;
+    }
+
     /* Same range fact on SELECT(cond, a, b) after if-conversion:
      * (x & K) == 0 is always true when 0 <= x < N <= K. */
     for (size_t i = 0; i < fn->insts.len && !changed; i++) {
         IRInst *sel = &fn->insts.data[i];
         if (sel->op != IR_SELECT || sel->is_float) continue;
         if (sel->c < 0 || sel->c >= nv || udef[sel->c] < 0) continue;
-        const IRInst *cmp = &fn->insts.data[udef[sel->c]];
-        if ((cmp->op != IR_EQ && cmp->op != IR_NE) || cmp->is_float) continue;
-        IRValue tval = -1; int eq_zero = 0;
-        if (cmp->b >= 0 && cmp->b < nv && is_const[cmp->b] && cval[cmp->b] == 0) {
-            tval = cmp->a; eq_zero = (cmp->op == IR_EQ);
-        } else if (cmp->a >= 0 && cmp->a < nv && is_const[cmp->a] && cval[cmp->a] == 0) {
-            tval = cmp->b; eq_zero = (cmp->op == IR_EQ);
+        IRValue cv = sel->c;
+        const IRInst *node = &fn->insts.data[udef[cv]];
+        for (int hop = 0; hop < 4 && cv >= 0 && cv < nv && udef[cv] >= 0; hop++) {
+            const IRInst *d = &fn->insts.data[udef[cv]];
+            if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                || d->op == IR_TRUNC) {
+                cv = d->a;
+                continue;
+            }
+            node = d;
+            break;
+        }
+        IRValue tval = -1; int take_true = 0; int ok_shape = 0;
+        if ((node->op == IR_EQ || node->op == IR_NE) && !node->is_float) {
+            int eq_zero = 0;
+            if (node->b >= 0 && node->b < nv && is_const[node->b] && cval[node->b] == 0) {
+                tval = node->a; eq_zero = (node->op == IR_EQ);
+            } else if (node->a >= 0 && node->a < nv && is_const[node->a] && cval[node->a] == 0) {
+                tval = node->b; eq_zero = (node->op == IR_EQ);
+            } else continue;
+            if (tval < 0 || udef[tval] < 0) continue;
+            const IRInst *band = &fn->insts.data[udef[tval]];
+            if (band->op != IR_BAND) continue;
+            ok_shape = 1;
+            take_true = eq_zero; /* EQ→true arm, NE→false arm */
+            /* reuse band via tval below */
+        } else if (node->op == IR_BAND && !node->is_float) {
+            /* SELECT(BAND): truth is nonzero; always-zero → false arm. */
+            tval = node->dst >= 0 ? node->dst : cv;
+            ok_shape = 1;
+            take_true = 0;
         } else continue;
-        if (tval < 0 || udef[tval] < 0) continue;
-        const IRInst *band = &fn->insts.data[udef[tval]];
+        if (!ok_shape || tval < 0) continue;
+        const IRInst *band = (node->op == IR_BAND) ? node : &fn->insts.data[udef[tval]];
         if (band->op != IR_BAND) continue;
         IRValue x = -1; int64_t K = 0;
         if (band->b >= 0 && band->b < nv && is_const[band->b]) {
@@ -11344,9 +11432,9 @@ static int opt_bit_cbr_range(IRFunction *fn) {
                 Nbound = lim;
         }
         if (!(Nbound > 0 && Nbound <= K)) continue;
-        /* (x&K)==0 always: take true arm for EQ, false arm for NE. */
+        /* (x&K)==0 always. */
         sel->op = IR_COPY;
-        sel->a = eq_zero ? sel->a : sel->b;
+        sel->a = take_true ? sel->a : sel->b;
         sel->b = -1;
         sel->c = -1;
         changed = 1;
@@ -11660,6 +11748,117 @@ static int opt_bit_mask_ifconv(IRFunction *fn) {
         cbr->imm = z_lab;
 
         /* t+(x&M) -> COPY t  (t is now x&(K|M)) */
+        for (size_t i = cfg.blocks[zblk].start; i < cfg.blocks[zblk].end; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_ADD && !in->is_float
+                && ((in->a == tval && in->b == low_dst)
+                    || (in->b == tval && in->a == low_dst))) {
+                in->op = IR_COPY;
+                in->a = tval;
+                in->b = -1;
+                in->imm = 0;
+            }
+        }
+        changed = 1;
+    }
+
+    /* CBR(BAND) form after compare-elim (false = zero). */
+    for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        if (blk->end == 0) continue;
+        IRInst *cbr = &fn->insts.data[blk->end - 1];
+        if (cbr->op != IR_CBR || cbr->a < 0 || cbr->a >= nv) continue;
+        IRValue cv = cbr->a;
+        const IRInst *band = NULL;
+        for (int hop = 0; hop < 4 && cv >= 0 && cv < nv && udef[cv] >= 0; hop++) {
+            const IRInst *d = &fn->insts.data[udef[cv]];
+            if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                || d->op == IR_TRUNC) {
+                cv = d->a;
+                continue;
+            }
+            if (d->op == IR_BAND && !d->is_float) band = d;
+            break;
+        }
+        if (!band || def_cnt[band->dst] != 1) continue;
+        IRValue tval = band->dst;
+        IRValue x = -1; int64_t K = 0; int k_is_b = 0;
+        if (band->b >= 0 && band->b < nv && is_const[band->b]) {
+            x = band->a; K = cval[band->b]; k_is_b = 1;
+        } else if (band->a >= 0 && band->a < nv && is_const[band->a]) {
+            x = band->b; K = cval[band->a]; k_is_b = 0;
+        } else continue;
+        if (x < 0 || K <= 0 || (K & (K - 1)) != 0) continue;
+
+        int z_lab = cbr->b;
+        int n_lab = (int)cbr->imm;
+        int zblk = cfg_find_label(&cfg, z_lab);
+        int nblk = cfg_find_label(&cfg, n_lab);
+        if (zblk < 0 || nblk < 0) continue;
+        if (cfg.blocks[zblk].num_preds != 1 || cfg.blocks[nblk].num_preds != 1)
+            continue;
+        if (cfg.blocks[zblk].num_succs != 1 || cfg.blocks[nblk].num_succs != 1)
+            continue;
+        if (cfg.blocks[zblk].succs[0] != cfg.blocks[nblk].succs[0]) continue;
+
+        IRValue xv = x;
+        for (int g = 0; g < 8 && xv >= 0 && xv < nv && udef[xv] >= 0; g++) {
+            const IRInst *d = &fn->insts.data[udef[xv]];
+            if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                || d->op == IR_TRUNC) { xv = d->a; continue; }
+            break;
+        }
+        int64_t Nbound = -1;
+        for (size_t ci = 0; ci < fn->insts.len; ci++) {
+            const IRInst *c = &fn->insts.data[ci];
+            if (c->op != IR_LT || c->is_float) continue;
+            int64_t lim = 0; IRValue iv = -1;
+            if (c->b >= 0 && c->b < nv && is_const[c->b]) { iv = c->a; lim = cval[c->b]; }
+            else if (c->a >= 0 && c->a < nv && is_const[c->a]) { iv = c->b; lim = cval[c->a]; }
+            else continue;
+            IRValue ivr = iv;
+            for (int g = 0; g < 8 && ivr >= 0 && ivr < nv && udef[ivr] >= 0; g++) {
+                const IRInst *d = &fn->insts.data[udef[ivr]];
+                if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                    || d->op == IR_TRUNC) { ivr = d->a; continue; }
+                break;
+            }
+            if (ivr == xv && lim > 0 && (Nbound < 0 || lim < Nbound))
+                Nbound = lim;
+        }
+        if (!(Nbound > 0 && Nbound <= K)) continue;
+
+        int64_t M = -1; IRValue low_dst = -1;
+        for (size_t i = cfg.blocks[zblk].start; i < cfg.blocks[zblk].end; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op != IR_BAND || in->is_float || in->dst < 0) continue;
+            int64_t mc = 0; IRValue ox = -1;
+            if (in->b >= 0 && in->b < nv && is_const[in->b]) { ox = in->a; mc = cval[in->b]; }
+            else if (in->a >= 0 && in->a < nv && is_const[in->a]) { ox = in->b; mc = cval[in->a]; }
+            else continue;
+            IRValue oxr = ox;
+            for (int g = 0; g < 8 && oxr >= 0 && oxr < nv && udef[oxr] >= 0; g++) {
+                const IRInst *d = &fn->insts.data[udef[oxr]];
+                if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                    || d->op == IR_TRUNC) { oxr = d->a; continue; }
+                break;
+            }
+            if (oxr == xv && (K & mc) == 0) { M = mc; low_dst = in->dst; break; }
+        }
+        if (M < 0 || low_dst < 0) continue;
+
+        int64_t KM = K | M;
+        IRValue k_ssa = k_is_b ? band->b : band->a;
+        if (k_ssa < 0 || k_ssa >= nv || udef[k_ssa] < 0) continue;
+        IRInst *kc = &fn->insts.data[udef[k_ssa]];
+        if (kc->op != IR_CONST || def_cnt[k_ssa] != 1) continue;
+        kc->imm = KM;
+
+        cbr->op = IR_BR;
+        cbr->a = -1;
+        cbr->b = -1;
+        cbr->imm = z_lab;
+
         for (size_t i = cfg.blocks[zblk].start; i < cfg.blocks[zblk].end; i++) {
             IRInst *in = &fn->insts.data[i];
             if (in->op == IR_ADD && !in->is_float
@@ -15705,14 +15904,13 @@ static int opt_layout_diamond_cross_jmp(IRFunction *fn) {
 
 
 /* Prefer fallthrough after CBR(BAND(x,m)) the way gcc -O1 lays out
- * latch-duplicated diamonds:
- *   mask==1 (parity): even/false falls through (`test $1; jne odd`)
- *   larger lowbit masks: (==0) rare, nonzero/common falls through
- *     (`test $m; je rare`)
+ * latch-duplicated diamonds: nonzero/true always falls through
+ *   mask==1 (parity): odd falls through (`test $1; je even`)
+ *   larger lowbit masks: common/nonzero falls through (`test $m; je rare`)
  * Shape: [pre][header][post][exit] with pre adjacent before header.
  *   (A) post ends BR→header, pre has optional latch CBR (sink)
  *   (B) post ends latch CBR↔header/exit, pre falls into header (phiopt)
- * Swap arms when fallthrough polarity mismatches the mask preference.
+ * Swap arms when fallthrough polarity mismatches that preference.
  */
 static int opt_layout_band_fallthrough(IRFunction *fn) {
     if (fn_has_nonlocal_cf(fn) || fn->insts.len == 0) return 0;
@@ -15818,7 +16016,9 @@ static int opt_layout_band_fallthrough(IRFunction *fn) {
             continue;
         }
 
-        int want_true_fall = (m > 1);
+        /* gcc -O1: nonzero/true falls through for both parity
+         * (`test $1; je even`) and rare masks (`test $m; je rare`). */
+        int want_true_fall = 1;
         int true_is_fall = (post_i == ti);
         if (want_true_fall == true_is_fall) continue;
 
@@ -16113,8 +16313,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         /* phiopt before if-conversion (gcc tree-ssa-phiopt before RTL ifcvt). */
         for (int po = 0; po < 4 && opt_phiopt(fn); po++)
             scalar_opt_o1(fn);
-        /* Prove (x&K)==0 from IV range before if-conversion eats the CBR. */
+        /* Prove (x&K)==0 from IV range before if-conversion eats the CBR.
+         * mask_ifconv first so K|M combine happens while the diamond exists. */
         if (opt_bit_disjoint_add(fn))
+            scalar_opt_o1(fn);
+        if (opt_bit_mask_ifconv(fn))
             scalar_opt_o1(fn);
         if (opt_bit_cbr_range(fn))
             scalar_opt_o1(fn);
