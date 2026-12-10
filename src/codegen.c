@@ -13103,13 +13103,29 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     int ah = gp_home(ra, inst->a);
                     int bh = gp_home(ra, inst->b);
                     int dest = (dr >= 0 && dr != REG_RSP) ? dr : REG_RAX;
-                    int true_r = (ah >= 0 && ah != REG_RSP && ah != dest) ? ah : REG_RCX;
-                    if (true_r == dest) true_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
-                    if (ah != true_r)
-                        ensure_reg(&out->text, inst->a, true_r, ra);
-                    if (bh != dest)
-                        ensure_reg(&out->text, inst->b, dest, ra);
-                    emit_cmov_rr_w(&out->text, cc, dest, true_r, w);
+                    /* Prefer true-in-dest + inverted cmov (gcc ccp: lea true;
+                     * cmovne false).  Fall back to false-in-dest + cmov when
+                     * the result already shares the false home. */
+                    if (dr >= 0 && dr == ah && dr != bh) {
+                        int false_r = (bh >= 0 && bh != REG_RSP && bh != dest)
+                                      ? bh : REG_RCX;
+                        if (false_r == dest)
+                            false_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
+                        if (bh != false_r)
+                            ensure_reg(&out->text, inst->b, false_r, ra);
+                        emit_cmov_rr_w(&out->text, (uint8_t)(cc ^ 1), dest,
+                                       false_r, w);
+                    } else {
+                        int true_r = (ah >= 0 && ah != REG_RSP && ah != dest)
+                                     ? ah : REG_RCX;
+                        if (true_r == dest)
+                            true_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
+                        if (ah != true_r)
+                            ensure_reg(&out->text, inst->a, true_r, ra);
+                        if (bh != dest)
+                            ensure_reg(&out->text, inst->b, dest, ra);
+                        emit_cmov_rr_w(&out->text, cc, dest, true_r, w);
+                    }
                     if (dr < 0)
                         spill_if_needed(&out->text, inst->dst, dest, ra);
                     break;

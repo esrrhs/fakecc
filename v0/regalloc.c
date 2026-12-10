@@ -3020,6 +3020,28 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
         }
         runtime.free(aff_def);
+        {
+            int *sdc = xmalloc((size_t)(n ? n : 1) * sizeof(int));
+            runtime.memset(sdc, 0, (size_t)(n ? n : 1) * sizeof(int));
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->dst >= 0 && in->dst < n) sdc[in->dst]++;
+            }
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_SELECT || in->is_float) continue;
+                int u = in->dst, ta = in->a, fb = in->b;
+                if (u < 0 || u >= n || ta < 0 || ta >= n) continue;
+                if (sdc[ta] != 1) continue;
+                if (fb < 0 || fb >= n || sdc[fb] < 2) continue;
+                if (!value_in_class(fn, u, float_class, cls->exclude_16byte_ld))
+                    continue;
+                if (!value_in_class(fn, ta, float_class, cls->exclude_16byte_ld))
+                    continue;
+                ig_add_edge(&copy_aff, u, ta);
+            }
+            runtime.free(sdc);
+        }
         int gp_idx = 0, fp_idx = 0;
         static const int sysv_gp_regs[6] = {
             REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9
@@ -3440,6 +3462,62 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
             if (!ch) break;
         }
+    }
+    if (pref_color && fn) {
+        int *sdc = xmalloc((size_t)(n ? n : 1) * sizeof(int));
+        runtime.memset(sdc, 0, (size_t)(n ? n : 1) * sizeof(int));
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->dst >= 0 && in->dst < n) sdc[in->dst]++;
+        }
+        int *sdef = build_def_index(fn);
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op != IR_SELECT || in->is_float) continue;
+            int u = in->dst, ta = in->a, fb = in->b;
+            if (u < 0 || u >= n || ta < 0 || ta >= n) continue;
+            if (sdc[ta] != 1) continue;
+            int false_phi_tied = (fb >= 0 && fb < n && sdc[fb] >= 2);
+            if (!false_phi_tied && fb >= 0 && fb < n && sdc[fb] == 1
+                && sdef[fb] >= 0) {
+                const IRInst *fd = &fn->insts.data[sdef[fb]];
+                if (fd->op == IR_ADD && !fd->is_float) {
+                    if ((fd->a >= 0 && fd->a < n && sdc[fd->a] >= 2)
+                        || (fd->b >= 0 && fd->b < n && sdc[fd->b] >= 2))
+                        false_phi_tied = 1;
+                }
+            }
+            if (!false_phi_tied) continue;
+            int cu = colors[u], ct = colors[ta];
+            if (cu < 0 || ct < 0 || cu == ct) continue;
+            if (forbid_mask[u] & (1u << ct)) continue;
+            int ok = 1;
+            for (size_t j = 0; j < g->nodes[u].degree; j++) {
+                if (colors[g->nodes[u].neighbors[j]] == ct) { ok = 0; break; }
+            }
+            if (ok) colors[u] = ct;
+        }
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *cp = &fn->insts.data[i];
+            if (cp->op != IR_COPY) continue;
+            int d = cp->dst, t = cp->a;
+            if (d < 0 || d >= n || t < 0 || t >= n) continue;
+            if (sdc[d] < 2 || sdef[t] < 0) continue;
+            const IRInst *td = &fn->insts.data[sdef[t]];
+            if (td->op != IR_BXOR && td->op != IR_SHL && td->op != IR_ADD
+                && td->op != IR_BOR && td->op != IR_BAND)
+                continue;
+            int cd = colors[d], ct = colors[t];
+            if (cd < 0 || ct < 0 || cd == ct) continue;
+            if (forbid_mask[t] & (1u << cd)) continue;
+            int ok = 1;
+            for (size_t j = 0; j < g->nodes[t].degree; j++) {
+                if (colors[g->nodes[t].neighbors[j]] == cd) { ok = 0; break; }
+            }
+            if (ok) colors[t] = cd;
+        }
+        runtime.free(sdef);
+        runtime.free(sdc);
     }
     if (pref_color && fn) {
         for (size_t i = 0; i < fn->insts.len; i++) {
