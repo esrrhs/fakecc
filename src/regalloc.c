@@ -2950,6 +2950,54 @@ static void greedy_color(const InterfGraph *g, const int *order,
         free(sdc);
     }
 
+    /* Prefer caller-saved colors when a value is not live across any call
+     * (omit-fp loops: keep a/b/acc out of rbx so main stays `sub $0x8`
+     * instead of `push %rbx`, matching gcc ifconv).  Prefer r8-r11/rdi
+     * before rsi so the usual and-scratch stays available; rename every
+     * value that shared the old CS color so phi+even-arm BAND stay glued. */
+    if (ra_o1_mode && fn && !float_class && cls->caller_saved) {
+        uint32_t cs = cls->caller_saved;
+        /* Prefer higher caller-saved colors first (r11..r8, rdi, rsi). */
+        int cs_prefs[32];
+        int npref = 0;
+        for (int cand = k - 1; cand >= 0; cand--) {
+            if (cs & (1u << cand)) cs_prefs[npref++] = cand;
+        }
+        for (int v = 0; v < n; v++) {
+            int c = colors[v];
+            if (c < 0 || c >= k) continue;
+            if (cs & (1u << c)) continue;
+            if (forbid_mask[v] & cs) continue;
+            uint32_t used = forbid_mask[v];
+            for (size_t j = 0; j < g->nodes[v].degree; j++) {
+                int w = g->nodes[v].neighbors[j];
+                if (colors[w] >= 0 && colors[w] < k)
+                    used |= (1u << colors[w]);
+            }
+            int nc = -1;
+            for (int pi = 0; pi < npref; pi++) {
+                int cand = cs_prefs[pi];
+                if (used & (1u << cand)) continue;
+                nc = cand;
+                break;
+            }
+            if (nc < 0) continue;
+            /* Move the whole color class c -> nc so coalesced copies follow. */
+            int blocked = 0;
+            for (int u = 0; u < n && !blocked; u++) {
+                if (colors[u] != c) continue;
+                if (forbid_mask[u] & (1u << nc)) { blocked = 1; break; }
+                for (size_t j = 0; j < g->nodes[u].degree; j++) {
+                    int w = g->nodes[u].neighbors[j];
+                    if (colors[w] == nc) { blocked = 1; break; }
+                }
+            }
+            if (blocked) continue;
+            for (int u = 0; u < n; u++)
+                if (colors[u] == c) colors[u] = nc;
+        }
+    }
+
 /* Final bitwise 2-addr: after COPY affinity has glued a BXOR result
      * onto a phi, re-home it onto the dying lhs operand (BAND/imm) so
      * isel is `and; xor` without a setup mov into the phi (gcc ifconv). */
