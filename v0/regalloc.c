@@ -3054,7 +3054,9 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 if (aop == IR_BAND || aop == IR_BOR || aop == IR_BXOR)
                     is_zext_aff = 1;
             }
-            if ((in->op == IR_COPY || is_narrow_ext || is_zext_aff)
+            int is_same_w_trunc = (in->op == IR_TRUNC && in->width > 0
+                                   && (int)in->imm == in->width);
+            if ((in->op == IR_COPY || is_narrow_ext || is_zext_aff || is_same_w_trunc)
                 && in->dst >= 0 && in->dst < n
                 && in->a >= 0 && in->a < n && in->dst != in->a
                 && value_in_class(fn, in->dst, float_class, cls->exclude_16byte_ld)

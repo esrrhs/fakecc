@@ -11868,6 +11868,172 @@ static int opt_fold_ro_load(const IRModule *ir, IRFunction *fn) {
     runtime.free(cval);
     return changed;
 }
+static int imm_asm_mentions(const char *tmpl, const char *sym) {
+    if (!tmpl || !sym || !sym[0]) return 0;
+    size_t n = runtime.strlen(sym);
+    for (const char *p = tmpl; *p; p++) {
+        if ((unsigned char)p[0] != (unsigned char)sym[0]) continue;
+        if (runtime.strncmp(p, sym, n) != 0) continue;
+        if (p > tmpl) {
+            unsigned char c = (unsigned char)p[-1];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '_')
+                continue;
+        }
+        unsigned char d = (unsigned char)p[n];
+        if ((d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z')
+            || (d >= '0' && d <= '9') || d == '_')
+            continue;
+        return 1;
+    }
+    return 0;
+}
+static int opt_gaddr_only_load_chain(const IRFunction *fn, IRValue v, int depth) {
+    int nv = fn->next_value_id;
+    if (v < 0 || v >= nv || depth > 8) return 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+            continue;
+        int uses = 0;
+        if (in->op != IR_ADDR && in->a == v) uses = 1;
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM && in->b == v)
+            uses = 1;
+        if ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c == v) uses = 1;
+        if (in->op == IR_RETURN && in->d == v) uses = 1;
+        if (in->op == IR_CALL && in->call_callee == v) return 0;
+        if (in->op == IR_CALL || in->op == IR_ASM) {
+            for (int k = 0; k < in->call_nargs; k++)
+                if (in->call_args[k] == v) return 0;
+        }
+        if (!uses) continue;
+        if ((in->op == IR_LOAD_PTR || in->op == IR_LOAD) && in->a == v)
+            continue;
+        if ((in->op == IR_COPY || in->op == IR_ADD || in->op == IR_SUB)
+            && in->dst >= 0) {
+            if (!opt_gaddr_only_load_chain(fn, in->dst, depth + 1))
+                return 0;
+            continue;
+        }
+        return 0;
+    }
+    return 1;
+}
+static int opt_static_never_stored_load_only(const IRModule *ir, const char *name) {
+    if (!ir || !name) return 0;
+    for (size_t fi = 0; fi < ir->functions.len; fi++) {
+        const IRFunction *f = &ir->functions.data[fi];
+        int fnv = f->next_value_id;
+        if (fnv <= 0) continue;
+        int *fdef = xmalloc((size_t)fnv * sizeof(int));
+        int *fudef = xmalloc((size_t)fnv * sizeof(int));
+        char *fconst = xmalloc((size_t)fnv);
+        int64_t *fcval = xmalloc((size_t)fnv * sizeof(int64_t));
+        opt_build_def_counts(f, fdef, fudef, fconst, fcval);
+        int bad = 0;
+        for (size_t i = 0; i < f->insts.len && !bad; i++) {
+            const IRInst *in = &f->insts.data[i];
+            if (in->op == IR_STORE_PTR || in->op == IR_STORE) {
+                MemKey sk;
+                if (in->op == IR_STORE) {
+                    runtime.memset(&sk, 0, sizeof(sk));
+                    sk.obj_kind = 2;
+                    sk.base_v = in->a;
+                    sk.idx_v = -1;
+                } else {
+                    mem_decompose_ptr(f, fudef, fconst, fcval, in->a, &sk);
+                }
+                if (sk.obj_kind == 1 && sk.gname && runtime.strcmp(sk.gname, name) == 0)
+                    bad = 1;
+            }
+            if (in->op == IR_ASM) {
+                if (imm_asm_mentions(in->call_name, name)) bad = 1;
+                if (in->asm_clobbers && imm_asm_mentions(in->asm_clobbers, name))
+                    bad = 1;
+            }
+        }
+        for (size_t i = 0; i < f->insts.len && !bad; i++) {
+            const IRInst *ga = &f->insts.data[i];
+            if ((ga->op != IR_GADDR && ga->op != IR_GADDR_TLS) || !ga->call_name
+                || runtime.strcmp(ga->call_name, name) != 0)
+                continue;
+            if (ga->op == IR_GADDR_TLS || ga->dst < 0
+                || !opt_gaddr_only_load_chain(f, ga->dst, 0))
+                bad = 1;
+        }
+        runtime.free(fdef); runtime.free(fudef); runtime.free(fconst); runtime.free(fcval);
+        if (bad) return 0;
+    }
+    return 1;
+}
+static const IRGlobal *imm_static_find(const IRModule *ir, const char *name) {
+    if (!ir || !name) return ((void*)0);
+    for (size_t i = 0; i < ir->aliases.len; i++) {
+        if ((ir->aliases.data[i].name && runtime.strcmp(ir->aliases.data[i].name, name) == 0)
+            || (ir->aliases.data[i].target && runtime.strcmp(ir->aliases.data[i].target, name) == 0))
+            return ((void*)0);
+    }
+    for (size_t i = 0; i < ir->globals.len; i++) {
+        const IRGlobal *g = &ir->globals.data[i];
+        if (!g->name || runtime.strcmp(g->name, name) != 0) continue;
+        if (!g->is_static || g->is_tls || g->is_weak || g->is_used)
+            return ((void*)0);
+        if (!g->init_bytes || g->size <= 0) return ((void*)0);
+        if (g->is_readonly) return g;
+        if (!opt_static_never_stored_load_only(ir, name)) return ((void*)0);
+        return g;
+    }
+    return ((void*)0);
+}
+static int opt_fold_imm_static_load(const IRModule *ir, IRFunction *fn) {
+    if (!ir || !fn || fn->next_value_id <= 0 || fn->insts.len == 0)
+        return 0;
+    int nv = fn->next_value_id;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int changed = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_LOAD_PTR && in->op != IR_LOAD) continue;
+        if (in->is_volatile || in->is_float) continue;
+        int w = in->width;
+        if (w != 1 && w != 2 && w != 4) continue;
+        const char *name = ((void*)0);
+        int64_t off = 0;
+        if (!ro_addr(fn, udef, is_const, cval, in->a, &name, &off)) continue;
+        const IRGlobal *g = imm_static_find(ir, name);
+        if (!g) continue;
+        if (off < 0 || off + w > g->size) continue;
+        int overlap = 0;
+        for (int f = 0; f < g->num_fixups; f++) {
+            int fo = g->fixups[f].offset;
+            if (off < (int64_t)fo + 8 && off + w > fo) { overlap = 1; break; }
+        }
+        if (overlap) continue;
+        uint64_t u = 0;
+        for (int b = 0; b < w; b++)
+            u |= (uint64_t)(unsigned char)g->init_bytes[off + b] << (8 * b);
+        if (!in->is_unsigned) {
+            uint64_t sign = 1ULL << (w * 8 - 1);
+            uint64_t mask = (w == 4) ? 0xFFFFFFFFULL : ((1ULL << (w * 8)) - 1);
+            if (u & sign) u |= ~mask;
+        }
+        in->op = IR_CONST;
+        in->a = -1;
+        in->b = -1;
+        in->imm = (int64_t)u;
+        in->is_float = 0;
+        changed = 1;
+    }
+    runtime.free(def_cnt);
+    runtime.free(udef);
+    runtime.free(is_const);
+    runtime.free(cval);
+    return changed;
+}
 static int opt_build_ipa_clobbers(const IRModule *ir, const char ***names_out,
                                   uint32_t **gp_out, uint32_t **xmm_out) {
     int n = 0;
@@ -13154,6 +13320,14 @@ static int opt_forwprop(IRFunction *fn) {
                 in->a = inner->a;
                 changed = 1;
             }
+            continue;
+        }
+        if (in->op == IR_TRUNC && in->a >= 0 && in->width > 0
+            && (int)in->imm == in->width) {
+            in->op = IR_COPY;
+            in->b = -1;
+            in->imm = 0;
+            changed = 1;
             continue;
         }
         if (in->op == IR_TRUNC && in->a >= 0 && in->a < nv && def_cnt[in->a] == 1
@@ -19708,6 +19882,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
                 scalar_opt_o1(fn);
             opt_local_mem(ir, fn);
         }
+        if (opt_fold_imm_static_load(ir, fn))
+            scalar_opt_o1(fn);
         if (g_opt_o2_mode && opt_fold_ro_load(ir, fn))
             scalar_opt_o1(fn);
         if (g_opt_o2_mode && has_loop && opt_strlen_idiom(fn))
