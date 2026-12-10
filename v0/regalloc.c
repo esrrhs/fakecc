@@ -1000,6 +1000,7 @@ void ra_result_free(RAResult *ra);
 void ra_set_reserve_va_scratch(int on);
 void ra_set_o1_mode(int on);
 void ra_set_o2_mode(int on);
+void ra_set_module(const IRModule *ir);
 void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
                             const uint32_t *xmm_masks, int count);
 enum A64GpReg {
@@ -1104,6 +1105,7 @@ typedef RaRegClass RegClass;
 static int ra_reserve_va_scratch = 0;
 static int ra_o1_mode = 0;
 static int ra_o2_mode = 0;
+static const IRModule *ra_module = ((void*)0);
 static const char **ra_callee_names;
 static const uint32_t *ra_callee_gp_masks;
 static const uint32_t *ra_callee_xmm_masks;
@@ -1117,6 +1119,18 @@ void ra_set_o1_mode(int on) {
 }
 void ra_set_o2_mode(int on) {
     ra_o2_mode = on ? 1 : 0;
+}
+void ra_set_module(const IRModule *ir) {
+    ra_module = ir;
+}
+static int ra_gaddr_local(const char *name) {
+    if (!ra_module || !name) return 0;
+    for (size_t i = 0; i < ra_module->globals.len; i++) {
+        const IRGlobal *g = &ra_module->globals.data[i];
+        if (g->name && runtime.strcmp(g->name, name) == 0)
+            return !g->is_tls;
+    }
+    return 0;
 }
 void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
                             const uint32_t *xmm_masks, int count) {
@@ -4100,6 +4114,48 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         runtime.free(unique_def);
         runtime.free(def_at);
         (void)any_add;
+    }
+    if (!float_class && fn && ra_o1_mode
+        && target_current()->arch == TARGET_ARCH_X86_64) {
+        int *def_at = build_def_index(fn);
+        char *unique_def = ra_build_unique_def(fn);
+        int any_ga = 0;
+        for (int v = 0; v < nv; v++) {
+            if (colors[v] >= 0) continue;
+            if (spill_slots[v] < 0) continue;
+            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)) continue;
+            if (remat && remat[v]) continue;
+            int di = def_at[v];
+            if (di < 0 || !unique_def[v]) continue;
+            const IRInst *d = &fn->insts.data[di];
+            if (d->op != IR_GADDR || !d->call_name || d->dst != v) continue;
+            if (!ra_gaddr_local(d->call_name)) continue;
+            if (!remat) {
+                remat = xmalloc((size_t)nv);
+                remat_imm = xmalloc((size_t)nv * sizeof(int64_t));
+                runtime.memset(remat, 0, (size_t)nv);
+            }
+            if (!remat_base) {
+                remat_base = xmalloc((size_t)nv * sizeof(int));
+                for (int i = 0; i < nv; i++) remat_base[i] = -1;
+            }
+            remat[v] = 2;
+            remat_imm[v] = 0;
+            remat_base[v] = di;
+            spill_slots[v] = -1;
+            any_ga = 1;
+        }
+        runtime.free(unique_def);
+        runtime.free(def_at);
+        if (any_ga) {
+            int nsp = 0;
+            for (int v = 0; v < nv; v++) {
+                if (colors[v] < 0 && spill_slots[v] >= 0
+                    && value_in_class(fn, v, 0, cls->exclude_16byte_ld))
+                    spill_slots[v] = nsp++;
+            }
+            num_spills = nsp;
+        }
     }
     RAResult *ra = xmalloc(sizeof(RAResult));
     ra->reg = colors;

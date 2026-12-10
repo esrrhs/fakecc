@@ -1361,6 +1361,7 @@ void ra_result_free(RAResult *ra);
 void ra_set_reserve_va_scratch(int on);
 void ra_set_o1_mode(int on);
 void ra_set_o2_mode(int on);
+void ra_set_module(const IRModule *ir);
 void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
                             const uint32_t *xmm_masks, int count);
 enum TargetArch {
@@ -7264,6 +7265,37 @@ static int opt_skip_known_trip(IRFunction *fn) {
             changed = 1;
             continue;
         }
+        if (cmp->op == IR_GE || cmp->op == IR_GT) {
+            if (!is_const[cmp->b]) continue;
+            int64_t lim = cval[cmp->b];
+            IRValue iv = cmp->a;
+            int64_t init = -1;
+            int in_block = 0;
+            for (size_t j = i; j > 0; ) {
+                j--;
+                const IRInst *d = &fn->insts.data[j];
+                if (d->op == IR_LABEL || d->op == IR_BR || d->op == IR_CBR) break;
+                if (d->op == IR_COPY && d->dst == iv && d->a >= 0 && d->a < nv
+                    && is_const[d->a]) {
+                    init = cval[d->a]; in_block = 1; break;
+                }
+                if (d->op == IR_CONST && d->dst == iv) {
+                    init = d->imm; in_block = 1; break;
+                }
+            }
+            if (!in_block || init < 0) continue;
+            int always_false = 0;
+            if (cmp->op == IR_GE && init < lim) always_false = 1;
+            if (cmp->op == IR_GT && init <= lim) always_false = 1;
+            if (!always_false) continue;
+            int ft = (int)cbr->b;
+            cbr->imm = ft;
+            cbr->op = IR_BR;
+            cbr->a = -1;
+            cbr->b = -1;
+            changed = 1;
+            continue;
+        }
         if (cmp->op == IR_EQ || cmp->op == IR_NE) {
             int64_t lim = 0, init = -1;
             IRValue iv = -1;
@@ -7339,6 +7371,7 @@ static int opt_skip_known_trip(IRFunction *fn) {
             break;
         }
         int prove_ne = 0;
+        int from_redef = 0;
         if (rbase >= 0 && rbase == lhs && roff != 0) {
             int stepped = 0;
             for (size_t j = i; j > 0; ) {
@@ -7354,22 +7387,28 @@ static int opt_skip_known_trip(IRFunction *fn) {
                     }
                 }
             }
-            if (!stepped) prove_ne = 1;
+            if (!stepped) {
+                prove_ne = 1;
+                if (lsrc >= 0) from_redef = 1;
+            }
         }
         if (!prove_ne && lsrc < 0) continue;
-        if (!prove_ne && rbase >= 0 && lsrc == rbase) prove_ne = 1;
-        else if (lsrc >= 0 && rbase >= 0 && udef[lsrc] >= 0 && udef[rbase] >= 0) {
+        if (rbase >= 0 && lsrc == rbase) {
+            prove_ne = 1; from_redef = 1;
+        } else if (lsrc >= 0 && rbase >= 0 && udef[lsrc] >= 0 && udef[rbase] >= 0) {
             const IRInst *ld = &fn->insts.data[udef[lsrc]];
             const IRInst *bd = &fn->insts.data[udef[rbase]];
             if (ld->op == IR_GADDR && bd->op == IR_GADDR
                 && ld->call_name && bd->call_name
-                && runtime.strcmp(ld->call_name, bd->call_name) == 0)
-                prove_ne = 1;
-            else if (ld->op == IR_COPY && ld->a == rbase)
-                prove_ne = 1;
+                && runtime.strcmp(ld->call_name, bd->call_name) == 0) {
+                prove_ne = 1; from_redef = 1;
+            } else if (ld->op == IR_COPY && ld->a == rbase) {
+                prove_ne = 1; from_redef = 1;
+            }
         }
         if (!prove_ne) continue;
-        {
+        if (from_redef) {
+        } else {
             CFG cfg;
             cfg_build(&cfg, &fn->insts);
             DomTree dt;
@@ -19456,6 +19495,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         for (int ex = 0; ex < 4 && has_loop && opt_iv_expand_lea_sr(fn); ex++)
             scalar_opt_o1(fn);
+        if (has_loop && opt_skip_known_trip(fn))
+            scalar_opt_o1(fn);
         if (opt_commute_dying_lhs(fn))
             scalar_opt_o1(fn);
         for (int sa = 0; sa < 4 && opt_sink_add_imm_after_base(fn); sa++)
@@ -19531,6 +19572,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
     }
     opt_remove_unref_static(ir);
+    ra_set_module(ir);
     ra_set_reserve_va_scratch(1);
     ra_set_callee_clobbers(((void*)0), ((void*)0), ((void*)0), 0);
     for (size_t i = 0; i < ir->functions.len; i++) {
@@ -19584,5 +19626,6 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         runtime.free(ipa_xmm);
     }
     ra_set_reserve_va_scratch(0);
+    ra_set_module(((void*)0));
     ra_set_o1_mode(0);
 }

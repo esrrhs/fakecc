@@ -1305,6 +1305,7 @@ void ra_result_free(RAResult *ra);
 void ra_set_reserve_va_scratch(int on);
 void ra_set_o1_mode(int on);
 void ra_set_o2_mode(int on);
+void ra_set_module(const IRModule *ir);
 void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
                             const uint32_t *xmm_masks, int count);
 enum TargetArch {
@@ -2586,6 +2587,7 @@ static const int WIN64_ARG_REGS[4] = {
 };
 static int curr_cs_count = 0;
 static const IRFunction *curr_fn = ((void*)0);
+static EmitModule *curr_out = ((void*)0);
 static int curr_xmm_spill = 16;
 static int spill_offset(int slot) { return -8 * (slot + 1 + curr_cs_count); }
 static int frame_addr_off(int rbp_off) {
@@ -3866,6 +3868,28 @@ static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
     if (vr == dst_reg) return;
     if (vr >= 0 && vr < 16) {
         emit_mov_rr(b, dst_reg, vr);
+    } else if (ra->remat && ra->remat[v] == 2 && ra->remat_base
+               && curr_fn && curr_out) {
+        int di = ra->remat_base[v];
+        if (di >= 0 && (size_t)di < curr_fn->insts.len) {
+            const IRInst *d = &curr_fn->insts.data[di];
+            if (d->op == IR_GADDR && d->call_name) {
+                int gsym = emit_module_find_symbol(curr_out, d->call_name);
+                int defined_here = (gsym >= 0
+                                    && curr_out->syms[gsym].shndx != 0);
+                if (defined_here) {
+                    size_t patch = emit_lea_rip(b, dst_reg);
+                    emit_module_add_reloc(curr_out, patch, 2,
+                                          gsym, -4);
+                } else {
+                    if (gsym < 0)
+                        gsym = emit_module_add_undefined(curr_out, d->call_name);
+                    size_t patch = emit_load_rip(b, dst_reg);
+                    emit_module_add_reloc(curr_out, patch, 9,
+                                          gsym, -4);
+                }
+            }
+        }
     } else if (ra->remat && ra->remat[v] == 1 && ra->remat_base) {
         int base_v = ra->remat_base[v];
         int ph = (base_v >= 0 && base_v < ra->num_values) ? ra->reg[base_v] : -1;
@@ -8261,6 +8285,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         const RAResult *ra = (const RAResult *)fn->ra;
         const RAResult *ra_xmm = (const RAResult *)fn->ra_xmm;
         curr_fn = fn;
+        curr_out = out;
         spill_fwd_reg = -1;
         last_mov_dst = -1;
         trunc_fwd_v = -1;
@@ -13007,6 +13032,9 @@ int add_r;
                 break;
             }
             case IR_GADDR: {
+                if (ra && inst->dst >= 0 && inst->dst < ra->num_values
+                    && ra->remat && ra->remat[inst->dst] == 2)
+                    break;
                 int target = dr >= 0 ? dr : REG_RAX;
                 int gsym = emit_module_find_symbol(out, inst->call_name);
                 int defined_here = (gsym >= 0 && out->syms[gsym].shndx != 0);

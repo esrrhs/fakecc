@@ -1663,6 +1663,7 @@ static const int WIN64_ARG_REGS[4] = {
 
 static int curr_cs_count = 0;
 static const IRFunction *curr_fn = NULL;
+static EmitModule *curr_out = NULL;
 static int curr_xmm_spill = 16;
 
 static int spill_offset(int slot) { return -8 * (slot + 1 + curr_cs_count); }
@@ -3179,6 +3180,29 @@ static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
     if (vr == dst_reg) return;
     if (vr >= 0 && vr < 16) {
         emit_mov_rr(b, dst_reg, vr);
+    } else if (ra->remat && ra->remat[v] == 2 && ra->remat_base
+               && curr_fn && curr_out) {
+        /* Local IR_GADDR: lea symb(%rip) (or GOT load if somehow external). */
+        int di = ra->remat_base[v];
+        if (di >= 0 && (size_t)di < curr_fn->insts.len) {
+            const IRInst *d = &curr_fn->insts.data[di];
+            if (d->op == IR_GADDR && d->call_name) {
+                int gsym = emit_module_find_symbol(curr_out, d->call_name);
+                int defined_here = (gsym >= 0
+                                    && curr_out->syms[gsym].shndx != SECT_UNDEF);
+                if (defined_here) {
+                    size_t patch = emit_lea_rip(b, dst_reg);
+                    emit_module_add_reloc(curr_out, patch, R_X86_64_PC32,
+                                          gsym, -4);
+                } else {
+                    if (gsym < 0)
+                        gsym = emit_module_add_undefined(curr_out, d->call_name);
+                    size_t patch = emit_load_rip(b, dst_reg);
+                    emit_module_add_reloc(curr_out, patch, R_X86_64_GOTPCREL,
+                                          gsym, -4);
+                }
+            }
+        }
     } else if (ra->remat && ra->remat[v] == 1 && ra->remat_base) {
         /* ADD(param,imm) remat: lea disp(%param_home), %dst */
         int base_v = ra->remat_base[v];
@@ -8376,6 +8400,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         const RAResult *ra = (const RAResult *)fn->ra;
         const RAResult *ra_xmm = (const RAResult *)fn->ra_xmm;
         curr_fn = fn;
+        curr_out = out;
         spill_fwd_reg = -1;
         last_mov_dst = -1;
         trunc_fwd_v = -1;
@@ -13807,7 +13832,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                  * entry with the symbol's address, so `r` ends up holding
                  * `&global` in both cases.  This is what makes external data
                  * (e.g. `stderr`) loadable — a plain PC32 would resolve to the
-                 * PLT stub, which is wrong for variables. */
+                 * PLT stub, which is wrong for variables.
+                 * remat==2: skip the def; ensure_reg remats lea at each use. */
+                if (ra && inst->dst >= 0 && inst->dst < ra->num_values
+                    && ra->remat && ra->remat[inst->dst] == 2)
+                    break;
                 int target = dr >= 0 ? dr : REG_RAX;
                 int gsym = emit_module_find_symbol(out, inst->call_name);
                 int defined_here = (gsym >= 0 && out->syms[gsym].shndx != SECT_UNDEF);
