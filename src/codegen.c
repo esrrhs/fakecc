@@ -720,6 +720,16 @@ static void emit_xor_rr(Buffer *b, int r) {
     spill_fwd_end_dst(sf, r);
 }
 
+/* xor %src_l, %dst_l — byte XOR.  REX forces sil/dil/bpl/spl for r4-r7. */
+static void emit_xor8_rr(Buffer *b, int dst, int src) {
+    int sf = spill_fwd_begin_dst(dst);
+    uint8_t rex = 0x40 | ((src & 8) ? 4 : 0) | ((dst & 8) ? 1 : 0);
+    emit_byte(b, rex);
+    emit_byte(b, 0x30); /* xor r/m8, r8 */
+    emit_modrm(b, 3, src & 7, dst & 7);
+    spill_fwd_end_dst(sf, dst);
+}
+
 /* ---- SSE scalar emitters ---------------------------------------- */
 /* XMM register ids are 0-15 (native ModRM codes, REX.B/R extended for   */
 /* xmm8-xmm15).  These mirror the GP emitters but use the F2/F3 0F      */
@@ -4166,6 +4176,26 @@ static int remat_sole_frame_load(Buffer *b, const IRFunction *fn, const int *def
 /* Binary integer ALU at native width, with gcc-O0-style immediates.
  * When `need_flags` is set (e.g. 128-bit add/sub carry chain), never lower
  * ADD to `lea`, which does not set CF/OF. */
+/* Unique def is __fakecc_cas_bool (sete 0/1); peel COPY/ZEXT/TRUNC/SEXT. */
+static int ssa_is_cas_bool01(const IRFunction *fn, const int *def, IRValue v) {
+    if (!fn || !def || v < 0 || v >= fn->next_value_id || def[v] < 0)
+        return 0;
+    if (!value_unique_def(fn, v)) return 0;
+    const IRInst *d = &fn->insts.data[def[v]];
+    for (int hop = 0; hop < 6; hop++) {
+        if ((d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+             || d->op == IR_TRUNC)
+            && d->a >= 0 && d->a < fn->next_value_id && def[d->a] >= 0
+            && value_unique_def(fn, d->a)) {
+            d = &fn->insts.data[def[d->a]];
+            continue;
+        }
+        break;
+    }
+    return d->op == IR_CALL && d->call_name
+        && strcmp(d->call_name, "__fakecc_cas_bool") == 0;
+}
+
 static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
                        const int *def, const RAResult *ra, const int *alloca_off,
                        int dr, int is_mul, int need_flags) {
@@ -4195,6 +4225,31 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
         else if (inst->op == IR_BAND) { rr_op = 0x21; imm_ext = 4; }
         else if (inst->op == IR_BOR) { rr_op = 0x09; imm_ext = 1; }
         else if (inst->op == IR_BXOR) { rr_op = 0x31; imm_ext = 6; }
+    }
+    /* BXOR with a sete/cas_bool 0/1: xor only the low byte into the other
+     * operand's home (gcc sete then later movzbl; here the bool's high bits
+     * may be stale when cas_bool skipped the clear xor). */
+    if (g_codegen_o1_mode && !is_mul && !need_flags && inst->op == IR_BXOR
+        && !inst->is_float) {
+        int bool_is_b = 0;
+        IRValue bv = -1, ov = -1;
+        if (ssa_is_cas_bool01(fn, def, inst->b)) {
+            bool_is_b = 1; bv = inst->b; ov = inst->a;
+        } else if (ssa_is_cas_bool01(fn, def, inst->a)) {
+            bv = inst->a; ov = inst->b;
+        }
+        if (bv >= 0 && ov >= 0) {
+            int bh = gp_home(ra, bv);
+            int oh = gp_home(ra, ov);
+            int dst = dr >= 0 ? dr : oh;
+            if (bh >= 0 && bh != REG_RSP && oh >= 0 && oh != REG_RSP
+                && dst == oh && bh != oh) {
+                emit_xor8_rr(b, oh, bh);
+                spill_if_needed(b, inst->dst, oh, ra);
+                return;
+            }
+        }
+        (void)bool_is_b;
     }
     if (fb) {
         /* BAND x, 0xff/0xffff -> movzbl/movzwl (gcc-style; avoids and+mov).
@@ -18307,11 +18362,44 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
                     if (des_home != des_r)
                         ensure_reg(&out->text, inst->call_args[2], des_r, ra);
-                    /* Expected must land in RAX before the flag xor: flag_r may
-                     * be expected's former home (sync's cur in rsi). */
+                    /* Expected must land in RAX before sete.  flag_r may be
+                     * expected's former home (sync's cur in rsi). */
                     if (exp_home != REG_RAX)
                         ensure_reg(&out->text, inst->call_args[1], REG_RAX, ra);
-                    emit_xor_rr(&out->text, flag_r);
+                    /* Skip clear-xor when the only user is BXOR into another
+                     * GP home: isel emits xor %flag_l, %other_l (byte). */
+                    {
+                        int skip_clear = 0;
+                        if (g_codegen_o1_mode && inst->dst >= 0
+                            && inst->dst < nvals_f && raw_uses
+                            && raw_uses[inst->dst] == 1) {
+                            for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                                if (skip_body[uj] || fused_skip[uj]) continue;
+                                const IRInst *u = &fn->insts.data[uj];
+                                int hit = 0;
+                                if (u->op != IR_ADDR && u->a == inst->dst)
+                                    hit = 1;
+                                if (u->op != IR_CBR && u->op != IR_CALL
+                                    && u->op != IR_ASM && u->b == inst->dst)
+                                    hit = 1;
+                                if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                                    && u->c == inst->dst)
+                                    hit = 1;
+                                if (u->op == IR_CALL && u->call_args) {
+                                    for (int k = 0; k < u->call_nargs; k++)
+                                        if (u->call_args[k] == inst->dst)
+                                            hit = 1;
+                                }
+                                if (!hit) continue;
+                                if (u->op == IR_BXOR && !u->is_float
+                                    && (u->a == inst->dst || u->b == inst->dst))
+                                    skip_clear = 1;
+                                break;
+                            }
+                        }
+                        if (!skip_clear)
+                            emit_xor_rr(&out->text, flag_r);
+                    }
                     if (rip_sym >= 0) {
                         size_t patch = emit_lock_cmpxchg_rip(&out->text, des_r, w);
                         emit_module_add_reloc(out, patch, R_X86_64_PC32,
