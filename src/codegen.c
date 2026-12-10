@@ -4043,12 +4043,93 @@ static void emit_arith_rm_sib(Buffer *b, uint8_t op, int dst, int base,
     emit_modrm_sib_disp(b, dst, base, index, scale2, off);
 }
 
+/* andb/orb/… %src8, off(%base,%idx,scale).  op is the 32-bit form. */
+static void emit_arith_r8_sib(Buffer *b, int op, int base, int index,
+                              int scale2, int off, int src) {
+    frame_base_off(&base, &off);
+    int need_rex = (src >= 4 && src <= 7) || src >= 8 || base >= 8 || index >= 8;
+    if (need_rex)
+        emit_byte(b, (uint8_t)(0x40 | ((src & 8) >> 1) | ((index & 8) >> 2)
+                               | ((base & 8) >> 3)));
+    emit_byte(b, (uint8_t)(op & ~1));
+    emit_modrm_sib_disp(b, src, base, index, scale2, off);
+}
+
+static void emit_arith_r16_sib(Buffer *b, int op, int base, int index,
+                               int scale2, int off, int src) {
+    frame_base_off(&base, &off);
+    emit_byte(b, 0x66);
+    emit_rex_if(b, 0, src, index, base);
+    emit_byte(b, (uint8_t)op);
+    emit_modrm_sib_disp(b, src, base, index, scale2, off);
+}
+
 static void emit_arith_r_sib(Buffer *b, uint8_t op, int base, int index,
                              int scale2, int off, int src, int width) {
+    if (width == 1) {
+        emit_arith_r8_sib(b, (int)op, base, index, scale2, off, src);
+        return;
+    }
+    if (width == 2) {
+        emit_arith_r16_sib(b, (int)op, base, index, scale2, off, src);
+        return;
+    }
     frame_base_off(&base, &off);
     emit_rex_if(b, alu_w64(width), src, index, base);
     emit_byte(b, op);
     emit_modrm_sib_disp(b, src, base, index, scale2, off);
+}
+
+/* andb/orb/… $imm8, off(%base,%idx,scale). */
+static void emit_arith_imm8_sib(Buffer *b, int ext, int base, int index,
+                                int scale2, int off, int32_t imm) {
+    frame_base_off(&base, &off);
+    if (base >= 8 || index >= 8)
+        emit_byte(b, (uint8_t)(0x40 | ((index & 8) >> 2) | ((base & 8) >> 3)));
+    emit_byte(b, 0x80);
+    emit_modrm_sib_disp(b, ext, base, index, scale2, off);
+    emit_byte(b, (uint8_t)imm);
+}
+
+static void emit_arith_imm16_sib(Buffer *b, int ext, int base, int index,
+                                 int scale2, int off, int32_t imm) {
+    frame_base_off(&base, &off);
+    int imm8 = (imm >= -128 && imm <= 127);
+    emit_byte(b, 0x66);
+    if (base >= 8 || index >= 8)
+        emit_byte(b, (uint8_t)(0x40 | ((index & 8) >> 2) | ((base & 8) >> 3)));
+    emit_byte(b, imm8 ? 0x83 : 0x81);
+    emit_modrm_sib_disp(b, ext, base, index, scale2, off);
+    if (imm8)
+        emit_byte(b, (uint8_t)imm);
+    else {
+        emit_byte(b, (uint8_t)imm);
+        emit_byte(b, (uint8_t)(imm >> 8));
+    }
+}
+
+static void emit_arith_imm32_sib(Buffer *b, int ext, int base, int index,
+                                 int scale2, int off, int32_t imm) {
+    frame_base_off(&base, &off);
+    int imm8 = (imm >= -128 && imm <= 127);
+    if (base >= 8 || index >= 8)
+        emit_byte(b, (uint8_t)(0x40 | ((index & 8) >> 2) | ((base & 8) >> 3)));
+    emit_byte(b, imm8 ? 0x83 : 0x81);
+    emit_modrm_sib_disp(b, ext, base, index, scale2, off);
+    if (imm8)
+        emit_byte(b, (uint8_t)imm);
+    else
+        emit_int32(b, imm);
+}
+
+static void emit_arith_imm_sib_w(Buffer *b, int ext, int base, int index,
+                                int scale2, int off, int32_t imm, int width) {
+    if (width == 1)
+        emit_arith_imm8_sib(b, ext, base, index, scale2, off, imm);
+    else if (width == 2)
+        emit_arith_imm16_sib(b, ext, base, index, scale2, off, imm);
+    else
+        emit_arith_imm32_sib(b, ext, base, index, scale2, off, imm);
 }
 
 /* Indirect *p / *p=: use p's GP home when live (chacha quarter).  Spilled
@@ -11191,7 +11272,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (st->op != IR_STORE_PTR && st->op != IR_STORE) continue;
             /* Width 4: addl/andl mem.  Width 2: addw/xorw.  Width 1: andb/orb
              * for bit clears (sieve bits[0] &= ~3, bitfields).  Indexed
-             * abs32 covers clear_prime: andb %reg, bits(,%idx,1). */
+             * abs32 covers clear_prime: andb %reg, bits(,%idx,1).  Indexed
+             * frame covers union byte lanes: addb %reg, disp(%rbp,%idx,1). */
             if (st->width != 4 && st->width != 2 && st->width != 1
                 && st->width != 8) continue;
             int poff = 0;
@@ -11205,8 +11287,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             } else if (fold_ptr_off(fn, ssa_def, alloca_off, st->a, &poff, 0)) {
                 /* frame slot */
             } else {
-                IRValue sab = -1;
-                if (local_abs_af(ir, fn, ssa_def, alloca_off, st->a,
+                IRValue sab = -1, sbase = -1;
+                int k = classify_ptr_addr(fn, ssa_def, alloca_off, st->a,
+                                          &sbase, &st_idx, &st_sc, &st_disp);
+                if (k == AF_RBP_IDX && st_idx >= 0) {
+                    /* Indexed frame: [rbp+idx*scale+disp] (union byte lanes). */
+                    poff = 0;
+                    st_gname = NULL;
+                } else if (local_abs_af(ir, fn, ssa_def, alloca_off, st->a,
                                  &sab, &st_idx, &st_sc, &st_disp)) {
                     st_gname = peel_gaddr_name(fn, ssa_def, sab);
                     if (!st_gname || !gaddr_is_local_abs(ir, st_gname))
@@ -11220,11 +11308,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     st_idx = -1;
                 }
             }
-            /* The indexed abs32 STORE_PTR emitter below only implements
-             * byte RMW. Do not remove a wider load/ALU/address tree unless
-             * there is a matching emitter: the generic store would otherwise
-             * consume dead (and potentially repurposed) register homes. */
+            /* Indexed abs32 STORE_PTR: byte RMW.  Indexed frame SIB: byte
+             * only for now (pun / union lane updates).  Wider trees stay
+             * load/op/store so homes are not left dead. */
             if (st_gname && st_idx >= 0 && st->width != 1) continue;
+            if (!st_gname && st_idx >= 0 && st->width != 1) continue;
             if (st->b < 0 || st->b >= nvals_f || ssa_def[st->b] < 0
                 || raw_uses[st->b] != 1 || !value_unique_def(fn, st->b))
                 continue;
@@ -11308,6 +11396,25 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                 fn, ssa_def, d->a);
                             if (!lg || strcmp(lg, st_gname) != 0) break;
                             loff = 0;
+                        } else if (st_idx >= 0) {
+                            /* Indexed frame: same pointer, or same
+                             * [rbp+idx*sc+disp] shape. */
+                            if (d->a == st->a) {
+                                loff = 0;
+                            } else {
+                                IRValue lb = -1, li = -1;
+                                int lsc = 0, ldisp = 0;
+                                int lk = classify_ptr_addr(fn, ssa_def,
+                                                           alloca_off, d->a,
+                                                           &lb, &li, &lsc,
+                                                           &ldisp);
+                                if (lk != AF_RBP_IDX || lsc != st_sc
+                                    || ldisp != st_disp
+                                    || !abs32_idx_equiv(fn, ssa_def, alloca_off,
+                                                        li, st_idx, 0))
+                                    break;
+                                loff = 0;
+                            }
                         } else if (!fold_ptr_off(fn, ssa_def, alloca_off, d->a,
                                                  &loff, 0)) {
                             break;
@@ -11480,7 +11587,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                  * alloca itself and must stay.  Rip/indexed RMW: load+store
                  * share the address (2 uses) — skip it too. */
                 {
-                    int auses = st_gname ? 2 : 1;
+                    int auses = (st_gname || st_idx >= 0) ? 2 : 1;
                     if (st->op == IR_STORE_PTR && st->a >= 0 && st->a < nvals_f
                         && ssa_def[st->a] >= 0
                         && raw_uses[st->a] <= auses)
@@ -11509,7 +11616,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 for (int k = 0; k < ntrunc; k++)
                     fused_skip[trunc_skip[k]] = 1;
                 {
-                    int auses = st_gname ? 2 : 1;
+                    int auses = (st_gname || st_idx >= 0) ? 2 : 1;
                     if (st->op == IR_STORE_PTR && st->a >= 0 && st->a < nvals_f
                         && ssa_def[st->a] >= 0
                         && raw_uses[st->a] <= auses)
@@ -16809,6 +16916,35 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         }
                         emit_module_add_reloc(out, patch, R_X86_64_32S,
                                               gsym, mem_rmw_disp[j]);
+                    }
+                } else if (!mem_rmw_gname[j] && mem_rmw_idx[j] >= 0
+                           && mem_rmw[j] >= 1 && inst->width == 1) {
+                    /* Indexed frame byte RMW: add/xor %regb, disp(%rbp,%idx,s)
+                     * (pun / union lane updates).  ensure_reg — not remat —
+                     * so a live operand LOAD is not dropped. */
+                    IRValue ix = mem_rmw_idx[j];
+                    int isc = mem_rmw_sc[j];
+                    int idisp = mem_rmw_disp[j];
+                    IRValue inner = ix;
+                    int psc = 0;
+                    if (peel_sib_scale(fn, ssa_def, ix, &inner, &psc)) {
+                        ix = inner;
+                        isc = psc;
+                    }
+                    int idx_r = ensure_index(&out->text, ix, ra);
+                    if (mem_rmw[j] <= 7) {
+                        emit_arith_imm_sib_w(&out->text, mem_rmw[j] - 1,
+                                             REG_RBP, idx_r, isc, idisp,
+                                             mem_rmw_imm[j], inst->width);
+                    } else {
+                        IRValue ov = (IRValue)mem_rmw_imm[j];
+                        int ohome = gp_home(ra, ov);
+                        int vr = (ohome >= 0 && ohome != REG_RSP && ohome != idx_r)
+                                 ? ohome : ((idx_r == REG_RAX) ? REG_RDX : REG_RAX);
+                        if (vr != ohome) ensure_reg(&out->text, ov, vr, ra);
+                        emit_arith_r_sib(&out->text, (uint8_t)(mem_rmw[j] - 10),
+                                         REG_RBP, idx_r, isc, idisp, vr,
+                                         inst->width);
                     }
                 } else if (af_kind == AF_RBP_IDX) {
                     int idx_r = af_idx >= 0
