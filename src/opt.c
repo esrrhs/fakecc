@@ -4616,9 +4616,10 @@ static int64_t opt_loop_latch_trips(IRFunction *fn, const CFG *cfg, const DomTre
 /* preheader.  A call through a static function pointer that is       */
 /* initialized to a function and never stored is first converted to a */
 /* direct call.  When the call result is only accumulated by integer  */
-/* addition into a loop-carried sum and the trip count is a known     */
-/* constant, replace the repeated add with one multiply (mod 2^64)    */
-/* and bypass the now-useless loop.                                   */
+/* addition into a loop-carried sum, the trip count is a known        */
+/* constant, the loop has a single exit edge, and no other            */
+/* loop-defined value is live outside, replace the repeated add with  */
+/* one multiply (mod 2^64) and bypass the now-useless loop.           */
 /* ================================================================== */
 
 static const IRFunction *licm_find_fn(const IRModule *ir, const char *name) {
@@ -5261,7 +5262,11 @@ static int opt_licm_pure_call(IRModule *ir, IRFunction *fn) {
                                                     break;
                                                 }
                                             }
-                                            /* Unique exit target from the loop. */
+                                            /* Unique exit edge from the loop.
+                                             * Require exactly one exit edge so a
+                                             * break/early return (even to the same
+                                             * label) cannot be folded as if every
+                                             * latch trip always executed. */
                                             if (effect_ok) {
                                                 int n_exits = 0;
                                                 int ex_lab = -1;
@@ -5288,9 +5293,68 @@ static int opt_licm_pure_call(IRModule *ir, IRFunction *fn) {
                                                         n_exits++;
                                                     }
                                                 }
-                                                if (n_exits >= 1 && n_exits < 99 && ex_lab >= 0) {
-                                                    do_mul = 1;
-                                                    exit_label = ex_lab;
+                                                if (n_exits == 1 && ex_lab >= 0) {
+                                                    /* Deleting the loop is only safe
+                                                     * when every loop-defined value
+                                                     * used outside is the folded sum.
+                                                     * A second accumulator (t += 1)
+                                                     * is live on exit and must keep
+                                                     * the loop. */
+                                                    int live_ok = 1;
+                                                    for (size_t uj = 0;
+                                                         uj < fn->insts.len && live_ok;
+                                                         uj++) {
+                                                        int uj_in = 0;
+                                                        for (size_t bj = 0; bj < nb; bj++) {
+                                                            if (!in_loop[bj]) continue;
+                                                            if (uj >= cfg.blocks[bj].start
+                                                                && uj < cfg.blocks[bj].end) {
+                                                                uj_in = 1;
+                                                                break;
+                                                            }
+                                                        }
+                                                        if (uj_in) continue;
+                                                        const IRInst *u = &fn->insts.data[uj];
+                                                        if (u->op == IR_LABEL || u->op == IR_BR
+                                                            || u->op == IR_DBG_VALUE)
+                                                            continue;
+                                                        for (IRValue vv = 0; vv < nv; vv++) {
+                                                            if (!def_in_loop[vv]
+                                                                || vv == sum_phi)
+                                                                continue;
+                                                            int uses = 0;
+                                                            if (u->op != IR_ADDR
+                                                                && u->a == vv)
+                                                                uses = 1;
+                                                            if (u->op != IR_CBR
+                                                                && u->op != IR_CALL
+                                                                && u->op != IR_ASM
+                                                                && u->b == vv)
+                                                                uses = 1;
+                                                            if ((u->op == IR_RETURN
+                                                                 || u->op == IR_SELECT)
+                                                                && u->c == vv)
+                                                                uses = 1;
+                                                            if (u->op == IR_CALL
+                                                                && u->call_callee == vv)
+                                                                uses = 1;
+                                                            if (u->op == IR_CALL
+                                                                || u->op == IR_ASM) {
+                                                                for (int k = 0;
+                                                                     k < u->call_nargs; k++)
+                                                                    if (u->call_args[k] == vv)
+                                                                        uses = 1;
+                                                            }
+                                                            if (uses) {
+                                                                live_ok = 0;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                    if (live_ok) {
+                                                        do_mul = 1;
+                                                        exit_label = ex_lab;
+                                                    }
                                                 }
                                             }
                                         }
