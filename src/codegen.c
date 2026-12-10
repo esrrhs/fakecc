@@ -3839,6 +3839,21 @@ static void isel_shift(Buffer *b, const IRInst *inst, const IRFunction *fn,
     int64_t imm = 0;
     int acc;
     if (ssa_const_imm_chain(fn, def, inst->b, &imm) && imm >= 0 && imm < 64) {
+        /* gcc -O1 prefers `lea (src,src,1)` over `shl $1` for *2. */
+        if (g_codegen_o1_mode && ext == 4 && imm == 1
+            && (width == 4 || width == 8)) {
+            int src = gp_home(ra, inst->a);
+            int dst = dr >= 0 ? dr : pick_alu_acc(-1, -1);
+            if (src < 0) {
+                src = pick_alu_acc(dst == REG_RAX ? REG_RCX : REG_RAX, -1);
+                if (!remat_sole_frame_load(b, fn, def, alloca_off, inst->a, src))
+                    ensure_reg(b, inst->a, src, ra);
+            }
+            if (emit_lea_sib(b, dst, src, src, 0, 0, width)) {
+                finish_gp_dst(b, dst, dr, inst->dst, ra, width, inst->is_unsigned);
+                return;
+            }
+        }
         acc = pick_alu_acc(dr, -1);
         if (!remat_sole_frame_load(b, fn, def, alloca_off, inst->a, acc))
             ensure_reg(b, inst->a, acc, ra);
@@ -11606,6 +11621,23 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             arith_lea_idx[uj] = inner->b;
             arith_lea_sc[uj] = 0; /* *1 */
             arith_lea_disp[uj] = (int32_t)kimm;
+        }
+        /* lea (x,x,1): standalone `x+x` / strength-reduced `x<<1`. */
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
+            const IRInst *add;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (arith_lea_sc[uj] >= 0) continue;
+            add = &fn->insts.data[uj];
+            if (add->op != IR_ADD || add->is_float || add->width != 4) continue;
+            if (add->a < 0 || add->a != add->b) continue;
+            {
+                int64_t ignore = 0;
+                if (ssa_const_imm(fn, ssa_def, add->a, &ignore)) continue;
+            }
+            arith_lea_base[uj] = add->a;
+            arith_lea_idx[uj] = add->a;
+            arith_lea_sc[uj] = 0; /* *1 → x+x */
+            arith_lea_disp[uj] = 0;
         }
         /* lea disp(base, index, 2): `acc + (q+q)` or `acc + (q<<1)`. */
         for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {

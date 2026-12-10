@@ -1959,7 +1959,7 @@ int64_t rv;
                         }
                     }
                 }
-                else if (peephole_o1_mode) {
+                if (inst->op == IR_BAND && peephole_o1_mode) {
                     int w = inst->width ? inst->width : 4;
                     uint64_t all1 = (w >= 8) ? ~(uint64_t)0 : ((uint64_t)1 << (w * 8)) - 1;
                     if (lf && ((uint64_t)lv & all1) == all1) {
