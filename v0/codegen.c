@@ -3839,6 +3839,12 @@ static void emit_ld_addr(Buffer *b, int reg, int ld_off) {
     emit_lea_rbp(b, reg, ld_off);
 }
 static int g_rax_holder = -1;
+static int *g_param_arrival = ((void*)0);
+static int g_param_arrival_n = 0;
+static int param_arrival_reg(IRValue v) {
+    if (!g_param_arrival || v < 0 || v >= g_param_arrival_n) return -1;
+    return g_param_arrival[v];
+}
 static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
     if (!ra || v < 0 || v >= ra->num_values) {
         old_load(b, v, dst_reg);
@@ -4336,6 +4342,12 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
         IRValue op_a = inst->a, op_b = inst->b;
         int ahome = gp_home(ra, op_a);
         int bhome = gp_home(ra, op_b);
+        if (bitwise && g_codegen_o1_mode) {
+            int aa = param_arrival_reg(op_a);
+            int ba = param_arrival_reg(op_b);
+            if (aa >= 0) ahome = aa;
+            if (ba >= 0) bhome = ba;
+        }
         if (!is_mul && !need_flags && inst->op == IR_ADD && dr >= 0 && ahome >= 0 && bhome >= 0
             && dr != ahome && dr != bhome
             && width == 8
@@ -8257,6 +8269,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 emit_module_add_dbg_line(out, fn->loc.file, fn->loc.line,
                                          fn->loc.col, start_offset);
         }
+        runtime.free(g_param_arrival);
+        g_param_arrival = ((void*)0);
+        g_param_arrival_n = 0;
         int nparams = 0;
         for (size_t j = 0; j < fn->insts.len; j++) {
             if (fn->insts.data[j].op == IR_PARAM) nparams++;
@@ -10829,6 +10844,28 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
             {
                 int msrc[8], mdst[8], mn = 0;
+                runtime.free(g_param_arrival);
+                g_param_arrival = ((void*)0);
+                g_param_arrival_n = 0;
+                int keep_arrival = 0;
+                if (g_codegen_o1_mode && nparams > 0) {
+                    int simple = 1;
+                    for (size_t j = 0; j < fn->insts.len; j++) {
+                        IROpcode op = fn->insts.data[j].op;
+                        if (op == IR_PARAM || op == IR_BXOR || op == IR_BAND
+                            || op == IR_BOR || op == IR_RETURN || op == IR_LABEL
+                            || op == IR_DBG_VALUE)
+                            continue;
+                        simple = 0;
+                        break;
+                    }
+                    keep_arrival = simple;
+                }
+                if (keep_arrival) {
+                    g_param_arrival_n = fn->next_value_id;
+                    g_param_arrival = xmalloc((size_t)(g_param_arrival_n ? g_param_arrival_n : 1) * sizeof(int));
+                    for (int v = 0; v < g_param_arrival_n; v++) g_param_arrival[v] = -1;
+                }
                 for (int p = 0; p < nparams && mn < 8; p++) {
                     if (param_home_off && param_home_off[p] != 0) continue;
                     if (arrive_reg[p] < 0 || arrive_is_xmm[p]) continue;
@@ -10836,6 +10873,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values)
                               ? ra->reg[pi->dst] : -1;
                     if (pdr >= 0 && pdr != arrive_reg[p]) {
+                        if (keep_arrival
+                            && (arrive_reg[p] == REG_RDX || arrive_reg[p] == REG_RCX)
+                            && pi->dst >= 0 && pi->dst < g_param_arrival_n) {
+                            g_param_arrival[pi->dst] = arrive_reg[p];
+                            continue;
+                        }
                         msrc[mn] = arrive_reg[p];
                         mdst[mn] = pdr;
                         mn++;

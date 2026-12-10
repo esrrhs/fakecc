@@ -5498,7 +5498,8 @@ static int opt_skip_known_trip(IRFunction *fn) {
             changed = 1;
             continue;
         }
-        if (cmp->op != IR_NE) continue;
+        if (cmp->op != IR_NE && cmp->op != IR_EQ) continue;
+        int cmp_is_eq = (cmp->op == IR_EQ);
         IRValue lhs = cmp->a, rhs = cmp->b;
         if (udef[rhs] < 0) continue;
         const IRInst *rd = &fn->insts.data[udef[rhs]];
@@ -5526,10 +5527,27 @@ static int opt_skip_known_trip(IRFunction *fn) {
             if (d->op == IR_GADDR || d->op == IR_CONST) { lsrc = d->dst; break; }
             break;
         }
-        if (lsrc < 0) continue;
         int prove_ne = 0;
-        if (rbase >= 0 && lsrc == rbase) prove_ne = 1;
-        else if (rbase >= 0 && udef[lsrc] >= 0 && udef[rbase] >= 0) {
+        if (rbase >= 0 && rbase == lhs && roff != 0) {
+            int stepped = 0;
+            for (size_t j = i; j > 0; ) {
+                j--;
+                const IRInst *d = &fn->insts.data[j];
+                if (d->op == IR_LABEL || d->op == IR_BR || d->op == IR_CBR) break;
+                if (d->dst == lhs && d->op != IR_COPY) { stepped = 1; break; }
+                if (d->op == IR_COPY && d->dst == lhs && d->a >= 0 && d->a < nv
+                    && udef[d->a] >= 0) {
+                    const IRInst *sd = &fn->insts.data[udef[d->a]];
+                    if (sd->op == IR_ADD && (sd->a == lhs || sd->b == lhs)) {
+                        stepped = 1; break;
+                    }
+                }
+            }
+            if (!stepped) prove_ne = 1;
+        }
+        if (!prove_ne && lsrc < 0) continue;
+        if (!prove_ne && rbase >= 0 && lsrc == rbase) prove_ne = 1;
+        else if (lsrc >= 0 && rbase >= 0 && udef[lsrc] >= 0 && udef[rbase] >= 0) {
             const IRInst *ld = &fn->insts.data[udef[lsrc]];
             const IRInst *bd = &fn->insts.data[udef[rbase]];
             if (ld->op == IR_GADDR && bd->op == IR_GADDR
@@ -5540,6 +5558,57 @@ static int opt_skip_known_trip(IRFunction *fn) {
                 prove_ne = 1;
         }
         if (!prove_ne) continue;
+        {
+            CFG cfg;
+            cfg_build(&cfg, &fn->insts);
+            DomTree dt;
+            domtree_build_idom(&dt, &cfg);
+            int bb = -1;
+            for (size_t bi = 0; bi < cfg.num; bi++) {
+                if (i >= cfg.blocks[bi].start && i < cfg.blocks[bi].end) {
+                    bb = (int)bi; break;
+                }
+            }
+            int inside = 0;
+            if (bb >= 0) {
+                for (size_t bi = 0; bi < cfg.num && !inside; bi++) {
+                    const CFGBlock *b = &cfg.blocks[bi];
+                    for (size_t si = 0; si < b->num_succs; si++) {
+                        int h = b->succs[si];
+                        if (h < 0 || (size_t)h >= cfg.num) continue;
+                        if (!domtree_dominates(&dt, h, (int)bi)) continue;
+                        if (bb == h || bb == (int)bi) { inside = 1; break; }
+                        char *mark = xmalloc(cfg.num);
+                        runtime.memset(mark, 0, cfg.num);
+                        int *stk = xmalloc(cfg.num * sizeof(int));
+                        size_t sp = 0;
+                        mark[h] = 1;
+                        if (!mark[bi]) { mark[bi] = 1; stk[sp++] = (int)bi; }
+                        while (sp) {
+                            int cur = stk[--sp];
+                            const CFGBlock *cb = &cfg.blocks[cur];
+                            for (size_t pi = 0; pi < cb->num_preds; pi++) {
+                                int pr = cb->preds[pi];
+                                if (pr >= 0 && (size_t)pr < cfg.num && !mark[pr]) {
+                                    mark[pr] = 1;
+                                    stk[sp++] = pr;
+                                }
+                            }
+                        }
+                        if (mark[bb]) inside = 1;
+                        runtime.free(mark); runtime.free(stk);
+                        if (inside) break;
+                    }
+                }
+            }
+            domtree_free(&dt);
+            cfg_free(&cfg);
+            if (inside) continue;
+        }
+        if (cmp_is_eq) {
+            int ft = cbr->b;
+            cbr->imm = ft;
+        }
         cbr->op = IR_BR;
         cbr->a = -1;
         cbr->b = -1;
