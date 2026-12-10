@@ -16499,6 +16499,112 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
     runtime.free(use_cnt);
     return changed;
 }
+static int opt_coalesce_fibonacci_add(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    opt_build_def_counts(fn, def_cnt, udef, ((void*)0), ((void*)0));
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int changed = 0;
+    for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        for (size_t i = blk->start; i < blk->end; i++) {
+            IRInst *cp_b = &fn->insts.data[i];
+            if (cp_b->op != IR_COPY) continue;
+            IRValue b = cp_b->dst, t = cp_b->a;
+            if (b < 0 || b >= nv || t < 0 || t >= nv || b == t) continue;
+            if (def_cnt[b] < 2 || def_cnt[t] != 1 || udef[t] < 0) continue;
+            size_t di = (size_t)udef[t];
+            if (di < blk->start || di >= i) continue;
+            IRInst *ad = &fn->insts.data[di];
+            if (ad->op != IR_ADD || ad->is_float) continue;
+            if (ad->a != b && ad->b != b) continue;
+            IRValue a = (ad->a == b) ? ad->b : ad->a;
+            if (a < 0 || a >= nv || a == b || def_cnt[a] < 2) continue;
+            size_t ai = (size_t)-1;
+            for (size_t j = di + 1; j < i; j++) {
+                IRInst *c = &fn->insts.data[j];
+                if (c->op == IR_COPY && c->dst == a && c->a == b) {
+                    ai = j;
+                    break;
+                }
+            }
+            if (ai == (size_t)-1) continue;
+            int clash = 0;
+            for (size_t j = di + 1; j < i && !clash; j++) {
+                if (j == ai) continue;
+                IRValue dst = fn->insts.data[j].dst;
+                if (dst == a || dst == b) clash = 1;
+            }
+            if (clash) continue;
+            int bad = 0;
+            for (size_t j = 0; j < fn->insts.len && !bad; j++) {
+                if (j == i || j == di) continue;
+                IRInst *u = &fn->insts.data[j];
+                int hit = (u->a == t);
+                if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                    && u->b == t)
+                    hit = 1;
+                if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == t)
+                    hit = 1;
+                if (hit && (j < blk->start || j >= blk->end)) bad = 1;
+            }
+            if (bad) continue;
+            int width = ad->width ? ad->width : 4;
+            int uns = ad->is_unsigned;
+            SourceLoc loc = ad->loc;
+            IRValue tmp = fn->next_value_id++;
+            opt_set_value_meta(fn, (int)tmp, width, uns, 0);
+            IRInst sav = opt_make_inst(IR_COPY, tmp, b, -1, 0, width, uns, 0, loc);
+            if (fn->insts.len + 1 > fn->insts.cap) {
+                size_t ncap = fn->insts.cap ? fn->insts.cap * 2 : 32;
+                while (ncap < fn->insts.len + 1) ncap *= 2;
+                fn->insts.cap = ncap;
+                fn->insts.data = xrealloc(fn->insts.data, ncap * sizeof(IRInst));
+            }
+            runtime.memmove(&fn->insts.data[di + 1], &fn->insts.data[di],
+                    (fn->insts.len - di) * sizeof(IRInst));
+            fn->insts.data[di] = sav;
+            fn->insts.len++;
+            size_t adi = di + 1;
+            size_t aii = ai + 1;
+            size_t bii = i + 1;
+            ad = &fn->insts.data[adi];
+            if (ad->a == b) ad->a = tmp;
+            else ad->b = tmp;
+            if (ad->a != a && ad->b == a) {
+                IRValue sw = ad->a; ad->a = ad->b; ad->b = sw;
+            }
+            ad->dst = b;
+            for (size_t j = adi + 1; j < fn->insts.len; j++) {
+                if (j == bii) continue;
+                IRInst *u = &fn->insts.data[j];
+                if (u->a == t) u->a = b;
+                if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                    && u->b == t)
+                    u->b = b;
+                if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == t)
+                    u->c = b;
+            }
+            fn->insts.data[aii].a = tmp;
+            {
+                size_t w = 0;
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    if (j == bii) continue;
+                    if (w != j) fn->insts.data[w] = fn->insts.data[j];
+                    w++;
+                }
+                fn->insts.len = w;
+            }
+            changed = 1;
+            break;
+        }
+    }
+    runtime.free(def_cnt); runtime.free(udef); cfg_free(&cfg);
+    return changed;
+}
 static int opt_coalesce_inplace_phi_add(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
@@ -17161,6 +17267,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         for (int sc = 0; sc < 4 && opt_sink_cbr_block_copies(fn); sc++)
             scalar_opt_o1(fn);
         if (opt_fold_arm_header_copies(fn))
+            scalar_opt_o1(fn);
+        for (int fb = 0; fb < 4 && opt_coalesce_fibonacci_add(fn); fb++)
             scalar_opt_o1(fn);
         for (int ca = 0; ca < 4 && opt_coalesce_inplace_phi_add(fn); ca++)
             scalar_opt_o1(fn);
