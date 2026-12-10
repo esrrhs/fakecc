@@ -11216,9 +11216,19 @@ static int opt_phiopt(IRFunction *fn) {
                 if (d->op != IR_COPY) break;
                 tb = d->a;
             }
+            for (int hop = 0; hop < 4 && ca >= 0 && ca < nv && udef[ca] >= 0; hop++) {
+                IRInst *d = &fn->insts.data[udef[ca]];
+                if (d->op != IR_COPY) break;
+                ca = d->a;
+            }
+            for (int hop = 0; hop < 4 && cb >= 0 && cb < nv && udef[cb] >= 0; hop++) {
+                IRInst *d = &fn->insts.data[udef[cb]];
+                if (d->op != IR_COPY) break;
+                cb = d->a;
+            }
             IRValue keep = -1;
-            if (ta == ca && tb == cb) keep = cb;
-            else if (ta == cb && tb == ca) keep = ca;
+            if (ta == ca && tb == cb) keep = sel->b;
+            else if (ta == cb && tb == ca) keep = sel->a;
             if (keep < 0) continue;
             sel->op = IR_COPY;
             sel->a = keep;
@@ -15032,11 +15042,13 @@ static int opt_dup_latch_br(IRFunction *fn) {
             const IRInst *in = &fn->insts.data[i];
             if (in->op == IR_DBG_VALUE) continue;
             if (!latch_join_op_ok(in->op)) { ok = 0; break; }
-            nreal++;
-            if (in->dst >= 0 && in->dst < nv && in->op != IR_COPY)
+            if (in->op != IR_CONST && in->op != IR_LABEL)
+                nreal++;
+            if (in->dst >= 0 && in->dst < nv && in->op != IR_COPY
+                && in->op != IR_CONST)
                 join_def[in->dst] = 1;
         }
-        if (!ok || nreal < 3 || nreal > 12) { runtime.free(join_def); continue; }
+        if (!ok || nreal < 3 || nreal > 24) { runtime.free(join_def); continue; }
         for (size_t i = 0; i < fn->insts.len && ok; i++) {
             if (i >= jb->start && i < jb->end) continue;
             const IRInst *in = &fn->insts.data[i];
@@ -15588,7 +15600,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_compare_elim(fn))
             scalar_opt_o1(fn);
-        if (opt_phiopt(fn))
+        for (int po = 0; po < 4 && opt_phiopt(fn); po++)
             scalar_opt_o1(fn);
         if (opt_bit_disjoint_add(fn))
             scalar_opt_o1(fn);
@@ -15656,7 +15668,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         for (int sk = 0; sk < 4 && opt_sink(fn); sk++)
             scalar_opt_o1(fn);
-        if (opt_phiopt(fn))
+        for (int po = 0; po < 4 && opt_phiopt(fn); po++)
             scalar_opt_o1(fn);
         if (opt_phiprop(fn))
             scalar_opt_o1(fn);
