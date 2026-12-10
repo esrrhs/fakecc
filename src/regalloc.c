@@ -2326,9 +2326,9 @@ static void greedy_color(const InterfGraph *g, const int *order,
         }
         free(aff_def);
 
-        /* SELECT: glue result to the true arm when false is multi-def
-         * (phi-tied).  Enables true-in-dest + cmovne and leaves the phi
-         * free for the post-select xor (gcc -O1 ccp). */
+        /* SELECT: glue to true arm only when an ALU consumes it (ccp-style
+         * xor after select).  Pure COPY-to-phi uses keep false/phi affinity
+         * from alu_aff (jump-thread cmove into acc). */
         {
             int *sdc = xmalloc((size_t)(n ? n : 1) * sizeof(int));
             memset(sdc, 0, (size_t)(n ? n : 1) * sizeof(int));
@@ -2342,7 +2342,21 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 int u = in->dst, ta = in->a, fb = in->b;
                 if (u < 0 || u >= n || ta < 0 || ta >= n) continue;
                 if (sdc[ta] != 1) continue;
-                if (fb < 0 || fb >= n || sdc[fb] < 2) continue;
+                int false_phi = (fb >= 0 && fb < n && sdc[fb] >= 2);
+                if (!false_phi) continue;
+                int alu = 0;
+                for (size_t j = 0; j < fn->insts.len && !alu; j++) {
+                    const IRInst *uinst = &fn->insts.data[j];
+                    int hit = (uinst->a == u)
+                        || (uinst->op != IR_CBR && uinst->op != IR_CALL
+                            && uinst->op != IR_ASM && uinst->b == u);
+                    if (!hit) continue;
+                    if (uinst->op == IR_BXOR || uinst->op == IR_BAND
+                        || uinst->op == IR_BOR || uinst->op == IR_ADD
+                        || uinst->op == IR_SHL || uinst->op == IR_SHR)
+                        alu = 1;
+                }
+                if (!alu) continue;
                 if (!value_in_class(fn, u, float_class, cls->exclude_16byte_ld))
                     continue;
                 if (!value_in_class(fn, ta, float_class, cls->exclude_16byte_ld))
@@ -2835,8 +2849,11 @@ static void greedy_color(const InterfGraph *g, const int *order,
         }
     }
 
-    /* SELECT: recolor onto the true arm when false is multi-def so isel
-     * can do lea-true; cmovne false (gcc ccp). */
+        /* SELECT coloring for cmov shape:
+     * - Sole use is COPY into a multi-def phi (jump-thread): keep/result
+     *   on the false/phi home → cmove into acc, no trailing mov.
+     * - Used by an ALU then COPYed to a phi (ccp xor): recolor onto the
+     *   single-def true arm → cmovne into lea, phi free for the xor. */
     if (pref_color && fn) {
         int *sdc = xmalloc((size_t)(n ? n : 1) * sizeof(int));
         memset(sdc, 0, (size_t)(n ? n : 1) * sizeof(int));
@@ -2851,8 +2868,6 @@ static void greedy_color(const InterfGraph *g, const int *order,
             int u = in->dst, ta = in->a, fb = in->b;
             if (u < 0 || u >= n || ta < 0 || ta >= n) continue;
             if (sdc[ta] != 1) continue;
-            /* False arm is a single-def ADD of a multi-def phi (ccp:
-             * `acc+x`); treat that as phi-tied. */
             int false_phi_tied = (fb >= 0 && fb < n && sdc[fb] >= 2);
             if (!false_phi_tied && fb >= 0 && fb < n && sdc[fb] == 1
                 && sdef[fb] >= 0) {
@@ -2864,42 +2879,78 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 }
             }
             if (!false_phi_tied) continue;
-            int cu = colors[u], ct = colors[ta];
-            if (cu < 0 || ct < 0 || cu == ct) continue;
-            if (forbid_mask[u] & (1u << ct)) continue;
+
+            /* Classify uses of SELECT result. */
+            int copy_phi = -1, alu_use = 0, other = 0;
+            for (size_t j = 0; j < fn->insts.len; j++) {
+                const IRInst *uinst = &fn->insts.data[j];
+                int hit = (uinst->a == u);
+                if (uinst->op != IR_CBR && uinst->op != IR_CALL
+                    && uinst->op != IR_ASM && uinst->b == u)
+                    hit = 1;
+                if ((uinst->op == IR_SELECT || uinst->op == IR_RETURN)
+                    && uinst->c == u)
+                    hit = 1;
+                if (!hit) continue;
+                if (uinst->op == IR_COPY && uinst->dst >= 0 && uinst->dst < n
+                    && sdc[uinst->dst] >= 2 && copy_phi < 0)
+                    copy_phi = uinst->dst;
+                else if (uinst->op == IR_BXOR || uinst->op == IR_BAND
+                         || uinst->op == IR_BOR || uinst->op == IR_ADD
+                         || uinst->op == IR_SUB || uinst->op == IR_SHL
+                         || uinst->op == IR_SHR || uinst->op == IR_MUL)
+                    alu_use = 1;
+                else
+                    other = 1;
+            }
+
+            int prefer_true = alu_use && !other;
+            int prefer_phi = (copy_phi >= 0 && !alu_use && !other);
+            if (!prefer_true && !prefer_phi) continue;
+
+            int target_color = -1;
+            if (prefer_true)
+                target_color = colors[ta];
+            else if (prefer_phi)
+                target_color = colors[copy_phi];
+            if (target_color < 0) continue;
+            int cu = colors[u];
+            if (cu < 0 || cu == target_color) continue;
+            if (forbid_mask[u] & (1u << target_color)) continue;
             int ok = 1;
             for (size_t j = 0; j < g->nodes[u].degree; j++) {
-                if (colors[g->nodes[u].neighbors[j]] == ct) { ok = 0; break; }
+                if (colors[g->nodes[u].neighbors[j]] == target_color) {
+                    ok = 0; break;
+                }
             }
-            if (ok) colors[u] = ct;
+            if (ok) colors[u] = target_color;
         }
-        /* After SELECT leaves the phi free, coalesce `phi = COPY t` where
-         * t is the post-select xor/shl so the latch carries xor in-place. */
+        /* After SELECT leaves/occupies the phi, coalesce `phi = COPY t`
+         * for post-select xor/shl temps (ccp) or the select itself. */
         for (size_t i = 0; i < fn->insts.len; i++) {
             const IRInst *cp = &fn->insts.data[i];
             if (cp->op != IR_COPY) continue;
-            int d = cp->dst, t = cp->a;
-            if (d < 0 || d >= n || t < 0 || t >= n) continue;
-            if (sdc[d] < 2 || sdef[t] < 0) continue;
-            /* t may be rewritten in place (shl then xor into same id). */
-            const IRInst *td = &fn->insts.data[sdef[t]];
+            int d = cp->dst, tv = cp->a;
+            if (d < 0 || d >= n || tv < 0 || tv >= n) continue;
+            if (sdc[d] < 2 || sdef[tv] < 0) continue;
+            const IRInst *td = &fn->insts.data[sdef[tv]];
             if (td->op != IR_BXOR && td->op != IR_SHL && td->op != IR_ADD
-                && td->op != IR_BOR && td->op != IR_BAND)
+                && td->op != IR_BOR && td->op != IR_BAND && td->op != IR_SELECT)
                 continue;
-            int cd = colors[d], ct = colors[t];
+            int cd = colors[d], ct = colors[tv];
             if (cd < 0 || ct < 0 || cd == ct) continue;
-            if (forbid_mask[t] & (1u << cd)) continue;
+            if (forbid_mask[tv] & (1u << cd)) continue;
             int ok = 1;
-            for (size_t j = 0; j < g->nodes[t].degree; j++) {
-                if (colors[g->nodes[t].neighbors[j]] == cd) { ok = 0; break; }
+            for (size_t j = 0; j < g->nodes[tv].degree; j++) {
+                if (colors[g->nodes[tv].neighbors[j]] == cd) { ok = 0; break; }
             }
-            if (ok) colors[t] = cd;
+            if (ok) colors[tv] = cd;
         }
         free(sdef);
         free(sdc);
     }
 
-    /* Final bitwise 2-addr: after COPY affinity has glued a BXOR result
+/* Final bitwise 2-addr: after COPY affinity has glued a BXOR result
      * onto a phi, re-home it onto the dying lhs operand (BAND/imm) so
      * isel is `and; xor` without a setup mov into the phi (gcc ifconv). */
     if (pref_color && fn) {
