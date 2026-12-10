@@ -2240,12 +2240,71 @@ void scalar_cleanup(IRFunction *fn) {
     scalar_renumber(fn);
 }
 
+
+/* Drop `dst = COPY x` when the same block later redefines dst with no use
+ * of dst in between (out-of-SSA residue from folded `if (1) acc += i`). */
+static int scalar_kill_shadowed_copies(IRFunction *fn) {
+    if (!fn || fn->insts.len < 2) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    char *kill = xmalloc(fn->insts.len);
+    memset(kill, 0, fn->insts.len);
+    int changed = 0;
+    for (size_t bi = 0; bi < cfg.num; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        for (size_t i = blk->start; i < blk->end; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if (in->op != IR_COPY || in->dst < 0) continue;
+            IRValue d = in->dst;
+            int shadowed = 0, used = 0;
+            for (size_t j = i + 1; j < blk->end; j++) {
+                IRInst *u = &fn->insts.data[j];
+                if (u->op != IR_DBG_VALUE) {
+                    if (u->op != IR_ADDR && u->a == d) used = 1;
+                    if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                        && u->b == d)
+                        used = 1;
+                    if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == d)
+                        used = 1;
+                    if (u->op == IR_CALL || u->op == IR_ASM) {
+                        if (u->op == IR_CALL && u->call_callee == d) used = 1;
+                        for (int k = 0; k < u->call_nargs; k++)
+                            if (u->call_args[k] == d) used = 1;
+                    }
+                }
+                if (used) break;
+                if (u->dst == d && u->op != IR_DBG_VALUE) {
+                    shadowed = 1;
+                    break;
+                }
+            }
+            if (shadowed && !used) {
+                kill[i] = 1;
+                changed = 1;
+            }
+        }
+    }
+    if (changed) {
+        size_t w = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            if (kill[i]) continue;
+            if (w != i) fn->insts.data[w] = fn->insts.data[i];
+            w++;
+        }
+        fn->insts.len = w;
+    }
+    free(kill);
+    cfg_free(&cfg);
+    return changed;
+}
+
 void scalar_opt_o1(IRFunction *fn) {
     peephole_o1_mode = 1;
     for (int iter = 0; iter < 16; iter++) {
         int changed = 0;
         /* Before this iteration folds uses away. */
         mark_used_int_consts(fn);
+        changed |= scalar_kill_shadowed_copies(fn);
         changed |= scalar_copyprop(fn);
         changed |= scalar_constfold(fn);
         changed |= scalar_peephole(fn);
