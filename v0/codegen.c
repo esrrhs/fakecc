@@ -4339,6 +4339,30 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
             IRValue tv = op_a; op_a = op_b; op_b = tv;
             int th = ahome; ahome = bhome; bhome = th;
         }
+        if (bitwise && g_codegen_o1_mode && ra && ra->remat && !is_mul) {
+            int mem_off = -1;
+            IRValue reg_op = -1;
+            if (op_b >= 0 && op_b < ra->num_values && ra->remat[op_b] == 3) {
+                mem_off = (int)ra->remat_imm[op_b];
+                reg_op = op_a;
+            } else if (inst->op != IR_SUB
+                       && op_a >= 0 && op_a < ra->num_values
+                       && ra->remat[op_a] == 3) {
+                mem_off = (int)ra->remat_imm[op_a];
+                reg_op = op_b;
+            }
+            if (mem_off > 0 && reg_op >= 0) {
+                int mw = width;
+                if (mw != 1 && mw != 2 && mw != 4 && mw != 8) mw = 4;
+                if (mw == 8) mw = 4;
+                acc = pick_alu_acc(dr, -1);
+                ensure_reg(b, reg_op, acc, ra);
+                emit_arith_rm_disp(b, rr_op, acc, REG_RBP, mem_off, mw);
+                finish_gp_dst(b, acc, dr, inst->dst, ra, width,
+                              inst->is_unsigned);
+                return;
+            }
+        }
         acc = pick_alu_acc(dr, bhome);
         if (bitwise
             && remat_sole_frame_load(b, fn, def, alloca_off, op_a, acc));
