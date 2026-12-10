@@ -7688,6 +7688,12 @@ static int opt_reassoc_add(IRFunction *fn) {
                         }
                     }
                     if (redef) continue;
+                    /* Keep `x + (y + C)` intact when `(y + C)` is shared
+                     * (use_cnt >= 2).  Pulling C out to `(x + y) + C`
+                     * duplicates work and hides a derived IV candidate
+                     * such as `i*3+1` (gcc -O1 sroa).  Sole-use
+                     * `acc + (i + C)` may still reassoc for lea C(%acc,%i). */
+                    if (use_cnt[cand] >= 2) continue;
                     other = oth;
                     inner_y = y;
                     inner_c = c;
@@ -12765,6 +12771,156 @@ static int opt_lftr(IRFunction *fn) {
     return changed;
 }
 
+
+/* Fold `t = iv + C` into a secondary IV's init when every non-chain use of
+ * iv is that add (same C).  Turns i*3 (init 0) + 1 into init-1 step-3, matching
+ * gcc -O1 on aggregates lowered to `i*K+C`. */
+static int opt_iv_absorb_offset(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
+
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+
+    int *use_cnt = xmalloc((size_t)nv * sizeof(int));
+    memset(use_cnt, 0, (size_t)nv * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+            continue;
+        if (in->op != IR_ADDR && in->a >= 0 && in->a < nv) use_cnt[in->a]++;
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+            && in->b >= 0 && in->b < nv)
+            use_cnt[in->b]++;
+        if ((in->op == IR_SELECT) && in->c >= 0 && in->c < nv)
+            use_cnt[in->c]++;
+        if (in->op == IR_CALL || in->op == IR_ASM) {
+            if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv)
+                use_cnt[in->call_callee]++;
+            for (int k = 0; k < in->call_nargs; k++) {
+                IRValue av = in->call_args[k];
+                if (av >= 0 && av < nv) use_cnt[av]++;
+            }
+        }
+    }
+
+    int changed = 0;
+    for (size_t latch = 0; latch < cfg.num && !changed; latch++) {
+        for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
+            int header = cfg.blocks[latch].succs[s];
+            if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (!domtree_dominates(&dt, header, (int)latch)) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
+
+            int pre = -1;
+            for (size_t p = 0; p < cfg.blocks[header].num_preds; p++) {
+                int pb = cfg.blocks[header].preds[p];
+                if (pb != (int)latch) { pre = pb; break; }
+            }
+            if (pre < 0) continue;
+
+            for (size_t i = cfg.blocks[latch].start;
+                 i < cfg.blocks[latch].end && !changed; i++) {
+                IRInst *cp = &fn->insts.data[i];
+                if (cp->op != IR_COPY || cp->dst < 0 || cp->dst >= nv) continue;
+                if (def_cnt[cp->dst] != 2 || opt_val_float(fn, cp->dst)) continue;
+                if (opt_val_width(fn, cp->dst) != 4) continue;
+                IRValue iv = cp->dst;
+                IRValue nxt = cp->a;
+                if (nxt < 0 || nxt >= nv || udef[nxt] < 0) continue;
+                IRInst *ad = &fn->insts.data[udef[nxt]];
+                if (ad->op != IR_ADD || ad->is_float) continue;
+                int64_t step = 0;
+                if (ad->a == iv && ad->b >= 0 && ad->b < nv && is_const[ad->b])
+                    step = cval[ad->b];
+                else if (ad->b == iv && ad->a >= 0 && ad->a < nv && is_const[ad->a])
+                    step = cval[ad->a];
+                else
+                    continue;
+                if (step < 2 || step > 65536) continue; /* secondary IV only */
+
+                /* Init const in preheader. */
+                int64_t init = -1;
+                int init_i = -1;
+                for (size_t j = cfg.blocks[pre].start; j < cfg.blocks[pre].end; j++) {
+                    IRInst *in = &fn->insts.data[j];
+                    if (in->op == IR_COPY && in->dst == iv && in->a >= 0
+                        && in->a < nv && is_const[in->a] && def_cnt[in->a] == 1
+                        && udef[in->a] >= 0) {
+                        init = cval[in->a];
+                        init_i = udef[in->a];
+                    } else if (in->op == IR_CONST && in->dst == iv) {
+                        init = in->imm;
+                        init_i = (int)j;
+                    }
+                }
+                if (init_i < 0 || init < 0) continue;
+
+                /* Non-chain uses must all be ADD(iv, C)/ADD(C, iv) with one C. */
+                int64_t C = 0;
+                int have_C = 0;
+                int ok = 1;
+                size_t add_is[8];
+                int nadd = 0;
+                for (size_t ui = 0; ui < fn->insts.len && ok; ui++) {
+                    IRInst *in = &fn->insts.data[ui];
+                    if (!o1_inst_uses_val(in, iv)) continue;
+                    if ((size_t)udef[nxt] == ui) continue; /* step add */
+                    if (in->op == IR_COPY && in->dst == iv) continue; /* phi */
+                    if (in->op != IR_ADD || in->is_float) { ok = 0; break; }
+                    int64_t c = 0;
+                    int hit = 0;
+                    if (in->a == iv && in->b >= 0 && in->b < nv && is_const[in->b]) {
+                        c = cval[in->b]; hit = 1;
+                    } else if (in->b == iv && in->a >= 0 && in->a < nv
+                               && is_const[in->a]) {
+                        c = cval[in->a]; hit = 1;
+                    }
+                    if (!hit || c == 0) { ok = 0; break; }
+                    if (!have_C) { C = c; have_C = 1; }
+                    else if (C != c) { ok = 0; break; }
+                    if (nadd < 8) add_is[nadd++] = ui;
+                    else ok = 0;
+                }
+                if (!ok || !have_C || nadd < 1) continue;
+                if (init > INT64_MAX - C) continue;
+
+                /* Bump init; replace each ADD(iv,C) with COPY from iv. */
+                IRInst *init_ins = &fn->insts.data[init_i];
+                if (init_ins->op == IR_CONST)
+                    init_ins->imm = init + C;
+                else if (init_ins->op == IR_COPY && init_ins->a >= 0
+                         && udef[init_ins->a] >= 0
+                         && fn->insts.data[udef[init_ins->a]].op == IR_CONST) {
+                    fn->insts.data[udef[init_ins->a]].imm = init + C;
+                    cval[init_ins->a] = init + C;
+                } else
+                    continue;
+
+                for (int ai = 0; ai < nadd; ai++) {
+                    IRInst *in = &fn->insts.data[add_is[ai]];
+                    IRValue dst = in->dst;
+                    *in = opt_make_inst(IR_COPY, dst, iv, -1, 0,
+                                        in->width, in->is_unsigned, 0, in->loc);
+                }
+                changed = 1;
+            }
+        }
+    }
+
+    free(use_cnt);
+    free(def_cnt); free(udef); free(is_const); free(cval);
+    domtree_free(&dt); cfg_free(&cfg);
+    return changed;
+}
+
 /* Undo lea-friendly IV strength reduction when the primary IV still owns
  * the trip test.  After opt_iv_sr, `i*3` may become a step-3 secondary IV
  * while `i` remains for the compare and other uses.  gcc -O1 instead keeps
@@ -14489,6 +14645,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         for (int ivp = 0; ivp < 6 && has_loop && opt_ivopts(fn); ivp++)
             scalar_opt_o1(fn);
         if (has_loop && opt_lftr(fn))
+            scalar_opt_o1(fn);
+        if (has_loop && opt_iv_absorb_offset(fn))
             scalar_opt_o1(fn);
         if (has_loop && opt_iv_expand_lea_sr(fn))
             scalar_opt_o1(fn);
