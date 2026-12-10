@@ -13572,6 +13572,91 @@ static int opt_combine_acc_adds(IRFunction *fn) {
     runtime.free(inst_blk); runtime.free(use_cnt); runtime.free(def_cnt); runtime.free(udef);
     return changed;
 }
+static int opt_form_xor_ab_sum(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 3) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    opt_build_def_counts(fn, def_cnt, udef, ((void*)0), ((void*)0));
+    int *use_cnt = xmalloc((size_t)nv * sizeof(int));
+    runtime.memset(use_cnt, 0, (size_t)nv * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+            continue;
+        if (in->op != IR_ADDR && in->a >= 0 && in->a < nv) use_cnt[in->a]++;
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+            && in->b >= 0 && in->b < nv)
+            use_cnt[in->b]++;
+        if ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c >= 0 && in->c < nv)
+            use_cnt[in->c]++;
+        if (in->op == IR_CALL || in->op == IR_ASM) {
+            if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv)
+                use_cnt[in->call_callee]++;
+            for (int k = 0; k < in->call_nargs; k++)
+                if (in->call_args[k] >= 0 && in->call_args[k] < nv)
+                    use_cnt[in->call_args[k]]++;
+        }
+    }
+    int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
+    int cur = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        if (fn->insts.data[i].op == IR_LABEL && i > 0) cur++;
+        inst_blk[i] = cur;
+        IROpcode op = fn->insts.data[i].op;
+        if (op == IR_BR || op == IR_CBR || op == IR_RETURN || op == IR_BR_TABLE)
+            cur++;
+    }
+    int changed = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *outer = &fn->insts.data[i];
+        if (outer->op != IR_ADD || outer->is_float || outer->width != 4) continue;
+        if (outer->a < 0 || outer->a >= nv || outer->b < 0 || outer->b >= nv)
+            continue;
+        for (int side = 0; side < 2; side++) {
+            IRValue mid = side ? outer->b : outer->a;
+            IRValue z = side ? outer->a : outer->b;
+            if (use_cnt[mid] != 1 || udef[mid] < 0) continue;
+            size_t mi = (size_t)udef[mid];
+            if (mi >= i || inst_blk[mi] != inst_blk[i]) continue;
+            IRInst *mid_add = &fn->insts.data[mi];
+            if (mid_add->op != IR_ADD || mid_add->is_float
+                || mid_add->width != outer->width)
+                continue;
+            if (mid_add->a < 0 || mid_add->b < 0) continue;
+            for (int ms = 0; ms < 2; ms++) {
+                IRValue xor_v = ms ? mid_add->b : mid_add->a;
+                IRValue w = ms ? mid_add->a : mid_add->b;
+                if (udef[xor_v] < 0) continue;
+                size_t xi = (size_t)udef[xor_v];
+                if (xi >= mi || inst_blk[xi] != inst_blk[i]) continue;
+                const IRInst *xr = &fn->insts.data[xi];
+                if (xr->op != IR_BXOR || xr->is_float || xr->width != outer->width)
+                    continue;
+                if (xr->a < 0 || xr->b < 0) continue;
+                int ok = (w == xr->a && z == xr->b)
+                      || (w == xr->b && z == xr->a);
+                if (!ok) continue;
+                if (w == z) continue;
+                int bad = 0;
+                for (size_t k = xi + 1; k < i; k++) {
+                    IRValue d = fn->insts.data[k].dst;
+                    if (d == xr->a || d == xr->b) { bad = 1; break; }
+                }
+                if (bad) continue;
+                mid_add->a = xr->a;
+                mid_add->b = xr->b;
+                outer->a = xor_v;
+                outer->b = mid;
+                changed = 1;
+                goto next_inst;
+            }
+        }
+        next_inst:;
+    }
+    runtime.free(inst_blk); runtime.free(use_cnt); runtime.free(def_cnt); runtime.free(udef);
+    return changed;
+}
 static int opt_lftr_to_pointer(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
@@ -15316,6 +15401,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_combine_acc_adds(fn))
             scalar_opt_o1(fn);
+        if (opt_form_xor_ab_sum(fn))
+            scalar_opt_o1(fn);
         if (fn_count_cbr(fn) >= 1 && opt_if_convert(fn, 1))
             scalar_opt_o1(fn);
         if (opt_bit_disjoint_add(fn))
@@ -15348,6 +15435,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
                 scalar_opt_o1(fn);
         }
         if (opt_combine_acc_adds(fn))
+            scalar_opt_o1(fn);
+        if (opt_form_xor_ab_sum(fn))
             scalar_opt_o1(fn);
         if (has_loop && opt_iv_expand_lea_sr(fn))
             scalar_opt_o1(fn);

@@ -8683,6 +8683,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         int *mul_hi_at = xmalloc(ninst_f * sizeof(int));
         int *divmod_at = xmalloc(ninst_f * sizeof(int));
         int *alu_ld_at = xmalloc(ninst_f * sizeof(int));
+        int *acc_lea_bxor_at = xmalloc(ninst_f * sizeof(int));
         uint8_t *ptr_rmw_op = xmalloc(ninst_f ? ninst_f : 1);
         IRValue *ptr_rmw_val = xmalloc(ninst_f * sizeof(IRValue));
         runtime.memset(ptr_rmw_op, 0, ninst_f ? ninst_f : 1);
@@ -8707,6 +8708,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             mul_hi_at[uj] = -1;
             divmod_at[uj] = -1;
             alu_ld_at[uj] = -1;
+            acc_lea_bxor_at[uj] = -1;
             ptr_rmw_val[uj] = -1;
             arith_lea_base[uj] = -1;
             arith_lea_idx[uj] = -1;
@@ -11096,6 +11098,104 @@ int cop;
             arith_lea_disp[uj] = 0;
         }
         for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
+            const IRInst *add, *outer, *xr;
+            IRValue oth_v = -1;
+            int oi = -1;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (arith_lea_sc[uj] >= 0) continue;
+            add = &fn->insts.data[uj];
+            if (add->op != IR_ADD || add->is_float || add->width != 4) continue;
+            if (add->a < 0 || add->b < 0 || add->a == add->b) continue;
+            {
+                int64_t ignore = 0;
+                if (ssa_const_imm(fn, ssa_def, add->a, &ignore)) continue;
+                if (ssa_const_imm(fn, ssa_def, add->b, &ignore)) continue;
+            }
+            if (add->dst < 0 || add->dst >= nvals_f || raw_uses[add->dst] != 1)
+                continue;
+            for (size_t ui = uj + 1; ui < fn->insts.len && ui < uj + 8; ui++) {
+                if (skip_body[ui] || fused_skip[ui]) continue;
+                outer = &fn->insts.data[ui];
+                if (outer->op == IR_ADD && !outer->is_float
+                    && outer->width == add->width
+                    && (outer->a == add->dst || outer->b == add->dst)) {
+                    oi = (int)ui;
+                    oth_v = (outer->a == add->dst) ? outer->b : outer->a;
+                    break;
+                }
+                break;
+            }
+            if (oi < 0 || oth_v < 0 || oth_v >= nvals_f) continue;
+            if (!value_unique_def(fn, oth_v) || ssa_def[oth_v] < 0) continue;
+            xr = &fn->insts.data[ssa_def[oth_v]];
+            if (xr->op != IR_BXOR || xr->is_float || xr->width != add->width)
+                continue;
+            if (!((xr->a == add->a && xr->b == add->b)
+                  || (xr->a == add->b && xr->b == add->a)))
+                continue;
+            if (!cg_lea_gap_ok(fn, (int)uj, (size_t)oi)
+                && cg_real_delta(fn, (int)uj, (size_t)oi) > 2)
+                continue;
+            arith_lea_base[uj] = add->a;
+            arith_lea_idx[uj] = add->b;
+            arith_lea_sc[uj] = 0;
+            arith_lea_disp[uj] = 0;
+        }
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
+            const IRInst *add, *bx, *lea_in;
+            IRValue xor_oth = -1;
+            int bxi = -1, lea_i = -1;
+            int64_t sh = 0;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (arith_lea_sc[uj] >= 0) continue;
+            add = &fn->insts.data[uj];
+            if (add->op != IR_ADD || add->is_float) continue;
+            if (add->width != 4 && add->width != 8) continue;
+            if (add->dst < 0 || add->dst >= nvals_f || raw_uses[add->dst] != 1)
+                continue;
+            {
+                int64_t ignore = 0;
+                if (ssa_const_imm(fn, ssa_def, add->a, &ignore)) continue;
+                if (ssa_const_imm(fn, ssa_def, add->b, &ignore)) continue;
+            }
+            for (size_t ui = uj + 1; ui < fn->insts.len && ui < uj + 12; ui++) {
+                if (skip_body[ui] || fused_skip[ui]) continue;
+                bx = &fn->insts.data[ui];
+                if (bx->op == IR_BXOR && !bx->is_float
+                    && (bx->a == add->dst || bx->b == add->dst)) {
+                    bxi = (int)ui;
+                    xor_oth = (bx->a == add->dst) ? bx->b : bx->a;
+                    break;
+                }
+                if (bx->op == IR_ADD || bx->op == IR_SHL || bx->op == IR_MUL)
+                    continue;
+                break;
+            }
+            if (bxi < 0 || xor_oth < 0 || xor_oth >= nvals_f) continue;
+            if (raw_uses[xor_oth] != 1) continue;
+            if (!value_unique_def(fn, xor_oth) || ssa_def[xor_oth] < 0) continue;
+            lea_i = ssa_def[xor_oth];
+            if (lea_i < 0 || (size_t)lea_i == uj) continue;
+            if (skip_body[lea_i] || fused_skip[lea_i]) continue;
+            if (!cg_lea_gap_ok(fn, (int)uj, (size_t)bxi)
+                && cg_real_delta(fn, (int)uj, (size_t)bxi) > 2)
+                continue;
+            lea_in = &fn->insts.data[lea_i];
+            if (lea_in->is_float || (lea_in->width != 4 && lea_in->width != 8))
+                continue;
+            if (lea_in->width != add->width) continue;
+            if (lea_in->op == IR_ADD && lea_in->a == lea_in->b
+                && lea_in->a >= 0) {
+            } else if (lea_in->op == IR_SHL && lea_in->a >= 0
+                       && ssa_const_imm(fn, ssa_def, lea_in->b, &sh)
+                       && sh == 1) {
+            } else {
+                continue;
+            }
+            acc_lea_bxor_at[uj] = bxi;
+            fused_skip[lea_i] = 1;
+        }
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
             const IRInst *add;
             IRValue other = -1, base = -1, idx = -1;
             int ii = -1;
@@ -11379,6 +11479,72 @@ int cop;
                          ovf_keep_flags[j], ovf_wrap_off[j], ovf_wrap_w[j]);
                 break;
             case IR_ADD: {
+                if (g_codegen_o1_mode && j < ninst_f && acc_lea_bxor_at[j] >= 0
+                    && !fused_skip[acc_lea_bxor_at[j]]) {
+                    size_t bxi = (size_t)acc_lea_bxor_at[j];
+                    const IRInst *bx = &fn->insts.data[bxi];
+                    IRValue xor_oth = (bx->a == inst->dst) ? bx->b : bx->a;
+                    int lea_i = (xor_oth >= 0 && xor_oth < nvals_f)
+                                ? ssa_def[xor_oth] : -1;
+                    const IRInst *lea_in = (lea_i >= 0)
+                                          ? &fn->insts.data[lea_i] : ((void*)0);
+                    int width = inst->width > 0 ? inst->width : 8;
+                    int bx_dr = gp_home(ra, bx->dst);
+                    int acc_r = bx_dr >= 0 ? bx_dr
+                                          : (dr >= 0 ? dr : REG_RAX);
+                    IRValue keep = inst->a, addv = inst->b;
+                    int kh = gp_home(ra, keep), ah = gp_home(ra, addv);
+                    IRValue idx_v = -1;
+int idx_r;
+int scratch;
+int add_r;
+                    if (lea_in) {
+                        if (lea_in->op == IR_ADD)
+                            idx_v = lea_in->a;
+                        else
+                            idx_v = lea_in->a;
+                    }
+                    if (ah == acc_r && kh != acc_r) {
+                        IRValue tv = keep; keep = addv; addv = tv;
+                        int th = kh; kh = ah; ah = th;
+                    }
+                    if (kh != acc_r) {
+                        if (remat_sole_frame_load(&out->text, fn, ssa_def,
+                                                  alloca_off, keep, acc_r));
+                        else
+                            ensure_reg(&out->text, keep, acc_r, ra);
+                    }
+                    add_r = ah;
+                    if (add_r < 0 || add_r == acc_r) {
+                        add_r = pick_gp_scratch(ra, acc_r,
+                                                idx_v >= 0 ? gp_home(ra, idx_v)
+                                                           : -1,
+                                                bx_dr);
+                        ensure_reg(&out->text, addv, add_r, ra);
+                    }
+                    emit_arith_rr_w(&out->text, 0x01, acc_r, add_r, width);
+                    idx_r = idx_v >= 0 ? gp_home(ra, idx_v) : -1;
+                    if (idx_r < 0) {
+                        idx_r = pick_gp_scratch(ra, acc_r, add_r, bx_dr);
+                        if (idx_v >= 0)
+                            ensure_reg(&out->text, idx_v, idx_r, ra);
+                    }
+                    scratch = pick_gp_scratch(ra, acc_r, idx_r, add_r);
+                    if (scratch == acc_r || scratch == idx_r)
+                        scratch = pick_gp_scratch(ra, acc_r, idx_r, -1);
+                    if (emit_lea_sib(&out->text, scratch, idx_r, idx_r, 0, 0,
+                                     width)) {
+                        emit_arith_rr_w(&out->text, 0x31, acc_r, scratch,
+                                        width);
+                        if (bx_dr >= 0 && bx_dr != acc_r)
+                            emit_mov_rr(&out->text, bx_dr, acc_r);
+                        spill_if_needed(&out->text, bx->dst,
+                                        bx_dr >= 0 ? bx_dr : acc_r, ra);
+                        if (lea_i >= 0) fused_skip[lea_i] = 1;
+                        fused_skip[bxi] = 1;
+                        break;
+                    }
+                }
                 if (j < ninst_f && arith_lea_sc[j] >= 0) {
                     int width = inst->width > 0 ? inst->width : 8;
                     int dst_gp = dr >= 0 ? dr : REG_RAX;
@@ -16144,6 +16310,7 @@ int dreg;
         runtime.free(arith_lea_idx);
         runtime.free(arith_lea_sc);
         runtime.free(arith_lea_disp);
+        runtime.free(acc_lea_bxor_at);
         runtime.free(div_lea_rax);
         runtime.free(fused_skip);
         runtime.free(carry_hi_at);
