@@ -2670,7 +2670,8 @@ static void opt_inline_module(IRModule *ir) {
                     ok_size = (sz <= 40)
                               || (sz <= 120 && cc <= 8)
                               || (sz <= 200 && cc <= 3)
-                              || (sz <= 380 && cc <= 2 && has_brt);
+                              || (sz <= 380 && cc <= 2 && has_brt)
+                              || (cc == 1 && sz <= 4000);
                 }
                 if (!ok_size) continue;
                 int ret_mode = 0;
