@@ -14098,7 +14098,7 @@ static int opt_ivcanon(IRFunction *fn) {
     return changed;
 }
 
-/* Empty counted-loop → countdown (gcc -ftree-loop-ivcanon / doloop).
+/* Counted-loop with trip-only IV → countdown (gcc ivcanon / doloop).
  * When a natural loop's only real work is `iv = iv + 1` with a const trip
  * count and the IV is otherwise unused, rewrite to `iv = N; iv = iv - 1;
  * cmp/jne` shape so codegen can emit sub/jne like gcc -O1. */
@@ -14255,25 +14255,44 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
              * retarget to an existing sole-def zero CONST. */
             if (bound_const_i < 0 && zero_v < 0) { free(in_loop); continue; }
 
-            int empty_ok = 1;
-            for (size_t bi = 0; bi < cfg.num && empty_ok; bi++) {
+            /* Allow a non-empty body when the IV is a pure trip counter:
+             * no body op (other than the IV add/copy/cmp/cbr) may read iv/nxt.
+             * Empty loops still qualify.  Matches gcc -O1 doloop on mem2reg. */
+            int trip_only = 1;
+            for (size_t bi = 0; bi < cfg.num && trip_only; bi++) {
                 if (!in_loop[bi]) continue;
                 for (size_t i = cfg.blocks[bi].start;
-                     i < cfg.blocks[bi].end && empty_ok; i++) {
+                     i < cfg.blocks[bi].end && trip_only; i++) {
                     const IRInst *in = &fn->insts.data[i];
-                    if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_CBR
+                    if (in->op == IR_LABEL || in->op == IR_BR
                         || in->op == IR_DBG_VALUE || in->op == IR_CONST)
                         continue;
                     if ((int)i == add_i || (int)i == copy_i || (int)i == cmp_i
                         || (int)i == cbr_i)
                         continue;
-                    if (in->op == IR_COPY) continue;
+                    if (in->op == IR_COPY && (in->dst == iv || in->a == iv
+                                              || in->a == nxt))
+                        continue;
                     if (in->op == IR_LT || in->op == IR_NE || in->op == IR_EQ)
                         continue;
-                    empty_ok = 0;
+                    if (in->op == IR_CBR) continue;
+                    /* Body instruction: reject if it reads the trip IV. */
+                    if (in->op != IR_ADDR && (in->a == iv || in->a == nxt))
+                        trip_only = 0;
+                    if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                        && (in->b == iv || in->b == nxt))
+                        trip_only = 0;
+                    if ((in->op == IR_SELECT || in->op == IR_RETURN)
+                        && (in->c == iv || in->c == nxt))
+                        trip_only = 0;
+                    if (in->op == IR_CALL) {
+                        for (int k = 0; k < in->call_nargs; k++)
+                            if (in->call_args[k] == iv || in->call_args[k] == nxt)
+                                trip_only = 0;
+                    }
                 }
             }
-            if (!empty_ok) { free(in_loop); continue; }
+            if (!trip_only) { free(in_loop); continue; }
 
             int iv_escapes = 0;
             for (size_t i = 0; i < fn->insts.len && !iv_escapes; i++) {

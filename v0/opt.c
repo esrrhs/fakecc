@@ -14211,25 +14211,40 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
             }
             if (cmp_i < 0 || bound < 1) { runtime.free(in_loop); continue; }
             if (bound_const_i < 0 && zero_v < 0) { runtime.free(in_loop); continue; }
-            int empty_ok = 1;
-            for (size_t bi = 0; bi < cfg.num && empty_ok; bi++) {
+            int trip_only = 1;
+            for (size_t bi = 0; bi < cfg.num && trip_only; bi++) {
                 if (!in_loop[bi]) continue;
                 for (size_t i = cfg.blocks[bi].start;
-                     i < cfg.blocks[bi].end && empty_ok; i++) {
+                     i < cfg.blocks[bi].end && trip_only; i++) {
                     const IRInst *in = &fn->insts.data[i];
-                    if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_CBR
+                    if (in->op == IR_LABEL || in->op == IR_BR
                         || in->op == IR_DBG_VALUE || in->op == IR_CONST)
                         continue;
                     if ((int)i == add_i || (int)i == copy_i || (int)i == cmp_i
                         || (int)i == cbr_i)
                         continue;
-                    if (in->op == IR_COPY) continue;
+                    if (in->op == IR_COPY && (in->dst == iv || in->a == iv
+                                              || in->a == nxt))
+                        continue;
                     if (in->op == IR_LT || in->op == IR_NE || in->op == IR_EQ)
                         continue;
-                    empty_ok = 0;
+                    if (in->op == IR_CBR) continue;
+                    if (in->op != IR_ADDR && (in->a == iv || in->a == nxt))
+                        trip_only = 0;
+                    if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                        && (in->b == iv || in->b == nxt))
+                        trip_only = 0;
+                    if ((in->op == IR_SELECT || in->op == IR_RETURN)
+                        && (in->c == iv || in->c == nxt))
+                        trip_only = 0;
+                    if (in->op == IR_CALL) {
+                        for (int k = 0; k < in->call_nargs; k++)
+                            if (in->call_args[k] == iv || in->call_args[k] == nxt)
+                                trip_only = 0;
+                    }
                 }
             }
-            if (!empty_ok) { runtime.free(in_loop); continue; }
+            if (!trip_only) { runtime.free(in_loop); continue; }
             int iv_escapes = 0;
             for (size_t i = 0; i < fn->insts.len && !iv_escapes; i++) {
                 int ib = -1;
