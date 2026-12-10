@@ -64,6 +64,8 @@ bench/
     ├── opt_sroa.c # SROA
     ├── opt_inline.c # 静态内联
     ├── opt_inline_called_once.c # 内联只被调用一次的较大静态函数
+    ├── opt_unused_param_copy.c # 跳过未读取的传入参数的入口拷贝
+    ├── opt_agg_ret_const.c # 聚合返回的常量低八字节直接写入 rax
     ├── opt_peephole.c # 窥孔优化
     ├── opt_cfg.c # CFG 简化
     ├── opt_dse.c # 死存储删除

@@ -66,6 +66,8 @@ bench/
     ├── opt_sroa.c # SROA
     ├── opt_inline.c # static inlining
     ├── opt_inline_called_once.c # inline a large static function called once
+    ├── opt_unused_param_copy.c # skip prologue copy of an unread incoming parameter
+    ├── opt_agg_ret_const.c # rematerialize a constant aggregate-return low half into rax
     ├── opt_peephole.c # peephole folds
     ├── opt_cfg.c # CFG simplify
     ├── opt_dse.c # dead store elimination

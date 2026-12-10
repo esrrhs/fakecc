@@ -10238,7 +10238,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             const IRInst *r = &fn->insts.data[uj];
             if (r->op != IR_RETURN || skip_body[uj] || fused_skip[uj])
                 continue;
-            if (r->a < 0 || r->a >= nvals_f || r->b != -1) continue;
+            if (r->a < 0 || r->a >= nvals_f) continue;
+            if (r->b != -1) {
+                if (!g_codegen_o1_mode) continue;
+                if (ssa_def[r->a] < 0) continue;
+                if (fn->insts.data[ssa_def[r->a]].op != IR_CONST
+                    || fn->insts.data[ssa_def[r->a]].is_float)
+                    continue;
+            }
             if (value_is_float_class(fn, r->a) || value_is_ld(fn, r->a))
                 continue;
             if (ssa_def[r->a] < 0) continue;
@@ -10873,6 +10880,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values)
                               ? ra->reg[pi->dst] : -1;
                     if (pdr >= 0 && pdr != arrive_reg[p]) {
+                        if (g_codegen_o1_mode && pi->dst >= 0 && pi->dst < nvals_f
+                            && raw_uses[pi->dst] == 0)
+                            continue;
                         if (keep_arrival
                             && (arrive_reg[p] == REG_RDX || arrive_reg[p] == REG_RCX)
                             && pi->dst >= 0 && pi->dst < g_param_arrival_n) {
@@ -15700,7 +15710,17 @@ int add_r;
                     int b_f = value_is_float_class(fn, inst->b);
                     if (!a_f && !b_f) {
                         ensure_reg(&out->text, inst->b, REG_RDX, ra);
-                        ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                        if (g_codegen_o1_mode && inst->a >= 0 && inst->a < nvals_f
+                            && ret_only[inst->a] && ssa_def[inst->a] >= 0
+                            && fn->insts.data[ssa_def[inst->a]].op == IR_CONST
+                            && !fn->insts.data[ssa_def[inst->a]].is_float) {
+                            const IRInst *cd = &fn->insts.data[ssa_def[inst->a]];
+                            if (cd->width > 0 && cd->width <= 4)
+                                emit_mov_imm32(&out->text, REG_RAX, (int32_t)cd->imm);
+                            else
+                                emit_mov_imm64(&out->text, REG_RAX, cd->imm);
+                        } else
+                            ensure_reg(&out->text, inst->a, REG_RAX, ra);
                     } else if (a_f && b_f) {
                         ensure_reg_xmm(&out->text, inst->b, 14,
                                        ra_xmm, gp_spill_area);
