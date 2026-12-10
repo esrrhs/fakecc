@@ -7693,6 +7693,109 @@ static int opt_ifconv_rare_mask_condition(const IRFunction *fn,
     uint64_t m = (uint64_t)cval[mask];
     return (m & (m + 1)) == 0;
 }
+static int opt_select_abs(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 4) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int changed = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *sel = &fn->insts.data[i];
+        if (sel->op != IR_SELECT || sel->is_float) continue;
+        if (sel->width != 4 && sel->width != 8) continue;
+        if (sel->a < 0 || sel->b < 0 || sel->c < 0) continue;
+        if (sel->a >= nv || sel->b >= nv || sel->c >= nv) continue;
+        if (udef[sel->c] < 0 || def_cnt[sel->c] != 1) continue;
+        IRInst *cmp = &fn->insts.data[udef[sel->c]];
+        IRValue x = -1;
+        int lt_true_is_neg = 1;
+        if (cmp->op == IR_LT && !cmp->is_float) {
+            if (cmp->b >= 0 && cmp->b < nv && is_const[cmp->b] && cval[cmp->b] == 0
+                && !is_const[cmp->a])
+                x = cmp->a;
+            else if (cmp->a >= 0 && cmp->a < nv && is_const[cmp->a] && cval[cmp->a] == 0
+                     && !is_const[cmp->b]) {
+                x = cmp->b;
+                lt_true_is_neg = 0;
+            } else
+                continue;
+        } else if (cmp->op == IR_GE && !cmp->is_float
+                   && cmp->b >= 0 && cmp->b < nv && is_const[cmp->b] && cval[cmp->b] == 0
+                   && !is_const[cmp->a]) {
+            x = cmp->a;
+            lt_true_is_neg = 0;
+        } else
+            continue;
+        for (int hop = 0; hop < 4 && x >= 0 && x < nv && udef[x] >= 0; hop++) {
+            IRInst *d = &fn->insts.data[udef[x]];
+            if (d->op != IR_COPY || d->a < 0) break;
+            x = d->a;
+        }
+        if (x < 0 || x >= nv) continue;
+        IRValue neg_v = lt_true_is_neg ? sel->a : sel->b;
+        IRValue id_v = lt_true_is_neg ? sel->b : sel->a;
+        IRValue id = id_v;
+        for (size_t j = i; j > 0; ) {
+            j--;
+            IRInst *d = &fn->insts.data[j];
+            if (d->dst != id_v) continue;
+            if (d->op == IR_COPY && d->a >= 0) { id = d->a; break; }
+            break;
+        }
+        for (int hop = 0; hop < 4 && id >= 0 && id < nv && udef[id] >= 0; hop++) {
+            IRInst *d = &fn->insts.data[udef[id]];
+            if (d->op != IR_COPY || d->a < 0) break;
+            id = d->a;
+        }
+        if (id != x) continue;
+        if (neg_v < 0 || neg_v >= nv || udef[neg_v] < 0) continue;
+        IRInst *neg = &fn->insts.data[udef[neg_v]];
+        if (neg->op != IR_NEG || neg->is_float) continue;
+        IRValue neg_a = neg->a;
+        for (int hop = 0; hop < 4 && neg_a >= 0 && neg_a < nv && udef[neg_a] >= 0; hop++) {
+            IRInst *d = &fn->insts.data[udef[neg_a]];
+            if (d->op != IR_COPY || d->a < 0) break;
+            neg_a = d->a;
+        }
+        if (neg_a != x) continue;
+        int bits = sel->width * 8;
+        int uns = 0;
+        SourceLoc loc = sel->loc;
+        IRValue kc = fn->next_value_id++;
+        IRValue sh = fn->next_value_id++;
+        IRValue xo = fn->next_value_id++;
+        opt_set_value_meta(fn, kc, sel->width, uns, 0);
+        opt_set_value_meta(fn, sh, sel->width, uns, 0);
+        opt_set_value_meta(fn, xo, sel->width, uns, 0);
+        IRInstArray out;
+        out.cap = fn->insts.len + 8;
+        out.len = 0;
+        out.data = xmalloc(out.cap * sizeof(IRInst));
+        for (size_t j = 0; j < fn->insts.len; j++) {
+            if (j == i) {
+                opt_push_inst(&out, opt_make_inst(IR_CONST, kc, -1, -1, bits - 1,
+                                                  sel->width, uns, 0, loc));
+                opt_push_inst(&out, opt_make_inst(IR_SHR, sh, x, kc, 0,
+                                                  sel->width, uns, 0, loc));
+                opt_push_inst(&out, opt_make_inst(IR_BXOR, xo, x, sh, 0,
+                                                  sel->width, uns, 0, loc));
+                opt_push_inst(&out, opt_make_inst(IR_SUB, sel->dst, xo, sh, 0,
+                                                  sel->width, uns, 0, loc));
+            } else {
+                opt_push_inst(&out, fn->insts.data[j]);
+            }
+        }
+        runtime.free(fn->insts.data);
+        fn->insts = out;
+        changed = 1;
+        break;
+    }
+    runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+    return changed;
+}
 static int opt_if_convert(IRFunction *fn, int allow_diamond) {
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0
         || fn_has_nonlocal_cf(fn))
@@ -14476,9 +14579,13 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         int ncbr = fn_count_cbr(fn);
         if (ncbr >= 1 && opt_if_convert(fn, 0))
             scalar_opt_o1(fn);
+        if (opt_select_abs(fn))
+            scalar_opt_o1(fn);
         if (ncbr >= 2 && opt_jump_thread(fn))
             scalar_opt_o1(fn);
         if (ncbr >= 1 && opt_if_convert(fn, 1))
+            scalar_opt_o1(fn);
+        if (opt_select_abs(fn))
             scalar_opt_o1(fn);
         if (opt_bit_disjoint_add(fn))
             scalar_opt_o1(fn);

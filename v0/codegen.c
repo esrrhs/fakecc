@@ -11846,7 +11846,8 @@ int cop;
             }
             case IR_NEG: {
                 int width = inst->width > 0 ? inst->width : 8;
-                int acc = pick_alu_acc(dr, -1);
+                int sh = gp_home(ra, inst->a);
+                int acc = pick_alu_acc(dr, sh);
                 ensure_reg(&out->text, inst->a, acc, ra);
                 emit_unary_f7_w(&out->text, 3, acc, width);
                 finish_gp_dst(&out->text, acc, dr, inst->dst, ra, width,
