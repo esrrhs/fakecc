@@ -3564,6 +3564,62 @@ static int gp_home(const RAResult *ra, IRValue v) {
     return (r >= 0 && r < 16) ? r : -1;
 }
 
+
+/* Chase label through a block of identity COPYs ending in BR.
+ * After RA, phi-resolution COPYs on a continue/skip arm often coalesce to
+ * the same home; the arm is then only `jmp join`.  Retarget branches to the
+ * join and mark the empty arm skipped so we emit `jcc join` instead of
+ * `jcc arm; arm: jmp join`. */
+static int chase_identity_br_label(const IRFunction *fn, const RAResult *ra,
+                                   char *fused_skip, int *label_alias,
+                                   int nlabels, int lab, int depth) {
+    if (!fn || lab < 0 || depth > 8) return lab;
+    if (label_alias && lab < nlabels && label_alias[lab] >= 0)
+        return chase_identity_br_label(fn, ra, fused_skip, label_alias, nlabels,
+                                       label_alias[lab], depth + 1);
+    size_t at = (size_t)-1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL && (int)in->imm == lab) {
+            at = i;
+            break;
+        }
+    }
+    if (at == (size_t)-1) return lab;
+    size_t i = at + 1;
+    while (i < fn->insts.len) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_DBG_VALUE) { i++; continue; }
+        if (fused_skip && fused_skip[i]) { i++; continue; }
+        if (in->op == IR_COPY) {
+            int dh = gp_home(ra, in->dst);
+            int sh = gp_home(ra, in->a);
+            if (dh >= 0 && sh >= 0 && dh == sh) { i++; continue; }
+            if (ra && in->dst >= 0 && in->a >= 0
+                && in->dst < ra->num_values && in->a < ra->num_values
+                && ra->reg[in->dst] < 0 && ra->reg[in->a] < 0
+                && ra->spill_slot[in->dst] >= 0
+                && ra->spill_slot[in->dst] == ra->spill_slot[in->a]) {
+                i++; continue;
+            }
+            return lab;
+        }
+        if (in->op == IR_BR) {
+            int dest = (int)in->imm;
+            if (dest < 0 || dest == lab) return lab;
+            /* Retarget only — leave the empty arm's jmp in place so emit
+             * order and label_off stay stable (fixed-point friendly). */
+            if (label_alias && lab >= 0 && lab < nlabels)
+                label_alias[lab] = dest;
+            return chase_identity_br_label(fn, ra, fused_skip, label_alias,
+                                          nlabels, dest, depth + 1);
+        }
+        return lab;
+    }
+    return lab;
+}
+
+
 /* Prefer a live trunc_fwd alias for a sole-use narrow TRUNC: the store
  * can encode the source's low byte directly (r11b / r12b / …). */
 static int store_val_reg(const RAResult *ra, IRValue v) {
@@ -10222,7 +10278,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         fused_skip[mi] = 1;
                         needed[mask_v] = 0;
                         {
-                            IRValue mv = mask_v;
                             for (int pd = 0; pd < 4; pd++) {
                                 const IRInst *md = &fn->insts.data[mi];
                                 if (md->op == IR_COPY || md->op == IR_ZEXT
@@ -10233,7 +10288,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                         mi = ssa_def[md->a];
                                         fused_skip[mi] = 1;
                                         needed[md->a] = 0;
-                                        mv = md->a;
                                         continue;
                                     }
                                 }
@@ -12751,9 +12805,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
          * or (size_t)-1 if not yet seen. */
         int nlabels = fn->next_label_id;
         size_t *label_off = NULL;
+        int *label_alias = NULL;
         if (nlabels > 0) {
             label_off = xmalloc(nlabels * sizeof(size_t));
-            for (int L = 0; L < nlabels; L++) label_off[L] = (size_t)-1;
+            label_alias = xmalloc((size_t)nlabels * sizeof(int));
+            for (int L = 0; L < nlabels; L++) {
+                label_off[L] = (size_t)-1;
+                label_alias[L] = -1;
+            }
         }
         Patch *patches = NULL;
         size_t num_patches = 0, cap_patches = 0;
@@ -17001,7 +17060,81 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                   && fn->insts.data[ncbr].op == IR_LABEL
                                   && (int)fn->insts.data[ncbr].imm == inst->b);
                 int tlab_c = (int)inst->imm;
-                int flab_c = (int)inst->b;
+                int flab_c = inst->b;
+                /* Fallthrough is a phi-COPY arm that only BRs to join, and the
+                 * other arm's label follows it: skip the empty arm and branch
+                 * straight to join so the long arm falls through
+                 * (jne L; jmp J; L: → je J; L:). */
+                if (false_fall && !true_fall) {
+                    int chased = chase_identity_br_label(fn, ra, fused_skip,
+                                                         label_alias, nlabels,
+                                                         flab_c, 0);
+                    if (chased != flab_c) {
+                        size_t k = ncbr + 1;
+                        while (k < fn->insts.len
+                               && fn->insts.data[k].op == IR_DBG_VALUE)
+                            k++;
+                        /* Walk past the trivial false arm to the next LABEL. */
+                        while (k < fn->insts.len) {
+                            IROpcode op = fn->insts.data[k].op;
+                            if (op == IR_DBG_VALUE || op == IR_COPY) { k++; continue; }
+                            if (op == IR_BR) { k++; continue; }
+                            break;
+                        }
+                        if (k < fn->insts.len
+                            && fn->insts.data[k].op == IR_LABEL
+                            && (int)fn->insts.data[k].imm == tlab_c) {
+                            /* Skip emitting the false arm; branch to join. */
+                            {
+                                size_t _at = ncbr;
+                                if (fused_skip) {
+                                    for (size_t _i = _at; _i < k; _i++)
+                                        fused_skip[_i] = 1;
+                                }
+                            }
+                            flab_c = chased;
+                            false_fall = 0;
+                            true_fall = 1;
+                        }
+                    }
+                } else if (true_fall && !false_fall) {
+                    int chased = chase_identity_br_label(fn, ra, fused_skip,
+                                                         label_alias, nlabels,
+                                                         tlab_c, 0);
+                    if (chased != tlab_c) {
+                        size_t k = ncbr + 1;
+                        while (k < fn->insts.len
+                               && fn->insts.data[k].op == IR_DBG_VALUE)
+                            k++;
+                        while (k < fn->insts.len) {
+                            IROpcode op = fn->insts.data[k].op;
+                            if (op == IR_DBG_VALUE || op == IR_COPY) { k++; continue; }
+                            if (op == IR_BR) { k++; continue; }
+                            break;
+                        }
+                        if (k < fn->insts.len
+                            && fn->insts.data[k].op == IR_LABEL
+                            && (int)fn->insts.data[k].imm == flab_c) {
+                            {
+                                size_t _at = ncbr;
+                                if (fused_skip) {
+                                    for (size_t _i = _at; _i < k; _i++)
+                                        fused_skip[_i] = 1;
+                                }
+                            }
+                            tlab_c = chased;
+                            true_fall = 0;
+                            false_fall = 1;
+                        }
+                    }
+                } else {
+                    tlab_c = chase_identity_br_label(fn, ra, fused_skip,
+                                                     label_alias, nlabels,
+                                                     tlab_c, 0);
+                    flab_c = chase_identity_br_label(fn, ra, fused_skip,
+                                                     label_alias, nlabels,
+                                                     flab_c, 0);
+                }
                 int true_back = (tlab_c >= 0 && tlab_c < nlabels
                                  && label_off[tlab_c] != (size_t)-1);
                 int false_back = (flab_c >= 0 && flab_c < nlabels
@@ -17030,14 +17163,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     if (!emit_jcc_short_to(&out->text, cc, label_off[tlab_c])) {
                         size_t p1 = emit_jcc_rel32(&out->text, cc);
                         size_t a1 = out->text.len;
-                        ADD_PATCH(p1, inst->imm, a1);
+                        ADD_PATCH(p1, tlab_c, a1);
                     }
                     x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 } else if (keep && true_back && true_hdr && !false_back && !true_fall && !false_fall) {
                     if (!emit_jcc_short_to(&out->text, cc, label_off[tlab_c])) {
                         size_t p1 = emit_jcc_rel32(&out->text, cc);
                         size_t a1 = out->text.len;
-                        ADD_PATCH(p1, inst->imm, a1);
+                        ADD_PATCH(p1, tlab_c, a1);
                     }
                     x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                     if (!(flab_c >= 0 && flab_c < nlabels
@@ -17045,7 +17178,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                           && emit_jmp_short_to(&out->text, label_off[flab_c]))) {
                         size_t p2 = emit_jmp_rel32(&out->text);
                         size_t a2 = out->text.len;
-                        ADD_PATCH(p2, inst->b, a2);
+                        ADD_PATCH(p2, flab_c, a2);
                     }
                 } else if (keep && false_back && !true_back && !true_fall && !false_fall
                            && flab_c >= 0 && flab_c < nlabels
@@ -17054,7 +17187,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                            label_off[flab_c])) {
                         size_t p1 = emit_jcc_rel32(&out->text, (uint8_t)(cc ^ 1));
                         size_t a1 = out->text.len;
-                        ADD_PATCH(p1, inst->b, a1);
+                        ADD_PATCH(p1, flab_c, a1);
                     }
                     x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                     if (!(tlab_c >= 0 && tlab_c < nlabels
@@ -17062,13 +17195,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                           && emit_jmp_short_to(&out->text, label_off[tlab_c]))) {
                         size_t p2 = emit_jmp_rel32(&out->text);
                         size_t a2 = out->text.len;
-                        ADD_PATCH(p2, inst->imm, a2);
+                        ADD_PATCH(p2, tlab_c, a2);
                     }
                 } else {
                     if (x87.depth > 0)
                         x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                     if (true_fall) {
-                        int tlab = (int)inst->b;
+                        int tlab = flab_c;
                         if (tlab >= 0 && tlab < nlabels
                             && label_off[tlab] != (size_t)-1
                             && emit_jcc_short_to(&out->text, (uint8_t)(cc ^ 1),
@@ -17076,34 +17209,34 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             break;
                         size_t p1 = emit_jcc_rel32(&out->text, (uint8_t)(cc ^ 1));
                         size_t a1 = out->text.len;
-                        ADD_PATCH(p1, inst->b, a1);
+                        ADD_PATCH(p1, flab_c, a1);
                     } else if (false_fall) {
-                        int tlab = (int)inst->imm;
+                        int tlab = tlab_c;
                         if (tlab >= 0 && tlab < nlabels
                             && label_off[tlab] != (size_t)-1
                             && emit_jcc_short_to(&out->text, cc, label_off[tlab]))
                             break;
                         size_t p1 = emit_jcc_rel32(&out->text, cc);
                         size_t a1 = out->text.len;
-                        ADD_PATCH(p1, inst->imm, a1);
+                        ADD_PATCH(p1, tlab_c, a1);
                     } else {
-                        int tlab = (int)inst->imm;
+                        int tlab = tlab_c;
                         if (!(tlab >= 0 && tlab < nlabels
                               && label_off[tlab] != (size_t)-1
                               && emit_jcc_short_to(&out->text, cc,
                                                    label_off[tlab]))) {
                             size_t p1 = emit_jcc_rel32(&out->text, cc);
                             size_t a1 = out->text.len;
-                            ADD_PATCH(p1, inst->imm, a1);
+                            ADD_PATCH(p1, tlab_c, a1);
                         }
-                        int flab = (int)inst->b;
+                        int flab = flab_c;
                         if (flab >= 0 && flab < nlabels
                             && label_off[flab] != (size_t)-1
                             && emit_jmp_short_to(&out->text, label_off[flab]))
                             break;
                         size_t p2 = emit_jmp_rel32(&out->text);
                         size_t a2 = out->text.len;
-                        ADD_PATCH(p2, inst->b, a2);
+                        ADD_PATCH(p2, flab_c, a2);
                     }
                 }
                 break;
@@ -19477,12 +19610,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         /* ---- Apply label patches ---- */
         for (size_t pi = 0; pi < num_patches; pi++) {
             Patch *p = &patches[pi];
-            if (p->label < 0 || p->label >= nlabels ||
-                label_off[p->label] == (size_t)-1) {
+            int plab = p->label;
+            if (label_alias && plab >= 0 && plab < nlabels) {
+                int guard = 0;
+                while (label_alias[plab] >= 0 && guard++ < 8)
+                    plab = label_alias[plab];
+            }
+            if (plab < 0 || plab >= nlabels ||
+                label_off[plab] == (size_t)-1) {
                 fprintf(stderr, "fakecc: unresolved label %d in codegen\n", p->label);
                 exit(1);
             }
-            int64_t rel = (int64_t)label_off[p->label] - (int64_t)p->after_off;
+            int64_t rel = (int64_t)label_off[plab] - (int64_t)p->after_off;
             if (rel < INT32_MIN || rel > INT32_MAX) {
                 fprintf(stderr, "fakecc: branch displacement out of range\n");
                 exit(1);
@@ -19494,6 +19633,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         free(x87_stubs);
         free(x87_loop_hdr);
         free(label_off);
+        free(label_alias);
         free(alloca_off);
         free(ld_off);
         free(arrive_reg);
