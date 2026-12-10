@@ -11878,22 +11878,23 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     fused_skip[ssa_def[ld->a]] = 1;
             }
         }
-        /* Sole-use frame LOAD → shift/bitwise with imm: rematerialize
-         * into the acc and skip the LOAD (is_prime i>>3 / i&7). */
+        /* Sole-use frame LOAD → shift/ROL/bitwise with imm: rematerialize
+         * into the acc and skip the LOAD (is_prime i>>3 / i&7; union rotate). */
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
             const IRInst *al = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj]) continue;
-            if (al->op != IR_SHR && al->op != IR_SHL && al->op != IR_BAND
-                && al->op != IR_BOR && al->op != IR_BXOR)
+            if (al->op != IR_SHR && al->op != IR_SHL && al->op != IR_ROL
+                && al->op != IR_BAND && al->op != IR_BOR && al->op != IR_BXOR)
                 continue;
             if (al->is_float) continue;
             int64_t ia = 0, ib = 0;
             int fa = ssa_const_imm_chain(fn, ssa_def, al->a, &ia);
             int fb = ssa_const_imm_chain(fn, ssa_def, al->b, &ib);
             if (fa == fb) continue;
-            /* Shift count in b must be the imm for remat-of-a path; if the
+            /* Shift/ROL count in b must be the imm for remat-of-a path; if the
              * load is the count (1<<load), isel uses %cl not remat. */
-            if ((al->op == IR_SHR || al->op == IR_SHL) && !fb) continue;
+            if ((al->op == IR_SHR || al->op == IR_SHL || al->op == IR_ROL) && !fb)
+                continue;
             /* Only skip the load when isel will rematerialize it.  An imm64
              * (`const ^ k`, k a loop induction) does not fit the ALU imm
              * encoding, so the register form reads the operand's home.  The
@@ -11901,7 +11902,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
              * a skipped load then xors the bound (0x40 / 0x1000) instead of k. */
             {
                 int64_t immv = fb ? ib : ia;
-                int imm_ok = (al->op == IR_SHR || al->op == IR_SHL)
+                int imm_ok = (al->op == IR_SHR || al->op == IR_SHL
+                              || al->op == IR_ROL)
                     ? (immv >= 0 && immv < 64)
                     : (imm_fits_i32(immv) || imm_fits_bitwise_u32(immv));
                 if (!imm_ok) continue;
