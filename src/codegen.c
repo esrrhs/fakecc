@@ -100,13 +100,14 @@ static void spill_fwd_end_keep(int saved) {
 
 static void emit_byte(Buffer *b, uint8_t val) {
     spill_fwd_clear();
-    buffer_append(b, (const char *)&val, 1);
+    buffer_putc(b, val);
 }
 
 static void emit_int32(Buffer *b, int32_t val) {
     spill_fwd_clear();
-    buffer_append(b, (const char *)&val, 4);
+    buffer_put_u32(b, (uint32_t)val);
 }
+
 
 /* Emit a ModRM byte: (mod << 6) | (reg << 3) | rm — uses low 3 bits.
  * REX.R and REX.B (bit 3 of reg / rm) must be encoded in the preceding
@@ -2376,11 +2377,18 @@ static void emit_arith_r_via_ptr(Buffer *b, uint8_t op, int ptr, int src,
 }
 
 
+/* LOCK prefix.  A stack temp for emit_byte(0xF0) can sit at -0x10(%rsp);
+ * buffer_append's pushes then smash it (self-host: width in %bl → 0x04).
+ * Append from .rodata instead. */
+static void emit_lock_prefix(Buffer *b) {
+    emit_byte(b, 0xF0);
+}
+
 /* lock <op> %src, (ptr) — full-barrier RMW.  `op` is the 16/32/64 form
  * (0x01 add, 0x09 or, 0x21 and, 0x31 xor); width 1 uses op & ~1. */
 static void emit_lock_arith_r_via_ptr(Buffer *b, uint8_t op, int ptr, int src,
                                       int width) {
-    emit_byte(b, 0xF0);
+    emit_lock_prefix(b);
     if (width == 1) {
         int need_rex = (src >= 4 && src <= 7) || src >= 8 || ptr >= 8;
         if (need_rex) emit_rex_wrb(b, 0, src, ptr);
@@ -2396,7 +2404,7 @@ static void emit_lock_arith_r_via_ptr(Buffer *b, uint8_t op, int ptr, int src,
 
 /* lock xadd %reg, (ptr) — reg becomes the previous memory value. */
 static void emit_lock_xadd_via_ptr(Buffer *b, int reg, int ptr, int width) {
-    emit_byte(b, 0xF0);
+    emit_lock_prefix(b);
     if (width == 1) {
         int need_rex = (reg >= 4 && reg <= 7) || reg >= 8 || ptr >= 8;
         if (need_rex) emit_rex_wrb(b, 0, reg, ptr);
@@ -2414,7 +2422,7 @@ static void emit_lock_xadd_via_ptr(Buffer *b, int reg, int ptr, int width) {
 
 /* lock cmpxchg %reg, (ptr) — expected in AL/AX/EAX/RAX. */
 static void emit_lock_cmpxchg_via_ptr(Buffer *b, int reg, int ptr, int width) {
-    emit_byte(b, 0xF0);
+    emit_lock_prefix(b);
     if (width == 1) {
         int need_rex = (reg >= 4 && reg <= 7) || reg >= 8 || ptr >= 8;
         if (need_rex) emit_rex_wrb(b, 0, reg, ptr);
@@ -2432,12 +2440,80 @@ static void emit_lock_cmpxchg_via_ptr(Buffer *b, int reg, int ptr, int width) {
 
 /* lock orq $0, (%rsp) — gcc's __sync_synchronize / mfence substitute. */
 static void emit_lock_or0_rsp(Buffer *b) {
-    emit_byte(b, 0xF0);
+    emit_lock_prefix(b);
     emit_byte(b, 0x48);
     emit_byte(b, 0x83);
     emit_byte(b, 0x0C); /* /1 OR, rm=SIB */
     emit_byte(b, 0x24); /* [rsp] */
     emit_byte(b, 0x00);
+}
+
+
+/* lock <op> %src, symb(%rip) — returns patch offset of disp32. */
+static size_t emit_lock_arith_r_rip(Buffer *b, uint8_t op, int src, int width) {
+    emit_lock_prefix(b);
+    if (width == 1) {
+        int need_rex = (src >= 4 && src <= 7) || src >= 8;
+        if (need_rex) emit_rex_wrb(b, 0, src, 0);
+        emit_byte(b, (uint8_t)(op & ~1));
+        emit_modrm(b, 0, src & 7, 5);
+        size_t patch = b->len;
+        emit_int32(b, 0);
+        return patch;
+    }
+    if (width == 2) emit_byte(b, 0x66);
+    emit_rex_if(b, alu_w64(width), src, 0, 0);
+    emit_byte(b, op);
+    emit_modrm(b, 0, src & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
+
+/* lock xadd %reg, symb(%rip) — returns patch offset of disp32. */
+static size_t emit_lock_xadd_rip(Buffer *b, int reg, int width) {
+    emit_lock_prefix(b);
+    if (width == 1) {
+        int need_rex = (reg >= 4 && reg <= 7) || reg >= 8;
+        if (need_rex) emit_rex_wrb(b, 0, reg, 0);
+        emit_byte(b, 0x0F);
+        emit_byte(b, 0xC0);
+        emit_modrm(b, 0, reg & 7, 5);
+        size_t patch = b->len;
+        emit_int32(b, 0);
+        return patch;
+    }
+    if (width == 2) emit_byte(b, 0x66);
+    emit_rex_if(b, alu_w64(width), reg, 0, 0);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0xC1);
+    emit_modrm(b, 0, reg & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
+
+/* lock cmpxchg %reg, symb(%rip) — expected in AL/AX/EAX/RAX. */
+static size_t emit_lock_cmpxchg_rip(Buffer *b, int reg, int width) {
+    emit_lock_prefix(b);
+    if (width == 1) {
+        int need_rex = (reg >= 4 && reg <= 7) || reg >= 8;
+        if (need_rex) emit_rex_wrb(b, 0, reg, 0);
+        emit_byte(b, 0x0F);
+        emit_byte(b, 0xB0);
+        emit_modrm(b, 0, reg & 7, 5);
+        size_t patch = b->len;
+        emit_int32(b, 0);
+        return patch;
+    }
+    if (width == 2) emit_byte(b, 0x66);
+    emit_rex_if(b, alu_w64(width), reg, 0, 0);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0xB1);
+    emit_modrm(b, 0, reg & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
 }
 
 /* andb/orb/… $imm8, off(%base) — byte RMW (sieve bit clear, bitfields). */
@@ -5425,7 +5501,9 @@ static void dbg_var_add_range(DebugVar *dv, size_t pc_start, size_t pc_end,
 }
 
 /* DWARF expression builders for DW_AT_call_value. */
-static void cv_u8(Buffer *b, uint8_t v) { buffer_append(b, (const char *)&v, 1); }
+static void cv_u8(Buffer *b, uint8_t v) {
+    buffer_putc(b, v);
+}
 static void cv_uleb(Buffer *b, uint64_t v) {
     do {
         uint8_t byte = v & 0x7f;
@@ -6416,6 +6494,21 @@ static int materialize_stack_arg_gp(Buffer *b, const IRFunction *fn,
 }
 
 /* GADDR (or COPY of one) with a unique def — safe for symb(%rip) memops. */
+
+/* True for x86 lock-RMW builtins that can take a local GADDR as symb(%rip). */
+static int is_lock_rmw_atomic_call(const IRInst *u) {
+    if (!u || u->op != IR_CALL || !u->call_name || u->call_nargs < 1)
+        return 0;
+    const char *n = u->call_name;
+    return strcmp(n, "__fakecc_ldadd") == 0
+        || strcmp(n, "__fakecc_ldclr") == 0
+        || strcmp(n, "__fakecc_ldeor") == 0
+        || strcmp(n, "__fakecc_ldset") == 0
+        || strcmp(n, "__fakecc_cas") == 0
+        || strcmp(n, "__fakecc_cas_bool") == 0
+        || strcmp(n, "__fakecc_cas_old") == 0;
+}
+
 static const char *peel_gaddr_name_unique(const IRFunction *fn, const int *def,
                                           IRValue v) {
     if (!value_unique_def(fn, v)) return NULL;
@@ -12518,6 +12611,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     if ((u->op == IR_LOAD_PTR || u->op == IR_STORE_PTR)
                         && u->a == ga->dst)
                         continue;
+                    /* lock RMW/CAS on a local GADDR folds to symb(%rip) —
+                     * no register for the pointer. */
+                    if (is_lock_rmw_atomic_call(u) && u->call_args
+                        && u->call_args[0] == ga->dst)
+                        continue;
                     /* ADD/SUB &global+imm remats as lea symb+off into its
                      * own home — does not read the GADDR register. */
                     if ((u->op == IR_ADD || u->op == IR_SUB) && !u->is_float) {
@@ -12535,6 +12633,63 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     fused_skip[gj] = 1;
                     gaddr_lea_at_copy[sole_copy] = 1;
                 }
+            }
+        }
+
+
+        /* O1: lock xadd writes the old value into its register operand.  When
+         * the delta is dead after __fakecc_ldadd and the dest's only user is
+         * an ADD (acc += old), color the dest onto the delta's GP home so
+         * xadd updates in place and the ADD three-reg lea/add sees old there.
+         * If that former CS home then has no emitted def, refined
+         * collect_callee_saved drops its push/pop. */
+        if (g_codegen_o1_mode && ra && raw_uses) {
+            RAResult *mra = (RAResult *)ra;
+            for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                if (skip_body[uj] || fused_skip[uj]) continue;
+                const IRInst *ci = &fn->insts.data[uj];
+                if (ci->op != IR_CALL || !ci->call_name || ci->call_nargs < 2)
+                    continue;
+                if (strcmp(ci->call_name, "__fakecc_ldadd") != 0) continue;
+                if (ci->dst < 0 || ci->dst >= nvals_f) continue;
+                if (raw_uses[ci->dst] != 1) continue;
+                IRValue val = ci->call_args[1];
+                if (val < 0 || val >= nvals_f || raw_uses[val] != 1) continue;
+                int vh = gp_home(ra, val);
+                int dh = gp_home(ra, ci->dst);
+                if (vh < 0 || vh == REG_RSP || vh >= 16) continue;
+                if (dh == vh) continue;
+                int ph = gp_home(ra, ci->call_args[0]);
+                if (ph >= 0 && ph == vh) continue;
+                /* Sole user must be ADD(acc, old) or ADD(old, acc). */
+                int add_at = -1;
+                IRValue add_dst = -1;
+                for (size_t uk = 0; uk < fn->insts.len; uk++) {
+                    if (uk == uj) continue;
+                    if (skip_body[uk] || fused_skip[uk]) continue;
+                    const IRInst *u = &fn->insts.data[uk];
+                    int hits = 0;
+                    if (u->a == ci->dst || u->b == ci->dst) hits = 1;
+                    if (u->op == IR_SELECT && u->c == ci->dst) hits = 1;
+                    if (u->op == IR_CALL && u->call_args) {
+                        for (int k = 0; k < u->call_nargs; k++)
+                            if (u->call_args[k] == ci->dst) hits = 1;
+                    }
+                    if (!hits) continue;
+                    if (u->op == IR_ADD && !u->is_float
+                        && (u->a == ci->dst || u->b == ci->dst)
+                        && add_at < 0) {
+                        add_at = (int)uk;
+                        add_dst = u->dst;
+                        continue;
+                    }
+                    add_at = -2;
+                    break;
+                }
+                if (add_at < 0 || add_dst < 0) continue;
+                /* Do not place a long-lived ADD result into the delta home. */
+                if (gp_home(ra, add_dst) == vh) continue;
+                mra->reg[ci->dst] = vh;
             }
         }
 
@@ -17647,67 +17802,155 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                    && raw_uses[inst->dst] > 0;
                     int ptr_home = gp_home(ra, inst->call_args[0]);
                     int val_home = gp_home(ra, inst->call_args[1]);
+                    int rip_sym = -1;
+                    if (g_codegen_o1_mode) {
+                        const char *gn = peel_gaddr_name_unique(
+                            fn, ssa_def, inst->call_args[0]);
+                        if (gn && gaddr_is_local_abs(ir, gn)) {
+                            rip_sym = emit_module_find_symbol(out, gn);
+                            if (rip_sym < 0
+                                || out->syms[rip_sym].shndx == SECT_UNDEF)
+                                rip_sym = -1;
+                        }
+                    }
                     if (!need_old) {
-                        /* lock and/or/xor/add %val, (ptr) — old unused. */
+                        /* lock and/or/xor/add %val, mem — old unused. */
                         int vr = val_home;
-                        if (vr < 0 || vr == REG_RSP || (ptr_home >= 0 && vr == ptr_home)) {
+                        if (vr < 0 || vr == REG_RSP
+                            || (rip_sym < 0 && ptr_home >= 0 && vr == ptr_home)) {
                             vr = pick_gp_scratch(ra, ptr_home, REG_RSP, -1);
                             if (ptr_home >= 0 && vr == ptr_home)
                                 vr = (ptr_home == REG_RAX) ? REG_RCX : REG_RAX;
                             ensure_reg(&out->text, inst->call_args[1], vr, ra);
                         }
-                        int ptr_r = ptr_home;
-                        if (ptr_r < 0 || ptr_r == REG_RSP || ptr_r == vr) {
-                            ptr_r = pick_gp_scratch(ra, vr, REG_RSP, -1);
-                            if (ptr_r == vr)
-                                ptr_r = (vr == REG_RCX) ? REG_RDX : REG_RCX;
-                            ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
+                        if (rip_sym >= 0) {
+                            size_t patch = emit_lock_arith_r_rip(
+                                &out->text, mem_op, vr, w);
+                            emit_module_add_reloc(out, patch, R_X86_64_PC32,
+                                                  rip_sym, -4);
+                        } else {
+                            int ptr_r = ptr_home;
+                            if (ptr_r < 0 || ptr_r == REG_RSP || ptr_r == vr) {
+                                ptr_r = pick_gp_scratch(ra, vr, REG_RSP, -1);
+                                if (ptr_r == vr)
+                                    ptr_r = (vr == REG_RCX) ? REG_RDX : REG_RCX;
+                                ensure_reg(&out->text, inst->call_args[0],
+                                           ptr_r, ra);
+                            }
+                            emit_lock_arith_r_via_ptr(&out->text, mem_op, ptr_r,
+                                                      vr, w);
                         }
-                        emit_lock_arith_r_via_ptr(&out->text, mem_op, ptr_r, vr, w);
                     } else if (is_add) {
-                        /* lock xadd %ar, (ptr) — ar receives the previous value. */
+                        /* lock xadd %ar, mem — ar receives the previous value.
+                         * Prefers the delta home when the pre-pass coalesced
+                         * dest onto a dying delta (no copy before xadd). */
                         int ar = (dr >= 0 && dr != REG_RSP) ? dr : REG_RAX;
-                        if (ptr_home >= 0 && ar == ptr_home) ar = REG_RAX;
-                        if (ptr_home >= 0 && ar == ptr_home) ar = REG_RDX;
+                        if (rip_sym < 0 && ptr_home >= 0 && ar == ptr_home)
+                            ar = REG_RAX;
+                        if (rip_sym < 0 && ptr_home >= 0 && ar == ptr_home)
+                            ar = REG_RDX;
                         if (val_home != ar)
                             ensure_reg(&out->text, inst->call_args[1], ar, ra);
-                        int ptr_r = ptr_home;
-                        if (ptr_r < 0 || ptr_r == REG_RSP || ptr_r == ar) {
-                            ptr_r = pick_gp_scratch(ra, ar, REG_RSP, -1);
-                            if (ptr_r == ar)
-                                ptr_r = (ar == REG_RCX) ? REG_RDX : REG_RCX;
-                            ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
+                        if (rip_sym >= 0) {
+                            size_t patch = emit_lock_xadd_rip(&out->text, ar, w);
+                            emit_module_add_reloc(out, patch, R_X86_64_PC32,
+                                                  rip_sym, -4);
+                        } else {
+                            int ptr_r = ptr_home;
+                            if (ptr_r < 0 || ptr_r == REG_RSP || ptr_r == ar) {
+                                ptr_r = pick_gp_scratch(ra, ar, REG_RSP, -1);
+                                if (ptr_r == ar)
+                                    ptr_r = (ar == REG_RCX) ? REG_RDX : REG_RCX;
+                                ensure_reg(&out->text, inst->call_args[0],
+                                           ptr_r, ra);
+                            }
+                            emit_lock_xadd_via_ptr(&out->text, ar, ptr_r, w);
                         }
-                        emit_lock_xadd_via_ptr(&out->text, ar, ptr_r, w);
                         if (dr >= 0) {
                             if (dr != ar) emit_mov_rr(&out->text, dr, ar);
                         } else {
                             spill_if_needed(&out->text, inst->dst, ar, ra);
                         }
+                        /* Sole-use old into ADD(acc, old): emit mov+add into
+                         * the ADD dest (avoids addr32 lea whose 0x67 temp is
+                         * smashed the same way as LOCK under self-host). */
+                        if (g_codegen_o1_mode && inst->dst >= 0
+                            && raw_uses && inst->dst < nvals_f
+                            && raw_uses[inst->dst] == 1 && ar >= 0) {
+                            for (size_t uj = j + 1; uj < fn->insts.len
+                                 && uj < j + 8; uj++) {
+                                if (skip_body[uj] || fused_skip[uj]) continue;
+                                const IRInst *ad = &fn->insts.data[uj];
+                                if (ad->op != IR_ADD || ad->is_float) break;
+                                if (ad->a != inst->dst && ad->b != inst->dst)
+                                    break;
+                                IRValue acc = (ad->a == inst->dst) ? ad->b
+                                                                   : ad->a;
+                                int acc_h = gp_home(ra, acc);
+                                int add_dr = gp_home(ra, ad->dst);
+                                int aw = ad->width > 0 ? ad->width : w;
+                                if (aw != 4 && aw != 8) aw = 4;
+                                if (acc_h < 0 || add_dr < 0
+                                    || acc_h == REG_RSP || add_dr == REG_RSP)
+                                    break;
+                                if (add_dr != ar) {
+                                    if (add_dr != acc_h)
+                                        emit_mov_rr(&out->text, add_dr, acc_h);
+                                    if (add_dr != ar)
+                                        emit_arith_rr_w(&out->text, 0x01,
+                                                        add_dr, ar, aw);
+                                } else if (acc_h != ar) {
+                                    emit_arith_rr_w(&out->text, 0x01, ar,
+                                                    acc_h, aw);
+                                    if (add_dr != ar)
+                                        emit_mov_rr(&out->text, add_dr, ar);
+                                }
+                                fused_skip[uj] = 1;
+                                break;
+                            }
+                        }
                     } else {
                         /* Bitwise fetch with used old: lock cmpxchg loop. */
                         int vr = val_home;
                         if (vr < 0 || vr == REG_RSP || vr == REG_RAX
-                            || (ptr_home >= 0 && vr == ptr_home)) {
+                            || (rip_sym < 0 && ptr_home >= 0 && vr == ptr_home)) {
                             vr = pick_gp_scratch(ra, ptr_home, REG_RAX, REG_RSP);
                             ensure_reg(&out->text, inst->call_args[1], vr, ra);
                         }
-                        int ptr_r = ptr_home;
-                        if (ptr_r < 0 || ptr_r == REG_RSP || ptr_r == REG_RAX
-                            || ptr_r == vr) {
-                            ptr_r = pick_gp_scratch(ra, vr, REG_RAX, REG_RSP);
-                            if (ptr_r == vr || ptr_r == REG_RAX)
-                                ptr_r = REG_RDX;
-                            if (ptr_r == vr || ptr_r == REG_RAX)
-                                ptr_r = REG_RCX;
-                            ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
+                        int ptr_r = -1;
+                        if (rip_sym < 0) {
+                            ptr_r = ptr_home;
+                            if (ptr_r < 0 || ptr_r == REG_RSP || ptr_r == REG_RAX
+                                || ptr_r == vr) {
+                                ptr_r = pick_gp_scratch(ra, vr, REG_RAX, REG_RSP);
+                                if (ptr_r == vr || ptr_r == REG_RAX)
+                                    ptr_r = REG_RDX;
+                                if (ptr_r == vr || ptr_r == REG_RAX)
+                                    ptr_r = REG_RCX;
+                                ensure_reg(&out->text, inst->call_args[0],
+                                           ptr_r, ra);
+                            }
                         }
                         int neu = pick_gp_scratch(ra, ptr_r, vr, REG_RAX);
                         size_t loop = out->text.len;
-                        emit_load_via_ptr(&out->text, REG_RAX, ptr_r, w, 1);
+                        if (rip_sym >= 0) {
+                            size_t lp = emit_load_rip_w(&out->text, REG_RAX, w, 1);
+                            emit_module_add_reloc(out, lp, R_X86_64_PC32,
+                                                  rip_sym, -4);
+                        } else {
+                            emit_load_via_ptr(&out->text, REG_RAX, ptr_r, w, 1);
+                        }
                         emit_mov_rr(&out->text, neu, REG_RAX);
-                        emit_arith_rr_w(&out->text, mem_op, neu, vr, w >= 4 ? w : 4);
-                        emit_lock_cmpxchg_via_ptr(&out->text, neu, ptr_r, w);
+                        emit_arith_rr_w(&out->text, mem_op, neu, vr,
+                                        w >= 4 ? w : 4);
+                        if (rip_sym >= 0) {
+                            size_t patch = emit_lock_cmpxchg_rip(
+                                &out->text, neu, w);
+                            emit_module_add_reloc(out, patch, R_X86_64_PC32,
+                                                  rip_sym, -4);
+                        } else {
+                            emit_lock_cmpxchg_via_ptr(&out->text, neu, ptr_r, w);
+                        }
                         size_t jne = emit_jcc_rel32(&out->text, 0x85);
                         patch_rel32(&out->text, jne, loop);
                         if (dr >= 0) {
@@ -17829,13 +18072,27 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     int ptr_home = gp_home(ra, inst->call_args[0]);
                     int exp_home = gp_home(ra, inst->call_args[1]);
                     int des_home = gp_home(ra, inst->call_args[2]);
+                    int rip_sym = -1;
+                    if (g_codegen_o1_mode) {
+                        const char *gn = peel_gaddr_name_unique(
+                            fn, ssa_def, inst->call_args[0]);
+                        if (gn && gaddr_is_local_abs(ir, gn)) {
+                            rip_sym = emit_module_find_symbol(out, gn);
+                            if (rip_sym < 0
+                                || out->syms[rip_sym].shndx == SECT_UNDEF)
+                                rip_sym = -1;
+                        }
+                    }
                     int des_r = (des_home >= 0 && des_home != REG_RSP
                                  && des_home != REG_RAX) ? des_home : -1;
-                    int ptr_r = (ptr_home >= 0 && ptr_home != REG_RSP
+                    int ptr_r = -1;
+                    if (rip_sym < 0) {
+                        ptr_r = (ptr_home >= 0 && ptr_home != REG_RSP
                                  && ptr_home != REG_RAX) ? ptr_home : -1;
+                    }
                     if (des_r < 0)
                         des_r = pick_gp_scratch(ra, ptr_r, REG_RAX, REG_RSP);
-                    if (ptr_r < 0 || ptr_r == des_r) {
+                    if (rip_sym < 0 && (ptr_r < 0 || ptr_r == des_r)) {
                         ptr_r = pick_gp_scratch(ra, des_r, REG_RAX, REG_RSP);
                         if (ptr_r == des_r)
                             ptr_r = (des_r == REG_RCX) ? REG_RDX : REG_RCX;
@@ -17851,7 +18108,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         if (flag_r == ptr_r || flag_r == des_r || flag_r == REG_RAX)
                             flag_r = REG_R8;
                     }
-                    if (ptr_home != ptr_r)
+                    if (rip_sym < 0 && ptr_home != ptr_r)
                         ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
                     if (des_home != des_r)
                         ensure_reg(&out->text, inst->call_args[2], des_r, ra);
@@ -17860,7 +18117,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     if (exp_home != REG_RAX)
                         ensure_reg(&out->text, inst->call_args[1], REG_RAX, ra);
                     emit_xor_rr(&out->text, flag_r);
-                    emit_lock_cmpxchg_via_ptr(&out->text, des_r, ptr_r, w);
+                    if (rip_sym >= 0) {
+                        size_t patch = emit_lock_cmpxchg_rip(&out->text, des_r, w);
+                        emit_module_add_reloc(out, patch, R_X86_64_PC32,
+                                              rip_sym, -4);
+                    } else {
+                        emit_lock_cmpxchg_via_ptr(&out->text, des_r, ptr_r, w);
+                    }
                     emit_setcc_r(&out->text, 0x94 /* sete */, flag_r);
                     if (inst->dst >= 0) {
                         if (dr >= 0) {
@@ -17882,25 +18145,45 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     int ptr_home = gp_home(ra, inst->call_args[0]);
                     int exp_home = gp_home(ra, inst->call_args[1]);
                     int des_home = gp_home(ra, inst->call_args[2]);
+                    int rip_sym = -1;
+                    if (g_codegen_o1_mode) {
+                        const char *gn = peel_gaddr_name_unique(
+                            fn, ssa_def, inst->call_args[0]);
+                        if (gn && gaddr_is_local_abs(ir, gn)) {
+                            rip_sym = emit_module_find_symbol(out, gn);
+                            if (rip_sym < 0
+                                || out->syms[rip_sym].shndx == SECT_UNDEF)
+                                rip_sym = -1;
+                        }
+                    }
                     int des_r = (des_home >= 0 && des_home != REG_RSP
                                  && des_home != REG_RAX) ? des_home : -1;
-                    int ptr_r = (ptr_home >= 0 && ptr_home != REG_RSP
+                    int ptr_r = -1;
+                    if (rip_sym < 0) {
+                        ptr_r = (ptr_home >= 0 && ptr_home != REG_RSP
                                  && ptr_home != REG_RAX) ? ptr_home : -1;
+                    }
                     if (des_r < 0)
                         des_r = pick_gp_scratch(ra, ptr_r, REG_RAX, REG_RSP);
-                    if (ptr_r < 0 || ptr_r == des_r) {
+                    if (rip_sym < 0 && (ptr_r < 0 || ptr_r == des_r)) {
                         ptr_r = pick_gp_scratch(ra, des_r, REG_RAX, REG_RSP);
                         if (ptr_r == des_r)
                             ptr_r = (des_r == REG_RCX) ? REG_RDX : REG_RCX;
                     }
                     /* Move ptr/desired before overwriting RAX with expected. */
-                    if (ptr_home != ptr_r)
+                    if (rip_sym < 0 && ptr_home != ptr_r)
                         ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
                     if (des_home != des_r)
                         ensure_reg(&out->text, inst->call_args[2], des_r, ra);
                     if (exp_home != REG_RAX)
                         ensure_reg(&out->text, inst->call_args[1], REG_RAX, ra);
-                    emit_lock_cmpxchg_via_ptr(&out->text, des_r, ptr_r, w);
+                    if (rip_sym >= 0) {
+                        size_t patch = emit_lock_cmpxchg_rip(&out->text, des_r, w);
+                        emit_module_add_reloc(out, patch, R_X86_64_PC32,
+                                              rip_sym, -4);
+                    } else {
+                        emit_lock_cmpxchg_via_ptr(&out->text, des_r, ptr_r, w);
+                    }
                     if (inst->dst >= 0) {
                         if (dr >= 0) {
                             if (dr != REG_RAX)

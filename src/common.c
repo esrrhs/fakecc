@@ -3,6 +3,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
 /* ------------------------------------------------------------------ */
@@ -39,6 +40,20 @@ void buffer_append(Buffer *b, const char *s, size_t n) {
     buffer_grow(b, n);
     memcpy(b->data + b->len, s, n);
     b->len += n;
+}
+
+void buffer_putc(Buffer *b, unsigned char c) {
+    /* Grow first, then write from the argument.  Avoid buffer_append(&stack)
+     * — Stage0 spills one-byte temps at -0x10(%rsp) where our pushes land. */
+    buffer_grow(b, 1);
+    b->data[b->len++] = (char)c;
+}
+
+void buffer_put_u32(Buffer *b, uint32_t v) {
+    buffer_putc(b, (unsigned char)(v));
+    buffer_putc(b, (unsigned char)(v >> 8));
+    buffer_putc(b, (unsigned char)(v >> 16));
+    buffer_putc(b, (unsigned char)(v >> 24));
 }
 
 void buffer_appendf(Buffer *b, const char *fmt, ...) {
