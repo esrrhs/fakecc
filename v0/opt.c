@@ -2778,6 +2778,9 @@ struct GvnCtx {
     GvnEntry *l_tbl;
     size_t l_len;
     size_t l_cap;
+    GvnEntry *sym_tbl;
+    size_t sym_len;
+    size_t sym_cap;
     int changed;
 };typedef struct GvnCtx GvnCtx;
 static int gvn_op_pure(IROpcode op) {
@@ -2865,7 +2868,57 @@ static void gvn_dfs(GvnCtx *ctx, int b) {
         if (ctx->def_cnt[in->dst] != 1) continue;
         if (opt_val_is_ld(ctx->fn, in->dst) || opt_val_float(ctx->fn, in->dst) > 1)
             continue;
-        int local_only = (in->op == IR_GADDR || in->op == IR_FADDR);
+        if ((in->op == IR_GADDR || in->op == IR_FADDR) && in->call_name) {
+            IRValue found = -1;
+            for (size_t k = 0; k < ctx->sym_len; k++) {
+                if (ctx->sym_tbl[k].op == in->op && ctx->sym_tbl[k].sym
+                    && runtime.strcmp(ctx->sym_tbl[k].sym, in->call_name) == 0) {
+                    found = ctx->sym_tbl[k].leader;
+                    break;
+                }
+            }
+            if (found >= 0 && found != in->dst
+                && ctx->def_cnt[found] == 1
+                && opt_val_width(ctx->fn, found) == opt_val_width(ctx->fn, in->dst)) {
+                IRValue dead = in->dst;
+                for (size_t ui = 0; ui < ctx->fn->insts.len; ui++) {
+                    IRInst *u = &ctx->fn->insts.data[ui];
+                    if (u == in) continue;
+                    if (u->a == dead) u->a = found;
+                    if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                        && u->b == dead)
+                        u->b = found;
+                    if ((u->op == IR_SELECT || u->op == IR_RETURN)
+                        && u->c == dead)
+                        u->c = found;
+                    if (u->op == IR_CALL || u->op == IR_ASM) {
+                        if (u->op == IR_CALL && u->call_callee == dead)
+                            u->call_callee = found;
+                        for (int k = 0; k < u->call_nargs; k++)
+                            if (u->call_args[k] == dead)
+                                u->call_args[k] = found;
+                    }
+                }
+                if (in->call_name) { runtime.free(in->call_name); in->call_name = ((void*)0); }
+                in->op = IR_COPY;
+                in->a = found;
+                in->b = -1;
+                in->imm = 0;
+                gvn_set_vn(ctx, dead, found);
+                ctx->changed = 1;
+            } else {
+                GvnEntry e;
+                runtime.memset(&e, 0, sizeof(e));
+                e.op = in->op;
+                e.width = in->width;
+                e.sym = in->call_name;
+                e.leader = in->dst;
+                e.a_key = -1;
+                e.b_key = -1;
+                gvn_push(&ctx->sym_tbl, &ctx->sym_len, &ctx->sym_cap, e);
+            }
+            continue;
+        }
         IRValue ra = (in->a >= 0 && in->a < nv && ctx->vn[in->a] >= 0) ? ctx->vn[in->a] : in->a;
         IRValue rb = (in->b >= 0 && in->b < nv && ctx->vn[in->b] >= 0) ? ctx->vn[in->b] : in->b;
         GvnEntry e;
@@ -2925,7 +2978,7 @@ static void gvn_dfs(GvnCtx *ctx, int b) {
         }
         IRValue found = -1;
         int found_local = 0;
-        if (a_ssa && b_ssa && !local_only) {
+        if (a_ssa && b_ssa) {
             for (size_t k = 0; k < ctx->g_len; k++) {
                 if (gvn_entry_eq(&ctx->g_tbl[k], &e)) {
                     found = ctx->g_tbl[k].leader;
@@ -2955,7 +3008,7 @@ static void gvn_dfs(GvnCtx *ctx, int b) {
             (void)found_local;
             ctx->changed = 1;
         } else {
-            if (a_ssa && b_ssa && !local_only && ctx->g_len < 512)
+            if (a_ssa && b_ssa && ctx->g_len < 512)
                 gvn_push(&ctx->g_tbl, &ctx->g_len, &ctx->g_cap, e);
             else if (ctx->l_len < 256)
                 gvn_push(&ctx->l_tbl, &ctx->l_len, &ctx->l_cap, e);
@@ -3025,6 +3078,7 @@ static int opt_gvn(IRFunction *fn) {
     runtime.free(ctx.vn_undo);
     runtime.free(ctx.g_tbl);
     runtime.free(ctx.l_tbl);
+    runtime.free(ctx.sym_tbl);
     runtime.free(def_cnt);
     runtime.free(is_const);
     runtime.free(cval);
