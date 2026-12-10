@@ -16113,8 +16113,6 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_ivcanon(fn))
             scalar_opt_o1(fn);
-        if (has_loop && opt_empty_loop_countdown(fn))
-            scalar_opt_o1(fn);
         for (int ivp = 0; ivp < 6 && has_loop && opt_ivopts(fn); ivp++)
             scalar_opt_o1(fn);
         if (has_loop && opt_lftr(fn))
@@ -16126,6 +16124,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
                 scalar_opt_o1(fn);
         }
         if (has_loop && opt_lftr_to_secondary(fn))
+            scalar_opt_o1(fn);
+        if (has_loop && opt_empty_loop_countdown(fn))
             scalar_opt_o1(fn);
         if (has_loop && opt_lftr_to_pointer(fn)) {
             scalar_opt_o1(fn);

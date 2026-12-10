@@ -16478,8 +16478,6 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_ivcanon(fn))
             scalar_opt_o1(fn);
-        if (has_loop && opt_empty_loop_countdown(fn))
-            scalar_opt_o1(fn);
         /* gcc -O1 keeps the trip IV at 0..N and folds `acc + (i+C)` into
          * `lea C(%acc,%i,1)`.  Skip IV bias that rewrites init/bound by +C. */
         for (int ivp = 0; ivp < 6 && has_loop && opt_ivopts(fn); ivp++)
@@ -16492,7 +16490,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             for (int pi = 0; pi < 4 && opt_iv_to_pointer(fn); pi++)
                 scalar_opt_o1(fn);
         }
+        /* Promote secondary IV to the trip test before countdown rewrites
+         * the step-1 primary into sub/jne (allocation_dce/gvn gcc shape). */
         if (has_loop && opt_lftr_to_secondary(fn))
+            scalar_opt_o1(fn);
+        if (has_loop && opt_empty_loop_countdown(fn))
             scalar_opt_o1(fn);
         if (has_loop && opt_lftr_to_pointer(fn)) {
             scalar_opt_o1(fn);
