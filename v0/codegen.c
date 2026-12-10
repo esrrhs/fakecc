@@ -9384,6 +9384,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
         }
         char *fused_skip = xmalloc(ninst_f);
+        char *gaddr_lea_at_copy = xmalloc(ninst_f);
+        runtime.memset(gaddr_lea_at_copy, 0, ninst_f);
         char *mask_nop = xmalloc(ninst_f);
         IRValue *arith_lea_base = xmalloc(ninst_f * sizeof(IRValue));
         IRValue *arith_lea_idx = xmalloc(ninst_f * sizeof(IRValue));
@@ -11688,6 +11690,77 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 if (sole_call && !other_use) fused_skip[gj] = 1;
             }
+            for (size_t gj = 0; gj < fn->insts.len; gj++) {
+                if (skip_body[gj] || fused_skip[gj]) continue;
+                const IRInst *ga = &fn->insts.data[gj];
+                if (ga->op != IR_GADDR || !ga->call_name) continue;
+                if (ga->dst < 0 || ga->dst >= nvals_f) continue;
+                if (value_is_float_class(fn, ga->dst) || value_is_ld(fn, ga->dst))
+                    continue;
+                if (!gaddr_is_local_abs(ir, ga->call_name)) continue;
+                int sole_copy = -1;
+                int other_use = 0;
+                for (size_t uj = 0; uj < fn->insts.len && !other_use; uj++) {
+                    if (uj == gj) continue;
+                    if (skip_body[uj] || fused_skip[uj]) continue;
+                    const IRInst *u = &fn->insts.data[uj];
+                    int hits = 0;
+                    if (u->op != IR_ADDR && u->a == ga->dst) hits = 1;
+                    if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                        && u->b == ga->dst)
+                        hits = 1;
+                    if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                        && u->c == ga->dst)
+                        hits = 1;
+                    if (u->op == IR_RETURN && u->d == ga->dst) hits = 1;
+                    if (u->op == IR_CALL) {
+                        if (u->call_callee == ga->dst) hits = 1;
+                        if (u->call_args) {
+                            for (int k = 0; k < u->call_nargs; k++)
+                                if (u->call_args[k] == ga->dst) hits = 1;
+                        }
+                    }
+                    if (!hits) continue;
+                    if (u->op == IR_COPY && u->a == ga->dst
+                        && u->dst >= 0 && u->dst < nvals_f
+                        && !value_is_float_class(fn, u->dst)
+                        && !value_is_ld(fn, u->dst)) {
+                        int ch = gp_home(ra, u->dst);
+                        int gh = gp_home(ra, ga->dst);
+                        if (ch < 0 || ch >= 16) {
+                            other_use = 1;
+                            break;
+                        }
+                        if (gh >= 0 && gh < 16 && gh == ch) {
+                            other_use = 1;
+                            break;
+                        }
+                        if (sole_copy >= 0) {
+                            other_use = 1;
+                            break;
+                        }
+                        sole_copy = (int)uj;
+                        continue;
+                    }
+                    if ((u->op == IR_LOAD_PTR || u->op == IR_STORE_PTR)
+                        && u->a == ga->dst)
+                        continue;
+                    if ((u->op == IR_ADD || u->op == IR_SUB) && !u->is_float) {
+                        int64_t imm = 0;
+                        if ((u->a == ga->dst
+                             && ssa_const_imm(fn, ssa_def, u->b, &imm))
+                            || (u->b == ga->dst
+                                && ssa_const_imm(fn, ssa_def, u->a, &imm)))
+                            continue;
+                    }
+                    other_use = 1;
+                    break;
+                }
+                if (sole_copy >= 0 && !other_use) {
+                    fused_skip[gj] = 1;
+                    gaddr_lea_at_copy[sole_copy] = 1;
+                }
+            }
         }
         if (g_codegen_o1_mode && ra && ra->spill_slot) {
             RAResult *mra = (RAResult *)ra;
@@ -13686,6 +13759,31 @@ int add_r;
                     ra->reg[inst->dst] == ra->reg[inst->a] &&
                     ra->reg[inst->dst] >= 0) {
                     break;
+                }
+                if (gaddr_lea_at_copy[j] && inst->a >= 0
+                    && ssa_def[inst->a] >= 0) {
+                    const IRInst *ga = &fn->insts.data[ssa_def[inst->a]];
+                    if (ga->op == IR_GADDR && ga->call_name) {
+                        int target = dr >= 0 ? dr : REG_RAX;
+                        int gsym = emit_module_find_symbol(out, ga->call_name);
+                        int defined_here = (gsym >= 0
+                                            && out->syms[gsym].shndx != 0);
+                        if (defined_here) {
+                            size_t patch = emit_lea_rip(&out->text, target);
+                            emit_module_add_reloc(out, patch, 2,
+                                                  gsym, -4);
+                        } else {
+                            if (gsym < 0)
+                                gsym = emit_module_add_undefined(out,
+                                                                 ga->call_name);
+                            size_t patch = emit_load_rip(&out->text, target);
+                            emit_module_add_reloc(out, patch, 9,
+                                                  gsym, -4);
+                        }
+                        if (dr < 0)
+                            spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
+                        break;
+                    }
                 }
                 if (dr >= 0) {
                     ensure_reg(&out->text, inst->a, dr, ra);
@@ -18416,6 +18514,7 @@ int dreg;
         runtime.free(acc_lea_bxor_at);
         runtime.free(div_lea_rax);
         runtime.free(fused_skip);
+        runtime.free(gaddr_lea_at_copy);
         runtime.free(carry_hi_at);
         runtime.free(carry_is_sub);
         size_t fn_size = out->text.len - start_offset;
