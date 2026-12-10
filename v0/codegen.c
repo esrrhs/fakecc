@@ -6689,6 +6689,36 @@ int64_t cb;
     }
     return 0;
 }
+static int af_live_ptr_disp(const IRFunction *fn, const int *def,
+                            const RAResult *ra, IRValue addr,
+                            IRValue *ptr_out, int *disp_out) {
+    if (!g_codegen_o1_mode || !fn || !def || !ra || addr < 0) return 0;
+    if (addr >= fn->next_value_id) return 0;
+    IRValue cur = addr;
+    int disp = 0;
+    for (int depth = 0; depth < 8; depth++) {
+        if (cur < 0 || cur >= fn->next_value_id || def[cur] < 0) break;
+        if (!value_unique_def(fn, cur)) break;
+        const IRInst *d = &fn->insts.data[def[cur]];
+        if (d->op != IR_ADD || d->is_float) break;
+        int64_t c = 0;
+        IRValue inner = -1;
+        if (ssa_const_imm(fn, def, d->b, &c))
+            inner = d->a;
+        else if (ssa_const_imm(fn, def, d->a, &c))
+            inner = d->b;
+        else
+            break;
+        if (!imm_fits_i32((int64_t)disp + c)) break;
+        disp += (int)c;
+        cur = inner;
+    }
+    int h = gp_home(ra, cur);
+    if (h < 0 || h == REG_RSP || h == REG_RBP) return 0;
+    *ptr_out = cur;
+    *disp_out = disp;
+    return 1;
+}
 static int af_sib_base_reg(Buffer *b, IRValue af_base, int idx_r,
                            const RAResult *ra) {
     int base_r = gp_home(ra, af_base);
@@ -13666,6 +13696,21 @@ int add_r;
                                        ? emit_module_find_symbol(out, gn) : -1;
                             int abs_ok = gsym >= 0
                                          && out->syms[gsym].shndx != 0;
+                            IRValue live_v = -1;
+                            int live_d = 0;
+                            int live_di = -1;
+                            if (af_live_ptr_disp(fn, ssa_def, ra, inst->a,
+                                                 &live_v, &live_d))
+                                live_di = (live_v >= 0) ? ssa_def[live_v] : -1;
+                            if (live_di >= 0
+                                && live_v >= 0 && live_v < fn->next_value_id
+                                && needed && needed[live_v]
+                                && !(fused_skip && fused_skip[live_di])
+                                && !(skip_body && skip_body[live_di])) {
+                                int live_r = gp_home(ra, live_v);
+                                emit_sse_load_disp(&out->text, dst_xmm, live_r,
+                                                   live_d, is_float);
+                            } else {
                             int idx_r = af_idx >= 0
                                         ? ensure_index(&out->text, af_idx, ra) : -1;
                             if (abs_ok) {
@@ -13682,6 +13727,7 @@ int add_r;
                                 else
                                     emit_sse_load_disp(&out->text, dst_xmm, base_r,
                                                        af_disp, is_float);
+                            }
                             }
                         } else
                             emit_sse_load_via_ptr(&out->text, dst_xmm, ptr_r, is_float);
@@ -13709,6 +13755,21 @@ int add_r;
                                    ? emit_module_find_symbol(out, gn) : -1;
                         int abs_ok = gsym >= 0
                                      && out->syms[gsym].shndx != 0;
+                        IRValue live_v = -1;
+                        int live_d = 0;
+                        int live_di = -1;
+                        if (af_live_ptr_disp(fn, ssa_def, ra, inst->a,
+                                             &live_v, &live_d))
+                            live_di = (live_v >= 0) ? ssa_def[live_v] : -1;
+                        if (live_di >= 0
+                            && live_v >= 0 && live_v < fn->next_value_id
+                            && needed && needed[live_v]
+                            && !(fused_skip && fused_skip[live_di])
+                            && !(skip_body && skip_body[live_di])) {
+                            int live_r = gp_home(ra, live_v);
+                            emit_load_disp(&out->text, dst_gp, live_r, live_d,
+                                           inst->width, inst->is_unsigned);
+                        } else {
                         int idx_r = af_idx >= 0
                                     ? ensure_index(&out->text, af_idx, ra) : -1;
                         if (abs_ok) {
@@ -13728,6 +13789,7 @@ int add_r;
                                 emit_load_disp(&out->text, dst_gp, base_r,
                                                af_disp, inst->width,
                                                inst->is_unsigned);
+                        }
                         }
                     } else if (rip_sym >= 0) {
                         size_t patch = emit_load_rip_w(&out->text, dst_gp,
