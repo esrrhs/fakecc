@@ -13140,6 +13140,258 @@ static int opt_iv_absorb_offset(IRFunction *fn) {
     domtree_free(&dt); cfg_free(&cfg);
     return changed;
 }
+static int iv_ptr_uses(const IRInst *in, IRValue v) {
+    if (!in || v < 0) return 0;
+    if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE) return 0;
+    if (in->op != IR_ADDR && in->a == v) return 1;
+    if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM && in->b == v)
+        return 1;
+    if ((in->op == IR_SELECT || in->op == IR_RETURN) && in->c == v) return 1;
+    if (in->op == IR_CALL || in->op == IR_ASM) {
+        if (in->op == IR_CALL && in->call_callee == v) return 1;
+        for (int k = 0; k < in->call_nargs; k++)
+            if (in->call_args[k] == v) return 1;
+    }
+    return 0;
+}
+static int opt_iv_to_pointer(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int changed = 0;
+    for (size_t latch = 0; latch < cfg.num && !changed; latch++) {
+        for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
+            int header = cfg.blocks[latch].succs[s];
+            if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (!domtree_dominates(&dt, header, (int)latch)) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
+            int pre = -1;
+            for (size_t p = 0; p < cfg.blocks[header].num_preds; p++) {
+                int pb = cfg.blocks[header].preds[p];
+                if (pb != (int)latch) { pre = pb; break; }
+            }
+            if (pre < 0) continue;
+            char *in_loop = xmalloc(cfg.num);
+            runtime.memset(in_loop, 0, cfg.num);
+            in_loop[header] = 1;
+            in_loop[latch] = 1;
+            int *stk = xmalloc(cfg.num * sizeof(int));
+            size_t sp = 0;
+            stk[sp++] = (int)latch;
+            while (sp > 0) {
+                int cur = stk[--sp];
+                for (size_t pi = 0; pi < cfg.blocks[cur].num_preds; pi++) {
+                    int pr = cfg.blocks[cur].preds[pi];
+                    if (pr < 0 || (size_t)pr >= cfg.num || in_loop[pr]) continue;
+                    if (pr == pre) continue;
+                    in_loop[pr] = 1;
+                    stk[sp++] = pr;
+                }
+            }
+            runtime.free(stk);
+            IRValue piv = -1;
+            IRValue piv_nxt = -1;
+            size_t piv_copy = (size_t)-1, piv_add = (size_t)-1, piv_init_i = (size_t)-1;
+            int64_t piv_init = -1;
+            for (size_t i = cfg.blocks[latch].start; i < cfg.blocks[latch].end; i++) {
+                IRInst *cp = &fn->insts.data[i];
+                if (cp->op != IR_COPY || cp->dst < 0 || cp->dst >= nv) continue;
+                if (def_cnt[cp->dst] != 2 || opt_val_width(fn, cp->dst) != 4) continue;
+                if (opt_val_float(fn, cp->dst)) continue;
+                IRValue nxt = cp->a;
+                if (nxt < 0 || nxt >= nv || udef[nxt] < 0) continue;
+                IRInst *ad = &fn->insts.data[udef[nxt]];
+                if (ad->op != IR_ADD || ad->is_float) continue;
+                int64_t st = 0;
+                if (ad->a == cp->dst && ad->b >= 0 && ad->b < nv && is_const[ad->b])
+                    st = cval[ad->b];
+                else if (ad->b == cp->dst && ad->a >= 0 && ad->a < nv && is_const[ad->a])
+                    st = cval[ad->a];
+                else continue;
+                if (st != 1) continue;
+                int64_t init = -1;
+                size_t init_i = (size_t)-1;
+                for (size_t j = cfg.blocks[pre].start; j < cfg.blocks[pre].end; j++) {
+                    IRInst *in = &fn->insts.data[j];
+                    if (in->op == IR_COPY && in->dst == cp->dst && in->a >= 0
+                        && in->a < nv && is_const[in->a]) {
+                        init = cval[in->a]; init_i = j;
+                    } else if (in->op == IR_CONST && in->dst == cp->dst) {
+                        init = in->imm; init_i = j;
+                    }
+                }
+                if (init < 0 || init_i == (size_t)-1) continue;
+                piv = cp->dst;
+                piv_nxt = nxt;
+                piv_copy = i;
+                piv_add = (size_t)udef[nxt];
+                piv_init = init;
+                piv_init_i = init_i;
+                break;
+            }
+            if (piv < 0) { runtime.free(in_loop); continue; }
+            (void)piv_nxt; (void)piv_copy; (void)piv_add; (void)piv_init_i;
+            for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
+                if (!in_loop[bi]) continue;
+                for (size_t ai = cfg.blocks[bi].start; ai < cfg.blocks[bi].end; ai++) {
+                    IRInst *ad = &fn->insts.data[ai];
+                    if (ad->op != IR_ADD || ad->is_float || ad->width != 8) continue;
+                    if (ad->dst < 0 || ad->dst >= nv || def_cnt[ad->dst] != 1) continue;
+                    IRValue base = -1, off = -1;
+                    if (ad->a >= 0 && ad->b >= 0) {
+                        for (int side = 0; side < 2; side++) {
+                            IRValue cand = side ? ad->b : ad->a;
+                            IRValue oth = side ? ad->a : ad->b;
+                            if (cand < 0 || cand >= nv || udef[cand] < 0) continue;
+                            IRInst *m = &fn->insts.data[udef[cand]];
+                            if (m->op != IR_MUL || m->width != 8 || def_cnt[cand] != 1)
+                                continue;
+                            int64_t scale = 0;
+                            IRValue idx = -1;
+                            if (m->b >= 0 && m->b < nv && is_const[m->b]
+                                && (cval[m->b] == 4 || cval[m->b] == 8)) {
+                                scale = cval[m->b]; idx = m->a;
+                            } else if (m->a >= 0 && m->a < nv && is_const[m->a]
+                                       && (cval[m->a] == 4 || cval[m->a] == 8)) {
+                                scale = cval[m->a]; idx = m->b;
+                            } else continue;
+                            if (idx < 0 || idx >= nv || udef[idx] < 0) continue;
+                            IRInst *ex = &fn->insts.data[udef[idx]];
+                            if ((ex->op != IR_SEXT && ex->op != IR_ZEXT)
+                                || ex->imm != 4 || ex->width != 8) continue;
+                            IRValue ix = ex->a;
+                            for (int hop = 0; hop < 3 && ix >= 0 && ix < nv
+                                 && udef[ix] >= 0 && def_cnt[ix] == 1; hop++) {
+                                IRInst *c = &fn->insts.data[udef[ix]];
+                                if (c->op != IR_COPY) break;
+                                ix = c->a;
+                            }
+                            if (ix != piv) continue;
+                            int mem_only = 1, nmem = 0;
+                            for (size_t ui = 0; ui < fn->insts.len; ui++) {
+                                IRInst *u = &fn->insts.data[ui];
+                                if (!iv_ptr_uses(u, ad->dst)) continue;
+                                if (u->op != IR_LOAD_PTR && u->op != IR_STORE_PTR) {
+                                    mem_only = 0; break;
+                                }
+                                nmem++;
+                            }
+                            if (!mem_only || nmem < 1) continue;
+                            if (oth < 0 || oth >= nv || udef[oth] < 0) continue;
+                            {
+                                IRInst *bd0 = &fn->insts.data[udef[oth]];
+                                if (bd0->op != IR_GADDR || !bd0->call_name)
+                                    continue;
+                            }
+                            base = oth;
+                            off = cand;
+                            SourceLoc loc = ad->loc;
+                            IRValue phi_p = fn->next_value_id++;
+                            IRValue e0 = fn->next_value_id++;
+                            IRValue c_sc = fn->next_value_id++;
+                            IRValue mul0 = fn->next_value_id++;
+                            IRValue addr0 = fn->next_value_id++;
+                            IRValue c_inc = fn->next_value_id++;
+                            IRValue pnext = fn->next_value_id++;
+                            opt_set_value_meta(fn, phi_p, 8, 1, 0);
+                            opt_set_value_meta(fn, e0, 8, 1, 0);
+                            opt_set_value_meta(fn, c_sc, 8, 1, 0);
+                            opt_set_value_meta(fn, mul0, 8, 1, 0);
+                            opt_set_value_meta(fn, addr0, 8, 1, 0);
+                            opt_set_value_meta(fn, c_inc, 8, 1, 0);
+                            opt_set_value_meta(fn, pnext, 8, 1, 0);
+                            IRValue init_v = -1;
+                            for (size_t j = cfg.blocks[pre].start; j < cfg.blocks[pre].end; j++) {
+                                IRInst *in = &fn->insts.data[j];
+                                if (in->op == IR_COPY && in->dst == piv && in->a >= 0)
+                                    init_v = in->a;
+                                else if (in->op == IR_CONST && in->dst == piv)
+                                    init_v = piv;
+                            }
+                            if (init_v < 0) continue;
+                            IROpcode xo = (ex->op == IR_ZEXT) ? IR_ZEXT : IR_SEXT;
+                            IRInstArray out;
+                            out.cap = fn->insts.len + 16;
+                            out.len = 0;
+                            out.data = xmalloc(out.cap * sizeof(IRInst));
+                            for (size_t j = 0; j < fn->insts.len; j++) {
+                                if (j == piv_init_i) {
+                                    opt_push_inst(&out, fn->insts.data[j]);
+                                    IRValue buse = base;
+                                    if (base >= 0 && base < nv && udef[base] >= 0) {
+                                        IRInst *bd = &fn->insts.data[udef[base]];
+                                        if (bd->op == IR_GADDR && bd->call_name) {
+                                            IRValue gb = fn->next_value_id++;
+                                            opt_set_value_meta(fn, gb, 8, 1, 0);
+                                            IRInst g = opt_make_inst(IR_GADDR, gb, -1, -1,
+                                                                     0, 8, 1, 0, loc);
+                                            g.call_name = xstrdup(bd->call_name);
+                                            opt_push_inst(&out, g);
+                                            buse = gb;
+                                        }
+                                    }
+                                    IRValue ivsrc = init_v;
+                                    if (init_v == piv) {
+                                        IRValue ic = fn->next_value_id++;
+                                        opt_set_value_meta(fn, ic, 4, opt_val_unsigned(fn, piv), 0);
+                                        opt_push_inst(&out, opt_make_inst(IR_CONST, ic, -1, -1,
+                                            piv_init, 4, opt_val_unsigned(fn, piv), 0, loc));
+                                        ivsrc = ic;
+                                    }
+                                    opt_push_inst(&out, opt_make_inst(xo, e0, ivsrc, -1, 4,
+                                                                      8, (xo == IR_ZEXT), 0, loc));
+                                    opt_push_inst(&out, opt_make_inst(IR_CONST, c_sc, -1, -1,
+                                                                      scale, 8, 1, 0, loc));
+                                    opt_push_inst(&out, opt_make_inst(IR_MUL, mul0, e0, c_sc, 0,
+                                                                      8, 1, 0, loc));
+                                    opt_push_inst(&out, opt_make_inst(IR_ADD, addr0, buse, mul0, 0,
+                                                                      8, 1, 0, loc));
+                                    opt_push_inst(&out, opt_make_inst(IR_COPY, phi_p, addr0, -1, 0,
+                                                                      8, 1, 0, loc));
+                                    continue;
+                                }
+                                if (j == piv_copy) {
+                                    opt_push_inst(&out, fn->insts.data[j]);
+                                    opt_push_inst(&out, opt_make_inst(IR_CONST, c_inc, -1, -1,
+                                                                      scale, 8, 1, 0, loc));
+                                    opt_push_inst(&out, opt_make_inst(IR_ADD, pnext, phi_p, c_inc,
+                                                                      0, 8, 1, 0, loc));
+                                    opt_push_inst(&out, opt_make_inst(IR_COPY, phi_p, pnext, -1, 0,
+                                                                      8, 1, 0, loc));
+                                    continue;
+                                }
+                                if (j == ai) {
+                                    opt_push_inst(&out, opt_make_inst(IR_COPY, ad->dst, phi_p,
+                                                                      -1, 0, 8, 1, 0, loc));
+                                    continue;
+                                }
+                                opt_push_inst(&out, fn->insts.data[j]);
+                            }
+                            runtime.free(fn->insts.data);
+                            fn->insts = out;
+                            changed = 1;
+                            break;
+                        }
+                    }
+                    if (changed) break;
+                    (void)off;
+                }
+            }
+            runtime.free(in_loop);
+        }
+    }
+    runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+    domtree_free(&dt); cfg_free(&cfg);
+    return changed;
+}
 static int opt_iv_expand_lea_sr(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
@@ -14613,6 +14865,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (has_loop && opt_iv_absorb_offset(fn))
             scalar_opt_o1(fn);
+        if (has_loop) {
+            for (int pi = 0; pi < 4 && opt_iv_to_pointer(fn); pi++)
+                scalar_opt_o1(fn);
+        }
         if (has_loop && opt_iv_expand_lea_sr(fn))
             scalar_opt_o1(fn);
         if (opt_compare_elim(fn))
