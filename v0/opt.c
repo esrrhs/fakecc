@@ -15662,6 +15662,11 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
             if ((size_t)udef[s] >= blk->start && (size_t)udef[s] < blk->end
                 && (size_t)udef[s] >= i)
                 continue;
+            {
+                IROpcode sop = fn->insts.data[udef[s]].op;
+                if (sop == IR_BAND || sop == IR_BOR || sop == IR_BXOR)
+                    continue;
+            }
             int subbed = 0;
             for (size_t j = i + 1; j < blk->end; j++) {
                 IRInst *u = &fn->insts.data[j];

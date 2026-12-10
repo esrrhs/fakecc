@@ -15917,9 +15917,11 @@ static int opt_layout_diamond_cross_jmp(IRFunction *fn) {
 
 
 /* Fold phi-resolution COPYs on diamond arms: `t = COPY s` where t is
- * multi-def and s is single-def (header lea).  Substitute t→s into same-block
- * ALU uses only (not CALL/parallel COPYs) so gcc-style `add %lea,%acc`
- * needs no mov.  Runs after band fallthrough layout. */
+ * multi-def and s is single-def (header or arm-local lea).  Substitute t→s
+ * into same-block ALU uses only (not CALL/parallel COPYs) so gcc-style
+ * `add %lea,%acc` needs no mov.  Skip when s is defined by BAND/BOR/BXOR:
+ * dropping that COPY lets 2-addr coalesce the bitwise result with a sibling
+ * phi (ifconv even: xor into b).  Runs after band fallthrough layout. */
 static int opt_fold_arm_header_copies(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
@@ -15938,11 +15940,15 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
             if (d < 0 || d >= nv || s < 0 || s >= nv || d == s) continue;
             if (def_cnt[d] < 2 || def_cnt[s] != 1) continue;
             if (udef[s] < 0) continue;
-            /* s must dominate the COPY: header, or earlier in this arm
-             * (local lea then COPY into the phi slot). */
+            /* s must dominate the COPY: header, or earlier in this arm. */
             if ((size_t)udef[s] >= blk->start && (size_t)udef[s] < blk->end
                 && (size_t)udef[s] >= i)
                 continue;
+            {
+                IROpcode sop = fn->insts.data[udef[s]].op;
+                if (sop == IR_BAND || sop == IR_BOR || sop == IR_BXOR)
+                    continue;
+            }
             int subbed = 0;
             for (size_t j = i + 1; j < blk->end; j++) {
                 IRInst *u = &fn->insts.data[j];
