@@ -1667,7 +1667,12 @@ static int spill_offset(int slot) { return -8 * (slot + 1 + curr_cs_count); }
 
 static int frame_addr_off(int rbp_off) {
     if (!curr_omit_fp) return rbp_off;
-    return rbp_off + 8 * curr_cs_count + curr_prologue_stack + curr_rsp_delta;
+    int o = rbp_off + 8 * curr_cs_count + curr_prologue_stack + curr_rsp_delta;
+    /* Conventional incoming offs are rbp+16+8*k (ret + saved rbp).
+     * omit-fp does not push rbp, so fold that 8B out for ABI incomings. */
+    if (rbp_off >= 16)
+        o -= 8;
+    return o;
 }
 
 static void frame_base_off(int *base, int *off) {
@@ -3152,6 +3157,10 @@ static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
         int ph = (base_v >= 0 && base_v < ra->num_values) ? ra->reg[base_v] : -1;
         if (ph >= 0 && ph < 16)
             emit_lea_reg_disp(b, dst_reg, ph, (int32_t)ra->remat_imm[v], 8);
+    } else if (ra->remat && ra->remat[v] == 3) {
+        /* Stack-incoming PARAM: reload from ABI slot (rbp+16+8*k /
+         * rsp-relative when omit-fp). */
+        emit_load_disp(b, dst_reg, REG_RBP, (int)ra->remat_imm[v], 4, 1);
     } else if (ra->remat && ra->remat[v]) {
         if (ra->remat[v] <= 4)
             emit_mov_imm32(b, dst_reg, (int32_t)ra->remat_imm[v]);
@@ -8457,8 +8466,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 const IRInst *pi = &fn->insts.data[p];
                 int is_ld = (pi->dst >= 0 && pi->dst < fn->next_value_id &&
                              value_is_ld(fn, pi->dst));
-                /* MEMORY-class blobs / force_stack / long double always
-                 * arrive at [rbp+16+...] — omit-fp cannot keep those. */
+                /* MEMORY-class blobs / force_stack / long double still need
+                 * a frame.  Ordinary 7th+ GP scalars are fine with omit-fp
+                 * via rsp-relative ABI slots (gcc -O1 sink9). */
                 if (pi->force_stack || is_ld || param_is_mem_blob(pi)) {
                     stack_params = 1;
                     break;
@@ -8466,9 +8476,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 int is_f = !is_ld && (pi->dst >= 0 && pi->dst < fn->next_value_id &&
                             value_is_float_class(fn, pi->dst));
                 if (is_f) {
-                    if (xi < 8) xi++; else { stack_params = 1; break; }
+                    if (xi < 8) xi++;
+                    else {
+                        /* XMM overflow: keep frame for now. */
+                        stack_params = 1;
+                        break;
+                    }
                 } else {
-                    if (gi < 6) gi++; else { stack_params = 1; break; }
+                    if (gi < 6) gi++;
+                    /* else: scalar stack arg — omit-fp OK */
                 }
             }
         }
@@ -11301,6 +11317,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int is_float = (pi->dst >= 0 && pi->dst < fn->next_value_id &&
                             value_is_float_class(fn, pi->dst));
             if (arrive_reg[p] < 0) {
+                /* Rematerialized from ABI slot — no prologue home. */
+                if (ra && pi->dst >= 0 && pi->dst < ra->num_values
+                    && ra->remat && ra->remat[pi->dst] == 3)
+                    continue;
                 /* Stack-passed arg: load from [rbp + stack_off] into home. */
                 if (param_is_mem_blob(pi)) {
                     int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values)

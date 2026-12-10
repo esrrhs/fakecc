@@ -1457,6 +1457,40 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                         forbid_mask[ad->dst] |= cs_only;
                 }
             }
+            /* Stack-incoming scalar PARAMs (7th+ SysV GP / 5th+ Win):
+             * forbid callee-saved colors so leaf sinks do not push
+             * rbx/r12/…; they rematerialize from the ABI slot instead. */
+            if (ra_o1_mode) {
+                int gp_i = 0, fp_i = 0;
+                int is_win = (target_current()->os == TOS_WINDOWS);
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    const IRInst *in = &fn->insts.data[j];
+                    if (in->op != IR_PARAM) break;
+                    if (in->dst < 0 || in->dst >= nv) continue;
+                    if (!value_in_class(fn, in->dst, float_class,
+                                        cls->exclude_16byte_ld))
+                        continue;
+                    int is_f = value_is_float_class(fn, in->dst);
+                    int is_ld = value_is_ld(fn, in->dst);
+                    int on_stack = 0;
+                    if (in->force_stack || is_ld)
+                        on_stack = 1;
+                    else if (is_f) {
+                        int lim = is_win ? 4 : 8;
+                        int slot = is_win ? (gp_i + fp_i) : fp_i;
+                        if (slot >= lim) on_stack = 1;
+                        fp_i++;
+                        if (is_win) gp_i++; /* Win shares slots */
+                    } else {
+                        int lim = is_win ? 4 : 6;
+                        int slot = is_win ? (gp_i + fp_i) : gp_i;
+                        if (slot >= lim) on_stack = 1;
+                        gp_i++;
+                    }
+                    if (on_stack && !is_f)
+                        forbid_mask[in->dst] |= cs_only;
+                }
+            }
         }
     }
 
@@ -3335,6 +3369,82 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
             free(remat_imm);
             remat = NULL;
             remat_imm = NULL;
+        }
+    }
+
+    /* Stack-incoming scalar PARAMs: rematerialize from the ABI incoming
+     * slot (remat=3, remat_imm = conventional rbp+16+8*k).  Drops CS homes
+     * and spill slots so omit-fp leaves can keep no frame (gcc sink9). */
+    if (!float_class && fn && ra_o1_mode) {
+        int gp_i = 0, fp_i = 0;
+        int is_win = (target_current()->os == TOS_WINDOWS);
+        int stack_k = 0;
+        int any_sp = 0;
+        for (size_t j = 0; j < fn->insts.len; j++) {
+            const IRInst *in = &fn->insts.data[j];
+            if (in->op != IR_PARAM) break;
+            if (in->dst < 0 || in->dst >= nv) continue;
+            int is_f = value_is_float_class(fn, in->dst);
+            int is_ld = value_is_ld(fn, in->dst);
+            int on_stack = 0;
+            int this_stack_off = 0;
+            if (in->force_stack || is_ld) {
+                on_stack = 1;
+            } else if (is_f) {
+                int lim = is_win ? 4 : 8;
+                int slot = is_win ? (gp_i + fp_i) : fp_i;
+                if (slot >= lim) on_stack = 1;
+                fp_i++;
+            } else {
+                int lim = is_win ? 4 : 6;
+                int slot = is_win ? (gp_i + fp_i) : gp_i;
+                if (slot >= lim) on_stack = 1;
+                gp_i++;
+            }
+            if (on_stack) {
+                this_stack_off = 16 + 8 * stack_k;
+                stack_k++;
+            }
+            if (!on_stack || is_f || is_ld || in->force_stack) continue;
+            if (!value_in_class(fn, in->dst, 0, cls->exclude_16byte_ld))
+                continue;
+            int v = in->dst;
+            /* Already caller-saved with a real color: keep it. */
+            if (colors[v] >= 0) {
+                int native = colors[v];
+                /* colors already mapped to native regs here? Check — this
+                 * block runs AFTER native mapping. */
+                int is_cs = (native == REG_RBX || native == REG_R12
+                             || native == REG_R13 || native == REG_R14
+                             || native == REG_R15 || native == REG_RBP);
+                if (!is_cs) continue;
+            }
+            if (!remat) {
+                remat = xmalloc((size_t)nv);
+                remat_imm = xmalloc((size_t)nv * sizeof(int64_t));
+                memset(remat, 0, (size_t)nv);
+            }
+            remat[v] = 3;
+            remat_imm[v] = this_stack_off;
+            colors[v] = -1;
+            spill_slots[v] = -1;
+            any_sp = 1;
+        }
+        if (any_sp) {
+            int nsp = 0;
+            for (int v = 0; v < nv; v++) {
+                if (colors[v] < 0 && spill_slots[v] >= 0
+                    && value_in_class(fn, v, 0, cls->exclude_16byte_ld))
+                    spill_slots[v] = nsp++;
+            }
+            num_spills = nsp;
+            {
+                int slots = num_spills;
+                if (slots % 2 != 0) slots++;
+                /* stack_size recomputed below from num_spills — update now
+                 * so later code sees the compacted count. */
+                (void)slots;
+            }
         }
     }
 

@@ -2588,7 +2588,10 @@ static int curr_xmm_spill = 16;
 static int spill_offset(int slot) { return -8 * (slot + 1 + curr_cs_count); }
 static int frame_addr_off(int rbp_off) {
     if (!curr_omit_fp) return rbp_off;
-    return rbp_off + 8 * curr_cs_count + curr_prologue_stack + curr_rsp_delta;
+    int o = rbp_off + 8 * curr_cs_count + curr_prologue_stack + curr_rsp_delta;
+    if (rbp_off >= 16)
+        o -= 8;
+    return o;
 }
 static void frame_base_off(int *base, int *off) {
     if (curr_omit_fp && *base == REG_RBP) {
@@ -3849,6 +3852,8 @@ static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
         int ph = (base_v >= 0 && base_v < ra->num_values) ? ra->reg[base_v] : -1;
         if (ph >= 0 && ph < 16)
             emit_lea_reg_disp(b, dst_reg, ph, (int32_t)ra->remat_imm[v], 8);
+    } else if (ra->remat && ra->remat[v] == 3) {
+        emit_load_disp(b, dst_reg, REG_RBP, (int)ra->remat_imm[v], 4, 1);
     } else if (ra->remat && ra->remat[v]) {
         if (ra->remat[v] <= 4)
             emit_mov_imm32(b, dst_reg, (int32_t)ra->remat_imm[v]);
@@ -8320,9 +8325,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 int is_f = !is_ld && (pi->dst >= 0 && pi->dst < fn->next_value_id &&
                             value_is_float_class(fn, pi->dst));
                 if (is_f) {
-                    if (xi < 8) xi++; else { stack_params = 1; break; }
+                    if (xi < 8) xi++;
+                    else {
+                        stack_params = 1;
+                        break;
+                    }
                 } else {
-                    if (gi < 6) gi++; else { stack_params = 1; break; }
+                    if (gi < 6) gi++;
                 }
             }
         }
@@ -10804,6 +10813,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int is_float = (pi->dst >= 0 && pi->dst < fn->next_value_id &&
                             value_is_float_class(fn, pi->dst));
             if (arrive_reg[p] < 0) {
+                if (ra && pi->dst >= 0 && pi->dst < ra->num_values
+                    && ra->remat && ra->remat[pi->dst] == 3)
+                    continue;
                 if (param_is_mem_blob(pi)) {
                     int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values)
                               ? ra->reg[pi->dst] : -1;
