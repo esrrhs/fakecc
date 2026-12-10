@@ -10777,13 +10777,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 && fold_ptr_off(fn, ssa_def, alloca_off, ld->a, &loff, 0))
                 fused_skip[li] = 1;
         }
-        /* STORE_PTR of a single-use CONST (possibly via ZEXT/SEXT/COPY)
-         * into [rbp+off] or local abs32: emit mov $imm and skip materialization. */
+        /* STORE / STORE_PTR of a CONST (possibly via ZEXT/SEXT/COPY/TRUNC)
+         * into a pinned frame slot, [rbp+off], local abs32, or GP ptr:
+         * emit mov $imm and skip materialization.  IR_STORE covers
+         * `w.u = 0x89abcdef` into a pinned alloca (opt_rol_frame_load). */
         char *store_imm = xmalloc(ninst_f ? ninst_f : 1);
         memset(store_imm, 0, ninst_f ? ninst_f : 1);
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
             const IRInst *st = &fn->insts.data[uj];
-            if (st->op != IR_STORE_PTR || skip_body[uj] || fused_skip[uj])
+            if ((st->op != IR_STORE_PTR && st->op != IR_STORE)
+                || skip_body[uj] || fused_skip[uj])
                 continue;
             if (st->width != 1 && st->width != 2 && st->width != 4 && st->width != 8)
                 continue;
@@ -10792,9 +10795,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int poff = 0;
             /* addr_in_insn: frame/abs32/rip encode the address in the store
              * itself, so a sole-use pointer def can be fused_skip'd.  A
-             * GP-held pointer must stay live for ensure_ptr. */
+             * GP-held pointer must stay live for ensure_ptr.  IR_STORE's
+             * slot is the alloca itself — never fused_skip that. */
             int addr_in_insn = 0;
-            if (fold_ptr_off(fn, ssa_def, alloca_off, st->a, &poff, 0)) {
+            if (st->op == IR_STORE) {
+                if (st->a < 0 || st->a >= nvals_f || alloca_off[st->a] == 0)
+                    continue;
+                poff = alloca_off[st->a];
+                /* Address is baked into emit_store_imm_disp; do not mark
+                 * addr_in_insn or we would fused_skip the ALLOCA. */
+            } else if (fold_ptr_off(fn, ssa_def, alloca_off, st->a, &poff, 0)) {
                 /* frame: any width 1/2/4/8 */
                 addr_in_insn = 1;
             } else if (local_abs_af(ir, fn, ssa_def, alloca_off, st->a,
@@ -10845,9 +10855,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * `unsigned x = 1` becomes movl $1, mem. */
                     if (!ssa_extended_const(fn, ssa_def, st->b, &immv))
                         immv = d->imm;
-                    if (!imm_fits_i32(immv)) break;
-                    /* Truncate to store width so a sign-extended fill
-                     * does not claim a value that does not fit the slot. */
+                    /* Truncate to store width first.  movl $imm32 encodes a
+                     * raw 32-bit pattern, so unsigned 0x89abcdef (does not
+                     * satisfy imm_fits_i32 as a positive i64) is fine after
+                     * (int32_t) truncation — opt_rol_frame_load init.  Width
+                     * 8 still needs a true sign-extended imm32 (movq). */
                     if (st->width > 0 && st->width < 8) {
                         int bits = st->width * 8;
                         uint64_t mask = (bits == 64) ? ~0ULL : ((1ULL << bits) - 1);
@@ -10855,6 +10867,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         if (st->width == 4) immv = (int64_t)(int32_t)immv;
                         else if (st->width == 2) immv = (int64_t)(int16_t)immv;
                         else if (st->width == 1) immv = (int64_t)(int8_t)immv;
+                    } else if (!imm_fits_i32(immv)) {
+                        break;
                     }
                     if (!imm_fits_i32(immv)) break;
                     /* Only elide CONST materialization when this store is
@@ -11289,7 +11303,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
             const IRInst *st = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj]) continue;
-            if (st->op == IR_STORE_PTR && store_imm[uj]) continue;
+            if (store_imm[uj]) continue;
             if (st->op != IR_STORE_PTR && st->op != IR_STORE) continue;
             /* Width 4: addl/andl mem.  Width 2: addw/xorw.  Width 1: andb/orb
              * for bit clears (sieve bits[0] &= ~3, bitfields).  Indexed
@@ -16098,8 +16112,27 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     && alloca_off[inst->a] != 0) {
                     int off = alloca_off[inst->a];
                     int w = inst->width > 0 ? inst->width : 8;
-                    ensure_reg(&out->text, inst->b, REG_RAX, ra);
-                    emit_store_disp(&out->text, REG_RBP, REG_RAX, off, w);
+                    if (store_imm[j]) {
+                        /* movl/q $imm, off(%rbp) — skip CONST materialization
+                         * (opt_rol_frame_load init: w.u = 0x89abcdef). */
+                        int64_t immv = 0;
+                        IRValue cur = inst->b;
+                        for (int depth = 0; depth < 4; depth++) {
+                            if (ssa_const_imm(fn, ssa_def, cur, &immv)) break;
+                            if (cur < 0 || cur >= fn->next_value_id
+                                || ssa_def[cur] < 0) break;
+                            const IRInst *d = &fn->insts.data[ssa_def[cur]];
+                            if (d->op != IR_ZEXT && d->op != IR_SEXT
+                                && d->op != IR_TRUNC && d->op != IR_COPY)
+                                break;
+                            cur = d->a;
+                        }
+                        emit_store_imm_disp(&out->text, REG_RBP, (int32_t)immv,
+                                            off, w);
+                    } else {
+                        ensure_reg(&out->text, inst->b, REG_RAX, ra);
+                        emit_store_disp(&out->text, REG_RBP, REG_RAX, off, w);
+                    }
                     break;
                 }
                 /* [a] = b.  Rarely reached — mem2reg normally removes it. */
@@ -17010,21 +17043,61 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 } else if (af_kind == AF_RBP_IDX) {
                     int idx_r = af_idx >= 0
                                 ? ensure_index(&out->text, af_idx, ra) : -1;
-                    int bhome = store_val_reg(ra, inst->b);
-                    int val_r;
-                    if (bhome >= 0 && bhome != REG_RSP && bhome != idx_r)
-                        val_r = bhome;
-                    else {
-                        val_r = REG_RAX;
-                        if (idx_r == val_r) val_r = REG_RDX;
-                        ensure_reg(&out->text, inst->b, val_r, ra);
+                    /* store_imm must honor fused_skip'd CONST — do not load a
+                     * stale home (fl_table node next=-1 through disp). */
+                    if (store_imm[j] && af_idx < 0) {
+                        int64_t immv = 0;
+                        IRValue cur = inst->b;
+                        for (int depth = 0; depth < 4; depth++) {
+                            if (ssa_const_imm(fn, ssa_def, cur, &immv)) break;
+                            if (cur < 0 || cur >= fn->next_value_id
+                                || ssa_def[cur] < 0) break;
+                            const IRInst *d = &fn->insts.data[ssa_def[cur]];
+                            if (d->op != IR_ZEXT && d->op != IR_SEXT
+                                && d->op != IR_TRUNC && d->op != IR_COPY)
+                                break;
+                            cur = d->a;
+                        }
+                        emit_store_imm_disp(&out->text, REG_RBP, (int32_t)immv,
+                                            af_disp, inst->width);
+                    } else {
+                        int bhome = store_val_reg(ra, inst->b);
+                        int val_r;
+                        if (bhome >= 0 && bhome != REG_RSP && bhome != idx_r
+                            && !store_imm[j])
+                            val_r = bhome;
+                        else {
+                            val_r = REG_RAX;
+                            if (idx_r == val_r) val_r = REG_RDX;
+                            if (store_imm[j]) {
+                                int64_t immv = 0;
+                                IRValue cur = inst->b;
+                                for (int depth = 0; depth < 4; depth++) {
+                                    if (ssa_const_imm(fn, ssa_def, cur, &immv))
+                                        break;
+                                    if (cur < 0 || cur >= fn->next_value_id
+                                        || ssa_def[cur] < 0) break;
+                                    const IRInst *d = &fn->insts.data[ssa_def[cur]];
+                                    if (d->op != IR_ZEXT && d->op != IR_SEXT
+                                        && d->op != IR_TRUNC && d->op != IR_COPY)
+                                        break;
+                                    cur = d->a;
+                                }
+                                if (inst->width == 8)
+                                    emit_mov_imm64(&out->text, val_r, immv);
+                                else
+                                    emit_mov_imm32(&out->text, val_r, (int32_t)immv);
+                            } else {
+                                ensure_reg(&out->text, inst->b, val_r, ra);
+                            }
+                        }
+                        if (af_idx >= 0)
+                            emit_store_sib(&out->text, REG_RBP, idx_r, af_sc,
+                                           af_disp, val_r, inst->width);
+                        else
+                            emit_store_disp(&out->text, REG_RBP, val_r, af_disp,
+                                            inst->width);
                     }
-                    if (af_idx >= 0)
-                        emit_store_sib(&out->text, REG_RBP, idx_r, af_sc, af_disp,
-                                       val_r, inst->width);
-                    else
-                        emit_store_disp(&out->text, REG_RBP, val_r, af_disp,
-                                        inst->width);
                 } else if (af_kind == AF_SIB) {
                     const char *gn = peel_gaddr_name(fn, ssa_def, af_base);
                     int gsym = (gn && gaddr_is_local_abs(ir, gn))
@@ -17052,6 +17125,26 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             inst->width);
                         emit_module_add_reloc(out, patch, R_X86_64_32S,
                                               gsym, af_disp);
+                    } else if (store_imm[j] && !abs_ok && af_idx < 0) {
+                        /* GP base + disp: movl $imm, disp(%base).  Required
+                         * when analysis fused_skip'd a sole-use CONST that
+                         * only fits after width truncation (0xffffffff). */
+                        int64_t immv = 0;
+                        IRValue cur = inst->b;
+                        for (int depth = 0; depth < 4; depth++) {
+                            if (ssa_const_imm(fn, ssa_def, cur, &immv)) break;
+                            if (cur < 0 || cur >= fn->next_value_id
+                                || ssa_def[cur] < 0) break;
+                            const IRInst *d = &fn->insts.data[ssa_def[cur]];
+                            if (d->op != IR_ZEXT && d->op != IR_SEXT
+                                && d->op != IR_TRUNC && d->op != IR_COPY)
+                                break;
+                            cur = d->a;
+                        }
+                        int base_r = af_sib_base_reg(&out->text, af_base,
+                                                     idx_r, ra);
+                        emit_store_imm_disp(&out->text, base_r, (int32_t)immv,
+                                            af_disp, inst->width);
                     } else {
                         int bhome = store_val_reg(ra, inst->b);
                         if (abs_ok) {
@@ -17072,13 +17165,35 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                                          idx_r, ra);
                             int val_r;
                             if (bhome >= 0 && bhome != REG_RSP && bhome != idx_r
-                                && (bhome != base_r || inst->b == af_base)) {
+                                && (bhome != base_r || inst->b == af_base)
+                                && !store_imm[j]) {
                                 val_r = bhome;
                             } else {
                                 val_r = REG_RDX;
                                 if (val_r == idx_r || val_r == base_r) val_r = REG_RAX;
                                 if (val_r == idx_r || val_r == base_r) val_r = REG_RCX;
-                                ensure_reg(&out->text, inst->b, val_r, ra);
+                                if (store_imm[j]) {
+                                    int64_t immv = 0;
+                                    IRValue cur = inst->b;
+                                    for (int depth = 0; depth < 4; depth++) {
+                                        if (ssa_const_imm(fn, ssa_def, cur, &immv))
+                                            break;
+                                        if (cur < 0 || cur >= fn->next_value_id
+                                            || ssa_def[cur] < 0) break;
+                                        const IRInst *d = &fn->insts.data[ssa_def[cur]];
+                                        if (d->op != IR_ZEXT && d->op != IR_SEXT
+                                            && d->op != IR_TRUNC && d->op != IR_COPY)
+                                            break;
+                                        cur = d->a;
+                                    }
+                                    if (inst->width == 8)
+                                        emit_mov_imm64(&out->text, val_r, immv);
+                                    else
+                                        emit_mov_imm32(&out->text, val_r,
+                                                       (int32_t)immv);
+                                } else {
+                                    ensure_reg(&out->text, inst->b, val_r, ra);
+                                }
                             }
                             if (af_idx >= 0)
                                 emit_store_sib(&out->text, base_r, idx_r, af_sc,
