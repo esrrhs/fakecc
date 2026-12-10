@@ -2369,6 +2369,16 @@ static void emit_arith_rm_via_ptr(Buffer *b, uint8_t op, int dst, int ptr,
     emit_modrm_indirect(b, dst, ptr);
 }
 
+/* op symb(%rip), %dst — fused ALU+LOAD of a local GADDR without ensure_ptr. */
+static size_t emit_arith_rm_rip(Buffer *b, uint8_t op, int dst, int width) {
+    emit_rex_if(b, alu_w64(width), dst, 0, 0);
+    emit_byte(b, (uint8_t)(op + 2));
+    emit_modrm(b, 0, dst & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
+
 static void emit_arith_r_via_ptr(Buffer *b, uint8_t op, int ptr, int src,
                                  int width) {
     emit_rex_if(b, alu_w64(width), src, 0, ptr);
@@ -8647,6 +8657,19 @@ static void codegen_mark_inst_roots(char *needed, int *uses,
             mark_reg(needed, uses, nv, inst->call_args[k]);
         return;
     }
+    /* lock RMW/CAS on a local GADDR folds to symb(%rip) — same as a
+     * local-abs LOAD_PTR/STORE_PTR, so do not keep the lea live. */
+    if (inst->op == IR_CALL && is_lock_rmw_atomic_call(inst)
+        && inst->call_args && inst->call_nargs >= 1) {
+        const char *gn = peel_gaddr_name_unique(fn, def, inst->call_args[0]);
+        if (gn && gaddr_is_local_abs(ir, gn)) {
+            if (inst->call_callee >= 0)
+                mark_reg(needed, uses, nv, inst->call_callee);
+            for (int k = 1; k < inst->call_nargs; k++)
+                mark_reg(needed, uses, nv, inst->call_args[k]);
+            return;
+        }
+    }
     mark_inst_uses_needed(inst, needed, uses, nv);
 }
 
@@ -12549,10 +12572,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
              * rematerialize into the COPY destination (elides lea+mov and
              * a dead callee-saved push/pop).  Other uses may remain when
              * they fold without the GADDR register (local-abs load/store,
-             * &global+imm → lea symb+off).  Emit at the COPY so the dest
-             * home is defined there — safe without proving the dest color
-             * is free at the GADDR.  The GADDR home is then never written;
-             * refined collect_callee_saved drops its push/pop. */
+             * lock RMW/CAS as symb(%rip), &global+imm → lea symb+off).
+             * Emit at the COPY so the dest home is defined there — safe
+             * without proving the dest color is free at the GADDR.  The
+             * GADDR home is then never written; refined collect_callee_saved
+             * drops its push/pop. */
             for (size_t gj = 0; gj < fn->insts.len; gj++) {
                 if (skip_body[gj] || fused_skip[gj]) continue;
                 const IRInst *ga = &fn->insts.data[gj];
@@ -12607,10 +12631,21 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         continue;
                     }
                     /* Local-abs load/store of &global folds to symb(%rip) /
-                     * abs32 — no register for the GADDR. */
+                     * abs32 — no register for the GADDR.  Match the emit
+                     * rip_sym gate so a float/ld or odd width cannot claim
+                     * fold while still ensure_ptr'ing the home. */
                     if ((u->op == IR_LOAD_PTR || u->op == IR_STORE_PTR)
-                        && u->a == ga->dst)
-                        continue;
+                        && u->a == ga->dst) {
+                        IRValue data = (u->op == IR_LOAD_PTR) ? u->dst : u->b;
+                        if ((u->width == 1 || u->width == 2 || u->width == 4
+                             || u->width == 8)
+                            && data >= 0
+                            && !value_is_float_class(fn, data)
+                            && !value_is_ld(fn, data))
+                            continue;
+                        other_use = 1;
+                        break;
+                    }
                     /* lock RMW/CAS on a local GADDR folds to symb(%rip) —
                      * no register for the pointer. */
                     if (is_lock_rmw_atomic_call(u) && u->call_args
@@ -14451,13 +14486,35 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                           inst->is_unsigned);
                         }
                     } else {
-                        int ptr_r = ensure_ptr(&out->text, ld->a, ra, 1);
-                        int acc = pick_alu_acc(dr, ptr_r);
-                        if (acc == ptr_r) acc = (ptr_r == REG_RAX) ? REG_RDX : REG_RAX;
-                        ensure_reg(&out->text, other, acc, ra);
-                        emit_arith_rm_via_ptr(&out->text, rr_op, acc, ptr_r, width);
-                        finish_gp_dst(&out->text, acc, dr, inst->dst, ra, width,
-                                      inst->is_unsigned);
+                        const char *rip_gn = peel_gaddr_name_unique(
+                            fn, ssa_def, ld->a);
+                        int rip_sym = -1;
+                        if (rip_gn && gaddr_is_local_abs(ir, rip_gn)) {
+                            rip_sym = emit_module_find_symbol(out, rip_gn);
+                            if (rip_sym < 0
+                                || out->syms[rip_sym].shndx == SECT_UNDEF)
+                                rip_sym = -1;
+                        }
+                        if (rip_sym >= 0) {
+                            int acc = pick_alu_acc(dr, -1);
+                            ensure_reg(&out->text, other, acc, ra);
+                            size_t patch = emit_arith_rm_rip(
+                                &out->text, rr_op, acc, width);
+                            emit_module_add_reloc(out, patch, R_X86_64_PC32,
+                                                  rip_sym, -4);
+                            finish_gp_dst(&out->text, acc, dr, inst->dst, ra,
+                                          width, inst->is_unsigned);
+                        } else {
+                            int ptr_r = ensure_ptr(&out->text, ld->a, ra, 1);
+                            int acc = pick_alu_acc(dr, ptr_r);
+                            if (acc == ptr_r)
+                                acc = (ptr_r == REG_RAX) ? REG_RDX : REG_RAX;
+                            ensure_reg(&out->text, other, acc, ra);
+                            emit_arith_rm_via_ptr(&out->text, rr_op, acc, ptr_r,
+                                                  width);
+                            finish_gp_dst(&out->text, acc, dr, inst->dst, ra,
+                                          width, inst->is_unsigned);
+                        }
                     }
                 } else
                 isel_arith(&out->text, inst, fn, ssa_def, ra, alloca_off, dr, 0,

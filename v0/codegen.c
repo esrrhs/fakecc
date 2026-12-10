@@ -3181,6 +3181,14 @@ static void emit_arith_rm_via_ptr(Buffer *b, uint8_t op, int dst, int ptr,
     emit_byte(b, (uint8_t)(op + 2));
     emit_modrm_indirect(b, dst, ptr);
 }
+static size_t emit_arith_rm_rip(Buffer *b, uint8_t op, int dst, int width) {
+    emit_rex_if(b, alu_w64(width), dst, 0, 0);
+    emit_byte(b, (uint8_t)(op + 2));
+    emit_modrm(b, 0, dst & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
 static void emit_arith_r_via_ptr(Buffer *b, uint8_t op, int ptr, int src,
                                  int width) {
     emit_rex_if(b, alu_w64(width), src, 0, ptr);
@@ -8500,6 +8508,17 @@ static void codegen_mark_inst_roots(char *needed, int *uses,
             mark_reg(needed, uses, nv, inst->call_args[k]);
         return;
     }
+    if (inst->op == IR_CALL && is_lock_rmw_atomic_call(inst)
+        && inst->call_args && inst->call_nargs >= 1) {
+        const char *gn = peel_gaddr_name_unique(fn, def, inst->call_args[0]);
+        if (gn && gaddr_is_local_abs(ir, gn)) {
+            if (inst->call_callee >= 0)
+                mark_reg(needed, uses, nv, inst->call_callee);
+            for (int k = 1; k < inst->call_nargs; k++)
+                mark_reg(needed, uses, nv, inst->call_args[k]);
+            return;
+        }
+    }
     mark_inst_uses_needed(inst, needed, uses, nv);
 }
 static void codegen_mark_needed_and_uses(const IRModule *ir,
@@ -11960,8 +11979,17 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         continue;
                     }
                     if ((u->op == IR_LOAD_PTR || u->op == IR_STORE_PTR)
-                        && u->a == ga->dst)
-                        continue;
+                        && u->a == ga->dst) {
+                        IRValue data = (u->op == IR_LOAD_PTR) ? u->dst : u->b;
+                        if ((u->width == 1 || u->width == 2 || u->width == 4
+                             || u->width == 8)
+                            && data >= 0
+                            && !value_is_float_class(fn, data)
+                            && !value_is_ld(fn, data))
+                            continue;
+                        other_use = 1;
+                        break;
+                    }
                     if (is_lock_rmw_atomic_call(u) && u->call_args
                         && u->call_args[0] == ga->dst)
                         continue;
@@ -13572,13 +13600,35 @@ int add_r;
                                           inst->is_unsigned);
                         }
                     } else {
-                        int ptr_r = ensure_ptr(&out->text, ld->a, ra, 1);
-                        int acc = pick_alu_acc(dr, ptr_r);
-                        if (acc == ptr_r) acc = (ptr_r == REG_RAX) ? REG_RDX : REG_RAX;
-                        ensure_reg(&out->text, other, acc, ra);
-                        emit_arith_rm_via_ptr(&out->text, rr_op, acc, ptr_r, width);
-                        finish_gp_dst(&out->text, acc, dr, inst->dst, ra, width,
-                                      inst->is_unsigned);
+                        const char *rip_gn = peel_gaddr_name_unique(
+                            fn, ssa_def, ld->a);
+                        int rip_sym = -1;
+                        if (rip_gn && gaddr_is_local_abs(ir, rip_gn)) {
+                            rip_sym = emit_module_find_symbol(out, rip_gn);
+                            if (rip_sym < 0
+                                || out->syms[rip_sym].shndx == 0)
+                                rip_sym = -1;
+                        }
+                        if (rip_sym >= 0) {
+                            int acc = pick_alu_acc(dr, -1);
+                            ensure_reg(&out->text, other, acc, ra);
+                            size_t patch = emit_arith_rm_rip(
+                                &out->text, rr_op, acc, width);
+                            emit_module_add_reloc(out, patch, 2,
+                                                  rip_sym, -4);
+                            finish_gp_dst(&out->text, acc, dr, inst->dst, ra,
+                                          width, inst->is_unsigned);
+                        } else {
+                            int ptr_r = ensure_ptr(&out->text, ld->a, ra, 1);
+                            int acc = pick_alu_acc(dr, ptr_r);
+                            if (acc == ptr_r)
+                                acc = (ptr_r == REG_RAX) ? REG_RDX : REG_RAX;
+                            ensure_reg(&out->text, other, acc, ra);
+                            emit_arith_rm_via_ptr(&out->text, rr_op, acc, ptr_r,
+                                                  width);
+                            finish_gp_dst(&out->text, acc, dr, inst->dst, ra,
+                                          width, inst->is_unsigned);
+                        }
                     }
                 } else
                 isel_arith(&out->text, inst, fn, ssa_def, ra, alloca_off, dr, 0,
