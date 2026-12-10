@@ -517,6 +517,73 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
         free(def_cnt);
         free(cval);
         free(cand);
+
+        /* Sole-use GADDR/GADDR_TLS used only as a GP call register arg:
+         * codegen remats lea symb(%rip) into the ABI reg at the call
+         * (fused_skip).  Leaving them in the GP class parks a caller-saved
+         * across the whole function and pushes loop values into rbx. */
+        {
+            int *def_cnt2 = xmalloc((size_t)nv * sizeof(int));
+            char *g_cand = xmalloc((size_t)nv);
+            memset(def_cnt2, 0, (size_t)nv * sizeof(int));
+            memset(g_cand, 0, (size_t)nv);
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->dst >= 0 && in->dst < nv)
+                    def_cnt2[in->dst]++;
+                if ((in->op == IR_GADDR || in->op == IR_GADDR_TLS)
+                    && in->dst >= 0 && in->dst < nv
+                    && !value_is_float_class(fn, in->dst))
+                    g_cand[in->dst] = 1;
+            }
+            for (int v = 0; v < nv; v++) {
+                if (g_cand[v] && def_cnt2[v] != 1) g_cand[v] = 0;
+            }
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+                    continue;
+                if (in->op == IR_CALL && in->call_args) {
+                    for (int k = 0; k < in->call_nargs; k++) {
+                        IRValue av = in->call_args[k];
+                        if (av < 0 || av >= nv || !g_cand[av]) continue;
+                        unsigned char flags = (in->call_arg_on_stack
+                                               && in->call_arg_on_stack[k])
+                                              ? in->call_arg_on_stack[k] : 0;
+                        if (flags) g_cand[av] = 0; /* stack arg: need home */
+                    }
+                    if (in->call_callee >= 0 && in->call_callee < nv)
+                        g_cand[in->call_callee] = 0;
+                    continue;
+                }
+                if (in->a >= 0 && in->a < nv) g_cand[in->a] = 0;
+                if (in->op != IR_CBR && in->b >= 0 && in->b < nv)
+                    g_cand[in->b] = 0;
+                if (in->op == IR_RETURN || in->op == IR_SELECT) {
+                    if (in->c >= 0 && in->c < nv) g_cand[in->c] = 0;
+                    if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
+                        g_cand[in->d] = 0;
+                }
+            }
+            /* Must actually appear as a call arg (not a dead GADDR). */
+            char *as_arg = xmalloc((size_t)nv);
+            memset(as_arg, 0, (size_t)nv);
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_CALL || !in->call_args) continue;
+                for (int k = 0; k < in->call_nargs; k++) {
+                    IRValue av = in->call_args[k];
+                    if (av >= 0 && av < nv) as_arg[av] = 1;
+                }
+            }
+            for (int v = 0; v < nv; v++) {
+                if (g_cand[v] && as_arg[v])
+                    ra_pinned_alloca_skip[v] = 1;
+            }
+            free(as_arg);
+            free(def_cnt2);
+            free(g_cand);
+        }
     }
 }
 

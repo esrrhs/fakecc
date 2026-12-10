@@ -15904,16 +15904,14 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     }
 
     /* -O1 Phase 3: register allocation per function.
-     * Keep R11 reserved as codegen scratch under -O1 (va_arg, ovf, jmp_ptr,
-     * builtins) while gaining callee-saved R14/R15 (10 GP regs total). */
+     * Reserve R11 only when the function needs it as codegen scratch
+     * (va_arg, ovf, jmp_ptr, apply, clrsb); otherwise keep it allocatable
+     * so omit-fp loops stay in caller-saved regs (gcc -O1 ivsr/mem2reg). */
     ra_set_reserve_va_scratch(1);
     ra_set_callee_clobbers(NULL, NULL, NULL, 0);
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
-        if (g_opt_o2_mode)
-            ra_set_reserve_va_scratch(fn_needs_r11_scratch(fn));
-        else
-            ra_set_reserve_va_scratch(1);
+        ra_set_reserve_va_scratch(fn_needs_r11_scratch(fn));
         if (want_debug) {
             ExtractedMarker *markers = NULL;
             int nmarkers = 0;

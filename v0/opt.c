@@ -15611,10 +15611,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     ra_set_callee_clobbers(((void*)0), ((void*)0), ((void*)0), 0);
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
-        if (g_opt_o2_mode)
-            ra_set_reserve_va_scratch(fn_needs_r11_scratch(fn));
-        else
-            ra_set_reserve_va_scratch(1);
+        ra_set_reserve_va_scratch(fn_needs_r11_scratch(fn));
         if (want_debug) {
             ExtractedMarker *markers = ((void*)0);
             int nmarkers = 0;

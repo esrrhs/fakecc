@@ -12102,6 +12102,42 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 break;
 
             case IR_ADD: {
+                /* &global + imm → lea imm(sym)(%rip) (gcc ivsr end pointer). */
+                if (g_codegen_o1_mode && !inst->is_float
+                    && (inst->width == 8 || inst->width == 0)) {
+                    int64_t gimm = 0;
+                    IRValue gop = -1;
+                    if (ssa_const_imm(fn, ssa_def, inst->b, &gimm)
+                        && imm_fits_i32(gimm)
+                        && peel_gaddr_name(fn, ssa_def, inst->a))
+                        gop = inst->a;
+                    else if (ssa_const_imm(fn, ssa_def, inst->a, &gimm)
+                             && imm_fits_i32(gimm)
+                             && peel_gaddr_name(fn, ssa_def, inst->b))
+                        gop = inst->b;
+                    if (gop >= 0) {
+                        const char *gn = peel_gaddr_name(fn, ssa_def, gop);
+                        if (gn && gaddr_is_local_abs(ir, gn)) {
+                            int gsym = emit_module_find_symbol(out, gn);
+                            if (gsym >= 0
+                                && out->syms[gsym].shndx != SECT_UNDEF) {
+                                int dst_gp = dr >= 0 ? dr : REG_RAX;
+                                size_t patch = emit_lea_rip(&out->text, dst_gp);
+                                emit_module_add_reloc(out, patch, R_X86_64_PC32,
+                                                      gsym,
+                                                      (int32_t)gimm - 4);
+                                if (dr < 0)
+                                    spill_if_needed(&out->text, inst->dst,
+                                                    REG_RAX, ra);
+                                else if (dr != dst_gp)
+                                    emit_mov_rr(&out->text, dr, dst_gp);
+                                spill_if_needed(&out->text, inst->dst,
+                                                dr >= 0 ? dr : dst_gp, ra);
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (g_codegen_o1_mode && j < ninst_f && acc_lea_bxor_at[j] >= 0
                     && !fused_skip[acc_lea_bxor_at[j]]) {
                     size_t bxi = (size_t)acc_lea_bxor_at[j];
