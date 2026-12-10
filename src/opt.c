@@ -15916,12 +15916,12 @@ static int opt_layout_diamond_cross_jmp(IRFunction *fn) {
 
 
 /* Prefer fallthrough after CBR(BAND(x,m)) the way gcc -O1 lays out
- * latch-duplicated diamonds: nonzero/true always falls through
- *   mask==1 (parity): odd falls through (`test $1; je even`)
- *   larger lowbit masks: common/nonzero falls through (`test $m; je rare`)
- * Shape: [pre][header][post][exit] with pre adjacent before header.
- *   (A) post ends BR→header, pre has optional latch CBR (sink)
- *   (B) post ends latch CBR↔header/exit, pre falls into header (phiopt)
+ * latch-duplicated diamonds. Shape: [pre][header][post][exit].
+ * Rare masks: nonzero/common falls through (`test $m; je rare`).
+ * Parity (m==1): if the header only bit-tests (ifconv), nonzero/odd
+ * falls through (`test $1; je even`); if the header also materializes a
+ * shared secondary (i*3 lea — phiopt/compare-elim), even/false falls
+ * through (`test $1; jne odd`).
  * Swap arms when fallthrough polarity mismatches that preference.
  */
 static int opt_layout_band_fallthrough(IRFunction *fn) {
@@ -16028,12 +16028,24 @@ static int opt_layout_band_fallthrough(IRFunction *fn) {
             continue;
         }
 
-        /* gcc -O1: nonzero/true falls through for both parity
-         * (`test $1; je even`) and rare masks (`test $m; je rare`). */
-        int want_true_fall = 1;
+        /* Header extras beyond the bit-test (e.g. MUL/ADD for shared lea)
+         * decide parity polarity; rare masks always want nonzero fallthrough. */
+        int header_has_extra = 0;
+        for (size_t hx = hb->start; hx < hb->end; hx++) {
+            const IRInst *x = &fn->insts.data[hx];
+            if (x->op == IR_LABEL || x->op == IR_CBR || x->op == IR_DBG_VALUE)
+                continue;
+            if (x->op == IR_CONST || x->op == IR_COPY || x->op == IR_ZEXT
+                || x->op == IR_SEXT || x->op == IR_TRUNC)
+                continue;
+            if (x == band || (band->dst >= 0 && x->dst == band->dst))
+                continue;
+            header_has_extra = 1;
+            break;
+        }
+        int want_true_fall = (m > 1) || !header_has_extra;
         int true_is_fall = (post_i == ti);
         if (want_true_fall == true_is_fall) continue;
-
         IRInstArray out;
         out.cap = fn->insts.len + 4;
         out.len = 0;

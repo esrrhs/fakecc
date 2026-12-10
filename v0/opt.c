@@ -15736,7 +15736,20 @@ static int opt_layout_band_fallthrough(IRFunction *fn) {
         } else if (post->end >= fn->insts.len) {
             continue;
         }
-        int want_true_fall = 1;
+        int header_has_extra = 0;
+        for (size_t hx = hb->start; hx < hb->end; hx++) {
+            const IRInst *x = &fn->insts.data[hx];
+            if (x->op == IR_LABEL || x->op == IR_CBR || x->op == IR_DBG_VALUE)
+                continue;
+            if (x->op == IR_CONST || x->op == IR_COPY || x->op == IR_ZEXT
+                || x->op == IR_SEXT || x->op == IR_TRUNC)
+                continue;
+            if (x == band || (band->dst >= 0 && x->dst == band->dst))
+                continue;
+            header_has_extra = 1;
+            break;
+        }
+        int want_true_fall = (m > 1) || !header_has_extra;
         int true_is_fall = (post_i == ti);
         if (want_true_fall == true_is_fall) continue;
         IRInstArray out;
