@@ -6816,6 +6816,7 @@ static void fused_skip_remat_tree(char *fused_skip, const IRFunction *fn,
         return;
     case IR_LOAD:
     case IR_LOAD_PTR: {
+        if (d->is_volatile) return;
         int off = 0;
         if (!fold_ptr_off(fn, def, alloca_off, d->a, &off, 0) || off == 0)
             return;
@@ -9937,6 +9938,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
             if (li < 0) continue;
             const IRInst *ld = &fn->insts.data[li];
+            if (ld->is_volatile) continue;
             int off = 0;
             if ((ld->op != IR_LOAD && ld->op != IR_LOAD_PTR)
                 || !fold_ptr_off(fn, ssa_def, alloca_off, ld->a, &off, 0)
@@ -9965,6 +9967,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 int li = ssa_def[sv];
                 if (skip_body[li] || fused_skip[li]) continue;
                 const IRInst *ld = &fn->insts.data[li];
+                if (ld->is_volatile) continue;
                 int off = 0;
                 if ((ld->op != IR_LOAD && ld->op != IR_LOAD_PTR)
                     || !fold_ptr_off(fn, ssa_def, alloca_off, ld->a, &off, 0)
@@ -9996,6 +9999,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 int li = ssa_def[sv];
                 if (skip_body[li] || fused_skip[li]) continue;
                 const IRInst *ld = &fn->insts.data[li];
+                if (ld->is_volatile) continue;
                 int off = 0;
                 if (ld->op == IR_LOAD && ld->a >= 0 && ld->a < nvals_f
                     && alloca_off[ld->a] != 0)
