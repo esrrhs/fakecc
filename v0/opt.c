@@ -12064,14 +12064,18 @@ static int o1_mul_overflow_bound(int64_t a, int64_t b, int64_t *out,
     return 0;
 }
 static int64_t o1_igcd(int64_t a, int64_t b) {
-    if (a < 0) a = -a;
-    if (b < 0) b = -b;
-    while (b) {
-        int64_t t = a % b;
-        a = b;
-        b = t;
+    uint64_t ua = (uint64_t)a;
+    uint64_t ub = (uint64_t)b;
+    uint64_t sa = 0u - (ua >> 63);
+    uint64_t sb = 0u - (ub >> 63);
+    ua = (ua ^ sa) - sa;
+    ub = (ub ^ sb) - sb;
+    while (ub) {
+        uint64_t t = ua % ub;
+        ua = ub;
+        ub = t;
     }
-    return a;
+    return (int64_t)ua;
 }
 static int opt_ivopts(IRFunction *fn) {
     int nv = fn->next_value_id;
