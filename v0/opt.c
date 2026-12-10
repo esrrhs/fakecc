@@ -11094,6 +11094,95 @@ static int opt_commute_dying_lhs(IRFunction *fn) {
     runtime.free(def_cnt); runtime.free(udef); runtime.free(use_cnt);
     return changed;
 }
+static int opt_sink_add_imm_after_base(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 4) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int changed = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_ADD || in->is_float || in->dst < 0 || in->dst >= nv)
+            continue;
+        if (def_cnt[in->dst] != 1) continue;
+        IRValue base = -1;
+        if (in->b >= 0 && in->b < nv && is_const[in->b]
+            && in->a >= 0 && in->a < nv && !is_const[in->a])
+            base = in->a;
+        else if (in->a >= 0 && in->a < nv && is_const[in->a]
+                 && in->b >= 0 && in->b < nv && !is_const[in->b])
+            base = in->b;
+        else
+            continue;
+        if (def_cnt[base] < 1) continue;
+        int last_base = -1;
+        int first_res = -1;
+        for (size_t j = 0; j < fn->insts.len; j++) {
+            if (j == i) continue;
+            IRInst *u = &fn->insts.data[j];
+            int hit_b = 0, hit_r = 0;
+            if (u->op != IR_LABEL && u->op != IR_BR && u->op != IR_DBG_VALUE) {
+                if (u->a == base) hit_b = 1;
+                if (u->a == in->dst) hit_r = 1;
+            }
+            if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM) {
+                if (u->b == base) hit_b = 1;
+                if (u->b == in->dst) hit_r = 1;
+            }
+            if ((u->op == IR_RETURN || u->op == IR_SELECT) && u->c == base)
+                hit_b = 1;
+            if ((u->op == IR_RETURN || u->op == IR_SELECT) && u->c == in->dst)
+                hit_r = 1;
+            if (u->op == IR_CALL || u->op == IR_ASM) {
+                for (int k = 0; k < u->call_nargs; k++) {
+                    if (u->call_args[k] == base) hit_b = 1;
+                    if (u->call_args[k] == in->dst) hit_r = 1;
+                }
+            }
+            if (hit_b && (int)j > last_base) last_base = (int)j;
+            if (hit_r && (first_res < 0 || (int)j < first_res))
+                first_res = (int)j;
+        }
+        if (last_base < 0 || first_res < 0) continue;
+        if ((int)i >= last_base) continue;
+        if (first_res <= last_base) continue;
+        int same_blk = 1;
+        for (size_t j = i; j <= (size_t)last_base; j++) {
+            if (fn->insts.data[j].op == IR_LABEL || fn->insts.data[j].op == IR_BR
+                || fn->insts.data[j].op == IR_CBR || fn->insts.data[j].op == IR_CALL
+                || fn->insts.data[j].op == IR_ASM) {
+                same_blk = 0; break;
+            }
+        }
+        if (!same_blk) continue;
+        IRInst moved = *in;
+        runtime.memmove(&fn->insts.data[i], &fn->insts.data[i + 1],
+                (fn->insts.len - i - 1) * sizeof(IRInst));
+        fn->insts.len--;
+        size_t dest = (size_t)last_base;
+        if ((size_t)last_base > i) dest = (size_t)last_base - 1;
+        dest += 1;
+        if (dest > fn->insts.len) dest = fn->insts.len;
+        runtime.memmove(&fn->insts.data[dest + 1], &fn->insts.data[dest],
+                (fn->insts.len - dest) * sizeof(IRInst));
+        fn->insts.data[dest] = moved;
+        fn->insts.len++;
+        {
+            IRInst *ad = &fn->insts.data[dest];
+            if (ad->a >= 0 && ad->a < nv && is_const[ad->a]
+                && ad->b >= 0 && ad->b < nv && !is_const[ad->b]) {
+                IRValue tmp = ad->a; ad->a = ad->b; ad->b = tmp;
+            }
+        }
+        changed = 1;
+        break;
+    }
+    runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+    return changed;
+}
 static int opt_sink(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
@@ -17161,6 +17250,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         for (int ex = 0; ex < 4 && has_loop && opt_iv_expand_lea_sr(fn); ex++)
             scalar_opt_o1(fn);
         if (opt_commute_dying_lhs(fn))
+            scalar_opt_o1(fn);
+        for (int sa = 0; sa < 4 && opt_sink_add_imm_after_base(fn); sa++)
             scalar_opt_o1(fn);
         if (opt_compare_elim(fn))
             scalar_opt_o1(fn);

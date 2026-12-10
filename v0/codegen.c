@@ -3838,9 +3838,15 @@ static void emit_memcpy_to_addr(Buffer *b, int dst_base, int dst_off,
 static void emit_ld_addr(Buffer *b, int reg, int ld_off) {
     emit_lea_rbp(b, reg, ld_off);
 }
+static int g_rax_holder = -1;
 static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
     if (!ra || v < 0 || v >= ra->num_values) {
         old_load(b, v, dst_reg);
+        return;
+    }
+    if (v == g_rax_holder) {
+        if (dst_reg == REG_RAX) return;
+        emit_mov_rr(b, dst_reg, REG_RAX);
         return;
     }
     int vr = ra->reg[v];
@@ -3873,6 +3879,7 @@ static void spill_if_needed(Buffer *b, int v, int src_reg, const RAResult *ra) {
     emit_store_spill(b, src_reg, spill_offset(ra->spill_slot[v]));
 }
 static int gp_home(const RAResult *ra, IRValue v) {
+    if (v >= 0 && v == g_rax_holder) return REG_RAX;
     if (!ra || v < 0 || v >= ra->num_values) return -1;
     int r = ra->reg[v];
     return (r >= 0 && r < 16) ? r : -1;
@@ -10217,12 +10224,29 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (r->op != IR_RETURN || skip_body[uj] || fused_skip[uj])
                 continue;
             if (r->a < 0 || r->a >= nvals_f || r->b != -1) continue;
-            if (raw_uses[r->a] != 1) continue;
             if (value_is_float_class(fn, r->a) || value_is_ld(fn, r->a))
                 continue;
-            if (ssa_def[r->a] < 0 || !value_unique_def(fn, r->a)) continue;
+            if (ssa_def[r->a] < 0) continue;
             int def_i = ssa_def[r->a];
             if (def_i >= (int)uj) continue;
+            int post = 0;
+            for (size_t k = (size_t)def_i + 1; k < fn->insts.len; k++) {
+                if (skip_body[k] || fused_skip[k]) continue;
+                const IRInst *u = &fn->insts.data[k];
+                if (u->op == IR_LABEL || u->op == IR_BR || u->op == IR_DBG_VALUE)
+                    continue;
+                if (u->op != IR_ADDR && u->a == r->a) post++;
+                if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                    && u->b == r->a)
+                    post++;
+                if (u->op == IR_SELECT && u->c == r->a) post++;
+                if (u->op == IR_CALL) {
+                    if (u->call_callee == r->a) post++;
+                    for (int ak = 0; ak < u->call_nargs; ak++)
+                        if (u->call_args[ak] == r->a) post++;
+                }
+            }
+            if (post != 1) continue;
             int dop = fn->insts.data[def_i].op;
             if (dop == IR_CONST && !fn->insts.data[def_i].is_float) {
                 ret_only[r->a] = 1;
@@ -10233,21 +10257,92 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             for (int k = def_i + 1; k < (int)uj; k++) {
                 if (skip_body[k] || fused_skip[k]) continue;
                 if (fn->insts.data[k].op == IR_DBG_VALUE) continue;
+                if (fn->insts.data[k].op == IR_COPY
+                    && fn->insts.data[k].dst == r->a)
+                    continue;
                 adj = 0;
                 break;
             }
-            if (!adj) continue;
-            if (has_br_table) {
-                ret_only[r->a] = 1;
-                continue;
+            {
+                int di = def_i, peel = 0;
+                while (peel++ < 4 && di >= 0
+                       && fn->insts.data[di].op == IR_COPY
+                       && fn->insts.data[di].a >= 0
+                       && fn->insts.data[di].a < nvals_f
+                       && ssa_def[fn->insts.data[di].a] >= 0)
+                    di = ssa_def[fn->insts.data[di].a];
+                if (di >= 0) {
+                    def_i = di;
+                    dop = fn->insts.data[def_i].op;
+                }
             }
-            if (dop == IR_EQ || dop == IR_NE || dop == IR_LT || dop == IR_LE
-                || dop == IR_GT || dop == IR_GE
-                || dop == IR_BAND || dop == IR_BOR || dop == IR_BXOR
-                || dop == IR_ADD || dop == IR_SUB || dop == IR_MUL
-                || dop == IR_SHL || dop == IR_SHR || dop == IR_NEG
-                || dop == IR_BNOT || dop == IR_CALL)
-                ret_only[r->a] = 1;
+            if (!adj) {
+                int leaf = 1;
+                for (size_t ci = 0; ci < fn->insts.len && leaf; ci++) {
+                    IROpcode co = fn->insts.data[ci].op;
+                    if (co == IR_CALL || co == IR_ASM) leaf = 0;
+                }
+                if (!leaf) continue;
+                if (dop != IR_BXOR && dop != IR_BAND && dop != IR_BOR
+                    && dop != IR_ADD && dop != IR_SUB)
+                    continue;
+            }
+            int alu_ok = (dop == IR_EQ || dop == IR_NE || dop == IR_LT
+                          || dop == IR_LE || dop == IR_GT || dop == IR_GE
+                          || dop == IR_BAND || dop == IR_BOR || dop == IR_BXOR
+                          || dop == IR_ADD || dop == IR_SUB || dop == IR_MUL
+                          || dop == IR_SHL || dop == IR_SHR || dop == IR_NEG
+                          || dop == IR_BNOT || dop == IR_CALL);
+            if (!has_br_table && !alu_ok) continue;
+            ret_only[r->a] = 1;
+            if (!has_br_table) {
+                IRValue chain[16];
+                int nc = 0;
+                chain[nc++] = r->a;
+                for (int ci = 0; ci < nc; ci++) {
+                    IRValue cv = chain[ci];
+                    int cd = ssa_def[cv];
+                    if (cd < 0) continue;
+                    const IRInst *di = &fn->insts.data[cd];
+                    IROpcode co = di->op;
+                    if (co != IR_BXOR && co != IR_BAND && co != IR_BOR
+                        && co != IR_ADD && co != IR_SUB && co != IR_MUL
+                        && co != IR_SHL && co != IR_SHR && co != IR_NEG
+                        && co != IR_BNOT)
+                        continue;
+                    IRValue ops[2] = { di->a, di->b };
+                    int nop = (co == IR_NEG || co == IR_BNOT) ? 1 : 2;
+                    for (int oi = 0; oi < nop; oi++) {
+                        IRValue ov = ops[oi];
+                        if (ov < 0 || ov >= nvals_f || ov == cv) continue;
+                        if (ssa_def[ov] < 0) continue;
+                        if (fn->insts.data[ssa_def[ov]].op == IR_CONST)
+                            continue;
+                        int opost = 0, only = 1;
+                        for (size_t k = (size_t)ssa_def[ov] + 1;
+                             k < fn->insts.len; k++) {
+                            if (skip_body[k] || fused_skip[k]) continue;
+                            const IRInst *u = &fn->insts.data[k];
+                            if (u->op == IR_LABEL || u->op == IR_BR
+                                || u->op == IR_DBG_VALUE)
+                                continue;
+                            int hit = 0;
+                            if (u->op != IR_ADDR && u->a == ov) hit = 1;
+                            if (u->op != IR_CBR && u->op != IR_CALL
+                                && u->op != IR_ASM && u->b == ov)
+                                hit = 1;
+                            if (u->op == IR_SELECT && u->c == ov) hit = 1;
+                            if (!hit) continue;
+                            opost++;
+                            if ((int)k != cd) only = 0;
+                        }
+                        if (opost == 1 && only && nc < 16) {
+                            ret_only[ov] = 1;
+                            chain[nc++] = ov;
+                        }
+                    }
+                }
+            }
         }
         for (size_t uj = 0; uj + 3 < fn->insts.len; uj++) {
             if (skip_body[uj] || fused_skip[uj]) continue;
@@ -11534,21 +11629,30 @@ int sc;
                 dr = (ra && inst->dst >= 0 && inst->dst < ra->num_values)
                      ? ra->reg[inst->dst] : -1;
             }
-            int leave_in_rax = (inst->dst >= 0 && inst->dst < nvals_f
-                                && ret_only[inst->dst]
-                                && (inst->op == IR_ADD || inst->op == IR_SUB
-                                    || inst->op == IR_BAND || inst->op == IR_BOR
-                                    || inst->op == IR_BXOR || inst->op == IR_MUL
-                                    || inst->op == IR_NEG || inst->op == IR_BNOT
-                                    || inst->op == IR_SHL || inst->op == IR_SHR
-                                    || inst->op == IR_ROL
-                                    || inst->op == IR_EQ || inst->op == IR_NE
-                                    || inst->op == IR_LT || inst->op == IR_LE
-                                    || inst->op == IR_GT || inst->op == IR_GE));
+            int leave_in_rax = 0;
+            if (inst->dst >= 0 && inst->dst < nvals_f && ret_only[inst->dst]
+                && (inst->op == IR_ADD || inst->op == IR_SUB
+                    || inst->op == IR_BAND || inst->op == IR_BOR
+                    || inst->op == IR_BXOR || inst->op == IR_MUL
+                    || inst->op == IR_NEG || inst->op == IR_BNOT
+                    || inst->op == IR_SHL || inst->op == IR_SHR
+                    || inst->op == IR_ROL
+                    || inst->op == IR_EQ || inst->op == IR_NE
+                    || inst->op == IR_LT || inst->op == IR_LE
+                    || inst->op == IR_GT || inst->op == IR_GE)) {
+                if (ssa_def[inst->dst] == (int)j)
+                    leave_in_rax = 1;
+                else if (rax_holder < 0
+                         && (inst->op == IR_ADD || inst->op == IR_SUB))
+                    leave_in_rax = 1;
+            }
+            g_rax_holder = rax_holder;
             if (leave_in_rax)
                 dr = REG_RAX;
             else if (inst->op != IR_RETURN && inst->op != IR_CBR
-                     && !((inst->op == IR_ADD || inst->op == IR_SUB)
+                     && inst->op != IR_ADD && inst->op != IR_SUB
+                     && !((inst->op == IR_BAND || inst->op == IR_BOR
+                           || inst->op == IR_BXOR)
                           && (rax_holder == inst->a || rax_holder == inst->b))) {
                 if (rax_holder >= 0) {
                     int h = gp_home(ra, rax_holder);
@@ -16230,9 +16334,12 @@ int add_r;
             case IR_DBG_VALUE:
                 break;
             }
-            if (leave_in_rax)
+            if (leave_in_rax) {
                 rax_holder = inst->dst;
+                g_rax_holder = rax_holder;
+            }
         }
+        g_rax_holder = -1;
         for (int si = 0; si < nx87_stubs; si++) {
             X87FlushStub *st = &x87_stubs[si];
             size_t stub_off = out->text.len;
