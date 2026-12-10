@@ -15891,20 +15891,29 @@ static int opt_iv_to_pointer(IRFunction *fn) {
                             IRValue oth = side ? ad->a : ad->b;
                             if (cand < 0 || cand >= nv || udef[cand] < 0) continue;
                             IRInst *m = &fn->insts.data[udef[cand]];
-                            if (m->op != IR_MUL || m->width != 8 || def_cnt[cand] != 1)
-                                continue;
                             int64_t scale = 0;
                             IRValue idx = -1;
-                            if (m->b >= 0 && m->b < nv && is_const[m->b]
-                                && (cval[m->b] == 4 || cval[m->b] == 8)) {
-                                scale = cval[m->b]; idx = m->a;
-                            } else if (m->a >= 0 && m->a < nv && is_const[m->a]
-                                       && (cval[m->a] == 4 || cval[m->a] == 8)) {
-                                scale = cval[m->a]; idx = m->b;
+                            IRInst *ex = ((void*)0);
+                            if (m->op == IR_MUL && m->width == 8 && def_cnt[cand] == 1) {
+                                if (m->b >= 0 && m->b < nv && is_const[m->b]
+                                    && (cval[m->b] == 1 || cval[m->b] == 4
+                                        || cval[m->b] == 8)) {
+                                    scale = cval[m->b]; idx = m->a;
+                                } else if (m->a >= 0 && m->a < nv && is_const[m->a]
+                                           && (cval[m->a] == 1 || cval[m->a] == 4
+                                               || cval[m->a] == 8)) {
+                                    scale = cval[m->a]; idx = m->b;
+                                } else continue;
+                                if (idx < 0 || idx >= nv || udef[idx] < 0) continue;
+                                ex = &fn->insts.data[udef[idx]];
+                            } else if ((m->op == IR_SEXT || m->op == IR_ZEXT)
+                                       && m->imm == 4 && m->width == 8
+                                       && def_cnt[cand] == 1) {
+                                scale = 1;
+                                idx = cand;
+                                ex = m;
                             } else continue;
-                            if (idx < 0 || idx >= nv || udef[idx] < 0) continue;
-                            IRInst *ex = &fn->insts.data[udef[idx]];
-                            if ((ex->op != IR_SEXT && ex->op != IR_ZEXT)
+                            if (!ex || (ex->op != IR_SEXT && ex->op != IR_ZEXT)
                                 || ex->imm != 4 || ex->width != 8) continue;
                             IRValue ix = ex->a;
                             for (int hop = 0; hop < 3 && ix >= 0 && ix < nv
@@ -16027,12 +16036,17 @@ static int opt_iv_to_pointer(IRFunction *fn) {
                                     }
                                     opt_push_inst(&out, opt_make_inst(xo, e0, ivsrc, -1, 4,
                                                                       8, (xo == IR_ZEXT), 0, loc));
-                                    opt_push_inst(&out, opt_make_inst(IR_CONST, c_sc, -1, -1,
-                                                                      scale, 8, 1, 0, loc));
-                                    opt_push_inst(&out, opt_make_inst(IR_MUL, mul0, e0, c_sc, 0,
-                                                                      8, 1, 0, loc));
-                                    opt_push_inst(&out, opt_make_inst(IR_ADD, addr0, buse, mul0, 0,
-                                                                      8, 1, 0, loc));
+                                    if (scale == 1) {
+                                        opt_push_inst(&out, opt_make_inst(IR_ADD, addr0, buse, e0, 0,
+                                                                          8, 1, 0, loc));
+                                    } else {
+                                        opt_push_inst(&out, opt_make_inst(IR_CONST, c_sc, -1, -1,
+                                                                          scale, 8, 1, 0, loc));
+                                        opt_push_inst(&out, opt_make_inst(IR_MUL, mul0, e0, c_sc, 0,
+                                                                          8, 1, 0, loc));
+                                        opt_push_inst(&out, opt_make_inst(IR_ADD, addr0, buse, mul0, 0,
+                                                                          8, 1, 0, loc));
+                                    }
                                     opt_push_inst(&out, opt_make_inst(IR_COPY, phi_p, addr0, -1, 0,
                                                                       8, 1, 0, loc));
                                     continue;
@@ -16315,7 +16329,7 @@ static int opt_lftr_to_pointer(IRFunction *fn) {
                     continue;
                 } else continue;
                 int w = opt_val_width(fn, cp->dst);
-                if (w == 8 && (st == 4 || st == 8)) {
+                if (w == 8 && (st == 1 || st == 4 || st == 8)) {
                     ptr = cp->dst; pstep = st; ptr_copy = i;
                 } else if (w == 4 && st == 1 && !countdown) {
                     idx = cp->dst; idx_copy = i;
