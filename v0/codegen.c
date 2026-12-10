@@ -3853,7 +3853,7 @@ static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
         if (ph >= 0 && ph < 16)
             emit_lea_reg_disp(b, dst_reg, ph, (int32_t)ra->remat_imm[v], 8);
     } else if (ra->remat && ra->remat[v] == 3) {
-        emit_load_disp(b, dst_reg, REG_RBP, (int)ra->remat_imm[v], 4, 1);
+        emit_load_disp(b, dst_reg, REG_RBP, (int)ra->remat_imm[v], 8, 1);
     } else if (ra->remat && ra->remat[v]) {
         if (ra->remat[v] <= 4)
             emit_mov_imm32(b, dst_reg, (int32_t)ra->remat_imm[v]);
@@ -8314,6 +8314,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (nparams > 4) stack_params = 1;
         } else {
             int gi = 0, xi = 0;
+            int scalar_stack = 0;
             for (int p = 0; p < nparams; p++) {
                 const IRInst *pi = &fn->insts.data[p];
                 int is_ld = (pi->dst >= 0 && pi->dst < fn->next_value_id &&
@@ -8332,8 +8333,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                 } else {
                     if (gi < 6) gi++;
+                    else scalar_stack = 1;
                 }
             }
+            if (scalar_stack)
+                stack_params = 2;
         }
         int has_calls = 0;
         int has_even_stack_call = 0;
@@ -8371,6 +8375,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if ((ns & 1) == 0) has_even_stack_call = 1;
             }
         }
+        if (stack_params == 2)
+            stack_params = has_calls ? 1 : 0;
         if (!fn->is_naked && !want_debug && !fn->has_dyn_alloca && !fn->is_variadic
             && !fn->needs_apply && !fn->needs_apply_args
             && ld_area == 0
