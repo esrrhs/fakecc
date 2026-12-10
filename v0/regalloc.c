@@ -1493,6 +1493,9 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                 case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
                     b_ok = 1;
                     break;
+                case IR_STORE: case IR_STORE_PTR:
+                    b_ok = 1;
+                    break;
                 case IR_SHL: case IR_SHR: case IR_ROL:
                     if (in->b >= 0 && in->b < nv && cand[in->b]
                         && cval[in->b] >= 0 && cval[in->b] < 64)
@@ -1527,7 +1530,9 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                     cand[in->call_callee] = 0;
                 for (int k = 0; k < in->call_nargs; k++) {
                     IRValue av = in->call_args[k];
-                    if (av >= 0 && av < nv) cand[av] = 0;
+                    if (av < 0 || av >= nv) continue;
+                    if (cand[av]) continue;
+                    cand[av] = 0;
                 }
             }
         }
@@ -3559,11 +3564,14 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         int any = 0;
         for (int v = 0; v < nv; v++) {
             if (colors[v] >= 0 || v >= fn->next_value_id) continue;
-            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)) continue;
             int di = def_at[v];
             if (di < 0) continue;
             const IRInst *d = &fn->insts.data[di];
             if (d->op != IR_CONST || d->is_float || d->dst != v) continue;
+            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)
+                && !(ra_pinned_alloca_skip && v < ra_pinned_alloca_nv
+                     && ra_pinned_alloca_skip[v]))
+                continue;
             if (!remat) {
                 remat = xmalloc((size_t)nv);
                 remat_imm = xmalloc((size_t)nv * sizeof(int64_t));

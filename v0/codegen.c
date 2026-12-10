@@ -8657,6 +8657,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         int *fused_cmp_mem_off = xmalloc(ninst_f * sizeof(int));
         int *fused_ovf_at = xmalloc(ninst_f * sizeof(int));
         int *alu_setcc_at = xmalloc(ninst_f * sizeof(int));
+        int *alu_cbr_at = xmalloc(ninst_f * sizeof(int));
         int *alu_mem_off = xmalloc(ninst_f * sizeof(int));
         char *alu_mem_side = xmalloc(ninst_f);
         char *ovf_keep_flags = xmalloc(ninst_f);
@@ -8685,6 +8686,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             fused_cmp_mem_off[uj] = 0;
             fused_ovf_at[uj] = -1;
             alu_setcc_at[uj] = -1;
+            alu_cbr_at[uj] = -1;
             alu_mem_off[uj] = 0;
             alu_mem_side[uj] = 0;
             carry_hi_at[uj] = -1;
@@ -8998,7 +9000,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int64_t immv = 0;
             int found = 0;
             for (int depth = 0; depth < 4 && cur >= 0 && cur < nvals_f; depth++) {
-                if (ssa_uses_f[cur] != 1) break;
                 if (!value_unique_def(fn, cur)) break;
                 int di = ssa_def[cur];
                 if (di < 0 || skip_body[di] || fused_skip[di]) break;
@@ -9016,10 +9017,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         else if (st->width == 1) immv = (int64_t)(int8_t)immv;
                     }
                     if (!imm_fits_i32(immv)) break;
-                    skip_chain[nskip++] = di;
+                    if (ssa_uses_f[cur] == 1)
+                        skip_chain[nskip++] = di;
                     found = 1;
                     break;
                 }
+                if (ssa_uses_f[cur] != 1) break;
                 if ((d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
                      || d->op == IR_TRUNC)
                     && d->a >= 0) {
@@ -9029,7 +9032,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 break;
             }
-            if (!found || nskip < 1) continue;
+            if (!found) continue;
             store_imm[uj] = 1;
             for (int k = 0; k < nskip; k++)
                 fused_skip[skip_chain[k]] = 1;
@@ -9602,6 +9605,59 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 mark_reg(needed, ssa_uses_f, nvals_f, alu->b);
             if (cmp->b >= 0 && cmp->b < nvals_f && raw_uses[cmp->b] == 1)
                 needed[cmp->b] = 0;
+        }
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            const IRInst *cb = &fn->insts.data[uj];
+            if (cb->op != IR_CBR || skip_body[uj] || fused_skip[uj]) continue;
+            if (cb->a < 0 || cb->a >= nvals_f || raw_uses[cb->a] != 1) continue;
+            if (ssa_def[cb->a] < 0) continue;
+            int ci = ssa_def[cb->a];
+            if (skip_body[ci]) continue;
+            if (fused_skip[ci] && fused_cmp_at[uj] != ci) continue;
+            const IRInst *cmp = &fn->insts.data[ci];
+            if (cmp->op != IR_EQ && cmp->op != IR_NE) continue;
+            int64_t zimm = 0;
+            if (!ssa_const_imm(fn, ssa_def, cmp->b, &zimm) || zimm != 0)
+                continue;
+            if (cmp->a < 0 || cmp->a >= nvals_f || ssa_def[cmp->a] < 0)
+                continue;
+            int ai = ssa_def[cmp->a];
+            for (int peel = 0; peel < 4 && ai >= 0; peel++) {
+                if (skip_body[ai] || fused_skip[ai]) break;
+                const IRInst *pe = &fn->insts.data[ai];
+                if (pe->op == IR_COPY && pe->dst == cmp->a && pe->a == cmp->a
+                    && pe->a >= 0 && ssa_def[pe->a] >= 0
+                    && ssa_def[pe->a] < ai) {
+                    ai = ssa_def[pe->a];
+                    continue;
+                }
+                break;
+            }
+            if (ai < 0 || skip_body[ai] || fused_skip[ai]) continue;
+            const IRInst *alu = &fn->insts.data[ai];
+            if (alu->dst != cmp->a) continue;
+            if (alu->op != IR_ADD && alu->op != IR_SUB) continue;
+            if (alu->is_float) continue;
+            int blocked = 0;
+            for (int k = ai + 1; k < (int)uj; k++) {
+                if (skip_body[k] || fused_skip[k]) continue;
+                const IRInst *m = &fn->insts.data[k];
+                if (m->op == IR_DBG_VALUE || m->op == IR_CONST || m->op == IR_COPY)
+                    continue;
+                if (k == ci) continue;
+                blocked = 1;
+                break;
+            }
+            if (blocked) continue;
+            alu_cbr_at[uj] = ai;
+            fused_skip[ai] = 1;
+            fused_skip[ci] = 1;
+            fused_cmp_at[uj] = -1;
+            mark_reg(needed, ssa_uses_f, nvals_f, alu->a);
+            mark_reg(needed, ssa_uses_f, nvals_f, alu->b);
+            if (cmp->b >= 0 && cmp->b < nvals_f && raw_uses[cmp->b] == 1)
+                needed[cmp->b] = 0;
+            fused_inv_at[uj] = (char)(cmp->op == IR_EQ);
         }
         if (g_codegen_o1_mode) {
             for (size_t uj = 0; uj < fn->insts.len; uj++) {
@@ -10916,6 +10972,24 @@ int cop;
                            || cmpi->a == sel->a || cmpi->a == sel->b;
                 int b_ok = ssa_const_imm_chain(fn, ssa_def, cmpi->b, &ignore)
                            || cmpi->b == sel->a || cmpi->b == sel->b;
+                if (!a_ok || !b_ok) {
+                    IRValue arms[2];
+                    arms[0] = sel->a;
+                    arms[1] = sel->b;
+                    for (int ai = 0; ai < 2; ai++) {
+                        IRValue av = arms[ai];
+                        if (av < 0 || av >= nvals_f || ssa_def[av] < 0)
+                            continue;
+                        if (!value_unique_def(fn, av)) continue;
+                        const IRInst *arm = &fn->insts.data[ssa_def[av]];
+                        if (!a_ok && (arm->a == cmpi->a || arm->b == cmpi->a
+                                      || arm->c == cmpi->a))
+                            a_ok = 1;
+                        if (!b_ok && (arm->a == cmpi->b || arm->b == cmpi->b
+                                      || arm->c == cmpi->b))
+                            b_ok = 1;
+                    }
+                }
                 if (!a_ok || !b_ok) continue;
             }
             fused_cmp_at[uj] = ci;
@@ -11248,6 +11322,11 @@ int cop;
                     }
                 } else if (inst->dst >= 0 && inst->dst < nvals_f
                            && ret_only[inst->dst]) {
+                    break;
+                } else if (ra && inst->dst >= 0 && inst->dst < ra->num_values
+                           && ra->remat && ra->remat[inst->dst]
+                           && (dr < 0 || dr == REG_RSP)
+                           && ra->spill_slot[inst->dst] < 0) {
                     break;
                 } else if (dr >= 0) {
                     if (inst->width > 0 && inst->width <= 4)
@@ -13714,7 +13793,16 @@ int cop;
             }
             case IR_CBR: {
                 uint8_t cc = 0x85;
-                if (fused_ovf_at[j] >= 0) {
+                if (alu_cbr_at[j] >= 0) {
+                    const IRInst *alu = &fn->insts.data[alu_cbr_at[j]];
+                    int ah = gp_home(ra, alu->dst);
+                    int dest = (ah >= 0 && ah != REG_RSP) ? ah : REG_RAX;
+                    isel_arith(&out->text, alu, fn, ssa_def, ra, alloca_off,
+                               dest, 0, 1 );
+                    if (ah < 0)
+                        spill_if_needed(&out->text, alu->dst, dest, ra);
+                    cc = fused_inv_at[j] ? 0x84 : 0x85 ;
+                } else if (fused_ovf_at[j] >= 0) {
                     const IRInst *ovf = &fn->insts.data[fused_ovf_at[j]];
                     cc = ovf->is_unsigned ? 0x82 : 0x80 ;
                 } else if (fused_test_at[j] >= 0) {
@@ -16006,6 +16094,7 @@ int dreg;
         runtime.free(fused_cmp_mem_off);
         runtime.free(fused_ovf_at);
         runtime.free(alu_setcc_at);
+        runtime.free(alu_cbr_at);
         runtime.free(alu_mem_off);
         runtime.free(alu_mem_side);
         runtime.free(call_store_off);

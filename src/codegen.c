@@ -8875,6 +8875,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         int *fused_ovf_at = xmalloc(ninst_f * sizeof(int));
         /* EQ/NE vs 0 of a sole-use ZF ALU → xor; alu; setcc (no test). */
         int *alu_setcc_at = xmalloc(ninst_f * sizeof(int));
+        /* ADD/SUB sole-use → EQ/NE 0 → CBR: alu; jcc (empty-loop countdown). */
+        int *alu_cbr_at = xmalloc(ninst_f * sizeof(int));
         int *alu_mem_off = xmalloc(ninst_f * sizeof(int));
         char *alu_mem_side = xmalloc(ninst_f); /* 0=none 1=b 2=a */
         char *ovf_keep_flags = xmalloc(ninst_f);
@@ -8903,6 +8905,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             fused_cmp_mem_off[uj] = 0;
             fused_ovf_at[uj] = -1;
             alu_setcc_at[uj] = -1;
+            alu_cbr_at[uj] = -1;
             alu_mem_off[uj] = 0;
             alu_mem_side[uj] = 0;
             carry_hi_at[uj] = -1;
@@ -9243,7 +9246,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int64_t immv = 0;
             int found = 0;
             for (int depth = 0; depth < 4 && cur >= 0 && cur < nvals_f; depth++) {
-                if (ssa_uses_f[cur] != 1) break;
+                /* Intermediate COPY/ZEXT/SEXT/TRUNC must be sole-use so we
+                 * can elide their materialization.  IR_CONST may have other
+                 * uses (ALU imm / call remat); movl $imm still wins. */
                 /* ssa_def keeps the last phi copy.  Folding that constant
                  * stores one predecessor's value on every path. */
                 if (!value_unique_def(fn, cur)) break;
@@ -9268,10 +9273,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         else if (st->width == 1) immv = (int64_t)(int8_t)immv;
                     }
                     if (!imm_fits_i32(immv)) break;
-                    skip_chain[nskip++] = di;
+                    /* Only elide CONST materialization when this store is
+                     * its sole use; otherwise other users still need it. */
+                    if (ssa_uses_f[cur] == 1)
+                        skip_chain[nskip++] = di;
                     found = 1;
                     break;
                 }
+                if (ssa_uses_f[cur] != 1) break;
                 /* COPY / ZEXT / SEXT / TRUNC: unsigned `x = 1` is often
                  * CONST (wide) + TRUNC to the store width.  The stored
                  * bits are the low st->width bytes of the constant, which
@@ -9285,7 +9294,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 break;
             }
-            if (!found || nskip < 1) continue;
+            if (!found) continue;
+            /* nskip may be 0 when the STORE uses a multi-use CONST directly
+             * (other users keep it alive; movl $imm still applies). */
             store_imm[uj] = 1;
             for (int k = 0; k < nskip; k++)
                 fused_skip[skip_chain[k]] = 1;
@@ -9928,6 +9939,66 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 mark_reg(needed, ssa_uses_f, nvals_f, alu->b);
             if (cmp->b >= 0 && cmp->b < nvals_f && raw_uses[cmp->b] == 1)
                 needed[cmp->b] = 0;
+        }
+        /* ADD/SUB → EQ/NE 0 → CBR: keep ZF from the alu and jcc (gcc
+         * empty-loop countdown: sub $1; jne).  Overrides a plain fused_cmp
+         * on the same CBR so we do not re-emit test/cmp. */
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            const IRInst *cb = &fn->insts.data[uj];
+            if (cb->op != IR_CBR || skip_body[uj] || fused_skip[uj]) continue;
+            if (cb->a < 0 || cb->a >= nvals_f || raw_uses[cb->a] != 1) continue;
+            if (ssa_def[cb->a] < 0) continue;
+            int ci = ssa_def[cb->a];
+            if (skip_body[ci]) continue;
+            /* fused_cmp may already have claimed this EQ/NE — take it over. */
+            if (fused_skip[ci] && fused_cmp_at[uj] != ci) continue;
+            const IRInst *cmp = &fn->insts.data[ci];
+            if (cmp->op != IR_EQ && cmp->op != IR_NE) continue;
+            int64_t zimm = 0;
+            if (!ssa_const_imm(fn, ssa_def, cmp->b, &zimm) || zimm != 0)
+                continue;
+            if (cmp->a < 0 || cmp->a >= nvals_f || ssa_def[cmp->a] < 0)
+                continue;
+            int ai = ssa_def[cmp->a];
+            /* Peel identity COPY iv=iv sitting after the latch SUB. */
+            for (int peel = 0; peel < 4 && ai >= 0; peel++) {
+                if (skip_body[ai] || fused_skip[ai]) break;
+                const IRInst *pe = &fn->insts.data[ai];
+                if (pe->op == IR_COPY && pe->dst == cmp->a && pe->a == cmp->a
+                    && pe->a >= 0 && ssa_def[pe->a] >= 0
+                    && ssa_def[pe->a] < ai) {
+                    ai = ssa_def[pe->a];
+                    continue;
+                }
+                break;
+            }
+            if (ai < 0 || skip_body[ai] || fused_skip[ai]) continue;
+            const IRInst *alu = &fn->insts.data[ai];
+            /* Multi-def IVs (countdown `iv = iv - 1`) are fine: ssa_def is
+             * the latch SUB/ADD.  Require that ALU defines the compared value. */
+            if (alu->dst != cmp->a) continue;
+            if (alu->op != IR_ADD && alu->op != IR_SUB) continue;
+            if (alu->is_float) continue;
+            int blocked = 0;
+            for (int k = ai + 1; k < (int)uj; k++) {
+                if (skip_body[k] || fused_skip[k]) continue;
+                const IRInst *m = &fn->insts.data[k];
+                if (m->op == IR_DBG_VALUE || m->op == IR_CONST || m->op == IR_COPY)
+                    continue;
+                if (k == ci) continue;
+                blocked = 1;
+                break;
+            }
+            if (blocked) continue;
+            alu_cbr_at[uj] = ai;
+            fused_skip[ai] = 1;
+            fused_skip[ci] = 1;
+            fused_cmp_at[uj] = -1;
+            mark_reg(needed, ssa_uses_f, nvals_f, alu->a);
+            mark_reg(needed, ssa_uses_f, nvals_f, alu->b);
+            if (cmp->b >= 0 && cmp->b < nvals_f && raw_uses[cmp->b] == 1)
+                needed[cmp->b] = 0;
+            fused_inv_at[uj] = (char)(cmp->op == IR_EQ);
         }
         /* Sole-use ADD+imm consumed only as a call arg (stack or GP reg):
          * skip the early lea(+spill) and rematerialize at the call.  Covers
@@ -11420,9 +11491,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 && cop != IR_GT && cop != IR_GE)
                 continue;
             if (fn->insts.data[ci].is_float) continue;
-            /* A compare operand is only safe to re-read here when it is a
-             * constant or still live as a SELECT input.  Anything else may
-             * have had its register reused after the original compare. */
+            /* A compare operand is safe to re-read when it is a constant, a
+             * SELECT arm value, or an input to the unique def of a SELECT arm
+             * (e.g. CCP `acc+x` arm still holds x for the fused cmp). */
             {
                 int64_t ignore = 0;
                 const IRInst *cmpi = &fn->insts.data[ci];
@@ -11430,6 +11501,24 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                            || cmpi->a == sel->a || cmpi->a == sel->b;
                 int b_ok = ssa_const_imm_chain(fn, ssa_def, cmpi->b, &ignore)
                            || cmpi->b == sel->a || cmpi->b == sel->b;
+                if (!a_ok || !b_ok) {
+                    IRValue arms[2];
+                    arms[0] = sel->a;
+                    arms[1] = sel->b;
+                    for (int ai = 0; ai < 2; ai++) {
+                        IRValue av = arms[ai];
+                        if (av < 0 || av >= nvals_f || ssa_def[av] < 0)
+                            continue;
+                        if (!value_unique_def(fn, av)) continue;
+                        const IRInst *arm = &fn->insts.data[ssa_def[av]];
+                        if (!a_ok && (arm->a == cmpi->a || arm->b == cmpi->a
+                                      || arm->c == cmpi->a))
+                            a_ok = 1;
+                        if (!b_ok && (arm->a == cmpi->b || arm->b == cmpi->b
+                                      || arm->c == cmpi->b))
+                            b_ok = 1;
+                    }
+                }
                 if (!a_ok || !b_ok) continue;
             }
             fused_cmp_at[uj] = ci;
@@ -11823,6 +11912,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 } else if (inst->dst >= 0 && inst->dst < nvals_f
                            && ret_only[inst->dst]) {
                     /* Rematerialize at RETURN (after printf may clobber). */
+                    break;
+                } else if (ra && inst->dst >= 0 && inst->dst < ra->num_values
+                           && ra->remat && ra->remat[inst->dst]
+                           && (dr < 0 || dr == REG_RSP)
+                           && ra->spill_slot[inst->dst] < 0) {
+                    /* Remat-only CONST (pin-skipped / call remat): materialize
+                     * at uses via ensure_reg, not here. */
                     break;
                 } else if (dr >= 0) {
                     if (inst->width > 0 && inst->width <= 4)
@@ -14573,7 +14669,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                  * When the true label is the next instruction, invert the
                  * condition and fall through (gcc -O0 shape). */
                 uint8_t cc = 0x85; /* jne */
-                if (fused_ovf_at[j] >= 0) {
+                if (alu_cbr_at[j] >= 0) {
+                    const IRInst *alu = &fn->insts.data[alu_cbr_at[j]];
+                    int ah = gp_home(ra, alu->dst);
+                    int dest = (ah >= 0 && ah != REG_RSP) ? ah : REG_RAX;
+                    isel_arith(&out->text, alu, fn, ssa_def, ra, alloca_off,
+                               dest, 0, 1 /* need_flags */);
+                    if (ah < 0)
+                        spill_if_needed(&out->text, alu->dst, dest, ra);
+                    cc = fused_inv_at[j] ? 0x84 /* je */ : 0x85 /* jne */;
+                } else if (fused_ovf_at[j] >= 0) {
                     const IRInst *ovf = &fn->insts.data[fused_ovf_at[j]];
                     cc = ovf->is_unsigned ? 0x82 /* jb/jc */ : 0x80 /* jo */;
                 } else if (fused_test_at[j] >= 0) {
@@ -17204,6 +17309,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         free(fused_cmp_mem_off);
         free(fused_ovf_at);
         free(alu_setcc_at);
+        free(alu_cbr_at);
         free(alu_mem_off);
         free(alu_mem_side);
         free(call_store_off);
