@@ -65,6 +65,7 @@ bench/
     ├── opt_reassoc.c # additive reassociation
     ├── opt_sroa.c # SROA
     ├── opt_inline.c # static inlining
+    ├── opt_inline_called_once.c # inline a large static function called once
     ├── opt_peephole.c # peephole folds
     ├── opt_cfg.c # CFG simplify
     ├── opt_dse.c # dead store elimination

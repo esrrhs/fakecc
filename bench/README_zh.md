@@ -63,6 +63,7 @@ bench/
     ├── opt_reassoc.c # 加法重结合
     ├── opt_sroa.c # SROA
     ├── opt_inline.c # 静态内联
+    ├── opt_inline_called_once.c # 内联只被调用一次的较大静态函数
     ├── opt_peephole.c # 窥孔优化
     ├── opt_cfg.c # CFG 简化
     ├── opt_dse.c # 死存储删除

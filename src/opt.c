@@ -1447,10 +1447,15 @@ static void opt_inline_module(IRModule *ir) {
                               || (sz <= 800 && cc <= 4)
                               || (sz <= 1200 && cc <= 2 && has_brt);
                 } else {
+                    /* GCC -O1 enables -finline-functions-called-once
+                     * (max-inline-functions-called-once-insns = 4000): a static
+                     * function with a single call site is inlined even when it
+                     * is larger than the small-function limits. */
                     ok_size = (sz <= 40)
                               || (sz <= 120 && cc <= 8)
                               || (sz <= 200 && cc <= 3)
-                              || (sz <= 380 && cc <= 2 && has_brt);
+                              || (sz <= 380 && cc <= 2 && has_brt)
+                              || (cc == 1 && sz <= 4000);
                 }
                 if (!ok_size) continue;
                 int ret_mode = 0;
