@@ -16803,7 +16803,13 @@ static int opt_layout_band_fallthrough(IRFunction *fn) {
             header_has_extra = 1;
             break;
         }
-        int want_true_fall = (m > 1) || !header_has_extra;
+        int pre_has_call = 0, post_has_call = 0;
+        for (size_t hx = pre->start; hx < pre->end; hx++)
+            if (fn->insts.data[hx].op == IR_CALL) { pre_has_call = 1; break; }
+        for (size_t hx = post->start; hx < post->end; hx++)
+            if (fn->insts.data[hx].op == IR_CALL) { post_has_call = 1; break; }
+        int both_call = pre_has_call && post_has_call;
+        int want_true_fall = both_call ? 0 : ((m > 1) || !header_has_extra);
         int true_is_fall = (post_i == ti);
         if (want_true_fall == true_is_fall) continue;
         IRInstArray out;

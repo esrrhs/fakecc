@@ -17093,11 +17093,12 @@ static int opt_retarget_dying_operand_def(IRFunction *fn) {
 
 /* Prefer fallthrough after CBR(BAND(x,m)) the way gcc -O1 lays out
  * latch-duplicated diamonds. Shape: [pre][header][post][exit].
- * Rare masks: nonzero/common falls through (`test $m; je rare`).
- * Parity (m==1): if the header only bit-tests (ifconv), nonzero/odd
- * falls through (`test $1; je even`); if the header also materializes a
- * shared secondary (i*3 lea — phiopt/compare-elim), even/false falls
- * through (`test $1; jne odd`).
+ * Rare masks (no calls): nonzero/common falls through (`test $m; je rare`).
+ * Parity (m==1, no calls): bit-test-only headers want odd fallthrough
+ * (`test $1; je even`); header with shared secondary wants even fallthrough.
+ * When BOTH arms contain a CALL (shrink_wrap / reorder_blocks), gcc puts
+ * the nonzero/true arm above with `jne` and the zero arm as fallthrough
+ * (`test; jne common` / `test $1; jne odd`), latch on the taken arm.
  * Swap arms when fallthrough polarity mismatches that preference.
  */
 static int opt_layout_band_fallthrough(IRFunction *fn) {
@@ -17205,7 +17206,8 @@ static int opt_layout_band_fallthrough(IRFunction *fn) {
         }
 
         /* Header extras beyond the bit-test (e.g. MUL/ADD for shared lea)
-         * decide parity polarity; rare masks always want nonzero fallthrough. */
+         * decide parity polarity; rare masks want nonzero fallthrough unless
+         * both arms call (then gcc keeps nonzero as the taken/above arm). */
         int header_has_extra = 0;
         for (size_t hx = hb->start; hx < hb->end; hx++) {
             const IRInst *x = &fn->insts.data[hx];
@@ -17219,7 +17221,13 @@ static int opt_layout_band_fallthrough(IRFunction *fn) {
             header_has_extra = 1;
             break;
         }
-        int want_true_fall = (m > 1) || !header_has_extra;
+        int pre_has_call = 0, post_has_call = 0;
+        for (size_t hx = pre->start; hx < pre->end; hx++)
+            if (fn->insts.data[hx].op == IR_CALL) { pre_has_call = 1; break; }
+        for (size_t hx = post->start; hx < post->end; hx++)
+            if (fn->insts.data[hx].op == IR_CALL) { post_has_call = 1; break; }
+        int both_call = pre_has_call && post_has_call;
+        int want_true_fall = both_call ? 0 : ((m > 1) || !header_has_extra);
         int true_is_fall = (post_i == ti);
         if (want_true_fall == true_is_fall) continue;
         IRInstArray out;
