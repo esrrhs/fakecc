@@ -11182,6 +11182,53 @@ static int opt_phiopt(IRFunction *fn) {
         changed = 1;
         break;
     }
+    if (!changed) {
+        char *is_const = xmalloc((size_t)nv);
+        int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+        opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            IRInst *sel = &fn->insts.data[i];
+            if (sel->op != IR_SELECT || sel->is_float) continue;
+            if (sel->a < 0 || sel->b < 0 || sel->c < 0) continue;
+            if (sel->a >= nv || sel->b >= nv || sel->c >= nv) continue;
+            IRValue cv = sel->c;
+            for (int hop = 0; hop < 4 && cv >= 0 && cv < nv && udef[cv] >= 0; hop++) {
+                IRInst *d = &fn->insts.data[udef[cv]];
+                if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                    || d->op == IR_TRUNC) {
+                    cv = d->a;
+                    continue;
+                }
+                break;
+            }
+            if (cv < 0 || cv >= nv || udef[cv] < 0) continue;
+            IRInst *cmp = &fn->insts.data[udef[cv]];
+            if (cmp->op != IR_EQ || cmp->is_float) continue;
+            IRValue ca = cmp->a, cb = cmp->b;
+            IRValue ta = sel->a, tb = sel->b;
+            for (int hop = 0; hop < 4 && ta >= 0 && ta < nv && udef[ta] >= 0; hop++) {
+                IRInst *d = &fn->insts.data[udef[ta]];
+                if (d->op != IR_COPY) break;
+                ta = d->a;
+            }
+            for (int hop = 0; hop < 4 && tb >= 0 && tb < nv && udef[tb] >= 0; hop++) {
+                IRInst *d = &fn->insts.data[udef[tb]];
+                if (d->op != IR_COPY) break;
+                tb = d->a;
+            }
+            IRValue keep = -1;
+            if (ta == ca && tb == cb) keep = cb;
+            else if (ta == cb && tb == ca) keep = ca;
+            if (keep < 0) continue;
+            sel->op = IR_COPY;
+            sel->a = keep;
+            sel->b = -1;
+            sel->c = -1;
+            changed = 1;
+            break;
+        }
+        runtime.free(is_const); runtime.free(cval);
+    }
     runtime.free(def_cnt); runtime.free(udef);
     cfg_free(&cfg);
     return changed;
@@ -15540,6 +15587,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (g_opt_o2_mode && opt_correlate_switch(fn))
             scalar_opt_o1(fn);
         if (opt_compare_elim(fn))
+            scalar_opt_o1(fn);
+        if (opt_phiopt(fn))
             scalar_opt_o1(fn);
         if (opt_bit_disjoint_add(fn))
             scalar_opt_o1(fn);
