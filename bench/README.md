@@ -68,6 +68,7 @@ bench/
     ├── opt_inline_called_once.c # inline a large static function called once
     ├── opt_unused_param_copy.c # skip prologue copy of an unread incoming parameter
     ├── opt_agg_ret_const.c # rematerialize a constant aggregate-return low half into rax
+    ├── opt_licm_pure_call.c # hoist invariant pure call / static fp devirtualize
     ├── opt_agg_copy.c # bypass a temporary aggregate copy through a local
     ├── opt_peephole.c # peephole folds
     ├── opt_cfg.c # CFG simplify
@@ -78,7 +79,7 @@ bench/
 ```
 
 ```bash
-# host fakecc (60 microbenchmarks + selfhost -O0 compiler benchmark)
+# host fakecc (79 microbenchmarks + selfhost -O0 compiler benchmark)
 bash bench/run_bench.sh ./build/fakecc
 
 # enforce red-line thresholds (-O0 geomean <= 1.15x, -O1/-O2 geomean <= 4.00x, selfhost -O0 <= 1.15x)
