@@ -82,7 +82,10 @@ bench/
     ├── opt_ipa_modref.c # IPA modref load forwarding across a pure call
     ├── opt_jump_tables.c # dense switch jump table
     ├── opt_fp_fold.c # FP constant/pointer-load folds into SSE memory operands
-    └── opt_fp_const_reuse.c # dominating FP constant reuse
+    ├── opt_fp_const_reuse.c # dominating FP constant reuse
+    ├── opt_funcse.c # pure static call CSE
+    ├── opt_bit_tests.c # bit-test SELECT (test $imm)
+    └── opt_tree_ch.c # latch compare fusion (header-copy shape)
 ```
 
 ```bash

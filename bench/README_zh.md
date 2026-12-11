@@ -80,7 +80,10 @@ bench/
     ├── opt_ipa_modref.c # IPA modref 跨纯调用载入转发
     ├── opt_jump_tables.c # 稠密 switch 跳转表
     ├── opt_fp_fold.c # FP 常量/指针载入折进 SSE 内存操作数
-    └── opt_fp_const_reuse.c # 支配 FP 常量复用
+    ├── opt_fp_const_reuse.c # 支配 FP 常量复用
+    ├── opt_funcse.c # 纯静态调用 CSE
+    ├── opt_bit_tests.c # SELECT 位测试 (test $imm)
+    └── opt_tree_ch.c # 锁存比较融合 (header-copy 形状)
 ```
 
 ```bash
