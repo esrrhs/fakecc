@@ -11512,12 +11512,36 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     continue;
                 if (ex->op == IR_ZEXT) {
                     int src_w = (int)ex->imm;
-                    if ((src_w == 1 || src_w == 2) && dem[ex->dst] <= src_w)
+                    /* Paired with a mask_nop TRUNC below, eliding here
+                     * too would keep the source's garbage high bits. */
+                    int src_trunc_nop = 0;
+                    if (ex->a >= 0 && ex->a < nvals_f
+                        && ssa_def[ex->a] >= 0
+                        && (size_t)ssa_def[ex->a] < ninst_f
+                        && fn->insts.data[ssa_def[ex->a]].op == IR_TRUNC
+                        && mask_nop[ssa_def[ex->a]])
+                        src_trunc_nop = 1;
+                    if ((src_w == 1 || src_w == 2) && dem[ex->dst] <= src_w
+                        && !src_trunc_nop)
                         mask_nop[uj] = 1;
                 } else if (ex->op == IR_TRUNC && ex->is_unsigned) {
+                    /* Same pairing in the ZEXT-after-TRUNC block above:
+                     * if a sole-use ZEXT of this TRUNC is already elided
+                     * expecting our mask, keep the mask. */
+                    int zext_elided = 0;
+                    if (raw_uses[ex->dst] == 1) {
+                        for (size_t ui = 0; ui < fn->insts.len; ui++) {
+                            const IRInst *u = &fn->insts.data[ui];
+                            if (u->op == IR_ZEXT && u->a == ex->dst
+                                && mask_nop[ui]) {
+                                zext_elided = 1;
+                                break;
+                            }
+                        }
+                    }
                     if ((ex->width == 1 || ex->width == 2)
                         && (int)ex->imm != ex->width
-                        && dem[ex->dst] <= ex->width)
+                        && dem[ex->dst] <= ex->width && !zext_elided)
                         mask_nop[uj] = 1;
                 }
             }
