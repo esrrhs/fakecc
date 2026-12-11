@@ -76,7 +76,13 @@ bench/
     ├── opt_dse.c # dead store elimination
     ├── opt_rotate.c # loop rotation
     ├── opt_unroll.c # loop unroll
-    └── opt_constfold.c # constant folding
+    ├── opt_constfold.c # constant folding
+    ├── opt_slsr.c # straight-line strength reduction
+    ├── opt_builtin_dce.c # builtin call DCE/CSE (popcount/clz)
+    ├── opt_ipa_modref.c # IPA modref load forwarding across a pure call
+    ├── opt_jump_tables.c # dense switch jump table
+    ├── opt_fp_fold.c # FP constant/pointer-load folds into SSE memory operands
+    └── opt_fp_const_reuse.c # dominating FP constant reuse
 ```
 
 ```bash

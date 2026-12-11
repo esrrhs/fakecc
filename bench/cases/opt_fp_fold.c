@@ -22,7 +22,8 @@ __attribute__((noinline)) long long work(double *p, double x) {
 
 int main(void) {
     double v = 3.25;
-    runtime.printf("opt_fp_fold %lld %lld\n", work(&v, 1.0),
+    long long r = work(&v, 1.0);
+    runtime.printf("opt_fp_fold %lld %lld\n", r,
                    (long long)(v * 1000.0));
     return 0;
 }

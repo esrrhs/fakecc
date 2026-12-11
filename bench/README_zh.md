@@ -74,7 +74,13 @@ bench/
     ├── opt_dse.c # 死存储删除
     ├── opt_rotate.c # 循环旋转
     ├── opt_unroll.c # 循环展开
-    └── opt_constfold.c # 常量折叠
+    ├── opt_constfold.c # 常量折叠
+    ├── opt_slsr.c # 直线强度约减
+    ├── opt_builtin_dce.c # 内建调用 DCE/CSE (popcount/clz)
+    ├── opt_ipa_modref.c # IPA modref 跨纯调用载入转发
+    ├── opt_jump_tables.c # 稠密 switch 跳转表
+    ├── opt_fp_fold.c # FP 常量/指针载入折进 SSE 内存操作数
+    └── opt_fp_const_reuse.c # 支配 FP 常量复用
 ```
 
 ```bash
