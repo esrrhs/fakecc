@@ -4781,6 +4781,20 @@ static size_t emit_sse_load_rip(Buffer *b, int dst, int is_float) {
 /* Materialize a float/double constant into xmm_dst.
  * +0.0 uses pxor.  Other constants load from .rodata with movss/movsd
  * [rip+disp], matching gcc -O1 (one instruction, and %rax is not clobbered). */
+
+/* +0.0 float/double constant, possibly reached through copies. */
+static int value_is_plus_zero_fp(const IRFunction *fn, const int *ssa_def, int v) {
+    for (int hop = 0; hop < 4; hop++) {
+        if (!ssa_def || v < 0 || v >= fn->next_value_id || ssa_def[v] < 0) return 0;
+        const IRInst *d = &fn->insts.data[ssa_def[v]];
+        if (d->op == IR_COPY && d->a >= 0) { v = d->a; continue; }
+        if (d->op != IR_CONST || !d->is_float) return 0;
+        if (d->width == 16) return 0;
+        return d->float_imm == 0;
+    }
+    return 0;
+}
+
 static void emit_float_const(Buffer *b, EmitModule *out, int xmm_dst,
                              int64_t bits, int is_float) {
     /* +0.0: pxor xmm, xmm (gcc -O0).  Avoids movabs+movq. */
@@ -14579,6 +14593,29 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     /* long double constant: loaded from .rodata at each use
                      * via fldt .LC(%rip).  No frame materialization. */
                 } else if (inst->is_float) {
+                    /* +0.0 whose every use is a memory store is written as
+                     * movq/movl $0 there, so the pxor is dead. */
+                    if (inst->float_imm == 0 && inst->dst >= 0 && (inst->width == 4 || inst->width == 8)) {
+                        int uses = 0, store_uses = 0;
+                        for (size_t ui = 0; ui < fn->insts.len; ui++) {
+                            const IRInst *u = &fn->insts.data[ui];
+                            if (u->op == IR_DBG_VALUE) continue;
+                            int hit = 0;
+                            if (u->a == inst->dst) hit = 1;
+                            if (u->b == inst->dst && u->op != IR_CBR) hit = 1;
+                            if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == inst->dst) hit = 1;
+                            if (u->op == IR_CALL || u->op == IR_ASM) {
+                                for (int k = 0; k < u->call_nargs; k++)
+                                    if (u->call_args[k] == inst->dst) hit = 1;
+                            }
+                            if (!hit) continue;
+                            uses++;
+                            if ((u->op == IR_STORE_PTR || u->op == IR_STORE) && u->b == inst->dst)
+                                store_uses++;
+                        }
+                        if (uses > 0 && uses == store_uses)
+                            break;
+                    }
                     /* Float constant: bit pattern in float_imm.  Materialize via
                      * RAX (movabs) then movq into the XMM file. */
                     if (dr >= 0) {
@@ -17066,6 +17103,30 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         emit_modrm(&out->text, 0, 7, REG_RCX & 7);
                     }
                     x87_note_pop(&x87); /* fstpt popped */
+                } else if (value_is_float_class(fn, inst->b)
+                           && (inst->width == 4 || inst->width == 8)
+                           && value_is_plus_zero_fp(fn, ssa_def, inst->b)
+                           && (folded || (af_kind == AF_NONE && rip_sym < 0 && tls_sym < 0)
+                               || af_kind == AF_RBP_IDX)) {
+                    /* +0.0 stored to memory is movq/movl $0, not pxor+movs. */
+                    if (folded)
+                        emit_store_imm_disp(&out->text, REG_RBP, 0, ptr_off, inst->width);
+                    else if (af_kind == AF_RBP_IDX) {
+                        int idx_r = af_idx >= 0 ? ensure_index(&out->text, af_idx, ra) : -1;
+                        if (af_idx >= 0) {
+                            /* No immediate SIB store helper: keep the XMM path. */
+                            int src_xmm = XMM_SCRATCH0;
+                            int br_xmm = (ra_xmm && inst->b >= 0 && inst->b < ra_xmm->num_values)
+                                         ? ra_xmm->reg[inst->b] : -1;
+                            if (br_xmm >= 0 && br_xmm < 16) src_xmm = br_xmm;
+                            else ensure_reg_xmm(&out->text, inst->b, XMM_SCRATCH0, ra_xmm, gp_spill_area);
+                            emit_sse_store_sib(&out->text, REG_RBP, idx_r, af_sc, af_disp,
+                                               src_xmm, inst->width == 4);
+                        } else {
+                            emit_store_imm_disp(&out->text, REG_RBP, 0, af_disp, inst->width);
+                        }
+                    } else
+                        emit_store_imm_via_ptr(&out->text, ptr_r, 0, inst->width);
                 } else if (value_is_float_class(fn, inst->b)) {
                     int src_xmm = XMM_SCRATCH0;
                     {

@@ -5228,6 +5228,17 @@ static size_t emit_sse_load_rip(Buffer *b, int dst, int is_float) {
     emit_int32(b, 0);
     return patch;
 }
+static int value_is_plus_zero_fp(const IRFunction *fn, const int *ssa_def, int v) {
+    for (int hop = 0; hop < 4; hop++) {
+        if (!ssa_def || v < 0 || v >= fn->next_value_id || ssa_def[v] < 0) return 0;
+        const IRInst *d = &fn->insts.data[ssa_def[v]];
+        if (d->op == IR_COPY && d->a >= 0) { v = d->a; continue; }
+        if (d->op != IR_CONST || !d->is_float) return 0;
+        if (d->width == 16) return 0;
+        return d->float_imm == 0;
+    }
+    return 0;
+}
 static void emit_float_const(Buffer *b, EmitModule *out, int xmm_dst,
                              int64_t bits, int is_float) {
     if (bits == 0) {
@@ -13648,6 +13659,27 @@ int sc;
             case IR_CONST: {
                 if (value_is_ld(fn, inst->dst)) {
                 } else if (inst->is_float) {
+                    if (inst->float_imm == 0 && inst->dst >= 0 && (inst->width == 4 || inst->width == 8)) {
+                        int uses = 0, store_uses = 0;
+                        for (size_t ui = 0; ui < fn->insts.len; ui++) {
+                            const IRInst *u = &fn->insts.data[ui];
+                            if (u->op == IR_DBG_VALUE) continue;
+                            int hit = 0;
+                            if (u->a == inst->dst) hit = 1;
+                            if (u->b == inst->dst && u->op != IR_CBR) hit = 1;
+                            if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == inst->dst) hit = 1;
+                            if (u->op == IR_CALL || u->op == IR_ASM) {
+                                for (int k = 0; k < u->call_nargs; k++)
+                                    if (u->call_args[k] == inst->dst) hit = 1;
+                            }
+                            if (!hit) continue;
+                            uses++;
+                            if ((u->op == IR_STORE_PTR || u->op == IR_STORE) && u->b == inst->dst)
+                                store_uses++;
+                        }
+                        if (uses > 0 && uses == store_uses)
+                            break;
+                    }
                     if (dr >= 0) {
                         emit_float_const(&out->text, out, dr, inst->float_imm, inst->width == 4);
                     } else {
@@ -15880,6 +15912,28 @@ int add_r;
                         emit_modrm(&out->text, 0, 7, REG_RCX & 7);
                     }
                     x87_note_pop(&x87);
+                } else if (value_is_float_class(fn, inst->b)
+                           && (inst->width == 4 || inst->width == 8)
+                           && value_is_plus_zero_fp(fn, ssa_def, inst->b)
+                           && (folded || (af_kind == AF_NONE && rip_sym < 0 && tls_sym < 0)
+                               || af_kind == AF_RBP_IDX)) {
+                    if (folded)
+                        emit_store_imm_disp(&out->text, REG_RBP, 0, ptr_off, inst->width);
+                    else if (af_kind == AF_RBP_IDX) {
+                        int idx_r = af_idx >= 0 ? ensure_index(&out->text, af_idx, ra) : -1;
+                        if (af_idx >= 0) {
+                            int src_xmm = 14;
+                            int br_xmm = (ra_xmm && inst->b >= 0 && inst->b < ra_xmm->num_values)
+                                         ? ra_xmm->reg[inst->b] : -1;
+                            if (br_xmm >= 0 && br_xmm < 16) src_xmm = br_xmm;
+                            else ensure_reg_xmm(&out->text, inst->b, 14, ra_xmm, gp_spill_area);
+                            emit_sse_store_sib(&out->text, REG_RBP, idx_r, af_sc, af_disp,
+                                               src_xmm, inst->width == 4);
+                        } else {
+                            emit_store_imm_disp(&out->text, REG_RBP, 0, af_disp, inst->width);
+                        }
+                    } else
+                        emit_store_imm_via_ptr(&out->text, ptr_r, 0, inst->width);
                 } else if (value_is_float_class(fn, inst->b)) {
                     int src_xmm = 14;
                     {

@@ -1778,6 +1778,40 @@ int scalar_peephole(IRFunction *fn) {
     int *udef = peephole_o1_mode ? build_unique_def_map(fn) : ((void*)0);
     if (peephole_o1_mode && udef)
         changed |= peephole_select_diff(fn, &cc, udef);
+    if (peephole_o1_mode) {
+        int nv = fn->next_value_id;
+        int *fdef = xmalloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
+        for (int v = 0; v < (nv > 0 ? nv : 1); v++) fdef[v] = -1;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *d = &fn->insts.data[i];
+            if (d->dst >= 0 && d->dst < nv) {
+                if (fdef[d->dst] == -1) fdef[d->dst] = (int)i;
+                else fdef[d->dst] = -2;
+            }
+        }
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            IRInst *inst = &fn->insts.data[i];
+            if (inst->op != IR_FSUB) continue;
+            if (!inst->is_float && !(inst->dst >= 0 && inst->dst < nv && fn->value_is_float && inst->dst < fn->value_meta_cap && fn->value_is_float[inst->dst])) continue;
+            int w = inst->width ? inst->width : 8;
+            if (w != 4 && w != 8) continue;
+            if (inst->a < 0 || inst->a >= nv || inst->b < 0 || inst->b >= nv) continue;
+            if (fdef[inst->a] < 0 || fdef[inst->b] < 0) continue;
+            const IRInst *da = &fn->insts.data[fdef[inst->a]];
+            const IRInst *db = &fn->insts.data[fdef[inst->b]];
+            if (da->op != IR_CONST || !da->is_float) continue;
+            if (db->op != IR_CONST || !db->is_float) continue;
+            int64_t sign = (w == 4) ? (int64_t)0x80000000LL : (int64_t)0x8000000000000000LL;
+            if (da->float_imm != sign) continue;
+            inst->op = IR_CONST;
+            inst->a = -1;
+            inst->b = -1;
+            inst->is_float = 1;
+            inst->float_imm = db->float_imm ^ sign;
+            changed = 1;
+        }
+        runtime.free(fdef);
+    }
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *inst = &fn->insts.data[i];
         if (peephole_o1_mode && peephole_select(fn, &cc, udef, inst)) {
