@@ -21504,6 +21504,17 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     /* -O1 Phase 2: module-level static function inlining. */
     opt_inline_module(ir);
 
+    /* Module-level DSE of stores to never-loaded `static` objects
+     * (in-loop only).  Must run before Phase 2b vectorization/load
+     * forwarding: afterwards a live load may no longer appear as a
+     * LOAD_PTR of the GADDR (vectorized away, forwarded to SSA), the
+     * escape check passes vacuously, and live in-loop stores get
+     * deleted (narrow -O2 read stale words[] values). */
+    if (opt_dse_unloaded_static(ir)) {
+        for (size_t i = 0; i < ir->functions.len; i++)
+            scalar_opt_o1(&ir->functions.data[i]);
+    }
+
     /* -O1 Phase 2b: per-function packed 64-bit split + GEP distribution + local
      * load/store forwarding + loop scalar global promotion + GVN/CSE + LICM. */
     for (size_t i = 0; i < ir->functions.len; i++) {
@@ -21867,13 +21878,9 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
 
 
 
-    /* Module-level DSE of stores to never-loaded `static` objects (in-loop
-     * only).  Runs once after per-function opts so store-to-load forwarding
-     * and move-loop-stores have already finished. */
-    if (opt_dse_unloaded_static(ir)) {
-        for (size_t i = 0; i < ir->functions.len; i++)
-            scalar_opt_o1(&ir->functions.data[i]);
-    }
+    /* Module-level DSE of stores to never-loaded `static` objects runs
+     * early (see the call after inlining), before vectorization and
+     * load forwarding can hide the loads its escape check keys on. */
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
         if (fn_has_potential_loop(fn) && opt_empty_loop_countdown(fn))
