@@ -2744,9 +2744,8 @@ static int curr_xmm_spill = 16;
 static int spill_offset(int slot) { return -8 * (slot + 1 + curr_cs_count); }
 static int frame_addr_off(int rbp_off) {
     if (!curr_omit_fp) return rbp_off;
-    int o = rbp_off + 8 * curr_cs_count + curr_prologue_stack + curr_rsp_delta;
-    if (rbp_off >= 16)
-        o -= 8;
+    int o = rbp_off + 8 * curr_cs_count + curr_prologue_stack
+          + curr_rsp_delta - 8;
     return o;
 }
 static void frame_base_off(int *base, int *off) {
@@ -5900,8 +5899,7 @@ static int reg_to_dwarf(int r) {
 }
 static int dbg_fbreg_off(int rbp_off, int rsp_delta) {
     if (!curr_omit_fp) return rbp_off;
-    int o = rbp_off + 8 * curr_cs_count + curr_prologue_stack + rsp_delta;
-    if (rbp_off >= 16) o -= 8;
+    int o = rbp_off + 8 * curr_cs_count + curr_prologue_stack + rsp_delta - 8;
     return o;
 }
 static void value_home(const IRFunction *fn, int v, int gp_spill_area,
@@ -9392,6 +9390,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (has_calls && has_even_stack_call
                 && ((cs_count * 8 + stack_size) & 15) == 0)
                 stack_size += 8;
+            stack_size += 8;
         } else {
             if ((cs_count & 1) != 0) stack_size += 8;
         }
@@ -12565,6 +12564,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (refined_n <= layout_cs) {
                     for (int ci = 0; ci < 7; ci++) cs_used[ci] = refined[ci];
                     if (omit_fp) {
+                        prologue_stack += 8 * (layout_cs - refined_n);
                         curr_cs_count = refined_n;
                         curr_prologue_stack = prologue_stack;
                     } else {
