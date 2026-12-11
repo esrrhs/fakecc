@@ -8695,7 +8695,8 @@ static void codegen_mark_inst_roots(char *needed, int *uses,
             mark_reg(needed, uses, nv, inst->call_args[k]);
         return;
     }
-    if (inst->op == IR_CALL && is_lock_rmw_atomic_call(inst)
+    if (g_codegen_o1_mode && inst->op == IR_CALL
+        && is_lock_rmw_atomic_call(inst)
         && inst->call_args && inst->call_nargs >= 1) {
         const char *gn = peel_gaddr_name_unique(fn, def, inst->call_args[0]);
         if (gn && gaddr_is_local_abs(ir, gn)) {
