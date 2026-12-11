@@ -86,6 +86,25 @@ static int64_t trunc_to_width(int64_t v, int width, int is_unsigned) {
     return (u & sign) ? (int64_t)(u | ~mask) : (int64_t)u;
 }
 
+static int peephole_o1_mode = 0;
+
+/* Pure integer bit builtins (gcc -ftree-builtin-call-dce set): codegen
+ * lowers these to a single instruction sequence over call_args[0] with no
+ * call, no memory access and no trap, so at -O1 an unused result is dead.
+ * Mirrors the name list in codegen.c (`__builtin_` + clz/ctz/ffs/popcount/
+ * parity/clrsb/bswap). */
+static int inst_is_pure_bit_builtin(const IRInst *inst) {
+    const char *n;
+    if (!inst || inst->op != IR_CALL || inst->is_volatile) return 0;
+    if (!inst->call_args || inst->call_nargs < 1 || inst->call_args[0] < 0)
+        return 0;
+    n = inst->call_name;
+    if (!n || strncmp(n, "__builtin_", 10) != 0) return 0;
+    return strstr(n, "clz") || strstr(n, "ctz") || strstr(n, "ffs")
+        || strstr(n, "popcount") || strstr(n, "parity")
+        || strstr(n, "clrsb") || strstr(n, "bswap");
+}
+
 /* A value-producing instruction is dead if its result is never used and
  * it has no side effects.  Side-effectful: RETURN, STORE, BR, CBR, LABEL,
  * ALLOCA (mem2reg-invariant marker, preserved as no-op codegen), CALL
@@ -93,6 +112,8 @@ static int64_t trunc_to_width(int64_t v, int width, int is_unsigned) {
 static int inst_has_side_effect(const IRInst *inst) {
     if (inst->is_volatile) return 1;
     IROpcode op = inst->op;
+    if (op == IR_CALL && peephole_o1_mode && inst_is_pure_bit_builtin(inst))
+        return 0;
     return op == IR_RETURN || op == IR_STORE || op == IR_STORE_PTR ||
            op == IR_BR || op == IR_CBR || op == IR_BR_TABLE ||
            op == IR_JMP_PTR || op == IR_LABEL ||
@@ -647,8 +668,6 @@ static int exact_log2_u64(uint64_t x) {
     while (x > 1) { x >>= 1; s++; }
     return s;
 }
-
-static int peephole_o1_mode = 0;
 
 /* Build single-def map: def_at[v] = instruction index if defined once,
  * -1 if never defined, -2 if defined more than once. */

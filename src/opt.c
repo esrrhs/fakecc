@@ -3082,6 +3082,10 @@ static int mem_alias(const IRModule *ir, const MemKey *a, int wa,
     return 1;
 }
 
+static int licm_fn_is_pure(const IRFunction *callee);
+static const IRFunction *licm_find_fn(const IRModule *ir, const char *name);
+static int o1_is_pure_bit_builtin(const IRInst *inst);
+
 static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_setjmp_or_asm(fn)) return 0;
@@ -3165,8 +3169,24 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
 
             if (in->op == IR_CALL || in->op == IR_ASM || opt_op_vec_store(in->op)
                 || in->is_volatile) {
-                nslots = 0;
-                mem_killed = 1;
+                /* gcc -fipa-modref + -ftree-fre: a direct call to a callee
+                 * with no stores/calls/asm (licm_fn_is_pure) or a pure bit
+                 * builtin cannot change memory, so tracked loads stay
+                 * valid across it.  Anything else clobbers every slot. */
+                int keep_slots = 0;
+                if (in->op == IR_CALL && !in->is_volatile && in->call_name
+                    && in->call_callee < 0) {
+                    if (o1_is_pure_bit_builtin(in)) {
+                        keep_slots = 1;
+                    } else {
+                        const IRFunction *callee = licm_find_fn(ir, in->call_name);
+                        if (callee && licm_fn_is_pure(callee)) keep_slots = 1;
+                    }
+                }
+                if (!keep_slots) {
+                    nslots = 0;
+                    mem_killed = 1;
+                }
                 continue;
             }
 
@@ -14967,6 +14987,77 @@ static int opt_fre_div(IRFunction *fn) {
     return changed;
 }
 
+/* Pure integer bit builtins (gcc -ftree-builtin-call-dce): codegen lowers
+ * these to a single instruction sequence over call_args[0] with no call,
+ * no memory access and no trap.  scalar_opt's -O1 DCE drops them when the
+ * result is unused (see scalar_opt.c); here a dominated duplicate call
+ * with the same name and argument becomes a COPY of the first (gcc -O1
+ * folds __builtin_popcount(x) twice in a loop to one popcnt). */
+static int o1_is_pure_bit_builtin(const IRInst *inst) {
+    const char *n;
+    if (!inst || inst->op != IR_CALL || inst->is_volatile) return 0;
+    if (!inst->call_args || inst->call_nargs < 1 || inst->call_args[0] < 0)
+        return 0;
+    n = inst->call_name;
+    if (!n || strncmp(n, "__builtin_", 10) != 0) return 0;
+    return strstr(n, "clz") || strstr(n, "ctz") || strstr(n, "ffs")
+        || strstr(n, "popcount") || strstr(n, "parity")
+        || strstr(n, "clrsb") || strstr(n, "bswap");
+}
+
+static int opt_builtin_bit_cse(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 2 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
+    for (size_t b = 0; b < cfg.num; b++)
+        for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++)
+            inst_blk[i] = (int)b;
+
+    int changed = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *a = &fn->insts.data[i];
+        if (!o1_is_pure_bit_builtin(a)) continue;
+        if (a->dst < 0 || a->dst >= nv || def_cnt[a->dst] != 1) continue;
+        int ba = inst_blk[i];
+        if (ba < 0) continue;
+        for (size_t j = i + 1; j < fn->insts.len; j++) {
+            IRInst *b = &fn->insts.data[j];
+            if (!o1_is_pure_bit_builtin(b)) continue;
+            if (b->dst < 0 || b->dst >= nv || def_cnt[b->dst] != 1) continue;
+            if (strcmp(a->call_name, b->call_name) != 0) continue;
+            if (a->call_args[0] != b->call_args[0]) continue;
+            if (opt_val_width(fn, a->dst) != opt_val_width(fn, b->dst)) continue;
+            if (opt_val_unsigned(fn, a->dst) != opt_val_unsigned(fn, b->dst))
+                continue;
+            int bb = inst_blk[j];
+            if (bb < 0 || !domtree_dominates(&dt, ba, bb)) continue;
+            opt_free_inst_aux(b);
+            b->op = IR_COPY;
+            b->a = a->dst;
+            b->b = -1;
+            b->c = -1;
+            b->d = -1;
+            b->imm = 0;
+            b->call_callee = -1;
+            b->call_nargs = 0;
+            changed = 1;
+        }
+    }
+    free(inst_blk); free(def_cnt); free(udef); free(is_const); free(cval);
+    domtree_free(&dt); cfg_free(&cfg);
+    return changed;
+}
+
 /* SCEV copy-prop lite (gcc -ftree-scev-cprop).
  * Textbook case only: IV init 0 in preheader, latch step +1, header
  * `iv < N` (N const > 0), unique exit — then exit-block uses of iv
@@ -15412,6 +15503,361 @@ static int64_t o1_igcd(int64_t a, int64_t b) {
         ub = t;
     }
     return (int64_t)ua;
+}
+
+/* Straight-line strength reduction (gcc -ftree-slsr): an additive tree
+ * whose leaves are multiples of the same base collapses to one multiply.
+ * Flatten ADD/SUB (and sole-use NEG / MUL-by-const / SHL-by-const leaves)
+ * into (base -> coefficient) terms plus a constant, mod 2^width -- exact
+ * for wrapping integer arithmetic, so signedness does not matter.  A leaf
+ * is only folded away when every use of it is inside this tree (its
+ * use count equals its occurrences in the flattened tree); leaves with
+ * outside uses stay as plain variables.  Rewrite only
+ * when the instruction estimate strictly improves.  Pointer bases
+ * (ADDR/GADDR/ALLOCA) keep coefficient 1, as in opt_reassoc_add.  One
+ * rewrite per rebuild; the caller runs scalar cleanup after each batch. */
+static int slsr_occ_count(const IRValue *ov, const int *oc, int no, IRValue v) {
+    for (int i = 0; i < no; i++)
+        if (ov[i] == v) return oc[i];
+    return 0;
+}
+
+static int opt_slsr_insert(IRFunction *fn, size_t at, IRInst in) {
+    if (fn->insts.len + 1 > fn->insts.cap) {
+        size_t ncap = fn->insts.cap ? fn->insts.cap * 2 : 32;
+        while (ncap < fn->insts.len + 1) ncap *= 2;
+        fn->insts.cap = ncap;
+        fn->insts.data = xrealloc(fn->insts.data, ncap * sizeof(IRInst));
+    }
+    if (at > fn->insts.len) at = fn->insts.len;
+    memmove(&fn->insts.data[at + 1], &fn->insts.data[at],
+            (fn->insts.len - at) * sizeof(IRInst));
+    fn->insts.data[at] = in;
+    fn->insts.len++;
+    return 1;
+}
+
+static int opt_slsr(IRFunction *fn) {
+    if (!fn || fn->next_value_id <= 0 || fn->insts.len < 4
+        || fn_has_nonlocal_cf(fn))
+        return 0;
+    int total_changed = 0;
+    for (int iter = 0; iter < 32; iter++) {
+        int nv = fn->next_value_id;
+        int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+        int *udef = xmalloc((size_t)nv * sizeof(int));
+        char *is_const = xmalloc((size_t)nv);
+        int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+        opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+        int *use_cnt = xmalloc((size_t)nv * sizeof(int));
+        memset(use_cnt, 0, (size_t)nv * sizeof(int));
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+                continue;
+            if (in->op != IR_ADDR && in->a >= 0 && in->a < nv) use_cnt[in->a]++;
+            if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                && in->b >= 0 && in->b < nv)
+                use_cnt[in->b]++;
+            if ((in->op == IR_RETURN || in->op == IR_SELECT)
+                && in->c >= 0 && in->c < nv)
+                use_cnt[in->c]++;
+            if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
+                use_cnt[in->d]++;
+            if (opt_op_vec_store(in->op) && in->dst >= 0 && in->dst < nv)
+                use_cnt[in->dst]++;
+            if (in->op == IR_CALL || in->op == IR_ASM) {
+                if (in->op == IR_CALL && in->call_callee >= 0
+                    && in->call_callee < nv)
+                    use_cnt[in->call_callee]++;
+                for (int k = 0; k < in->call_nargs; k++) {
+                    IRValue av = in->call_args[k];
+                    if (av >= 0 && av < nv) use_cnt[av]++;
+                }
+            }
+        }
+
+        int did = 0;
+        for (size_t ri = 0; ri < fn->insts.len && !did; ri++) {
+            IRInst *root = &fn->insts.data[ri];
+            if ((root->op != IR_ADD && root->op != IR_SUB) || root->is_float
+                || root->is_volatile || (root->width != 4 && root->width != 8)
+                || root->dst < 0 || root->dst >= nv || def_cnt[root->dst] != 1)
+                continue;
+            int rw = root->width;
+            int runsgn = root->is_unsigned ? 1 : 0;
+            SourceLoc rloc = root->loc;
+
+            /* Occurrence counts under always-expand flattening: a leaf
+             * may fold away only when use_cnt equals its tree occurrences
+             * (e.g. d = x*3 used twice inside one sum). */
+            IRValue occ_v[64];
+            int occ_c[64];
+            int nocc = 0;
+            int occ_bad = 0;
+            {
+                IRValue os_v[64];
+                int osp = 0;
+                os_v[osp++] = root->b;
+                os_v[osp++] = root->a;
+                while (osp > 0 && !occ_bad) {
+                    IRValue v = os_v[--osp];
+                    v = o1_peel_copy(fn, v, udef, def_cnt, nv, 4);
+                    if (v < 0 || v >= nv || is_const[v]) continue;
+                    int di = udef[v];
+                    if (di < 0 || def_cnt[v] != 1) continue;
+                    const IRInst *d = &fn->insts.data[di];
+                    if (d->is_volatile || d->is_float || d->width != rw) continue;
+                    int cand = 0;
+                    if (d->op == IR_ADD || d->op == IR_SUB) {
+                        if (osp + 2 > 64) { occ_bad = 1; break; }
+                        os_v[osp++] = d->b;
+                        os_v[osp++] = d->a;
+                        cand = 1;
+                    } else if (d->op == IR_NEG && d->a >= 0) {
+                        if (osp + 1 > 64) { occ_bad = 1; break; }
+                        os_v[osp++] = d->a;
+                        cand = 1;
+                    } else if (d->op == IR_MUL
+                               && ((d->a >= 0 && d->a < nv && is_const[d->a]
+                                    && d->b >= 0 && d->b < nv && !is_const[d->b])
+                                   || (d->b >= 0 && d->b < nv && is_const[d->b]
+                                       && d->a >= 0 && d->a < nv && !is_const[d->a]))) {
+                        cand = 1;
+                    } else if (d->op == IR_SHL
+                               && d->a >= 0 && d->a < nv && !is_const[d->a]
+                               && d->b >= 0 && d->b < nv && is_const[d->b]) {
+                        cand = 1;
+                    }
+                    if (cand) {
+                        int slot = -1;
+                        for (int t = 0; t < nocc; t++)
+                            if (occ_v[t] == v) { slot = t; break; }
+                        if (slot >= 0) occ_c[slot]++;
+                        else if (nocc < 64) { occ_v[nocc] = v; occ_c[nocc] = 1; nocc++; }
+                        else occ_bad = 1;
+                    }
+                }
+            }
+            if (occ_bad) continue;
+
+            IRValue tb[16];
+            int64_t tc[16];
+            int nt = 0;
+            uint64_t kacc = 0;
+            int tree_ops = 0, mul_ops = 0, leaf_terms = 0, var_leaves = 0;
+            int bad = 0;
+            IRValue stk_v[64];
+            int stk_s[64];
+            int sp = 0;
+            stk_v[sp] = root->b;
+            stk_s[sp++] = (root->op == IR_SUB) ? -1 : 1;
+            stk_v[sp] = root->a;
+            stk_s[sp++] = 1;
+            while (sp > 0 && !bad) {
+                IRValue v = stk_v[--sp];
+                int sgn = stk_s[sp];
+                v = o1_peel_copy(fn, v, udef, def_cnt, nv, 4);
+                if (v < 0 || v >= nv) { bad = 1; break; }
+                if (is_const[v]) {
+                    kacc += (sgn > 0) ? (uint64_t)cval[v] : (uint64_t)(0 - (uint64_t)cval[v]);
+                    leaf_terms++;
+                    continue;
+                }
+                int di = udef[v];
+                int expanded = 0;
+                int occ = slsr_occ_count(occ_v, occ_c, nocc, v);
+                int fully_in_tree = (occ > 0 && use_cnt[v] == occ);
+                if (di >= 0 && def_cnt[v] == 1) {
+                    const IRInst *d = &fn->insts.data[di];
+                    if (!d->is_volatile && !d->is_float && d->width == rw) {
+                        if ((d->op == IR_ADD || d->op == IR_SUB) && fully_in_tree) {
+                            if (sp + 2 > 64) { bad = 1; break; }
+                            tree_ops++;
+                            stk_v[sp] = d->b;
+                            stk_s[sp++] = (d->op == IR_SUB) ? -sgn : sgn;
+                            stk_v[sp] = d->a;
+                            stk_s[sp++] = sgn;
+                            expanded = 1;
+                        } else if (d->op == IR_NEG && fully_in_tree && d->a >= 0) {
+                            if (sp + 1 > 64) { bad = 1; break; }
+                            tree_ops++;
+                            mul_ops++;
+                            stk_v[sp] = d->a;
+                            stk_s[sp++] = -sgn;
+                            expanded = 1;
+                        } else if (d->op == IR_MUL && fully_in_tree) {
+                            IRValue base = -1;
+                            int64_t k = 0;
+                            if (d->a >= 0 && d->a < nv && is_const[d->a]
+                                && d->b >= 0 && d->b < nv && !is_const[d->b]) {
+                                base = o1_peel_copy(fn, d->b, udef, def_cnt, nv, 4);
+                                k = cval[d->a];
+                            } else if (d->b >= 0 && d->b < nv && is_const[d->b]
+                                       && d->a >= 0 && d->a < nv && !is_const[d->a]) {
+                                base = o1_peel_copy(fn, d->a, udef, def_cnt, nv, 4);
+                                k = cval[d->b];
+                            }
+                            if (base >= 0 && base < nv && !is_const[base]
+                                && !(sgn < 0 && k == INT64_MIN)) {
+                                int64_t coef = (sgn > 0) ? k : -k;
+                                int slot = -1;
+                                for (int t = 0; t < nt; t++)
+                                    if (tb[t] == base) { slot = t; break; }
+                                if (slot < 0 && nt >= 16) { bad = 1; break; }
+                                if (slot >= 0) {
+                                    if ((coef > 0 && tc[slot] > INT64_MAX - coef)
+                                        || (coef < 0 && tc[slot] < INT64_MIN - coef)) {
+                                        bad = 1; break;
+                                    }
+                                    tc[slot] += coef;
+                                } else {
+                                    tb[nt] = base; tc[nt] = coef; nt++;
+                                }
+                                tree_ops++;
+                                mul_ops++;
+                                leaf_terms++;
+                                expanded = 1;
+                            }
+                        } else if (d->op == IR_SHL && fully_in_tree
+                                   && d->a >= 0 && d->a < nv && !is_const[d->a]
+                                   && d->b >= 0 && d->b < nv && is_const[d->b]) {
+                            int64_t k = cval[d->b];
+                            if (k >= 0 && k <= 62) {
+                                IRValue base = o1_peel_copy(fn, d->a, udef, def_cnt, nv, 4);
+                                int64_t coef = (int64_t)((uint64_t)1ULL << k);
+                                if (sgn < 0) coef = -coef;
+                                int slot = -1;
+                                for (int t = 0; t < nt; t++)
+                                    if (tb[t] == base) { slot = t; break; }
+                                if (slot < 0 && nt >= 16) { bad = 1; break; }
+                                if (slot >= 0) {
+                                    if ((coef > 0 && tc[slot] > INT64_MAX - coef)
+                                        || (coef < 0 && tc[slot] < INT64_MIN - coef)) {
+                                        bad = 1; break;
+                                    }
+                                    tc[slot] += coef;
+                                } else {
+                                    tb[nt] = base; tc[nt] = coef; nt++;
+                                }
+                                tree_ops++;
+                                mul_ops++;
+                                leaf_terms++;
+                                expanded = 1;
+                            }
+                        }
+                    }
+                }
+                if (expanded) continue;
+                /* Plain variable leaf with coefficient sgn. */
+                {
+                    int slot = -1;
+                    for (int t = 0; t < nt; t++)
+                        if (tb[t] == v) { slot = t; break; }
+                    if (slot < 0 && nt >= 16) { bad = 1; break; }
+                    if (slot >= 0) {
+                        tc[slot] += sgn;
+                    } else {
+                        tb[nt] = v; tc[nt] = sgn; nt++;
+                    }
+                    leaf_terms++;
+                    var_leaves++;
+                }
+            }
+            if (bad) continue;
+
+            int64_t kconst = (rw == 4) ? (int64_t)(int32_t)(uint32_t)kacc
+                                       : (int64_t)kacc;
+            int nt2 = 0;
+            for (int t = 0; t < nt; t++)
+                if (tc[t] != 0) nt2++;
+            /* Pointer bases keep coefficient 1; operand defs must precede
+             * the root in layout (SSA dominance guard for reordered blocks). */
+            int ptr_bad = 0;
+            for (int t = 0; t < nt && !ptr_bad; t++) {
+                if (tc[t] == 0) continue;
+                int bd = (tb[t] >= 0 && tb[t] < nv) ? udef[tb[t]] : -1;
+                if (bd >= 0 && (size_t)bd >= ri) { ptr_bad = 1; break; }
+                if (bd >= 0 && tc[t] != 1) {
+                    IROpcode bop = fn->insts.data[bd].op;
+                    if (bop == IR_ADDR || bop == IR_GADDR || bop == IR_GADDR_TLS
+                        || bop == IR_ALLOCA)
+                        ptr_bad = 1;
+                }
+            }
+            if (ptr_bad) continue;
+
+            int merged = (var_leaves + mul_ops > nt2) || mul_ops >= 2;
+            if (leaf_terms < 2 || !merged) continue;
+            int pieces = nt2 + (kconst != 0);
+            int new_ops = 0;
+            for (int t = 0; t < nt; t++)
+                if (tc[t] != 0 && tc[t] != 1) new_ops++;
+            if (pieces > 0) new_ops += pieces - 1;
+            else new_ops = 1;
+            if (new_ops >= tree_ops + 1) continue;
+
+            /* Emit coefficient pieces before the root, combine into it. */
+            size_t cur = ri;
+            IRValue pv[17];
+            int np = 0;
+            for (int t = 0; t < nt; t++) {
+                if (tc[t] == 0) continue;
+                if (tc[t] == 1) {
+                    pv[np++] = tb[t];
+                } else if (tc[t] == -1) {
+                    IRValue nv1 = fn->next_value_id++;
+                    opt_set_value_meta(fn, nv1, rw, runsgn, 0);
+                    opt_slsr_insert(fn, cur++, opt_make_inst(IR_NEG, nv1, tb[t], -1, 0,
+                                                            rw, runsgn, 0, rloc));
+                    pv[np++] = nv1;
+                } else {
+                    IRValue cv = o1_insert_const(fn, tc[t], rw, runsgn, rloc, cur);
+                    cur++;
+                    IRValue mv = fn->next_value_id++;
+                    opt_set_value_meta(fn, mv, rw, runsgn, 0);
+                    opt_slsr_insert(fn, cur++, opt_make_inst(IR_MUL, mv, tb[t], cv, 0,
+                                                            rw, runsgn, 0, rloc));
+                    pv[np++] = mv;
+                }
+            }
+            if (kconst != 0) {
+                IRValue cv = o1_insert_const(fn, kconst, rw, runsgn, rloc, cur);
+                cur++;
+                pv[np++] = cv;
+            }
+            IRInst *rp = &fn->insts.data[cur];
+            if (np == 0) {
+                rp->op = IR_CONST;
+                rp->a = -1; rp->b = -1; rp->c = -1; rp->d = -1;
+                rp->imm = 0;
+            } else if (np == 1) {
+                rp->op = IR_COPY;
+                rp->a = pv[0]; rp->b = -1; rp->c = -1; rp->d = -1;
+                rp->imm = 0;
+            } else {
+                IRValue acc = pv[0];
+                for (int t = 1; t < np - 1; t++) {
+                    IRValue nv1 = fn->next_value_id++;
+                    opt_set_value_meta(fn, nv1, rw, runsgn, 0);
+                    opt_slsr_insert(fn, cur++, opt_make_inst(IR_ADD, nv1, acc, pv[t], 0,
+                                                            rw, runsgn, 0, rloc));
+                    acc = nv1;
+                }
+                rp = &fn->insts.data[cur];
+                rp->op = IR_ADD;
+                rp->a = acc; rp->b = pv[np - 1];
+                rp->c = -1; rp->d = -1;
+                rp->imm = 0;
+            }
+            did = 1;
+            total_changed = 1;
+        }
+        free(use_cnt);
+        free(def_cnt); free(udef); free(is_const); free(cval);
+        if (!did) break;
+    }
+    return total_changed;
 }
 
 static int opt_ivopts(IRFunction *fn) {
@@ -20773,6 +21219,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_reassoc_add(fn)) {
             scalar_opt_o1(fn);
         }
+        /* gcc -O1 -ftree-slsr: collapse same-base multiples in additive
+         * trees to a single multiply (before SCEV/IV passes see the tree). */
+        if (opt_slsr(fn)) {
+            scalar_opt_o1(fn);
+        }
         /* SCEV before unroll while the IV step is still +1. */
         if (has_loop && opt_scev_cprop(fn))
             scalar_opt_o1(fn);
@@ -20946,6 +21397,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_cbr_same_target(fn))
             scalar_opt_o1(fn);
         if (opt_fre_div(fn))
+            scalar_opt_o1(fn);
+        /* gcc -O1 -ftree-builtin-call-dce: duplicate pure bit builtins
+         * CSE to one; the scalar DCE above/below drops unused ones. */
+        if (opt_builtin_bit_cse(fn))
             scalar_opt_o1(fn);
         for (int ai = 0; ai < 4 && opt_auto_inc_dec(fn); ai++)
             scalar_opt_o1(fn);
