@@ -9692,10 +9692,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         if (stack_params == 2)
             stack_params = has_calls ? 1 : 0;
         /* Spills and pinned allocas OK: all frame emits go through
-         * frame_base_off.  ld_area still needs rbp (x87). */
+         * frame_base_off.  ld_area still needs rbp (x87).  Align>=16
+         * allocas (vector locals) also keep rbp: rsp-relative conversion
+         * shifts them by the saved-rbp slot, landing movaps targets at
+         * rsp+8 (mod 16) whenever rsp itself is 16-aligned. */
+        int has_align16_alloca = 0;
+        for (size_t ai2 = 0; ai2 < fn->insts.len; ai2++) {
+            const IRInst *ai = &fn->insts.data[ai2];
+            if (ai->op == IR_ALLOCA && ai->imm >= 16) has_align16_alloca = 1;
+        }
         if (!fn->is_naked && !want_debug && !fn->has_dyn_alloca && !fn->is_variadic
             && !fn->needs_apply && !fn->needs_apply_args
-            && ld_area == 0
+            && ld_area == 0 && !has_align16_alloca
             && bottom_extra == 0 && !stack_params && !needs_frame_addr
             && target_current()->arch == TARGET_ARCH_X86_64) {
             omit_fp = 1;
