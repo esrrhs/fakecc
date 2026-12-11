@@ -11689,7 +11689,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 && raw_uses[ld->a] == 1 && ssa_def[ld->a] >= 0)
                 fused_skip[ssa_def[ld->a]] = 1;
         }
-        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+        for (size_t uj = 0; uj < fn->insts.len && g_codegen_o1_mode; uj++) {
             const IRInst *al = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj]) continue;
             if (al->op != IR_BXOR && al->op != IR_BAND && al->op != IR_BOR)
