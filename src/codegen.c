@@ -3729,6 +3729,17 @@ static int gp_home(const RAResult *ra, IRValue v) {
     return (r >= 0 && r < 16) ? r : -1;
 }
 
+/* Allocator home ignoring the leave_in_rax RAX copy.  Park sites must
+ * copy the holder to this register: gp_home(rax_holder) trivially
+ * answers REG_RAX, so parking through it emits nothing and the value
+ * survives only in RAX until the next RAX write clobbers it. */
+static int gp_home_raw(const RAResult *ra, IRValue v) {
+    if (!ra || v < 0 || v >= ra->num_values) return -1;
+    int r = ra->reg[v];
+    return (r >= 0 && r < 16) ? r : -1;
+}
+
+
 
 /* Chase label through a block of identity COPYs ending in BR.
  * After RA, phi-resolution COPYs on a continue/skip arm often coalesce to
@@ -12633,7 +12644,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         && co != IR_BNOT)
                         continue;
                     IRValue ops[2] = { di->a, di->b };
-                    int nop = (co == IR_NEG || co == IR_BNOT) ? 1 : 2;
+                    /* Follow only operand a (the 2-addr accumulator spine).
+                     * Marking side operand b ret_only too lets its def emit
+                     * into RAX and clobber the accumulator still living
+                     * there (x*3*2 + x*6 + x: t3=x*6 overwrote t2 in EAX). */
+                    int nop = 1;
                     for (int oi = 0; oi < nop; oi++) {
                         IRValue ov = ops[oi];
                         if (ov < 0 || ov >= nvals_f || ov == cv) continue;
@@ -14438,7 +14453,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             }
                     }
                     if (uses) {
-                        int h = gp_home(ra, rax_holder);
+                        int h = gp_home_raw(ra, rax_holder);
                         if (h >= 0 && h != REG_RAX)
                             emit_mov_rr(&out->text, h, REG_RAX);
                         else if (h < 0)
@@ -14621,7 +14636,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      && !cas_keeps_exp) {
                 /* About to clobber RAX: park call-kept value into its home. */
                 if (rax_holder >= 0) {
-                    int h = gp_home(ra, rax_holder);
+                    int h = gp_home_raw(ra, rax_holder);
                     if (h >= 0 && h != REG_RAX)
                         emit_mov_rr(&out->text, h, REG_RAX);
                     else if (h < 0)
@@ -14924,13 +14939,32 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             width = 4;
                     }
                     int oh = gp_home(ra, other);
+                    /* A CONST other has an RA home register on paper but is
+                     * folded at every use and never materialized there, so
+                     * trusting oh reads whatever the register holds (the
+                     * ret_only RAX chain turned x*3+1 into 3x+x).  Such
+                     * ADDs take the park + imm isel path below instead. */
+                    int64_t other_imm = 0;
+                    int other_is_const = ssa_const_imm(fn, ssa_def, other,
+                                                       &other_imm);
+                    /* A fused/skipped def never materialized its RA home
+                     * (x*1 at -O0 coalesced away, home reg unwritten), so
+                     * trusting oh reads garbage there too. */
+                    int other_skipped = 0;
+                    if (other >= 0 && other < nvals_f && ssa_def[other] >= 0) {
+                        int od = ssa_def[other];
+                        if (od < (int)j && (skip_body[od] || fused_skip[od]))
+                            other_skipped = 1;
+                    }
                     /* (1) other already in result home: `add %eax, %dst`.
                      * (2) result home is the retreg: `add %other, %eax`
                      *     (gcc shrink_wrap: a + sink(a) keeps eax). */
-                    int in_place = (inst->op == IR_ADD && dr >= 0 && oh == dr);
+                    int in_place = (inst->op == IR_ADD && dr >= 0 && oh == dr
+                                    && !other_is_const && !other_skipped);
                     int keep_ret = (inst->op == IR_ADD && dr >= 0
                                     && dr == REG_RAX && oh >= 0
-                                    && oh != REG_RAX);
+                                    && oh != REG_RAX && !other_is_const
+                                    && !other_skipped);
                     if (in_place) {
                         emit_arith_rr_w(&out->text, 0x01, dr, REG_RAX, width);
                         finish_gp_dst(&out->text, dr, dr, inst->dst, ra, width,
@@ -14950,7 +14984,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * cmpxchg-expected load left in RAX must stay there for
                      * the following CAS (`lea 1(%rax),%dst` via isel). */
                     if (!(vh >= 0 && vh < nvals_f && cas_exp_rax[vh])) {
-                        int h = gp_home(ra, vh);
+                        int h = gp_home_raw(ra, vh);
                         if (h >= 0 && h != REG_RAX)
                             emit_mov_rr(&out->text, h, REG_RAX);
                         else if (h < 0)
@@ -18937,7 +18971,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     emit_mov_imm(&out->text, REG_RAX, 1);
                     patch_rel32(&out->text, jmp, out->text.len);
                     rax_holder = -1;
-                    g_rax_holder = -1;
                     if (inst->dst >= 0) {
                         if (dr >= 0) {
                             if (dr != REG_RAX)
@@ -19047,7 +19080,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     emit_setcc_r(&out->text, 0x94 /* sete */, flag_r);
                     /* cmpxchg clobbered RAX (old mem); expected is dead. */
                     rax_holder = -1;
-                    g_rax_holder = -1;
                     if (inst->dst >= 0) {
                         if (dr >= 0) {
                             if (dr != flag_r)
@@ -19114,7 +19146,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         g_rax_holder = rax_holder;
                     } else {
                         rax_holder = -1;
-                        g_rax_holder = -1;
                         if (inst->dst >= 0) {
                             if (dr >= 0) {
                                 if (dr != REG_RAX)
