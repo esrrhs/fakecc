@@ -15907,6 +15907,107 @@ static int opt_slsr(IRFunction *fn) {
  * load the same address before anything clobbers it, so load once before
  * the branch and turn each arm load into a COPY.  Address/index values
  * must dominate the branch.  One rewrite per call. */
+/* Variable bit test (gcc -fbit-tests strength form): a sole-use
+ * BAND(x, 1<<k) feeding a branch/select condition becomes
+ * BAND(SHR(x, k), 1) -- zero iff the bit is clear, same boolean.
+ * Codegen then fuses the const mask into `test $1, %shr` after a shift
+ * instead of materializing 1<<k and ANDing.  One pass rewrites all
+ * candidates in decreasing index order (insertions stay valid). */
+static int opt_bit_test_var(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int *use_cnt = xmalloc((size_t)nv * sizeof(int));
+    memset(use_cnt, 0, (size_t)nv * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+            continue;
+        if (in->op != IR_ADDR && in->a >= 0 && in->a < nv) use_cnt[in->a]++;
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+            && in->b >= 0 && in->b < nv)
+            use_cnt[in->b]++;
+        if ((in->op == IR_RETURN || in->op == IR_SELECT)
+            && in->c >= 0 && in->c < nv)
+            use_cnt[in->c]++;
+        if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
+            use_cnt[in->d]++;
+        if (opt_op_vec_store(in->op) && in->dst >= 0 && in->dst < nv)
+            use_cnt[in->dst]++;
+        if (in->op == IR_CALL || in->op == IR_ASM) {
+            if (in->op == IR_CALL && in->call_callee >= 0
+                && in->call_callee < nv)
+                use_cnt[in->call_callee]++;
+            for (int k = 0; k < in->call_nargs; k++) {
+                IRValue av = in->call_args[k];
+                if (av >= 0 && av < nv) use_cnt[av]++;
+            }
+        }
+    }
+
+    int changed = 0;
+    for (size_t ri = fn->insts.len; ri-- > 0;) {
+        IRInst *u = &fn->insts.data[ri];
+        IRValue bv = -1;
+        if (u->op == IR_CBR) bv = u->a;
+        else if (u->op == IR_SELECT) bv = u->c;
+        else continue;
+        if (bv < 0 || bv >= nv || use_cnt[bv] != 1) continue;
+        int bi = udef[bv];
+        if (bi < 0 || def_cnt[bv] != 1 || (size_t)bi >= ri) continue;
+        IRInst *band = &fn->insts.data[bi];
+        if (band->op != IR_BAND || band->is_float || band->is_volatile
+            || (band->width != 4 && band->width != 8))
+            continue;
+        int bw = band->width;
+        int bunsgn = band->is_unsigned ? 1 : 0;
+        SourceLoc bloc = band->loc;
+        /* One operand must be SHL(1, k); the other is x. */
+        IRValue shl_v = -1, xv = -1;
+        const IRValue pair[2] = { band->a, band->b };
+        for (int q = 0; q < 2 && shl_v < 0; q++) {
+            IRValue cand = o1_peel_copy(fn, pair[q], udef, def_cnt, nv, 4);
+            if (cand < 0 || cand >= nv || udef[cand] < 0
+                || def_cnt[cand] != 1)
+                continue;
+            const IRInst *sd = &fn->insts.data[udef[cand]];
+            if (sd->op != IR_SHL || sd->is_float || sd->is_volatile
+                || sd->width != bw)
+                continue;
+            if (sd->a < 0 || sd->a >= nv || !is_const[sd->a]
+                || cval[sd->a] != 1 || sd->b < 0)
+                continue;
+            shl_v = cand;
+            xv = pair[1 - q];
+        }
+        if (shl_v < 0 || xv < 0) continue;
+        const IRInst *sd = &fn->insts.data[udef[shl_v]];
+        IRValue kv = sd->b;
+        /* SHL result must be dead after this rewrite (its only use is
+         * the BAND being replaced). */
+        if (use_cnt[shl_v] != 1) continue;
+
+        size_t cur = (size_t)bi;
+        IRValue one_v = o1_insert_const(fn, 1, bw, bunsgn, bloc, cur);
+        cur++;
+        IRValue shr_v = fn->next_value_id++;
+        opt_set_value_meta(fn, shr_v, bw, bunsgn, 0);
+        opt_slsr_insert(fn, cur++, opt_make_inst(IR_SHR, shr_v, xv, kv, 0,
+                                                 bw, bunsgn, 0, bloc));
+        IRInst *nb = &fn->insts.data[cur];
+        nb->a = shr_v;
+        nb->b = one_v;
+        changed = 1;
+    }
+    free(use_cnt);
+    free(def_cnt); free(udef); free(is_const); free(cval);
+    return changed;
+}
+
 static int opt_ivopts(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
@@ -21380,6 +21481,9 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_bit_disjoint_add(fn))
             scalar_opt_o1(fn);
         for (int bccp = 0; bccp < 4 && opt_bit_ccp(fn); bccp++)
+            scalar_opt_o1(fn);
+        /* gcc -fbit-tests: BAND(x, 1<<k) boolean -> shr + test $1. */
+        if (opt_bit_test_var(fn))
             scalar_opt_o1(fn);
         if (opt_bit_cbr_range(fn))
             scalar_opt_o1(fn);
