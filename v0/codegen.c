@@ -12137,6 +12137,43 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 break;
             }
             if (aj >= fn->insts.len) continue;
+            int fp_gap_copy = -1;
+            if (value_is_float_class(fn, ld->dst)) {
+                size_t scan = aj;
+                IRValue want = ld->dst;
+                int steps = 0;
+                while (scan < fn->insts.len && steps < 12) {
+                    if (skip_body[scan] || fused_skip[scan]) { scan++; continue; }
+                    const IRInst *g = &fn->insts.data[scan];
+                    if (g->op == IR_DBG_VALUE) { scan++; continue; }
+                    if (g->op == IR_COPY && g->a == want
+                        && g->dst >= 0 && g->dst < nvals_f
+                        && raw_uses[g->dst] == 1
+                        && value_is_float_class(fn, g->dst)) {
+                        fp_gap_copy = (int)scan;
+                        want = g->dst;
+                        scan++;
+                        steps++;
+                        continue;
+                    }
+                    int consumer = (g->op == IR_FADD || g->op == IR_FSUB
+                                    || g->op == IR_FMUL || g->op == IR_FDIV)
+                                   && (g->a == want || g->b == want);
+                    if (consumer) break;
+                    if (g->op == IR_COPY || g->op == IR_CONST || g->op == IR_LOAD_PTR
+                        || g->op == IR_LOAD) {
+                        scan++;
+                        steps++;
+                        continue;
+                    }
+                    break;
+                }
+                if (scan >= fn->insts.len)
+                    continue;
+                aj = scan;
+                if (fp_gap_copy >= 0)
+                    alu_in = want;
+            }
             const IRInst *bridge = &fn->insts.data[aj];
             if ((bridge->op == IR_COPY
                  || (bridge->op == IR_TRUNC && bridge->width == ld->width))
@@ -12162,7 +12199,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int is_fp_ld = value_is_float_class(fn, ld->dst);
             if (is_fp_ld) {
                 if (mid >= 0) continue;
-                if (!al->is_float || value_is_ld(fn, al->dst)) continue;
+                if (!value_is_float_class(fn, al->dst) || value_is_ld(fn, al->dst)) continue;
                 if (al->op != IR_FADD && al->op != IR_FSUB
                     && al->op != IR_FMUL && al->op != IR_FDIV)
                     continue;
@@ -12199,6 +12236,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             alu_ld_at[aj] = (int)uj;
             fused_skip[uj] = 1;
             if (mid >= 0) fused_skip[mid] = 1;
+            if (fp_gap_copy >= 0) fused_skip[fp_gap_copy] = 1;
         }
         if (g_codegen_o1_mode) {
             for (size_t gj = 0; gj < fn->insts.len; gj++) {
