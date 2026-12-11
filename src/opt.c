@@ -16008,6 +16008,230 @@ static int opt_bit_test_var(IRFunction *fn) {
     return changed;
 }
 
+/* malloc/free elimination (gcc -fmalloc-dce): a constant-size malloc
+ * whose pointer never escapes (only const-offset loads/stores through
+ * derived addresses and one free in the same block) becomes a stack
+ * slot.  Pinned allocas reserve frame space once, so loop bodies are
+ * safe.  One rewrite per rebuild. */
+static int md_derived(const IRFunction *fn, const int *udef,
+                      const int *def_cnt, int nv, IRValue v, IRValue mdst,
+                      int depth) {
+    v = o1_peel_copy(fn, v, udef, def_cnt, nv, 8);
+    if (v == mdst) return 1;
+    if (depth <= 0 || v < 0 || v >= nv || udef[v] < 0 || def_cnt[v] != 1)
+        return 0;
+    const IRInst *d = &fn->insts.data[udef[v]];
+    switch (d->op) {
+    case IR_ADD: case IR_SUB: case IR_SHL: case IR_MUL: case IR_ZEXT:
+    case IR_SEXT: case IR_TRUNC:
+        return md_derived(fn, udef, def_cnt, nv, d->a, mdst, depth - 1)
+            || md_derived(fn, udef, def_cnt, nv, d->b, mdst, depth - 1);
+    default:
+        return 0;
+    }
+}
+
+static int opt_malloc_dce(IRFunction *fn) {
+    if (!fn || fn->next_value_id <= 0 || fn->insts.len < 4
+        || fn_has_nonlocal_cf(fn))
+        return 0;
+    int total_changed = 0;
+    for (int iter = 0; iter < 16; iter++) {
+        int nv = fn->next_value_id;
+        CFG cfg;
+        cfg_build(&cfg, &fn->insts);
+        int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+        int *udef = xmalloc((size_t)nv * sizeof(int));
+        char *is_const = xmalloc((size_t)nv);
+        int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+        opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+        int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
+        for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
+        for (size_t b = 0; b < cfg.num; b++)
+            for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++)
+                inst_blk[i] = (int)b;
+
+        int did = 0;
+        for (size_t mi = 0; mi < fn->insts.len && !did; mi++) {
+            IRInst *mc = &fn->insts.data[mi];
+            if (mc->op != IR_CALL || mc->is_volatile || !mc->call_name
+                || mc->call_callee >= 0 || strcmp(mc->call_name, "malloc") != 0
+                || !mc->call_args || mc->call_nargs < 1
+                || mc->dst < 0 || mc->dst >= nv || def_cnt[mc->dst] != 1
+                || mc->width != 8)
+                continue;
+            IRValue szv = mc->call_args[0];
+            if (szv < 0 || szv >= nv || !is_const[szv]) continue;
+            int64_t sz = cval[szv];
+            if (sz <= 0 || sz > 8192) continue;
+            IRValue mdst = mc->dst;
+            int mblk = inst_blk[mi];
+            if (mblk < 0) continue;
+            SourceLoc mloc = mc->loc;
+
+            /* Classify every use of mdst-derived values. */
+            int free_idx = -1, nfree = 0, bad = 0;
+            for (size_t i = 0; i < fn->insts.len && !bad; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if ((int)i == (int)mi) continue;
+                if (in->op == IR_LABEL || in->op == IR_BR
+                    || in->op == IR_DBG_VALUE)
+                    continue;
+                /* Operand roles: check each value operand. */
+                IRValue ops[4];
+                int nops = 0;
+                int is_free_call = (in->op == IR_CALL && in->call_name
+                                    && in->call_callee < 0
+                                    && strcmp(in->call_name, "free") == 0
+                                    && in->call_args && in->call_nargs >= 1
+                                    && md_derived(fn, udef, def_cnt, nv,
+                                                  in->call_args[0], mdst, 4));
+                if (in->op != IR_ADDR && in->a >= 0 && in->a < nv)
+                    ops[nops++] = in->a;
+                if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                    && in->b >= 0 && in->b < nv)
+                    ops[nops++] = in->b;
+                if ((in->op == IR_RETURN || in->op == IR_SELECT)
+                    && in->c >= 0 && in->c < nv)
+                    ops[nops++] = in->c;
+                if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
+                    ops[nops++] = in->d;
+                for (int q = 0; q < nops; q++) {
+                    IRValue ov = ops[q];
+                    if (!md_derived(fn, udef, def_cnt, nv, ov, mdst, 4))
+                        continue;
+                    int is_addr_op = ((in->op == IR_LOAD_PTR
+                                       || in->op == IR_STORE_PTR
+                                       || in->op == IR_LOAD)
+                                      && ov == in->a);
+                    switch (in->op) {
+                    case IR_ADD: case IR_SUB: case IR_SHL: case IR_MUL:
+                    case IR_ZEXT: case IR_SEXT: case IR_TRUNC: case IR_COPY:
+                        break; /* address derivation, checked at access */
+                    default:
+                        if (is_addr_op) {
+                            MemKey mk;
+                            mem_decompose_ptr(fn, udef, is_const, cval, ov, &mk);
+                            IRValue base = o1_peel_copy(fn, mk.base_v, udef,
+                                                        def_cnt, nv, 8);
+                            int64_t aw = in->width > 0 ? in->width : 8;
+                            if (mk.obj_kind != 0 || base != mdst
+                                || mk.idx_v >= 0 || mk.off < 0
+                                || mk.off + aw > sz)
+                                bad = 1;
+                        } else {
+                            bad = 1;
+                        }
+                        break;
+                    }
+                    if (bad) break;
+                }
+                if (bad) break;
+                if (in->op == IR_CALL || in->op == IR_ASM) {
+                    if (in->call_callee >= 0 && in->call_callee < nv
+                        && md_derived(fn, udef, def_cnt, nv, in->call_callee,
+                                      mdst, 4))
+                        bad = 1;
+                    for (int k = 0; k < in->call_nargs; k++) {
+                        IRValue av = in->call_args[k];
+                        if (!md_derived(fn, udef, def_cnt, nv, av, mdst, 4))
+                            continue;
+                        if (is_free_call && k == 0) {
+                            nfree++;
+                            free_idx = (int)i;
+                        } else {
+                            bad = 1;
+                        }
+                    }
+                }
+            }
+            if (bad || nfree != 1 || free_idx < 0) continue;
+            if (inst_blk[free_idx] != mblk) continue;
+            if ((size_t)free_idx < mi) continue;
+            /* free's result must be unused (void in practice). */
+            {
+                IRValue fdst = fn->insts.data[free_idx].dst;
+                if (fdst >= 0) {
+                    for (size_t i = 0; i < fn->insts.len && !bad; i++) {
+                        const IRInst *in = &fn->insts.data[i];
+                        if ((int)i == free_idx) continue;
+                        if (in->op == IR_LABEL || in->op == IR_BR
+                            || in->op == IR_DBG_VALUE)
+                            continue;
+                        if (in->op != IR_ADDR && in->a == fdst) bad = 1;
+                        if (in->op != IR_CBR && in->op != IR_CALL
+                            && in->op != IR_ASM && in->b == fdst) bad = 1;
+                        if ((in->op == IR_RETURN || in->op == IR_SELECT)
+                            && in->c == fdst) bad = 1;
+                        if (in->op == IR_RETURN && in->d == fdst) bad = 1;
+                        if (in->op == IR_CALL || in->op == IR_ASM) {
+                            if (in->call_callee == fdst) bad = 1;
+                            for (int k = 0; k < in->call_nargs; k++)
+                                if (in->call_args[k] == fdst) bad = 1;
+                        }
+                    }
+                    if (bad) continue;
+                }
+            }
+
+            /* malloc -> ALLOCA(slot) + ADDR(ptr); uses retarget to ptr. */
+            IRValue slot = fn->next_value_id++;
+            opt_set_value_meta(fn, slot, 1, 1, 0);
+            IRValue ptrv = fn->next_value_id++;
+            opt_set_value_meta(fn, ptrv, 8, 1, 0);
+            IRInst *mm = &fn->insts.data[mi];
+            opt_free_inst_aux(mm);
+            mm->op = IR_ALLOCA;
+            mm->dst = slot;
+            mm->a = -1;
+            mm->b = -1;
+            mm->c = -1;
+            mm->d = -1;
+            mm->imm = 0;
+            mm->width = 1;
+            mm->is_unsigned = 1;
+            mm->is_float = 0;
+            mm->alloca_bytes = (int)sz;
+            mm->call_nargs = 0;
+            mm->call_callee = -1;
+            opt_slsr_insert(fn, mi + 1,
+                            opt_make_inst(IR_ADDR, ptrv, slot, -1, 0, 8, 1, 0,
+                                          mloc));
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                IRInst *in = &fn->insts.data[i];
+                if (in->op == IR_ALLOCA || in->op == IR_ADDR) continue;
+                o1_replace_use_val(in, mdst, ptrv);
+            }
+            /* free -> CONST 0.  A void free has dst -1, which codegen
+             * would spill through a bogus slot; give it a fresh unused
+             * dst instead (DCE drops the CONST). */
+            IRInst *fc = &fn->insts.data[free_idx + 1];
+            opt_free_inst_aux(fc);
+            if (fc->dst < 0) {
+                fc->dst = fn->next_value_id++;
+                opt_set_value_meta(fn, fc->dst, 4, 1, 0);
+            }
+            fc->op = IR_CONST;
+            fc->a = -1;
+            fc->b = -1;
+            fc->c = -1;
+            fc->d = -1;
+            fc->imm = 0;
+            fc->width = 4;
+            fc->is_unsigned = 1;
+            fc->is_float = 0;
+            fc->call_nargs = 0;
+            fc->call_callee = -1;
+            did = 1;
+            total_changed = 1;
+        }
+        free(inst_blk); free(def_cnt); free(udef); free(is_const); free(cval);
+        cfg_free(&cfg);
+        if (!did) break;
+    }
+    return total_changed;
+}
+
 static int opt_ivopts(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
@@ -21286,6 +21510,13 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         IRFunction *fn = &ir->functions.data[i];
         int has_loop = fn_has_potential_loop(fn);
         int ch = 0;
+        /* gcc -fmalloc-dce: non-escaping malloc/free pairs on the stack. */
+        if (opt_malloc_dce(fn)) {
+            opt_sroa(fn);
+            opt_mem2reg(fn, want_debug);
+            scalar_opt_o1(fn);
+            ch = 1;
+        }
         if (opt_split_packed_i64(fn)) {
             scalar_opt_o1(fn);
             ch = 1;
