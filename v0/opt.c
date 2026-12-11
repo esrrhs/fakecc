@@ -2869,6 +2869,47 @@ static void gvn_dfs(GvnCtx *ctx, int b) {
                 ctx->l_len = w;
             }
         }
+        if (in->op == IR_CONST && in->is_float && in->width != 16
+            && in->dst >= 0 && in->dst < nv && ctx->def_cnt[in->dst] == 1
+            && !opt_val_is_ld(ctx->fn, in->dst)
+            && opt_val_float(ctx->fn, in->dst) <= 1) {
+            GvnEntry e;
+            runtime.memset(&e, 0, sizeof(e));
+            e.op = IR_CONST;
+            e.width = in->width ? in->width : 8;
+            e.is_float = 1;
+            e.imm = in->float_imm;
+            e.leader = in->dst;
+            e.a_key = -1;
+            e.b_key = -1;
+            e.blk = b;
+            IRValue found = -1;
+            for (size_t k = 0; k < ctx->g_len; k++) {
+                if (gvn_entry_eq(&ctx->g_tbl[k], &e)) { found = ctx->g_tbl[k].leader; break; }
+            }
+            if (found < 0) {
+                for (size_t k = 0; k < ctx->l_len; k++) {
+                    if (gvn_entry_eq(&ctx->l_tbl[k], &e)) { found = ctx->l_tbl[k].leader; break; }
+                }
+            }
+            if (found >= 0 && found != in->dst
+                && ctx->def_cnt[found] == 1
+                && opt_val_width(ctx->fn, found) == opt_val_width(ctx->fn, in->dst)) {
+                in->op = IR_COPY;
+                in->a = found;
+                in->b = -1;
+                in->imm = 0;
+                in->is_float = 1;
+                gvn_set_vn(ctx, in->dst, found);
+                ctx->changed = 1;
+            } else if (found < 0) {
+                if (ctx->g_len < 512)
+                    gvn_push(&ctx->g_tbl, &ctx->g_len, &ctx->g_cap, e);
+                else if (ctx->l_len < 256)
+                    gvn_push(&ctx->l_tbl, &ctx->l_len, &ctx->l_cap, e);
+            }
+            continue;
+        }
         if (!gvn_op_pure(in->op) || in->dst < 0 || in->dst >= nv) continue;
         if (ctx->def_cnt[in->dst] != 1) continue;
         if (opt_val_is_ld(ctx->fn, in->dst) || opt_val_float(ctx->fn, in->dst) > 1)
