@@ -20592,34 +20592,43 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
                     break;
                 }
-                /* dst (float) = (float)a.  Load a into a GP scratch. */
-                ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                /* dst (float) = (float)a.  Use the integer's GP home when
+                 * it is already in a register and the conversion does not
+                 * rewrite that register (unsigned 64-bit and narrow
+                 * unsigned masks do).  Otherwise stage through %rax. */
+                int cvt_src = REG_RAX;
+                if (!(src_u && src_w == 8) && !(src_u && src_w < 8)) {
+                    int ah = gp_home(ra, inst->a);
+                    if (ah >= 0 && ah != REG_RSP)
+                        cvt_src = ah;
+                }
+                if (cvt_src == REG_RAX)
+                    ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                int cvt_dst = (dr >= 0) ? dr : XMM_SCRATCH0;
                 if (src_u && src_w == 8) {
                     /* cvtsi2s is signed.  Above 2^63 convert u/2 (rounding
                      * the odd bit into it so no low bit is lost) and double
                      * the result. */
                     emit_test_rr(&out->text, REG_RAX);
                     size_t j_big = emit_jcc_rel32(&out->text, 0x88); /* js */
-                    emit_sse_cvtsi2s(&out->text, XMM_SCRATCH0, REG_RAX, 1, dst_is_f);
+                    emit_sse_cvtsi2s(&out->text, cvt_dst, REG_RAX, 1, dst_is_f);
                     size_t j_done = emit_jmp_rel32(&out->text);
                     patch_rel32(&out->text, j_big, out->text.len);
                     emit_mov_rr(&out->text, REG_RDX, REG_RAX);
                     emit_and_imm32(&out->text, REG_RDX, 1);
                     emit_shr_imm8(&out->text, REG_RAX, 1);
                     emit_or_rr(&out->text, REG_RAX, REG_RDX);
-                    emit_sse_cvtsi2s(&out->text, XMM_SCRATCH0, REG_RAX, 1, dst_is_f);
-                    emit_sse_arith(&out->text, 0x58 /* add */, XMM_SCRATCH0,
-                                   XMM_SCRATCH0, dst_is_f);
+                    emit_sse_cvtsi2s(&out->text, cvt_dst, REG_RAX, 1, dst_is_f);
+                    emit_sse_arith(&out->text, 0x58 /* add */, cvt_dst,
+                                   cvt_dst, dst_is_f);
                     patch_rel32(&out->text, j_done, out->text.len);
                 } else {
                     if (src_u && src_w < 8)
                         mask_to_width(&out->text, REG_RAX, src_w, 1);
-                    emit_sse_cvtsi2s(&out->text, XMM_SCRATCH0, REG_RAX,
+                    emit_sse_cvtsi2s(&out->text, cvt_dst, cvt_src,
                                       src_w == 8 || src_u, dst_is_f);
                 }
-                if (dr >= 0 && dr != XMM_SCRATCH0)
-                    emit_sse_mov_rr(&out->text, dr, XMM_SCRATCH0);
-                spill_if_needed_xmm(&out->text, inst->dst, XMM_SCRATCH0,
+                spill_if_needed_xmm(&out->text, inst->dst, cvt_dst,
                                     ra_xmm, gp_spill_area);
                 break;
             }

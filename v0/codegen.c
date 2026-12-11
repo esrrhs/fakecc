@@ -19047,30 +19047,36 @@ int add_r;
                         x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
                     break;
                 }
-                ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                int cvt_src = REG_RAX;
+                if (!(src_u && src_w == 8) && !(src_u && src_w < 8)) {
+                    int ah = gp_home(ra, inst->a);
+                    if (ah >= 0 && ah != REG_RSP)
+                        cvt_src = ah;
+                }
+                if (cvt_src == REG_RAX)
+                    ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                int cvt_dst = (dr >= 0) ? dr : 14;
                 if (src_u && src_w == 8) {
                     emit_test_rr(&out->text, REG_RAX);
                     size_t j_big = emit_jcc_rel32(&out->text, 0x88);
-                    emit_sse_cvtsi2s(&out->text, 14, REG_RAX, 1, dst_is_f);
+                    emit_sse_cvtsi2s(&out->text, cvt_dst, REG_RAX, 1, dst_is_f);
                     size_t j_done = emit_jmp_rel32(&out->text);
                     patch_rel32(&out->text, j_big, out->text.len);
                     emit_mov_rr(&out->text, REG_RDX, REG_RAX);
                     emit_and_imm32(&out->text, REG_RDX, 1);
                     emit_shr_imm8(&out->text, REG_RAX, 1);
                     emit_or_rr(&out->text, REG_RAX, REG_RDX);
-                    emit_sse_cvtsi2s(&out->text, 14, REG_RAX, 1, dst_is_f);
-                    emit_sse_arith(&out->text, 0x58 , 14,
-                                   14, dst_is_f);
+                    emit_sse_cvtsi2s(&out->text, cvt_dst, REG_RAX, 1, dst_is_f);
+                    emit_sse_arith(&out->text, 0x58 , cvt_dst,
+                                   cvt_dst, dst_is_f);
                     patch_rel32(&out->text, j_done, out->text.len);
                 } else {
                     if (src_u && src_w < 8)
                         mask_to_width(&out->text, REG_RAX, src_w, 1);
-                    emit_sse_cvtsi2s(&out->text, 14, REG_RAX,
+                    emit_sse_cvtsi2s(&out->text, cvt_dst, cvt_src,
                                       src_w == 8 || src_u, dst_is_f);
                 }
-                if (dr >= 0 && dr != 14)
-                    emit_sse_mov_rr(&out->text, dr, 14);
-                spill_if_needed_xmm(&out->text, inst->dst, 14,
+                spill_if_needed_xmm(&out->text, inst->dst, cvt_dst,
                                     ra_xmm, gp_spill_area);
                 break;
             }
