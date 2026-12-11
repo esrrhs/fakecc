@@ -1837,6 +1837,10 @@ static const int WIN64_ARG_REGS[4] = {
 
 static int curr_cs_count = 0;
 static const IRFunction *curr_fn = NULL;
+/* When a commutative SSE op writes a dying operand register instead of
+ * its allocated home, later reads of that result use this override. */
+static int *xmm_fwd = NULL;
+static int xmm_fwd_n = 0;
 static EmitModule *curr_out = NULL;
 static int curr_xmm_spill = 16;
 
@@ -4709,6 +4713,8 @@ static void ensure_reg_xmm(Buffer *b, int v, int dst_xmm, const RAResult *ra_xmm
         exit(1);
     }
     int vr = ra_xmm->reg[v];
+    if (xmm_fwd && v >= 0 && v < xmm_fwd_n && xmm_fwd[v] >= 0)
+        vr = xmm_fwd[v];
     int nbytes = curr_fn ? value_vec_bytes(curr_fn, v) : 0;
     if (vr == dst_xmm) return;
     if (vr >= 0 && vr < 16) {
@@ -10033,6 +10039,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
         }
         char *fused_skip = xmalloc(ninst_f);
+        free(xmm_fwd);
+        xmm_fwd = xmalloc((size_t)(nvals_f ? nvals_f : 1) * sizeof(int));
+        xmm_fwd_n = nvals_f;
+        for (int fi = 0; fi < nvals_f; fi++) xmm_fwd[fi] = -1;
         /* Sole-use GADDR→COPY: rematerialize lea into the COPY dest (see
          * pass below).  Indexed by COPY instruction index. */
         char *gaddr_lea_at_copy = xmalloc(ninst_f);
@@ -10046,6 +10056,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         char *div_lea_rax = xmalloc(nvals_f ? (size_t)nvals_f : 1);
         memset(div_lea_rax, 0, nvals_f ? (size_t)nvals_f : 1);
         int *fused_cmp_at = xmalloc(ninst_f * sizeof(int));
+        /* Ordered FCMP whose ucomiss flags feed a later CBR. Indexed by FCMP. */
+        char *fcmp_flags_only = xmalloc(ninst_f);
+        memset(fcmp_flags_only, 0, ninst_f);
         int *fused_test_at = xmalloc(ninst_f * sizeof(int));
         /* Parallel to fused_test_at: LOAD_PTR width-1 index for
          * `test %maskb, mem` (sieve is_prime). -1 = imm/reg form. */
@@ -10139,12 +10152,64 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     invert = (w->op == IR_EQ);
                 }
             }
+            if (ci < 0 && (w->op == IR_COPY || w->op == IR_ZEXT || w->op == IR_TRUNC)
+                && w->a >= 0 && w->a < nvals_f && ssa_def[w->a] >= 0) {
+                const IRInst *src = &fn->insts.data[ssa_def[w->a]];
+                if (src->op == IR_FCMP
+                    && src->dst >= 0 && src->dst < nvals_f
+                    && ssa_uses_f[src->dst] == 1
+                    && w->dst >= 0 && w->dst < nvals_f
+                    && ssa_uses_f[w->dst] == 1
+                    && src->is_unsigned <= 3
+                    && !value_is_ld(fn, src->a) && !value_is_ld(fn, src->b)) {
+                    int gap_ok = 1;
+                    for (size_t gk = (size_t)ssa_def[w->a] + 1; gk < uj; gk++) {
+                        if (skip_body[gk] || fused_skip[gk]) continue;
+                        IROpcode gop = fn->insts.data[gk].op;
+                        if (gop == IR_DBG_VALUE || gop == IR_COPY
+                            || gop == IR_CONST || gop == IR_LABEL)
+                            continue;
+                        gap_ok = 0;
+                        break;
+                    }
+                    if (gap_ok) {
+                        ci = ssa_def[w->a];
+                        fused_skip[wi] = 1;
+                    }
+                }
+            }
+            if (ci < 0 && w->op == IR_FCMP
+                && w->dst >= 0 && w->dst < nvals_f
+                && ssa_uses_f[w->dst] == 1
+                && w->is_unsigned <= 3
+                && !value_is_ld(fn, w->a) && !value_is_ld(fn, w->b)) {
+                /* Ordered float/double compare used only by this branch.
+                 * Emit ucomiss where the compare is, and let the branch
+                 * read those flags.  Copies and constants between them
+                 * do not write EFLAGS, and a later copy may overwrite a
+                 * compare operand, so the compare cannot move to the CBR. */
+                int gap_ok = 1;
+                for (size_t gk = (size_t)wi + 1; gk < uj; gk++) {
+                    if (skip_body[gk] || fused_skip[gk]) continue;
+                    IROpcode gop = fn->insts.data[gk].op;
+                    if (gop == IR_DBG_VALUE || gop == IR_COPY
+                        || gop == IR_CONST || gop == IR_LABEL)
+                        continue;
+                    gap_ok = 0;
+                    break;
+                }
+                if (gap_ok)
+                    ci = wi;
+            }
             if (ci < 0) continue;
             const IRInst *cmp = &fn->insts.data[ci];
             if (skip_body[ci]) continue;
             fused_cmp_at[uj] = ci;
             fused_inv_at[uj] = (char)invert;
-            fused_skip[ci] = 1;
+            if (fn->insts.data[ci].op == IR_FCMP)
+                fcmp_flags_only[ci] = 1;
+            else
+                fused_skip[ci] = 1;
             if (wi != ci) fused_skip[wi] = 1;
             /* Fold cmp imm (incl. sole-use ZEXT of CONST) and cmpl $imm, mem. */
             mark_reg(needed, ssa_uses_f, nvals_f, cmp->a);
@@ -15459,6 +15524,32 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     if (dr_xmm >= 0 && ar_xmm >= 0 && dr_xmm == ar_xmm) {
                         break;
                     }
+                    /* Both homes are registers: copy directly instead of
+                     * bouncing through xmm14. */
+                    if (dr_xmm >= 0 && dr_xmm < 16 && ar_xmm >= 0 && ar_xmm < 16) {
+                        emit_xmm_copy(&out->text, dr_xmm, ar_xmm,
+                                      value_vec_bytes(fn, inst->dst));
+                        break;
+                    }
+                    /* Destination register, source spilled: reload straight
+                     * into the destination. */
+                    if (dr_xmm >= 0 && dr_xmm < 16 && ar_xmm < 0
+                        && ra_xmm && inst->a >= 0 && inst->a < ra_xmm->num_values
+                        && ra_xmm->spill_slot[inst->a] >= 0) {
+                        emit_xmm_load_spill(&out->text, dr_xmm,
+                            spill_offset_xmm(ra_xmm->spill_slot[inst->a], gp_spill_area),
+                            value_vec_bytes(fn, inst->a));
+                        break;
+                    }
+                    /* Source register, destination spilled: store the source. */
+                    if (ar_xmm >= 0 && ar_xmm < 16 && dr_xmm < 0
+                        && ra_xmm && inst->dst >= 0 && inst->dst < ra_xmm->num_values
+                        && ra_xmm->spill_slot[inst->dst] >= 0) {
+                        emit_xmm_store_spill(&out->text, ar_xmm,
+                            spill_offset_xmm(ra_xmm->spill_slot[inst->dst], gp_spill_area),
+                            value_vec_bytes(fn, inst->dst));
+                        break;
+                    }
                     ensure_reg_xmm(&out->text, inst->a, XMM_SCRATCH0, ra_xmm, gp_spill_area);
                     if (dr_xmm >= 0 && dr_xmm != XMM_SCRATCH0) {
                         emit_xmm_copy(&out->text, dr_xmm, XMM_SCRATCH0,
@@ -18081,6 +18172,22 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     emit_test_imm_w(&out->text, ar, enc, ew);
                     cc = fused_inv_at[j] ? 0x84 /* je */ : 0x85 /* jne */;
                     }
+                } else if (fused_cmp_at[j] >= 0
+                           && fn->insts.data[fused_cmp_at[j]].op == IR_FCMP) {
+                    /* ucomiss already emitted at the compare.  Copies between
+                     * it and this branch do not write EFLAGS. */
+                    const IRInst *cmp = &fn->insts.data[fused_cmp_at[j]];
+                    uint8_t scc;
+                    switch (cmp->is_unsigned) {
+                    case 0: scc = 0x97; break; /* LT → ja after swap */
+                    case 1: scc = 0x93; break; /* LE → jae after swap */
+                    case 2: scc = 0x97; break; /* GT → ja */
+                    case 3: scc = 0x93; break; /* GE → jae */
+                    default: scc = 0x97; break;
+                    }
+                    cc = (uint8_t)(0x80 | (scc & 0x0F));
+                    if (fused_inv_at[j])
+                        cc ^= 1;
                 } else if (fused_cmp_at[j] >= 0) {
                     const IRInst *cmp = &fn->insts.data[fused_cmp_at[j]];
                     int cwidth = cmp->width > 0 ? cmp->width : 8;
@@ -20397,6 +20504,80 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         emit_sse_mov_rr(&out->text, dr, acc);
                     break;
                 }
+                /* Commutative SSE op whose result is consumed by the next
+                 * SSE op/copy into a register that holds a dying operand:
+                 * write that register in place and skip the copy back. */
+                if ((inst->op == IR_FADD || inst->op == IR_FMUL)
+                    && dr >= 0 && dr < 16
+                    && inst->dst >= 0 && inst->dst < nvals_f
+                    && raw_uses[inst->dst] == 1
+                    && xmm_fwd && inst->dst < xmm_fwd_n) {
+                    int user = -1;
+                    for (size_t uk = j + 1; uk < fn->insts.len; uk++) {
+                        if (skip_body[uk] || fused_skip[uk]) continue;
+                        const IRInst *u = &fn->insts.data[uk];
+                        if (u->op == IR_DBG_VALUE || u->op == IR_CONST) continue;
+                        user = (int)uk;
+                        break;
+                    }
+                    if (user >= 0) {
+                        const IRInst *u = &fn->insts.data[user];
+                        int udr = (ra_xmm && u->dst >= 0 && u->dst < ra_xmm->num_values)
+                                  ? ra_xmm->reg[u->dst] : -1;
+                        int u_ok = (u->op == IR_FADD || u->op == IR_FMUL
+                                    || u->op == IR_FSUB || u->op == IR_FDIV
+                                    || u->op == IR_COPY)
+                                   && (u->a == inst->dst || u->b == inst->dst)
+                                   && udr >= 0 && udr < 16 && udr != dr;
+                        if (u_ok) {
+                            int gap_ok = 1;
+                            for (size_t gk = j + 1; gk < (size_t)user; gk++) {
+                                if (skip_body[gk] || fused_skip[gk]) continue;
+                                const IRInst *g = &fn->insts.data[gk];
+                                if (g->op == IR_DBG_VALUE) continue;
+                                if (g->op == IR_CONST) {
+                                    int gh = (ra_xmm && g->dst >= 0 && g->dst < ra_xmm->num_values)
+                                             ? ra_xmm->reg[g->dst] : -1;
+                                    if (gh == udr) { gap_ok = 0; break; }
+                                    continue;
+                                }
+                                gap_ok = 0;
+                                break;
+                            }
+                            int dying = -1;
+                            IRValue ops[2] = {inst->a, inst->b};
+                            for (int oi = 0; oi < 2 && dying < 0; oi++) {
+                                IRValue ov = ops[oi];
+                                if (ov < 0 || ov >= nvals_f) continue;
+                                int oh = (ra_xmm && ov < ra_xmm->num_values) ? ra_xmm->reg[ov] : -1;
+                                if (oh != udr) continue;
+                                if (u->a == ov || u->b == ov) continue;
+                                int dead = 1;
+                                int seen_use_here = 0;
+                                for (size_t lk = j; lk < fn->insts.len && dead; lk++) {
+                                    const IRInst *m = &fn->insts.data[lk];
+                                    if (lk > j && m->dst == ov) break;
+                                    int used = 0;
+                                    if (m->op != IR_ADDR && m->a == ov) used = 1;
+                                    if (m->b == ov || m->c == ov || m->d == ov) used = 1;
+                                    if (m->op == IR_CALL && m->call_args) {
+                                        for (int ak = 0; ak < m->call_nargs; ak++)
+                                            if (m->call_args[ak] == ov) used = 1;
+                                    }
+                                    if (!used) continue;
+                                    if (lk == j) { seen_use_here = 1; continue; }
+                                    dead = 0;
+                                }
+                                if (dead && seen_use_here) dying = oh;
+                            }
+                            if (gap_ok && dying >= 0) {
+                                acc = dying;
+                                dr = dying;
+                                xmm_fwd[inst->dst] = dying;
+                            }
+                        }
+                    }
+                }
                 IRValue fa_v = inst->a, fb_v = inst->b;
                 int ar = (ra_xmm && fa_v >= 0 && fa_v < ra_xmm->num_values)
                          ? ra_xmm->reg[fa_v] : -1;
@@ -20517,6 +20698,29 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                  * encoded in inst->is_unsigned: 0=LT 1=LE 2=GT 3=GE 4=EQ
                  * 5=NE.  ucomi sets flags; setcc produces the 0/1 result. */
                 int is_float = (inst->width == 4);
+                if (fcmp_flags_only[j]) {
+                    /* Sole consumer is a later ordered branch.  Leave the
+                     * ucomiss flags live and do not materialize 0/1. */
+                    int xa = (ra_xmm && inst->a >= 0 && inst->a < ra_xmm->num_values)
+                             ? ra_xmm->reg[inst->a] : -1;
+                    int xb = (ra_xmm && inst->b >= 0 && inst->b < ra_xmm->num_values)
+                             ? ra_xmm->reg[inst->b] : -1;
+                    int ar = (xa >= 0 && xa < 16) ? xa : XMM_SCRATCH0;
+                    int br = (xb >= 0 && xb < 16) ? xb : XMM_SCRATCH1;
+                    if (ar == br && (xa < 0 || xb < 0)) {
+                        if (ar == XMM_SCRATCH0) br = XMM_SCRATCH1;
+                        else ar = XMM_SCRATCH0;
+                    }
+                    if (xa < 0 || xa >= 16)
+                        ensure_reg_xmm(&out->text, inst->a, ar, ra_xmm, gp_spill_area);
+                    if (xb < 0 || xb >= 16)
+                        ensure_reg_xmm(&out->text, inst->b, br, ra_xmm, gp_spill_area);
+                    if (inst->is_unsigned == 0 || inst->is_unsigned == 1)
+                        emit_sse_ucomi(&out->text, br, ar, is_float);
+                    else
+                        emit_sse_ucomi(&out->text, ar, br, is_float);
+                    break;
+                }
                 ensure_reg_xmm(&out->text, inst->a, XMM_SCRATCH0, ra_xmm,
                                gp_spill_area);
                 ensure_reg_xmm(&out->text, inst->b, XMM_SCRATCH1, ra_xmm,
@@ -20730,9 +20934,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 /* dst (int) = (int)a, a = float.  The source float width is
                  * inst->imm (inst->width is the target int width).  Load a
                  * into XMM scratch, cvtsd2si/cvtss2si into a GP scratch. */
-                ensure_reg_xmm(&out->text, inst->a, XMM_SCRATCH0, ra_xmm,
-                               gp_spill_area);
                 int src_float = (inst->imm == 4);
+                int cvt_xmm = XMM_SCRATCH0;
+                /* cvtt reads the XMM source and does not rewrite it, so a
+                 * resident source can be used directly.  The unsigned 64-bit
+                 * path subtracts from its scratch, so keep the copy there. */
+                if (!(inst->is_unsigned && inst->width == 8)
+                    && ra_xmm && inst->a >= 0 && inst->a < ra_xmm->num_values
+                    && ra_xmm->reg[inst->a] >= 0 && ra_xmm->reg[inst->a] < 16)
+                    cvt_xmm = ra_xmm->reg[inst->a];
+                if (cvt_xmm == XMM_SCRATCH0)
+                    ensure_reg_xmm(&out->text, inst->a, XMM_SCRATCH0, ra_xmm,
+                                   gp_spill_area);
                 if (inst->is_unsigned && inst->width == 8) {
                     /* unsigned long: cvttss/sd2si is a *signed* conversion and
                      * saturates to 0x8000000000000000 above 2^63, so split the
@@ -20766,9 +20979,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     int to64 = inst->is_unsigned ? (inst->width >= 4)
                                                  : (inst->width >= 8);
                     if (src_float)
-                        emit_sse_cvtss2si(&out->text, REG_RAX, XMM_SCRATCH0, to64);
+                        emit_sse_cvtss2si(&out->text, REG_RAX, cvt_xmm, to64);
                     else
-                        emit_sse_cvtsd2si(&out->text, REG_RAX, XMM_SCRATCH0, to64);
+                        emit_sse_cvtsd2si(&out->text, REG_RAX, cvt_xmm, to64);
                     mask_to_width(&out->text, REG_RAX, inst->width,
                                   inst->is_unsigned);
                 }
@@ -21136,6 +21349,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         free(ptr_rmw_op);
         free(ptr_rmw_val);
         free(fused_cmp_at);
+        free(fcmp_flags_only);
         free(fused_test_at);
         free(fused_test_ld);
         free(fused_test_mask);
