@@ -14815,7 +14815,32 @@ static int o1_is_pure_bit_builtin(const IRInst *inst) {
         || runtime.strstr(n, "popcount") || runtime.strstr(n, "parity")
         || runtime.strstr(n, "clrsb") || runtime.strstr(n, "bswap");
 }
-static int opt_builtin_bit_cse(IRFunction *fn) {
+static int o1_call_is_pure_cse(const IRModule *ir, const IRInst *in) {
+    if (!in || in->op != IR_CALL || in->is_volatile) return 0;
+    if (!in->call_name || in->call_callee >= 0 || !in->call_args) return 0;
+    if (o1_is_pure_bit_builtin(in)) return 1;
+    const IRFunction *callee = licm_find_fn(ir, in->call_name);
+    return callee && licm_fn_is_pure(callee);
+}
+static int o1_range_clobbers_mem(const IRModule *ir, const IRFunction *fn,
+                                 size_t lo, size_t hi) {
+    for (size_t k = lo + 1; k < hi; k++) {
+        const IRInst *in = &fn->insts.data[k];
+        if (in->is_volatile) return 1;
+        if (in->op == IR_STORE || in->op == IR_STORE_PTR
+            || opt_op_vec_store(in->op))
+            return 1;
+        if (in->op == IR_CALL) {
+            if (!o1_call_is_pure_cse(ir, in)) return 1;
+        } else if (in->op == IR_ASM || in->op == IR_DYN_ALLOCA
+                   || in->op == IR_STACK_SAVE || in->op == IR_STACK_RESTORE
+                   || in->op == IR_LONGJMP) {
+            return 1;
+        }
+    }
+    return 0;
+}
+static int opt_pure_call_cse(const IRModule *ir, IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 2 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -14835,21 +14860,29 @@ static int opt_builtin_bit_cse(IRFunction *fn) {
     int changed = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *a = &fn->insts.data[i];
-        if (!o1_is_pure_bit_builtin(a)) continue;
+        if (!o1_call_is_pure_cse(ir, a)) continue;
         if (a->dst < 0 || a->dst >= nv || def_cnt[a->dst] != 1) continue;
         int ba = inst_blk[i];
         if (ba < 0) continue;
+        int a_is_bit = o1_is_pure_bit_builtin(a);
         for (size_t j = i + 1; j < fn->insts.len; j++) {
             IRInst *b = &fn->insts.data[j];
-            if (!o1_is_pure_bit_builtin(b)) continue;
+            if (!o1_call_is_pure_cse(ir, b)) continue;
             if (b->dst < 0 || b->dst >= nv || def_cnt[b->dst] != 1) continue;
             if (runtime.strcmp(a->call_name, b->call_name) != 0) continue;
-            if (a->call_args[0] != b->call_args[0]) continue;
+            if (a->call_nargs != b->call_nargs) continue;
+            int args_eq = 1;
+            for (int k = 0; k < a->call_nargs; k++)
+                if (a->call_args[k] != b->call_args[k]) args_eq = 0;
+            if (!args_eq) continue;
             if (opt_val_width(fn, a->dst) != opt_val_width(fn, b->dst)) continue;
             if (opt_val_unsigned(fn, a->dst) != opt_val_unsigned(fn, b->dst))
                 continue;
             int bb = inst_blk[j];
             if (bb < 0 || !domtree_dominates(&dt, ba, bb)) continue;
+            if (!a_is_bit
+                && (bb != ba || o1_range_clobbers_mem(ir, fn, i, j)))
+                continue;
             opt_free_inst_aux(b);
             b->op = IR_COPY;
             b->a = a->dst;
@@ -20445,8 +20478,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_fre_div(fn))
             scalar_opt_o1(fn);
-        if (opt_builtin_bit_cse(fn))
+        if (opt_pure_call_cse(ir, fn)) {
             scalar_opt_o1(fn);
+            if (opt_reassoc_add(fn))
+                scalar_opt_o1(fn);
+        }
         for (int ai = 0; ai < 4 && opt_auto_inc_dec(fn); ai++)
             scalar_opt_o1(fn);
         if (has_loop && opt_move_loop_stores(ir, fn)) {

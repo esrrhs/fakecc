@@ -9753,7 +9753,34 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int is_int_cmp = (w->op == IR_EQ || w->op == IR_NE || w->op == IR_LT
                               || w->op == IR_LE || w->op == IR_GT || w->op == IR_GE);
             int ci = -1, invert = 0;
-            if (is_int_cmp && cg_real_delta(fn, wi, uj) == 0 && ssa_uses_f[w->dst] == 1) {
+            int cmp_gap_ok = 0;
+            if (is_int_cmp && ssa_uses_f[w->dst] == 1) {
+                cmp_gap_ok = 1;
+                for (size_t gk = (size_t)wi + 1; gk < uj; gk++) {
+                    const IRInst *gi = &fn->insts.data[gk];
+                    if (gi->op == IR_DBG_VALUE)
+                        continue;
+                    if (gi->op != IR_COPY && gi->op != IR_CONST
+                        && gi->op != IR_LABEL) {
+                        cmp_gap_ok = 0;
+                        break;
+                    }
+                    if (gi->dst == w->a || gi->dst == w->b
+                        || gi->dst == w->dst) {
+                        cmp_gap_ok = 0;
+                        break;
+                    }
+                    if (gi->op == IR_COPY && gi->dst >= 0) {
+                        int dh = gp_home(ra, gi->dst);
+                        if (dh >= 0 && (dh == gp_home(ra, w->a)
+                                        || dh == gp_home(ra, w->b))) {
+                            cmp_gap_ok = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (is_int_cmp && cmp_gap_ok && ssa_uses_f[w->dst] == 1) {
                 ci = wi;
             } else if ((w->op == IR_EQ || w->op == IR_NE)
                        && cg_real_delta(fn, wi, uj) == 0 && ssa_uses_f[w->dst] == 1
@@ -9992,6 +10019,39 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (band->dst >= 0 && band->dst < nvals_f
                 && raw_uses[band->dst] == 1)
                 fused_skip[ai] = 1;
+        }
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            const IRInst *sel = &fn->insts.data[uj];
+            if (sel->op != IR_SELECT || skip_body[uj]) continue;
+            if (fused_test_at[uj] >= 0 || fused_cmp_at[uj] >= 0) continue;
+            IRValue cv = sel->c;
+            if (cv < 0 || cv >= nvals_f || ssa_def[cv] < 0) continue;
+            if (raw_uses[cv] != 1) continue;
+            int bi = ssa_def[cv];
+            const IRInst *band = &fn->insts.data[bi];
+            if (band->op != IR_BAND || band->is_float || band->is_volatile)
+                continue;
+            if (band->width != 4 && band->width != 8) continue;
+            if (skip_body[bi] || fused_skip[bi]) continue;
+            int64_t bimm = 0;
+            int ok = 0;
+            if (ssa_const_imm_chain(fn, ssa_def, band->b, &bimm)
+                && (imm_fits_i32(bimm) || imm_fits_bitwise_u32(bimm)))
+                ok = 1;
+            else if (ssa_const_imm_chain(fn, ssa_def, band->a, &bimm)
+                     && (imm_fits_i32(bimm) || imm_fits_bitwise_u32(bimm)))
+                ok = 1;
+            if (!ok) continue;
+            {
+                int64_t d2 = 0;
+                if (ssa_const_imm_chain(fn, ssa_def, band->a, &d2)
+                    && ssa_const_imm_chain(fn, ssa_def, band->b, &d2))
+                    continue;
+            }
+            fused_test_at[uj] = bi;
+            fused_test_ld[uj] = -1;
+            fused_inv_at[uj] = 0;
+            fused_skip[bi] = 1;
         }
         if (g_codegen_o1_mode) {
             int *tm_band_li = xmalloc(ninst_f * sizeof(int));
@@ -14859,6 +14919,56 @@ int add_r;
                         if (dr < 0)
                             spill_if_needed(&out->text, inst->dst, dest, ra);
                     }
+                    break;
+                }
+                if (fused_test_at[j] >= 0 && fused_test_ld[j] < 0) {
+                    const IRInst *band = &fn->insts.data[fused_test_at[j]];
+                    int bw = band->width > 0 ? band->width : 8;
+                    int64_t bimm = 0;
+                    IRValue xv = band->a;
+                    if (ssa_const_imm_chain(fn, ssa_def, band->b, &bimm))
+                        xv = band->a;
+                    else if (ssa_const_imm_chain(fn, ssa_def, band->a, &bimm))
+                        xv = band->b;
+                    int xh = gp_home(ra, xv);
+                    int xr = (xh >= 0 && xh != REG_RSP) ? xh : REG_RDX;
+                    if (xh != xr)
+                        ensure_reg(&out->text, xv, xr, ra);
+                    int ew = bw;
+                    int32_t enc = (int32_t)bimm;
+                    if (!imm_fits_i32(bimm) && imm_fits_bitwise_u32(bimm)) {
+                        ew = 4;
+                        enc = (int32_t)(uint32_t)bimm;
+                    } else if (bw == 8 && bimm >= 0 && bimm <= 0x7fffffffLL) {
+                        ew = 4;
+                    }
+                    emit_test_imm_w(&out->text, xr, enc, ew);
+                    int w = (inst->width == 8) ? 8 : 4;
+                    int ah = gp_home(ra, inst->a);
+                    int bh = gp_home(ra, inst->b);
+                    int dest = (dr >= 0 && dr != REG_RSP) ? dr : REG_RAX;
+                    if (dr >= 0 && dr == ah && dr != bh) {
+                        int false_r = (bh >= 0 && bh != REG_RSP && bh != dest)
+                                      ? bh : REG_RCX;
+                        if (false_r == dest)
+                            false_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
+                        if (bh != false_r)
+                            ensure_reg(&out->text, inst->b, false_r, ra);
+                        emit_cmov_rr_w(&out->text, 0x04 , dest,
+                                       false_r, w);
+                    } else {
+                        int true_r = (ah >= 0 && ah != REG_RSP && ah != dest)
+                                     ? ah : REG_RCX;
+                        if (true_r == dest)
+                            true_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
+                        if (ah != true_r)
+                            ensure_reg(&out->text, inst->a, true_r, ra);
+                        if (bh != dest)
+                            ensure_reg(&out->text, inst->b, dest, ra);
+                        emit_cmov_rr_w(&out->text, 0x05 , dest, true_r, w);
+                    }
+                    if (dr < 0)
+                        spill_if_needed(&out->text, inst->dst, dest, ra);
                     break;
                 }
                 if (fused_cmp_at[j] >= 0) {
