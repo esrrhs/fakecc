@@ -12337,8 +12337,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
         /* Sole-use frame LOAD as a bitwise ALU operand (non-imm other side):
          * isel_arith remats via remat_sole_frame_load — skip the LOAD emit so
-         * we do not get a dead reload before the rematerialized use. */
-        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+         * we do not get a dead reload before the rematerialized use.
+         * -O1 only: at -O0 the remat path does not fire for every shape
+         * and the skipped load's value is never materialized. */
+        for (size_t uj = 0; uj < fn->insts.len && g_codegen_o1_mode; uj++) {
             const IRInst *al = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj]) continue;
             if (al->op != IR_BXOR && al->op != IR_BAND && al->op != IR_BOR)
