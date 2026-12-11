@@ -11243,6 +11243,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (tr->op != IR_TRUNC || tr->width != (int)zx->imm) continue;
             if (tr->width != 1 && tr->width != 2) continue;
             if (!tr->is_unsigned) continue;
+            /* Same-width TRUNC is a register retag that emits no mask:
+             * the source's high bits (e.g. a sign-extended narrow load)
+             * survive, so the ZEXT is not a no-op after it. */
+            if ((int)tr->imm == tr->width) continue;
             mask_nop[uj] = 1;
         }
         /* Narrow store sole-use: TRUNC/ZEXT/SEXT can omit re-extend (still
@@ -11489,6 +11493,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         mask_nop[uj] = 1;
                 } else if (ex->op == IR_TRUNC && ex->is_unsigned) {
                     if ((ex->width == 1 || ex->width == 2)
+                        && (int)ex->imm != ex->width
                         && dem[ex->dst] <= ex->width)
                         mask_nop[uj] = 1;
                 }
