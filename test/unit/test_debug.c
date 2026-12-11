@@ -497,7 +497,7 @@ static void test_o0_locals_are_stack_slots(void) {
             saw_local = 1;
             T_ASSERT_EQ_INT(DBG_LOC_FBREG, (int)v->loc_kind);
             T_ASSERT_EQ_INT(0, (int)v->num_ranges);
-            T_ASSERT(v->rbp_offset < 0);
+            T_ASSERT(v->rbp_offset != 0); /* fbreg sign follows the frame base */
         }
     }
     T_ASSERT(saw_local);
@@ -517,7 +517,7 @@ static void test_address_taken_stays_in_memory(void) {
     T_ASSERT(x != NULL);
     T_ASSERT_EQ_INT(DBG_LOC_FBREG, (int)x->loc_kind);
     T_ASSERT_EQ_INT(0, (int)x->num_ranges);
-    T_ASSERT(x->rbp_offset < 0);
+    T_ASSERT(x->rbp_offset != 0); /* fbreg: <0 under rbp, >0 under rsp (omit-fp) */
     emit_module_free(&em);
 }
 
@@ -559,7 +559,7 @@ static void test_pointer_to_local_location(void) {
         const DebugVar *p = find_var(f, "p");
         T_ASSERT(v != NULL && p != NULL);
         T_ASSERT_EQ_INT(DBG_LOC_FBREG, (int)v->loc_kind);
-        T_ASSERT(v->rbp_offset < 0);
+        T_ASSERT(v->rbp_offset != 0); /* fbreg sign follows the frame base */
         T_ASSERT(p->num_ranges > 0);
         int saw = 0;
         for (size_t i = 0; i < p->num_ranges; i++) {
@@ -604,7 +604,7 @@ static void test_pointer_to_struct_local_location(void) {
         const DebugVar *q = find_var(f, "q");
         T_ASSERT(sv != NULL && q != NULL);
         T_ASSERT_EQ_INT(DBG_LOC_FBREG, (int)sv->loc_kind);
-        T_ASSERT(sv->rbp_offset < 0);
+        T_ASSERT(sv->rbp_offset != 0); /* fbreg sign follows the frame base */
         T_ASSERT(q->num_ranges > 0);
         for (size_t i = 0; i < q->num_ranges; i++) {
             T_ASSERT_EQ_INT(DBG_LOC_FBREG_VALUE, (int)q->ranges[i].loc_kind);

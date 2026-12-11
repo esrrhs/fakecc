@@ -1,6 +1,7 @@
 #include "fakecc/scalar_opt.h"
 #include "fakecc/cfg.h"
 #include "fakecc/common.h"
+#include "fakecc/domtree.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,6 +87,25 @@ static int64_t trunc_to_width(int64_t v, int width, int is_unsigned) {
     return (u & sign) ? (int64_t)(u | ~mask) : (int64_t)u;
 }
 
+static int peephole_o1_mode = 0;
+
+/* Pure integer bit builtins (gcc -ftree-builtin-call-dce set): codegen
+ * lowers these to a single instruction sequence over call_args[0] with no
+ * call, no memory access and no trap, so at -O1 an unused result is dead.
+ * Mirrors the name list in codegen.c (`__builtin_` + clz/ctz/ffs/popcount/
+ * parity/clrsb/bswap). */
+static int inst_is_pure_bit_builtin(const IRInst *inst) {
+    const char *n;
+    if (!inst || inst->op != IR_CALL || inst->is_volatile) return 0;
+    if (!inst->call_args || inst->call_nargs < 1 || inst->call_args[0] < 0)
+        return 0;
+    n = inst->call_name;
+    if (!n || strncmp(n, "__builtin_", 10) != 0) return 0;
+    return strstr(n, "clz") || strstr(n, "ctz") || strstr(n, "ffs")
+        || strstr(n, "popcount") || strstr(n, "parity")
+        || strstr(n, "clrsb") || strstr(n, "bswap");
+}
+
 /* A value-producing instruction is dead if its result is never used and
  * it has no side effects.  Side-effectful: RETURN, STORE, BR, CBR, LABEL,
  * ALLOCA (mem2reg-invariant marker, preserved as no-op codegen), CALL
@@ -93,6 +113,8 @@ static int64_t trunc_to_width(int64_t v, int width, int is_unsigned) {
 static int inst_has_side_effect(const IRInst *inst) {
     if (inst->is_volatile) return 1;
     IROpcode op = inst->op;
+    if (op == IR_CALL && peephole_o1_mode && inst_is_pure_bit_builtin(inst))
+        return 0;
     return op == IR_RETURN || op == IR_STORE || op == IR_STORE_PTR ||
            op == IR_BR || op == IR_CBR || op == IR_BR_TABLE ||
            op == IR_JMP_PTR || op == IR_LABEL ||
@@ -648,8 +670,6 @@ static int exact_log2_u64(uint64_t x) {
     return s;
 }
 
-static int peephole_o1_mode = 0;
-
 /* Build single-def map: def_at[v] = instruction index if defined once,
  * -1 if never defined, -2 if defined more than once. */
 static int *build_unique_def_map(const IRFunction *fn) {
@@ -923,6 +943,43 @@ int scalar_peephole(IRFunction *fn) {
     int *udef = peephole_o1_mode ? build_unique_def_map(fn) : NULL;
     if (peephole_o1_mode && udef)
         changed |= peephole_select_diff(fn, &cc, udef);
+    if (peephole_o1_mode) {
+        /* Fold (-0.0) - C into the constant with its sign bit flipped.
+         * Float negation is lowered as subtraction from -0.0, so a negated
+         * literal otherwise stays a load plus subsd. */
+        int nv = fn->next_value_id;
+        int *fdef = xmalloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
+        for (int v = 0; v < (nv > 0 ? nv : 1); v++) fdef[v] = -1;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *d = &fn->insts.data[i];
+            if (d->dst >= 0 && d->dst < nv) {
+                if (fdef[d->dst] == -1) fdef[d->dst] = (int)i;
+                else fdef[d->dst] = -2;
+            }
+        }
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            IRInst *inst = &fn->insts.data[i];
+            if (inst->op != IR_FSUB) continue;
+            if (!inst->is_float && !(inst->dst >= 0 && inst->dst < nv && fn->value_is_float && inst->dst < fn->value_meta_cap && fn->value_is_float[inst->dst])) continue;
+            int w = inst->width ? inst->width : 8;
+            if (w != 4 && w != 8) continue;
+            if (inst->a < 0 || inst->a >= nv || inst->b < 0 || inst->b >= nv) continue;
+            if (fdef[inst->a] < 0 || fdef[inst->b] < 0) continue;
+            const IRInst *da = &fn->insts.data[fdef[inst->a]];
+            const IRInst *db = &fn->insts.data[fdef[inst->b]];
+            if (da->op != IR_CONST || !da->is_float) continue;
+            if (db->op != IR_CONST || !db->is_float) continue;
+            int64_t sign = (w == 4) ? (int64_t)0x80000000LL : (int64_t)0x8000000000000000LL;
+            if (da->float_imm != sign) continue;
+            inst->op = IR_CONST;
+            inst->a = -1;
+            inst->b = -1;
+            inst->is_float = 1;
+            inst->float_imm = db->float_imm ^ sign;
+            changed = 1;
+        }
+        free(fdef);
+    }
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *inst = &fn->insts.data[i];
         if (peephole_o1_mode && peephole_select(fn, &cc, udef, inst)) {
@@ -1111,7 +1168,7 @@ int scalar_peephole(IRFunction *fn) {
                         }
                     }
                 }
-                else if (peephole_o1_mode) {
+                if (inst->op == IR_BAND && peephole_o1_mode) {
                     int w = inst->width ? inst->width : 4;
                     uint64_t all1 = (w >= 8) ? ~(uint64_t)0 : ((uint64_t)1 << (w * 8)) - 1;
                     if (lf && ((uint64_t)lv & all1) == all1) {
@@ -1915,6 +1972,39 @@ int scalar_cfg_simplify(IRFunction *fn) {
                         fwd[l1] = l2;
                 }
             }
+            /* Never thread into a loop header: an empty arm that jumps
+             * straight to the header test re-evaluates the condition
+             * with unchanged operands (self-loop when codegen lands the
+             * header label on the test after fused-skipping the header's
+             * leading computations).  Classic join targets still thread. */
+            {
+                int any_fwd = 0;
+                for (int l = 0; l < max_lbl; l++)
+                    if (fwd[l] >= 0) any_fwd = 1;
+                if (any_fwd) {
+                    CFG hcfg;
+                    cfg_build(&hcfg, &fn->insts);
+                    DomTree hdt;
+                    domtree_build_idom(&hdt, &hcfg);
+                    char *is_hdr = xmalloc((size_t)max_lbl);
+                    memset(is_hdr, 0, (size_t)max_lbl);
+                    for (size_t b = 0; b < hcfg.num; b++) {
+                        int lbl = hcfg.blocks[b].label;
+                        if (lbl < 0 || lbl >= max_lbl) continue;
+                        for (size_t pi = 0; pi < hcfg.blocks[b].num_preds; pi++) {
+                            int p = hcfg.blocks[b].preds[pi];
+                            if (p >= 0 && p != (int)b
+                                && domtree_dominates(&hdt, (int)b, p))
+                                is_hdr[lbl] = 1;
+                        }
+                    }
+                    for (int l = 0; l < max_lbl; l++)
+                        if (fwd[l] >= 0 && is_hdr[fwd[l]]) fwd[l] = -1;
+                    free(is_hdr);
+                    domtree_free(&hdt);
+                    cfg_free(&hcfg);
+                }
+            }
             for (int l = 0; l < max_lbl; l++) {
                 if (fwd[l] < 0) continue;
                 int cur = fwd[l], steps = 0;
@@ -2240,12 +2330,71 @@ void scalar_cleanup(IRFunction *fn) {
     scalar_renumber(fn);
 }
 
+
+/* Drop `dst = COPY x` when the same block later redefines dst with no use
+ * of dst in between (out-of-SSA residue from folded `if (1) acc += i`). */
+static int scalar_kill_shadowed_copies(IRFunction *fn) {
+    if (!fn || fn->insts.len < 2) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    char *kill = xmalloc(fn->insts.len);
+    memset(kill, 0, fn->insts.len);
+    int changed = 0;
+    for (size_t bi = 0; bi < cfg.num; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        for (size_t i = blk->start; i < blk->end; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if (in->op != IR_COPY || in->dst < 0) continue;
+            IRValue d = in->dst;
+            int shadowed = 0, used = 0;
+            for (size_t j = i + 1; j < blk->end; j++) {
+                IRInst *u = &fn->insts.data[j];
+                if (u->op != IR_DBG_VALUE) {
+                    if (u->op != IR_ADDR && u->a == d) used = 1;
+                    if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                        && u->b == d)
+                        used = 1;
+                    if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == d)
+                        used = 1;
+                    if (u->op == IR_CALL || u->op == IR_ASM) {
+                        if (u->op == IR_CALL && u->call_callee == d) used = 1;
+                        for (int k = 0; k < u->call_nargs; k++)
+                            if (u->call_args[k] == d) used = 1;
+                    }
+                }
+                if (used) break;
+                if (u->dst == d && u->op != IR_DBG_VALUE) {
+                    shadowed = 1;
+                    break;
+                }
+            }
+            if (shadowed && !used) {
+                kill[i] = 1;
+                changed = 1;
+            }
+        }
+    }
+    if (changed) {
+        size_t w = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            if (kill[i]) continue;
+            if (w != i) fn->insts.data[w] = fn->insts.data[i];
+            w++;
+        }
+        fn->insts.len = w;
+    }
+    free(kill);
+    cfg_free(&cfg);
+    return changed;
+}
+
 void scalar_opt_o1(IRFunction *fn) {
     peephole_o1_mode = 1;
     for (int iter = 0; iter < 16; iter++) {
         int changed = 0;
         /* Before this iteration folds uses away. */
         mark_used_int_consts(fn);
+        changed |= scalar_kill_shadowed_copies(fn);
         changed |= scalar_copyprop(fn);
         changed |= scalar_constfold(fn);
         changed |= scalar_peephole(fn);

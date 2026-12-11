@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -42,15 +53,6 @@ int fakecc_had_error(void);
 int fakecc_error_code(void);
 const char *fakecc_error_message(void);
 SourceLoc fakecc_error_loc(void);
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long int64_t;
-typedef int bool;
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;
@@ -504,6 +506,7 @@ struct IRFunction {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -1078,6 +1081,7 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -1456,6 +1460,7 @@ struct RAResult {
     int stack_size;
     unsigned char *remat;
     int64_t *remat_imm;
+    int *remat_base;
 };typedef struct RAResult RAResult;
 struct RaRegClass {
     const int *regs;
@@ -1475,6 +1480,7 @@ void ra_result_free(RAResult *ra);
 void ra_set_reserve_va_scratch(int on);
 void ra_set_o1_mode(int on);
 void ra_set_o2_mode(int on);
+void ra_set_module(const IRModule *ir);
 void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
                             const uint32_t *xmm_masks, int count);
 enum A64GpReg {
@@ -4708,6 +4714,48 @@ static void emit_call(C64 *c, const IRInst *s) {
                        | ((uint32_t)(p & 31) << 5)
                        | (uint32_t)(des & 31));
         if (s->dst >= 0) place_from(c, s->dst, rs);
+        return;
+    }
+    if (s->call_name && runtime.strcmp(s->call_name, "__fakecc_cas_bool") == 0) {
+        if (s->call_nargs < 3) return;
+        int w = s->width;
+        if (w != 1 && w != 2 && w != 4 && w != 8) {
+            die_at(s->loc.file ? s->loc.file : c->fn->loc.file,
+                   s->loc.line, s->loc.col,
+                   "arm64 backend: atomic compare-exchange width must be 1, 2, 4, or 8");
+            return;
+        }
+        int p = load_ptrv(c, s->call_args[0], -1);
+        int exp = load_op(c, s->call_args[1], p);
+        if (exp == p) {
+            int t = safe_tmp(p, -1, -1, -1);
+            a64_mov_reg(a, t, exp, 1);
+            exp = t;
+        }
+        int des = load_op(c, s->call_args[2], p);
+        if (des == p || des == exp) {
+            int t = safe_tmp(p, exp, -1, -1);
+            a64_mov_reg(a, t, des, 1);
+            des = t;
+        }
+        int rs = safe_tmp(p, exp, des, -1);
+        a64_mov_reg(a, rs, exp, 1);
+        uint32_t base = w == 1 ? 0x08A07C00u : w == 2 ? 0x48A07C00u
+                      : w == 4 ? 0x88A07C00u : 0xC8A07C00u;
+        int kind = (int)s->imm;
+        if (kind < 0 || kind > 3) kind = 3;
+        if (kind & 1) base |= 1u << 22;
+        if (kind & 2) base |= 1u << 15;
+        a64_word(a, base | ((uint32_t)(rs & 31) << 16)
+                       | ((uint32_t)(p & 31) << 5)
+                       | (uint32_t)(des & 31));
+        a64_cmp_reg(a, rs, exp, w == 8);
+        int home = s->dst >= 0 ? dst_reg(c, s->dst) : A64_X16;
+        int flag = home;
+        if (flag == rs || flag == exp || flag == p || flag == des)
+            flag = safe_tmp(rs, exp, p, des);
+        a64_cset(a, flag, A64_EQ, 0);
+        if (s->dst >= 0) place_from(c, s->dst, flag);
         return;
     }
     if (is_va_builtin(s->call_name)) {

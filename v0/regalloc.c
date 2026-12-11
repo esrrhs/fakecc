@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -42,15 +53,6 @@ int fakecc_had_error(void);
 int fakecc_error_code(void);
 const char *fakecc_error_message(void);
 SourceLoc fakecc_error_loc(void);
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long int64_t;
-typedef int bool;
 typedef int IRValue;
 enum IROpcode {
     IR_CONST,
@@ -231,6 +233,7 @@ struct IRFunction {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -805,6 +808,7 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -978,6 +982,7 @@ struct RAResult {
     int stack_size;
     unsigned char *remat;
     int64_t *remat_imm;
+    int *remat_base;
 };typedef struct RAResult RAResult;
 struct RaRegClass {
     const int *regs;
@@ -997,6 +1002,7 @@ void ra_result_free(RAResult *ra);
 void ra_set_reserve_va_scratch(int on);
 void ra_set_o1_mode(int on);
 void ra_set_o2_mode(int on);
+void ra_set_module(const IRModule *ir);
 void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
                             const uint32_t *xmm_masks, int count);
 enum A64GpReg {
@@ -1101,6 +1107,7 @@ typedef RaRegClass RegClass;
 static int ra_reserve_va_scratch = 0;
 static int ra_o1_mode = 0;
 static int ra_o2_mode = 0;
+static const IRModule *ra_module = ((void*)0);
 static const char **ra_callee_names;
 static const uint32_t *ra_callee_gp_masks;
 static const uint32_t *ra_callee_xmm_masks;
@@ -1114,6 +1121,18 @@ void ra_set_o1_mode(int on) {
 }
 void ra_set_o2_mode(int on) {
     ra_o2_mode = on ? 1 : 0;
+}
+void ra_set_module(const IRModule *ir) {
+    ra_module = ir;
+}
+static int ra_gaddr_local(const char *name) {
+    if (!ra_module || !name) return 0;
+    for (size_t i = 0; i < ra_module->globals.len; i++) {
+        const IRGlobal *g = &ra_module->globals.data[i];
+        if (g->name && runtime.strcmp(g->name, name) == 0)
+            return !g->is_tls;
+    }
+    return 0;
 }
 void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
                             const uint32_t *xmm_masks, int count) {
@@ -1490,6 +1509,9 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                 case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
                     b_ok = 1;
                     break;
+                case IR_STORE: case IR_STORE_PTR:
+                    b_ok = 1;
+                    break;
                 case IR_SHL: case IR_SHR: case IR_ROL:
                     if (in->b >= 0 && in->b < nv && cand[in->b]
                         && cval[in->b] >= 0 && cval[in->b] < 64)
@@ -1524,7 +1546,9 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                     cand[in->call_callee] = 0;
                 for (int k = 0; k < in->call_nargs; k++) {
                     IRValue av = in->call_args[k];
-                    if (av >= 0 && av < nv) cand[av] = 0;
+                    if (av < 0 || av >= nv) continue;
+                    if (cand[av]) continue;
+                    cand[av] = 0;
                 }
             }
         }
@@ -1534,6 +1558,67 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
         runtime.free(def_cnt);
         runtime.free(cval);
         runtime.free(cand);
+        {
+            int *def_cnt2 = xmalloc((size_t)nv * sizeof(int));
+            char *g_cand = xmalloc((size_t)nv);
+            runtime.memset(def_cnt2, 0, (size_t)nv * sizeof(int));
+            runtime.memset(g_cand, 0, (size_t)nv);
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->dst >= 0 && in->dst < nv)
+                    def_cnt2[in->dst]++;
+                if ((in->op == IR_GADDR || in->op == IR_GADDR_TLS)
+                    && in->dst >= 0 && in->dst < nv
+                    && !value_is_float_class(fn, in->dst))
+                    g_cand[in->dst] = 1;
+            }
+            for (int v = 0; v < nv; v++) {
+                if (g_cand[v] && def_cnt2[v] != 1) g_cand[v] = 0;
+            }
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+                    continue;
+                if (in->op == IR_CALL && in->call_args) {
+                    for (int k = 0; k < in->call_nargs; k++) {
+                        IRValue av = in->call_args[k];
+                        if (av < 0 || av >= nv || !g_cand[av]) continue;
+                        unsigned char flags = (in->call_arg_on_stack
+                                               && in->call_arg_on_stack[k])
+                                              ? in->call_arg_on_stack[k] : 0;
+                        if (flags) g_cand[av] = 0;
+                    }
+                    if (in->call_callee >= 0 && in->call_callee < nv)
+                        g_cand[in->call_callee] = 0;
+                    continue;
+                }
+                if (in->a >= 0 && in->a < nv) g_cand[in->a] = 0;
+                if (in->op != IR_CBR && in->b >= 0 && in->b < nv)
+                    g_cand[in->b] = 0;
+                if (in->op == IR_RETURN || in->op == IR_SELECT) {
+                    if (in->c >= 0 && in->c < nv) g_cand[in->c] = 0;
+                    if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
+                        g_cand[in->d] = 0;
+                }
+            }
+            char *as_arg = xmalloc((size_t)nv);
+            runtime.memset(as_arg, 0, (size_t)nv);
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_CALL || !in->call_args) continue;
+                for (int k = 0; k < in->call_nargs; k++) {
+                    IRValue av = in->call_args[k];
+                    if (av >= 0 && av < nv) as_arg[av] = 1;
+                }
+            }
+            for (int v = 0; v < nv; v++) {
+                if (g_cand[v] && as_arg[v])
+                    ra_pinned_alloca_skip[v] = 1;
+            }
+            runtime.free(as_arg);
+            runtime.free(def_cnt2);
+            runtime.free(g_cand);
+        }
     }
 }
 static void ra_clear_pinned_alloca_skip(void) {
@@ -1564,6 +1649,40 @@ static int *ra_build_defs(const IRFunction *fn) {
 static int def_op_is(const IRFunction *fn, const int *def, IRValue v, IROpcode op) {
     if (v < 0 || v >= fn->next_value_id || def[v] < 0) return 0;
     return fn->insts.data[def[v]].op == op;
+}
+static IRValue ra_add_imm_param_base(const IRFunction *fn, const int *def,
+                                     const char *unique, IRValue v) {
+    if (!fn || !def || !unique || v < 0 || v >= fn->next_value_id)
+        return -1;
+    if (def[v] < 0 || !unique[v]) return -1;
+    const IRInst *d = &fn->insts.data[def[v]];
+    if (d->op != IR_ADD || d->is_float) return -1;
+    int64_t imm = 0;
+    IRValue base = -1;
+    if (d->b >= 0 && def_op_is(fn, def, d->b, IR_CONST)
+        && !fn->insts.data[def[d->b]].is_float) {
+        imm = fn->insts.data[def[d->b]].imm;
+        if (!ra_imm_fits_i32(imm)) return -1;
+        base = d->a;
+    } else if (d->a >= 0 && def_op_is(fn, def, d->a, IR_CONST)
+               && !fn->insts.data[def[d->a]].is_float) {
+        imm = fn->insts.data[def[d->a]].imm;
+        if (!ra_imm_fits_i32(imm)) return -1;
+        base = d->b;
+    } else {
+        return -1;
+    }
+    if (base < 0 || base >= fn->next_value_id || def[base] < 0) return -1;
+    IRValue bcur = base;
+    const IRInst *bd = &fn->insts.data[def[bcur]];
+    for (int peel = 0; peel < 4 && bd->op == IR_COPY && bd->a >= 0
+         && bd->a < fn->next_value_id && def[bd->a] >= 0 && unique[bd->a];
+         peel++) {
+        bcur = bd->a;
+        bd = &fn->insts.data[def[bcur]];
+    }
+    if (bd->op != IR_PARAM || bd->force_stack) return -1;
+    return bcur;
 }
 static char *ra_build_unique_def(const IRFunction *fn) {
     int nv = fn->next_value_id > 0 ? fn->next_value_id : 1;
@@ -1845,6 +1964,7 @@ static LiveInfo *compute_liveness(const IRFunction *fn) {
     }
     {
         int *def = ra_build_defs(fn);
+        char *unique = ra_build_unique_def(fn);
         for (size_t i = 0; i < fn->insts.len; i++) {
             const IRInst *inst = &fn->insts.data[i];
             IRValue extra[12];
@@ -1857,7 +1977,17 @@ static LiveInfo *compute_liveness(const IRFunction *fn) {
                 if (extra[k] >= 0 && extra[k] < nv)
                     liv_add_use(&liv[extra[k]], (int)i);
             }
+            if (ra_o1_mode && (inst->op == IR_CALL || inst->op == IR_ASM)
+                && inst->call_args) {
+                for (int k = 0; k < inst->call_nargs; k++) {
+                    IRValue av = inst->call_args[k];
+                    IRValue pb = ra_add_imm_param_base(fn, def, unique, av);
+                    if (pb >= 0 && pb < nv)
+                        liv_add_use(&liv[pb], (int)i);
+                }
+            }
         }
+        runtime.free(unique);
         runtime.free(def);
     }
     for (int v = 0; v < nv; v++) {
@@ -1960,6 +2090,7 @@ static void bs_copy(BitSet *dst, const BitSet *src) {
 }
 static void compute_use_def(const IRFunction *fn, const CFG *cfg,
                             const int *def, BitSet *use_b, BitSet *def_b) {
+    char *unique = ra_o1_mode ? ra_build_unique_def(fn) : ((void*)0);
     for (size_t bi = 0; bi < cfg->num; bi++) {
         bs_clear(&use_b[bi]);
         bs_clear(&def_b[bi]);
@@ -1995,6 +2126,12 @@ static void compute_use_def(const IRFunction *fn, const CFG *cfg,
                     if (av >= 0 && av < use_b[bi].nv &&
                         !bs_test(&def_b[bi], av))
                         bs_set(&use_b[bi], av);
+                    if (unique) {
+                        IRValue pb = ra_add_imm_param_base(fn, def, unique, av);
+                        if (pb >= 0 && pb < use_b[bi].nv
+                            && !bs_test(&def_b[bi], pb))
+                            bs_set(&use_b[bi], pb);
+                    }
                 }
             } else if (inst->op == IR_VNARROW) {
                 IRValue extra[2] = { inst->c, inst->d };
@@ -2052,6 +2189,7 @@ static void compute_use_def(const IRFunction *fn, const CFG *cfg,
             }
         }
     }
+    runtime.free(unique);
 }
 static void compute_live_in_out(const CFG *cfg,
                                 const BitSet *use_b, const BitSet *def_b,
@@ -2106,6 +2244,100 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                     && value_in_class(fn, in->dst, float_class,
                                       cls->exclude_16byte_ld))
                     forbid_mask[in->dst] |= cs_only;
+            }
+            if (ra_o1_mode) {
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    const IRInst *ad = &fn->insts.data[j];
+                    if (ad->op != IR_ADD || ad->is_float || ad->dst < 0
+                        || ad->dst >= nv)
+                        continue;
+                    if (!unique_def[ad->dst]) continue;
+                    if (!value_in_class(fn, ad->dst, float_class,
+                                        cls->exclude_16byte_ld))
+                        continue;
+                    int has_imm = 0;
+                    IRValue base = -1;
+                    if (ad->b >= 0 && def_op_is(fn, ssa_def, ad->b, IR_CONST)
+                        && !fn->insts.data[ssa_def[ad->b]].is_float) {
+                        int64_t imm = fn->insts.data[ssa_def[ad->b]].imm;
+                        if (imm >= 0 && imm <= 64) {
+                            has_imm = 1; base = ad->a;
+                        }
+                    } else if (ad->a >= 0
+                               && def_op_is(fn, ssa_def, ad->a, IR_CONST)
+                               && !fn->insts.data[ssa_def[ad->a]].is_float) {
+                        int64_t imm = fn->insts.data[ssa_def[ad->a]].imm;
+                        if (imm >= 0 && imm <= 64) {
+                            has_imm = 1; base = ad->b;
+                        }
+                    }
+                    if (!has_imm || base < 0 || base >= nv
+                        || ssa_def[base] < 0)
+                        continue;
+                    IRValue bcur = base;
+                    const IRInst *bd = &fn->insts.data[ssa_def[bcur]];
+                    for (int peel = 0; peel < 4 && bd->op == IR_COPY
+                         && bd->a >= 0 && bd->a < nv && ssa_def[bd->a] >= 0
+                         && unique_def[bd->a]; peel++) {
+                        bcur = bd->a;
+                        bd = &fn->insts.data[ssa_def[bcur]];
+                    }
+                    if (bd->op != IR_PARAM || bd->force_stack) continue;
+                    int only_call = 1;
+                    for (size_t ui = 0; ui < fn->insts.len && only_call; ui++) {
+                        const IRInst *u = &fn->insts.data[ui];
+                        if ((u->op == IR_CALL || u->op == IR_ASM)
+                            && u->call_args) {
+                            int hit = 0;
+                            for (int k = 0; k < u->call_nargs; k++)
+                                if (u->call_args[k] == ad->dst) {
+                                    hit = 1; break;
+                                }
+                            if (hit) continue;
+                        }
+                        if (u->op == IR_LABEL || u->op == IR_BR) continue;
+                        if (u->op != IR_ADDR && u->a == ad->dst) only_call = 0;
+                        else if (u->op != IR_CBR && u->op != IR_CALL
+                                 && u->op != IR_ASM && u->b == ad->dst)
+                            only_call = 0;
+                        else if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                                 && u->c == ad->dst)
+                            only_call = 0;
+                    }
+                    if (only_call)
+                        forbid_mask[ad->dst] |= cs_only;
+                }
+            }
+            if (ra_o1_mode) {
+                int gp_i = 0, fp_i = 0;
+                int is_win = (target_current()->os == TOS_WINDOWS);
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    const IRInst *in = &fn->insts.data[j];
+                    if (in->op != IR_PARAM) break;
+                    if (in->dst < 0 || in->dst >= nv) continue;
+                    if (!value_in_class(fn, in->dst, float_class,
+                                        cls->exclude_16byte_ld))
+                        continue;
+                    int is_f = value_is_float_class(fn, in->dst);
+                    int is_ld = value_is_ld(fn, in->dst);
+                    int on_stack = 0;
+                    if (in->force_stack || is_ld)
+                        on_stack = 1;
+                    else if (is_f) {
+                        int lim = is_win ? 4 : 8;
+                        int slot = is_win ? (gp_i + fp_i) : fp_i;
+                        if (slot >= lim) on_stack = 1;
+                        fp_i++;
+                        if (is_win) gp_i++;
+                    } else {
+                        int lim = is_win ? 4 : 6;
+                        int slot = is_win ? (gp_i + fp_i) : gp_i;
+                        if (slot >= lim) on_stack = 1;
+                        gp_i++;
+                    }
+                    if (on_stack && !is_f)
+                        forbid_mask[in->dst] |= cs_only;
+                }
             }
         }
     }
@@ -2612,8 +2844,19 @@ static int compute_spill_cost(int v, const LiveInfo *liv, const CFG *cfg,
             int dop = fn->insts.data[def_at[v]].op;
             if (dop == IR_CONST && !fn->insts.data[def_at[v]].is_float)
                 cost = 1;
-            else if (dop == IR_GADDR || dop == IR_GADDR_TLS || dop == IR_ADDR)
-                cost = 1;
+            else if (dop == IR_GADDR || dop == IR_GADDR_TLS || dop == IR_ADDR) {
+                int cross = 0;
+                if (l->def_point >= 0 && (size_t)l->def_point < fn->insts.len) {
+                    int db = inst_blk[l->def_point];
+                    for (size_t ui = 0; ui < l->num_uses; ui++) {
+                        int pt = l->use_points[ui];
+                        int ub = (pt >= 0 && (size_t)pt < fn->insts.len)
+                                 ? inst_blk[pt] : db;
+                        if (ub != db) { cross = 1; break; }
+                    }
+                }
+                if (!cross) cost = 1;
+            }
         }
         if (cost <= 0) cost = 1;
         if (cost > 0x3fffffff) cost = 0x3fffffff;
@@ -2784,9 +3027,6 @@ static void greedy_color(const InterfGraph *g, const int *order,
         runtime.free(gep_cand);
         runtime.free(dc);
     }
-    runtime.free(def_at);
-    runtime.free(loop_depth);
-    runtime.free(inst_blk);
     InterfGraph copy_aff;
     copy_aff.nodes = ((void*)0);
     copy_aff.n = 0;
@@ -2807,7 +3047,16 @@ static void greedy_color(const InterfGraph *g, const int *order,
                                  && (fn->insts.data[aff_def[in->a]].op == IR_LOAD_PTR
                                      || fn->insts.data[aff_def[in->a]].op == IR_LOAD)
                                  && fn->insts.data[aff_def[in->a]].width <= 2);
-            if ((in->op == IR_COPY || is_narrow_ext)
+            int is_zext_aff = 0;
+            if (in->op == IR_ZEXT && (int)in->imm == 4
+                && in->a >= 0 && in->a < n && aff_def[in->a] >= 0) {
+                IROpcode aop = fn->insts.data[aff_def[in->a]].op;
+                if (aop == IR_BAND || aop == IR_BOR || aop == IR_BXOR)
+                    is_zext_aff = 1;
+            }
+            int is_same_w_trunc = (in->op == IR_TRUNC && in->width > 0
+                                   && (int)in->imm == in->width);
+            if ((in->op == IR_COPY || is_narrow_ext || is_zext_aff || is_same_w_trunc)
                 && in->dst >= 0 && in->dst < n
                 && in->a >= 0 && in->a < n && in->dst != in->a
                 && value_in_class(fn, in->dst, float_class, cls->exclude_16byte_ld)
@@ -2838,6 +3087,42 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
         }
         runtime.free(aff_def);
+        {
+            int *sdc = xmalloc((size_t)(n ? n : 1) * sizeof(int));
+            runtime.memset(sdc, 0, (size_t)(n ? n : 1) * sizeof(int));
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->dst >= 0 && in->dst < n) sdc[in->dst]++;
+            }
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_SELECT || in->is_float) continue;
+                int u = in->dst, ta = in->a, fb = in->b;
+                if (u < 0 || u >= n || ta < 0 || ta >= n) continue;
+                if (sdc[ta] != 1) continue;
+                int false_phi = (fb >= 0 && fb < n && sdc[fb] >= 2);
+                if (!false_phi) continue;
+                int alu = 0;
+                for (size_t j = 0; j < fn->insts.len && !alu; j++) {
+                    const IRInst *uinst = &fn->insts.data[j];
+                    int hit = (uinst->a == u)
+                        || (uinst->op != IR_CBR && uinst->op != IR_CALL
+                            && uinst->op != IR_ASM && uinst->b == u);
+                    if (!hit) continue;
+                    if (uinst->op == IR_BXOR || uinst->op == IR_BAND
+                        || uinst->op == IR_BOR || uinst->op == IR_ADD
+                        || uinst->op == IR_SHL || uinst->op == IR_SHR)
+                        alu = 1;
+                }
+                if (!alu) continue;
+                if (!value_in_class(fn, u, float_class, cls->exclude_16byte_ld))
+                    continue;
+                if (!value_in_class(fn, ta, float_class, cls->exclude_16byte_ld))
+                    continue;
+                ig_add_edge(&copy_aff, u, ta);
+            }
+            runtime.free(sdc);
+        }
         int gp_idx = 0, fp_idx = 0;
         static const int sysv_gp_regs[6] = {
             REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9
@@ -2882,11 +3167,117 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 }
             }
         }
+        if (is_x86 && !float_class) {
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_CALL || !in->call_args) continue;
+                int ng = 0, nf = 0;
+                for (int k = 0; k < in->call_nargs; k++) {
+                    IRValue av = in->call_args[k];
+                    if (av < 0 || av >= n) continue;
+                    unsigned char flags = (in->call_arg_on_stack
+                                           && in->call_arg_on_stack[k])
+                                          ? in->call_arg_on_stack[k] : 0;
+                    int is_f = value_is_float_class(fn, av);
+                    int is_ldv = value_is_ld(fn, av);
+                    int on_stack = 0;
+                    if (flags || is_ldv)
+                        on_stack = 1;
+                    else if (is_win) {
+                        int slot = ng + nf;
+                        if (is_f) {
+                            if (slot >= 4) on_stack = 1;
+                            else nf++;
+                        } else {
+                            if (slot >= 4) on_stack = 1;
+                            else ng++;
+                        }
+                    } else if (is_f) {
+                        if (nf >= 8) on_stack = 1;
+                        else nf++;
+                    } else {
+                        if (ng >= 6) on_stack = 1;
+                        else ng++;
+                    }
+                    if (on_stack || is_f || is_ldv) continue;
+                    int slot = ng - 1;
+                    if (pref_color[av] >= 0) continue;
+                    if (!liv || av >= n) continue;
+                    if (liv[av].live_end != (int)i) continue;
+                    if (forbid_mask[av] & cls->caller_saved) continue;
+                    {
+                        if (def_at[av] >= 0) {
+                            IROpcode dop = fn->insts.data[def_at[av]].op;
+                            if (dop == IR_GADDR || dop == IR_GADDR_TLS)
+                                continue;
+                        }
+                        int confined = 0;
+                        if (inst_blk && cfg && (size_t)i < fn->insts.len) {
+                            int cb = inst_blk[i];
+                            if (cb >= 0 && (size_t)cb < cfg->num) {
+                                int bs = (int)cfg->blocks[cb].start;
+                                int be = (int)cfg->blocks[cb].end;
+                                if (liv[av].live_start >= bs
+                                    && liv[av].live_end < be)
+                                    confined = 1;
+                            }
+                        }
+                        if (!confined) {
+                            int ok_remat = 0;
+                            if (def_at[av] >= 0 && liv[av].num_uses == 1) {
+                                IROpcode dop = fn->insts.data[def_at[av]].op;
+                                if (dop == IR_CONST
+                                    && !fn->insts.data[def_at[av]].is_float)
+                                    ok_remat = 1;
+                            }
+                            if (!ok_remat) continue;
+                        }
+                    }
+                    int reg = is_win
+                        ? (slot < 4 ? win_gp_regs[slot] : -1)
+                        : (slot < 6 ? sysv_gp_regs[slot] : -1);
+                    if (reg < 0) continue;
+                    int col = find_color_for_reg(cls, reg);
+                    if (col < 0) continue;
+                    if (forbid_mask[av] & (1u << col)) continue;
+                    pref_color[av] = col;
+                }
+            }
+        }
     }
+    if (pref_color) {
+        for (int v = 0; v < n; v++) {
+            int pc = pref_color[v];
+            if (pc >= 0 && (forbid_mask[v] & (1u << pc)))
+                pref_color[v] = -1;
+        }
+    }
+    runtime.free(def_at);
+    runtime.free(loop_depth);
+    runtime.free(inst_blk);
+    def_at = ((void*)0);
+    loop_depth = ((void*)0);
+    inst_blk = ((void*)0);
     for (int v = 0; v < n; v++) colors[v] = -1;
     int next_spill = 0;
+    const int *color_order = order;
+    int *pref_first = ((void*)0);
+    if (pref_color && n > 0) {
+        pref_first = xmalloc((size_t)n * sizeof(int));
+        int np = 0, nq = 0;
+        for (int i = 0; i < n; i++) {
+            int v = order[i];
+            if (pref_color[v] >= 0) pref_first[np++] = v;
+        }
+        nq = np;
+        for (int i = 0; i < n; i++) {
+            int v = order[i];
+            if (pref_color[v] < 0) pref_first[nq++] = v;
+        }
+        color_order = pref_first;
+    }
     for (int i = 0; i < n; i++) {
-        int v = order[i];
+        int v = color_order[i];
         if (ra_pinned_alloca_skip && v < ra_pinned_alloca_nv
             && ra_pinned_alloca_skip[v]) {
             colors[v] = -2;
@@ -2909,17 +3300,19 @@ static void greedy_color(const InterfGraph *g, const int *order,
         }
         int c = k;
         if (pref_color) {
-            for (size_t j = 0; j < copy_aff.nodes[v].degree; j++) {
-                int peer = copy_aff.nodes[v].neighbors[j];
-                int pc = colors[peer];
-                if (pc >= 0 && pc < k && !(used & (1u << pc))) {
-                    c = pc;
-                    break;
-                }
-            }
-            if (c == k && pref_color[v] >= 0 && pref_color[v] < k
+            if (pref_color[v] >= 0 && pref_color[v] < k
                 && !(used & (1u << pref_color[v]))) {
                 c = pref_color[v];
+            }
+            if (c == k) {
+                for (size_t j = 0; j < copy_aff.nodes[v].degree; j++) {
+                    int peer = copy_aff.nodes[v].neighbors[j];
+                    int pc = colors[peer];
+                    if (pc >= 0 && pc < k && !(used & (1u << pc))) {
+                        c = pc;
+                        break;
+                    }
+                }
             }
             if (c == k) {
                 for (size_t j = 0; j < alu_aff.nodes[v].degree; j++) {
@@ -2933,8 +3326,20 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
         }
         if (c == k) {
+            uint32_t reserved = 0;
+            if (pref_color) {
+                for (size_t j = 0; j < g->nodes[v].degree; j++) {
+                    int w = g->nodes[v].neighbors[j];
+                    if (colors[w] < 0 && pref_color[w] >= 0 && pref_color[w] < k)
+                        reserved |= (1u << pref_color[w]);
+                }
+            }
             for (c = 0; c < k; c++)
-                if (!(used & (1u << c))) break;
+                if (!(used & (1u << c)) && !(reserved & (1u << c))) break;
+            if (c >= k) {
+                for (c = 0; c < k; c++)
+                    if (!(used & (1u << c))) break;
+            }
         }
         if (c < k) {
             colors[v] = c;
@@ -3056,7 +3461,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
             if (c < k) {
                 colors[v] = c;
-                spill_slots[v] = 0;
+                spill_slots[v] = -1;
                 recovered = 1;
             }
         }
@@ -3078,21 +3483,34 @@ static void greedy_color(const InterfGraph *g, const int *order,
         }
     }
     if (pref_color && fn) {
+        int *re_def = build_def_index(fn);
         for (int pass = 0; pass < 3; pass++) {
             int ch = 0;
             for (size_t i = 0; i < fn->insts.len; i++) {
                 const IRInst *in = &fn->insts.data[i];
                 int two_addr = in->op == IR_ADD || in->op == IR_SUB || in->op == IR_MUL
                             || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR
-                            || in->op == IR_SHL || in->op == IR_SHR || in->op == IR_ROL;
+                            || in->op == IR_SHL || in->op == IR_SHR || in->op == IR_ROL
+                            || in->op == IR_FADD || in->op == IR_FSUB
+                            || in->op == IR_FMUL || in->op == IR_FDIV;
                 int comm = in->op == IR_ADD || in->op == IR_MUL
-                        || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR;
-                if (in->op != IR_COPY && !two_addr) continue;
+                        || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR
+                        || in->op == IR_FADD || in->op == IR_FMUL;
+                int copyish = (in->op == IR_COPY);
+                if (!copyish && in->op == IR_ZEXT && (int)in->imm == 4
+                    && in->a >= 0 && in->a < n && re_def && re_def[in->a] >= 0) {
+                    IROpcode aop = fn->insts.data[re_def[in->a]].op;
+                    if (aop == IR_BAND || aop == IR_BOR || aop == IR_BXOR)
+                        copyish = 1;
+                }
+                if (!copyish && !two_addr) continue;
                 int u = in->dst, w = in->a;
                 if (u < 0 || u >= n || w < 0 || w >= n || u == w) continue;
                 int cu = colors[u], cw = colors[w];
                 if (two_addr) {
                     if (cu < 0) continue;
+                    int fp_two = (in->op == IR_FADD || in->op == IR_FSUB
+                                  || in->op == IR_FMUL || in->op == IR_FDIV);
                     int peers[2];
                     int np = 0;
                     if (cw >= 0 && cw != cu) peers[np++] = w;
@@ -3100,6 +3518,19 @@ static void greedy_color(const InterfGraph *g, const int *order,
                         int cb = colors[in->b];
                         if (cb >= 0 && cb != cu) peers[np++] = in->b;
                     }
+                    if (fp_two && re_def) {
+                        int kept = 0;
+                        for (int p = 0; p < np; p++) {
+                            int peer = peers[p];
+                            if (peer >= 0 && re_def[peer] >= 0
+                                && fn->insts.data[re_def[peer]].op == IR_CONST)
+                                continue;
+                            peers[kept++] = peer;
+                        }
+                        np = kept;
+                    }
+                    int prefer_local = (in->op == IR_BXOR || in->op == IR_BAND
+                                        || in->op == IR_BOR || in->op == IR_ADD);
                     for (int p = 0; p < np; p++) {
                         int peer = peers[p];
                         int cp = colors[peer];
@@ -3108,7 +3539,25 @@ static void greedy_color(const InterfGraph *g, const int *order,
                         for (size_t j = 0; j < g->nodes[u].degree; j++) {
                             if (colors[g->nodes[u].neighbors[j]] == cp) { ok = 0; break; }
                         }
-                        if (ok) { colors[u] = cp; ch = 1; break; }
+                        if (ok && liv && re_def
+                            && (in->op == IR_ADD || in->op == IR_SUB)) {
+                            for (int gv = 0; gv < n && ok; gv++) {
+                                if (colors[gv] != cp || re_def[gv] < 0)
+                                    continue;
+                                IROpcode dop = fn->insts.data[re_def[gv]].op;
+                                if (dop != IR_GADDR && dop != IR_FADDR
+                                    && dop != IR_ADDR)
+                                    continue;
+                                if (liv[gv].live_end > (int)i) ok = 0;
+                            }
+                        }
+                        if (ok) {
+                            if (pref_color[u] >= 0 && pref_color[u] == cu
+                                && cp != cu
+                                && !(prefer_local && peer == w))
+                                continue;
+                            colors[u] = cp; ch = 1; break;
+                        }
                     }
                     continue;
                 }
@@ -3130,11 +3579,363 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
             if (!ch) break;
         }
+        if (liv) {
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_ADD && in->op != IR_SUB) continue;
+                int u = in->dst;
+                if (u < 0 || u >= n || colors[u] < 0) continue;
+                int cu = colors[u];
+                for (int gv = 0; gv < n; gv++) {
+                    if (colors[gv] != cu || re_def[gv] < 0 || gv == u)
+                        continue;
+                    IROpcode dop = fn->insts.data[re_def[gv]].op;
+                    if (dop != IR_GADDR && dop != IR_FADDR && dop != IR_ADDR)
+                        continue;
+                    if (liv[gv].live_end <= (int)i) continue;
+                    uint32_t used = forbid_mask[u];
+                    for (size_t j = 0; j < g->nodes[u].degree; j++) {
+                        int w = g->nodes[u].neighbors[j];
+                        if (colors[w] >= 0 && colors[w] < k)
+                            used |= (1u << colors[w]);
+                    }
+                    used |= (1u << cu);
+                    int nc = -1;
+                    for (int c = 0; c < k; c++)
+                        if (!(used & (1u << c))) { nc = c; break; }
+                    if (nc < 0) continue;
+                    colors[u] = nc;
+                    break;
+                }
+            }
+        }
+        runtime.free(re_def);
     }
+    if (pref_color && fn) {
+        int *sdc = xmalloc((size_t)(n ? n : 1) * sizeof(int));
+        runtime.memset(sdc, 0, (size_t)(n ? n : 1) * sizeof(int));
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->dst >= 0 && in->dst < n) sdc[in->dst]++;
+        }
+        int *sdef = build_def_index(fn);
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op != IR_SELECT || in->is_float) continue;
+            int u = in->dst, ta = in->a, fb = in->b;
+            if (u < 0 || u >= n || ta < 0 || ta >= n) continue;
+            if (sdc[ta] != 1) continue;
+            int false_phi_tied = (fb >= 0 && fb < n && sdc[fb] >= 2);
+            if (!false_phi_tied && fb >= 0 && fb < n && sdc[fb] == 1
+                && sdef[fb] >= 0) {
+                const IRInst *fd = &fn->insts.data[sdef[fb]];
+                if (fd->op == IR_ADD && !fd->is_float) {
+                    if ((fd->a >= 0 && fd->a < n && sdc[fd->a] >= 2)
+                        || (fd->b >= 0 && fd->b < n && sdc[fd->b] >= 2))
+                        false_phi_tied = 1;
+                }
+            }
+            if (!false_phi_tied) continue;
+            int copy_phi = -1, alu_use = 0, other = 0;
+            for (size_t j = 0; j < fn->insts.len; j++) {
+                const IRInst *uinst = &fn->insts.data[j];
+                int hit = (uinst->a == u);
+                if (uinst->op != IR_CBR && uinst->op != IR_CALL
+                    && uinst->op != IR_ASM && uinst->b == u)
+                    hit = 1;
+                if ((uinst->op == IR_SELECT || uinst->op == IR_RETURN)
+                    && uinst->c == u)
+                    hit = 1;
+                if (!hit) continue;
+                if (uinst->op == IR_COPY && uinst->dst >= 0 && uinst->dst < n
+                    && sdc[uinst->dst] >= 2 && copy_phi < 0)
+                    copy_phi = uinst->dst;
+                else if (uinst->op == IR_BXOR || uinst->op == IR_BAND
+                         || uinst->op == IR_BOR || uinst->op == IR_ADD
+                         || uinst->op == IR_SUB || uinst->op == IR_SHL
+                         || uinst->op == IR_SHR || uinst->op == IR_MUL)
+                    alu_use = 1;
+                else
+                    other = 1;
+            }
+            int prefer_true = alu_use && !other;
+            int prefer_phi = (copy_phi >= 0 && !alu_use && !other);
+            if (!prefer_true && !prefer_phi) continue;
+            int target_color = -1;
+            if (prefer_true)
+                target_color = colors[ta];
+            else if (prefer_phi)
+                target_color = colors[copy_phi];
+            if (target_color < 0) continue;
+            int cu = colors[u];
+            if (cu < 0 || cu == target_color) continue;
+            if (forbid_mask[u] & (1u << target_color)) continue;
+            int ok = 1;
+            for (size_t j = 0; j < g->nodes[u].degree; j++) {
+                if (colors[g->nodes[u].neighbors[j]] == target_color) {
+                    ok = 0; break;
+                }
+            }
+            if (ok) colors[u] = target_color;
+        }
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *cp = &fn->insts.data[i];
+            if (cp->op != IR_COPY) continue;
+            int d = cp->dst, tv = cp->a;
+            if (d < 0 || d >= n || tv < 0 || tv >= n) continue;
+            if (sdc[d] < 2 || sdef[tv] < 0) continue;
+            const IRInst *td = &fn->insts.data[sdef[tv]];
+            if (td->op != IR_BXOR && td->op != IR_SHL && td->op != IR_ADD
+                && td->op != IR_BOR && td->op != IR_BAND && td->op != IR_SELECT)
+                continue;
+            int cd = colors[d], ct = colors[tv];
+            if (cd < 0 || ct < 0 || cd == ct) continue;
+            if (forbid_mask[tv] & (1u << cd)) continue;
+            int ok = 1;
+            for (size_t j = 0; j < g->nodes[tv].degree; j++) {
+                if (colors[g->nodes[tv].neighbors[j]] == cd) { ok = 0; break; }
+            }
+            if (ok) colors[tv] = cd;
+        }
+        runtime.free(sdef);
+        runtime.free(sdc);
+    }
+    if (ra_o1_mode && fn && !float_class && cls->caller_saved) {
+        uint32_t cs = cls->caller_saved;
+        int cs_prefs[32];
+        int npref = 0;
+        for (int cand = k - 1; cand >= 0; cand--) {
+            if (cs & (1u << cand)) cs_prefs[npref++] = cand;
+        }
+        for (int v = 0; v < n; v++) {
+            int c = colors[v];
+            if (c < 0 || c >= k) continue;
+            if (cs & (1u << c)) continue;
+            if (forbid_mask[v] & cs) continue;
+            uint32_t used = forbid_mask[v];
+            for (size_t j = 0; j < g->nodes[v].degree; j++) {
+                int w = g->nodes[v].neighbors[j];
+                if (colors[w] >= 0 && colors[w] < k)
+                    used |= (1u << colors[w]);
+            }
+            int nc = -1;
+            for (int pi = 0; pi < npref; pi++) {
+                int cand = cs_prefs[pi];
+                if (used & (1u << cand)) continue;
+                nc = cand;
+                break;
+            }
+            if (nc < 0) continue;
+            int blocked = 0;
+            for (int u = 0; u < n && !blocked; u++) {
+                if (colors[u] != c) continue;
+                if (forbid_mask[u] & (1u << nc)) { blocked = 1; break; }
+                for (size_t j = 0; j < g->nodes[u].degree; j++) {
+                    int w = g->nodes[u].neighbors[j];
+                    if (colors[w] == nc) { blocked = 1; break; }
+                }
+            }
+            if (blocked) continue;
+            for (int u = 0; u < n; u++)
+                if (colors[u] == c) colors[u] = nc;
+        }
+    }
+    if (pref_color && fn) {
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op != IR_BXOR && in->op != IR_BAND && in->op != IR_BOR)
+                continue;
+            int u = in->dst, w = in->a;
+            if (u < 0 || u >= n || w < 0 || w >= n || u == w) continue;
+            int cu = colors[u], cw = colors[w];
+            if (cu < 0 || cw < 0 || cu == cw) continue;
+            if (in->b >= 0 && in->b < n && colors[in->b] == cu) continue;
+            if (forbid_mask[u] & (1u << cw)) continue;
+            int ok = 1;
+            for (size_t j = 0; j < g->nodes[u].degree; j++) {
+                if (colors[g->nodes[u].neighbors[j]] == cw) { ok = 0; break; }
+            }
+            if (ok) colors[u] = cw;
+        }
+    }
+    if (pref_color && fn) {
+        for (int pass = 0; pass < 6; pass++) {
+            int ch = 0;
+            for (int v = 0; v < n; v++) {
+                int want = pref_color[v];
+                int cur = colors[v];
+                if (want < 0 || want >= k || cur < 0 || cur == want) continue;
+                if (forbid_mask[v] & (1u << want)) continue;
+                int blocker = -1, nblock = 0;
+                for (size_t j = 0; j < g->nodes[v].degree; j++) {
+                    int w = g->nodes[v].neighbors[j];
+                    if (colors[w] == want) { blocker = w; nblock++; }
+                }
+                if (nblock == 0) { colors[v] = want; ch = 1; continue; }
+                if (nblock != 1 || blocker < 0) continue;
+                int bwant = pref_color[blocker];
+                if (bwant >= 0 && bwant != cur) continue;
+                if (forbid_mask[blocker] & (1u << cur)) continue;
+                int ok = 1;
+                for (size_t j = 0; j < g->nodes[blocker].degree; j++) {
+                    int u = g->nodes[blocker].neighbors[j];
+                    if (u != v && colors[u] == cur) { ok = 0; break; }
+                }
+                if (!ok) continue;
+                colors[blocker] = cur;
+                colors[v] = want;
+                ch = 1;
+            }
+            if (!ch) break;
+        }
+        for (int pass = 0; pass < 4; pass++) {
+            int ch = 0;
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_COPY) continue;
+                int u = in->dst, w = in->a;
+                if (u < 0 || u >= n || w < 0 || w >= n) continue;
+                int prefer = -1;
+                if (pref_color[u] >= 0) prefer = pref_color[u];
+                else if (pref_color[w] >= 0) prefer = pref_color[w];
+                if (prefer < 0) continue;
+                int ends[2] = { u, w };
+                for (int ti = 0; ti < 2; ti++) {
+                    int v = ends[ti];
+                    if (colors[v] < 0 || colors[v] == prefer) continue;
+                    if (forbid_mask[v] & (1u << prefer)) continue;
+                    int ok = 1;
+                    for (size_t j = 0; j < g->nodes[v].degree; j++) {
+                        if (colors[g->nodes[v].neighbors[j]] == prefer) {
+                            ok = 0; break;
+                        }
+                    }
+                    if (!ok) continue;
+                    colors[v] = prefer;
+                    ch = 1;
+                }
+            }
+            if (!ch) break;
+        }
+    }
+    if (ra_o1_mode && !float_class && fn) {
+        int *ssa_def = ra_build_defs(fn);
+        char *unique_def = ra_build_unique_def(fn);
+        int demoted = 0;
+        for (size_t j = 0; j < fn->insts.len; j++) {
+            const IRInst *ad = &fn->insts.data[j];
+            if (ad->op != IR_ADD || ad->is_float || ad->dst < 0 || ad->dst >= n)
+                continue;
+            if (colors[ad->dst] < 0) continue;
+            if (!unique_def[ad->dst]) continue;
+            int has_imm = 0;
+            IRValue base = -1;
+            if (ad->b >= 0 && def_op_is(fn, ssa_def, ad->b, IR_CONST)
+                && !fn->insts.data[ssa_def[ad->b]].is_float) {
+                int64_t imm = fn->insts.data[ssa_def[ad->b]].imm;
+                if (ra_imm_fits_i32(imm)) { has_imm = 1; base = ad->a; }
+            } else if (ad->a >= 0 && def_op_is(fn, ssa_def, ad->a, IR_CONST)
+                       && !fn->insts.data[ssa_def[ad->a]].is_float) {
+                int64_t imm = fn->insts.data[ssa_def[ad->a]].imm;
+                if (ra_imm_fits_i32(imm)) { has_imm = 1; base = ad->b; }
+            }
+            if (!has_imm || base < 0 || base >= n || ssa_def[base] < 0)
+                continue;
+            IRValue bcur = base;
+            const IRInst *bd = &fn->insts.data[ssa_def[bcur]];
+            for (int peel = 0; peel < 4 && bd->op == IR_COPY && bd->a >= 0
+                 && bd->a < n && ssa_def[bd->a] >= 0 && unique_def[bd->a];
+                 peel++) {
+                bcur = bd->a;
+                bd = &fn->insts.data[ssa_def[bcur]];
+            }
+            if (bd->op != IR_PARAM || bd->force_stack) continue;
+            if (colors[bcur] < 0) continue;
+            int only_call = 1;
+            for (size_t ui = 0; ui < fn->insts.len && only_call; ui++) {
+                const IRInst *u = &fn->insts.data[ui];
+                if ((u->op == IR_CALL || u->op == IR_ASM) && u->call_args) {
+                    int hit = 0;
+                    for (int k = 0; k < u->call_nargs; k++)
+                        if (u->call_args[k] == ad->dst) { hit = 1; break; }
+                    if (hit) continue;
+                }
+                if (u->op == IR_LABEL || u->op == IR_BR || u->op == IR_DBG_VALUE)
+                    continue;
+                if (u->op != IR_ADDR && u->a == ad->dst) only_call = 0;
+                else if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                         && u->b == ad->dst)
+                    only_call = 0;
+                else if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                         && u->c == ad->dst)
+                    only_call = 0;
+            }
+            if (!only_call) continue;
+            colors[ad->dst] = -2;
+            spill_slots[ad->dst] = -1;
+            demoted = 1;
+        }
+        if (demoted) {
+            next_spill = 0;
+            for (int v = 0; v < n; v++) {
+                if (colors[v] != -2) continue;
+                if (spill_slots[v] < 0) continue;
+                spill_slots[v] = next_spill++;
+            }
+        }
+        runtime.free(unique_def);
+        runtime.free(ssa_def);
+    }
+    if (pref_first) runtime.free(pref_first);
     if (pref_color) {
         ig_free(&copy_aff);
         ig_free(&alu_aff);
         runtime.free(pref_color);
+    }
+    if (fn) {
+        char *live_id = xmalloc((size_t)n);
+        runtime.memset(live_id, 0, (size_t)n);
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->dst >= 0 && in->dst < n) live_id[in->dst] = 1;
+            if (in->op != IR_ADDR && in->a >= 0 && in->a < n) live_id[in->a] = 1;
+            if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                && in->b >= 0 && in->b < n)
+                live_id[in->b] = 1;
+            if ((in->op == IR_SELECT || in->op == IR_RETURN) && in->c >= 0
+                && in->c < n)
+                live_id[in->c] = 1;
+            if (in->op == IR_CALL || in->op == IR_ASM) {
+                if (in->op == IR_CALL && in->call_callee >= 0
+                    && in->call_callee < n)
+                    live_id[in->call_callee] = 1;
+                for (int k = 0; k < in->call_nargs; k++) {
+                    IRValue a = in->call_args[k];
+                    if (a >= 0 && a < n) live_id[a] = 1;
+                }
+            }
+        }
+        int compacted = 0;
+        for (int v = 0; v < n; v++) {
+            if (colors[v] != -2) continue;
+            if (live_id[v]) continue;
+            spill_slots[v] = -1;
+            colors[v] = -1;
+            compacted = 1;
+        }
+        runtime.free(live_id);
+        if (compacted) {
+            next_spill = 0;
+            for (int v = 0; v < n; v++) {
+                if (colors[v] != -2) continue;
+                if (spill_slots[v] < 0) continue;
+                spill_slots[v] = next_spill++;
+            }
+        }
+    }
+    for (int v = 0; v < n; v++) {
+        if (colors[v] >= 0 && spill_slots[v] >= 0)
+            spill_slots[v] = -1;
     }
     *num_spills = next_spill;
     runtime.free(spill_cost);
@@ -3183,16 +3984,20 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
     }
     unsigned char *remat = ((void*)0);
     int64_t *remat_imm = ((void*)0);
+    int *remat_base = ((void*)0);
     if (!float_class && fn) {
         int *def_at = build_def_index(fn);
         int any = 0;
         for (int v = 0; v < nv; v++) {
             if (colors[v] >= 0 || v >= fn->next_value_id) continue;
-            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)) continue;
             int di = def_at[v];
             if (di < 0) continue;
             const IRInst *d = &fn->insts.data[di];
             if (d->op != IR_CONST || d->is_float || d->dst != v) continue;
+            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)
+                && !(ra_pinned_alloca_skip && v < ra_pinned_alloca_nv
+                     && ra_pinned_alloca_skip[v]))
+                continue;
             if (!remat) {
                 remat = xmalloc((size_t)nv);
                 remat_imm = xmalloc((size_t)nv * sizeof(int64_t));
@@ -3225,6 +4030,168 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
             remat_imm = ((void*)0);
         }
     }
+    if (!float_class && fn && ra_o1_mode) {
+        int gp_i = 0, fp_i = 0;
+        int is_win = (target_current()->os == TOS_WINDOWS);
+        int stack_k = 0;
+        int any_sp = 0;
+        for (size_t j = 0; j < fn->insts.len; j++) {
+            const IRInst *in = &fn->insts.data[j];
+            if (in->op != IR_PARAM) break;
+            if (in->dst < 0 || in->dst >= nv) continue;
+            int is_f = value_is_float_class(fn, in->dst);
+            int is_ld = value_is_ld(fn, in->dst);
+            int on_stack = 0;
+            int this_stack_off = 0;
+            if (in->force_stack || is_ld) {
+                on_stack = 1;
+            } else if (is_f) {
+                int lim = is_win ? 4 : 8;
+                int slot = is_win ? (gp_i + fp_i) : fp_i;
+                if (slot >= lim) on_stack = 1;
+                fp_i++;
+            } else {
+                int lim = is_win ? 4 : 6;
+                int slot = is_win ? (gp_i + fp_i) : gp_i;
+                if (slot >= lim) on_stack = 1;
+                gp_i++;
+            }
+            if (on_stack) {
+                this_stack_off = 16 + 8 * stack_k;
+                stack_k++;
+            }
+            if (!on_stack || is_f || is_ld || in->force_stack) continue;
+            if (!value_in_class(fn, in->dst, 0, cls->exclude_16byte_ld))
+                continue;
+            int v = in->dst;
+            if (colors[v] >= 0) {
+                int native = colors[v];
+                int is_cs = (native == REG_RBX || native == REG_R12
+                             || native == REG_R13 || native == REG_R14
+                             || native == REG_R15 || native == REG_RBP);
+                if (!is_cs) continue;
+            }
+            if (!remat) {
+                remat = xmalloc((size_t)nv);
+                remat_imm = xmalloc((size_t)nv * sizeof(int64_t));
+                runtime.memset(remat, 0, (size_t)nv);
+            }
+            remat[v] = 3;
+            remat_imm[v] = this_stack_off;
+            colors[v] = -1;
+            spill_slots[v] = -1;
+            any_sp = 1;
+        }
+        if (any_sp) {
+            int nsp = 0;
+            for (int v = 0; v < nv; v++) {
+                if (colors[v] < 0 && spill_slots[v] >= 0
+                    && value_in_class(fn, v, 0, cls->exclude_16byte_ld))
+                    spill_slots[v] = nsp++;
+            }
+            num_spills = nsp;
+            {
+                int slots = num_spills;
+                if (slots % 2 != 0) slots++;
+                (void)slots;
+            }
+        }
+    }
+    if (!float_class && fn) {
+        int *def_at = build_def_index(fn);
+        char *unique_def = ra_build_unique_def(fn);
+        int any_add = 0;
+        for (int v = 0; v < nv; v++) {
+            if (colors[v] >= 0 || spill_slots[v] >= 0) continue;
+            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)) continue;
+            int di = def_at[v];
+            if (di < 0 || !unique_def[v]) continue;
+            const IRInst *d = &fn->insts.data[di];
+            if (d->op != IR_ADD || d->is_float || d->dst != v) continue;
+            int64_t imm = 0;
+            IRValue base = -1;
+            if (d->b >= 0 && def_op_is(fn, def_at, d->b, IR_CONST)
+                && !fn->insts.data[def_at[d->b]].is_float) {
+                imm = fn->insts.data[def_at[d->b]].imm;
+                if (!ra_imm_fits_i32(imm)) continue;
+                base = d->a;
+            } else if (d->a >= 0 && def_op_is(fn, def_at, d->a, IR_CONST)
+                       && !fn->insts.data[def_at[d->a]].is_float) {
+                imm = fn->insts.data[def_at[d->a]].imm;
+                if (!ra_imm_fits_i32(imm)) continue;
+                base = d->b;
+            } else continue;
+            if (base < 0 || base >= nv || def_at[base] < 0) continue;
+            IRValue bcur = base;
+            const IRInst *bd = &fn->insts.data[def_at[bcur]];
+            for (int peel = 0; peel < 4 && bd->op == IR_COPY && bd->a >= 0
+                 && bd->a < nv && def_at[bd->a] >= 0 && unique_def[bd->a];
+                 peel++) {
+                bcur = bd->a;
+                bd = &fn->insts.data[def_at[bcur]];
+            }
+            if (bd->op != IR_PARAM || bd->force_stack) continue;
+            if (colors[bcur] < 0) continue;
+            if (!remat) {
+                remat = xmalloc((size_t)nv);
+                remat_imm = xmalloc((size_t)nv * sizeof(int64_t));
+                runtime.memset(remat, 0, (size_t)nv);
+            }
+            if (!remat_base) {
+                remat_base = xmalloc((size_t)nv * sizeof(int));
+                for (int i = 0; i < nv; i++) remat_base[i] = -1;
+            }
+            remat[v] = 1;
+            remat_imm[v] = imm;
+            remat_base[v] = bcur;
+            any_add = 1;
+        }
+        runtime.free(unique_def);
+        runtime.free(def_at);
+        (void)any_add;
+    }
+    if (!float_class && fn && ra_o1_mode
+        && target_current()->arch == TARGET_ARCH_X86_64) {
+        int *def_at = build_def_index(fn);
+        char *unique_def = ra_build_unique_def(fn);
+        int any_ga = 0;
+        for (int v = 0; v < nv; v++) {
+            if (colors[v] >= 0) continue;
+            if (spill_slots[v] < 0) continue;
+            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)) continue;
+            if (remat && remat[v]) continue;
+            int di = def_at[v];
+            if (di < 0 || !unique_def[v]) continue;
+            const IRInst *d = &fn->insts.data[di];
+            if (d->op != IR_GADDR || !d->call_name || d->dst != v) continue;
+            if (!ra_gaddr_local(d->call_name)) continue;
+            if (!remat) {
+                remat = xmalloc((size_t)nv);
+                remat_imm = xmalloc((size_t)nv * sizeof(int64_t));
+                runtime.memset(remat, 0, (size_t)nv);
+            }
+            if (!remat_base) {
+                remat_base = xmalloc((size_t)nv * sizeof(int));
+                for (int i = 0; i < nv; i++) remat_base[i] = -1;
+            }
+            remat[v] = 2;
+            remat_imm[v] = 0;
+            remat_base[v] = di;
+            spill_slots[v] = -1;
+            any_ga = 1;
+        }
+        runtime.free(unique_def);
+        runtime.free(def_at);
+        if (any_ga) {
+            int nsp = 0;
+            for (int v = 0; v < nv; v++) {
+                if (colors[v] < 0 && spill_slots[v] >= 0
+                    && value_in_class(fn, v, 0, cls->exclude_16byte_ld))
+                    spill_slots[v] = nsp++;
+            }
+            num_spills = nsp;
+        }
+    }
     RAResult *ra = xmalloc(sizeof(RAResult));
     ra->reg = colors;
     ra->spill_slot = spill_slots;
@@ -3232,6 +4199,7 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
     ra->num_values = nv;
     ra->remat = remat;
     ra->remat_imm = remat_imm;
+    ra->remat_base = remat_base;
     if (float_class)
         ra->stack_size = cls->spill_bytes * num_spills;
     else {
@@ -3260,5 +4228,6 @@ void ra_result_free(RAResult *ra) {
     runtime.free(ra->spill_slot);
     runtime.free(ra->remat);
     runtime.free(ra->remat_imm);
+    runtime.free(ra->remat_base);
     runtime.free(ra);
 }

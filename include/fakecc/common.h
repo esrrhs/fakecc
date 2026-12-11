@@ -2,6 +2,7 @@
 #define FAKECC_COMMON_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* Maximum number of parameters a single function may declare.  The SysV AMD64
  * ABI passes the first 6 (integer) / 8 (SSE) args in registers and the rest on
@@ -34,6 +35,8 @@ typedef struct {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 
 /* C99-compatible strdup */

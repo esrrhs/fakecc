@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -551,6 +562,7 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -913,6 +925,7 @@ static int g_parsed_used = 0;
 static int g_parsed_mode_size = 0;
 static int g_parsed_no_instrument = 0;
 static int g_parsed_naked = 0;
+static int g_parsed_noinline = 0;
 static int g_parsed_constructor = 0;
 static int g_parsed_destructor = 0;
 static int g_parsed_ctor_prio = 65535;
@@ -1148,6 +1161,10 @@ static int parse_attribute(Parser *p, int *align, int *packed, int *sso, int *ve
                 continue;
             } else if (runtime.strcmp(name, "naked") == 0 || runtime.strcmp(name, "__naked__") == 0) {
                 g_parsed_naked = 1;
+                advance(p);
+                continue;
+            } else if (runtime.strcmp(name, "noinline") == 0 || runtime.strcmp(name, "__noinline__") == 0) {
+                g_parsed_noinline = 1;
                 advance(p);
                 continue;
             } else if (runtime.strcmp(name, "constructor") == 0 || runtime.strcmp(name, "__constructor__") == 0) {
@@ -5660,6 +5677,8 @@ static FunctionDecl parse_function_decl(Parser *p) {
     g_parsed_no_instrument = 0;
     fn.is_naked = g_parsed_naked;
     g_parsed_naked = 0;
+    fn.is_noinline = g_parsed_noinline;
+    g_parsed_noinline = 0;
     fn.is_constructor = g_parsed_constructor;
     fn.is_destructor = g_parsed_destructor;
     fn.ctor_prio = g_parsed_ctor_prio;
@@ -5843,6 +5862,10 @@ static FunctionDecl parse_function_decl(Parser *p) {
     if (g_parsed_naked) {
         fn.is_naked = 1;
         g_parsed_naked = 0;
+    }
+    if (g_parsed_noinline) {
+        fn.is_noinline = 1;
+        g_parsed_noinline = 0;
     }
     if (g_parsed_constructor) {
         fn.is_constructor = 1;

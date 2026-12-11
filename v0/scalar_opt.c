@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -42,15 +53,6 @@ int fakecc_had_error(void);
 int fakecc_error_code(void);
 const char *fakecc_error_message(void);
 SourceLoc fakecc_error_loc(void);
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long int64_t;
-typedef int bool;
 typedef int IRValue;
 enum IROpcode {
     IR_CONST,
@@ -231,6 +233,7 @@ struct IRFunction {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -805,6 +808,7 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -977,6 +981,16 @@ void cfg_free(CFG *g);
 int cfg_find_label(const CFG *g, int label);
 void cfg_link(CFG *g, int from, int to);
 int *cfg_rpo(const CFG *g);
+struct DomTree {
+    int *idom;
+    int **df;
+    size_t *df_len;
+    size_t n;
+};typedef struct DomTree DomTree;
+void domtree_build(DomTree *dt, const CFG *cfg);
+void domtree_build_idom(DomTree *dt, const CFG *cfg);
+int domtree_dominates(const DomTree *dt, int a, int b);
+void domtree_free(DomTree *dt);
 typedef struct FILE FILE;
 typedef long fpos_t;
 struct ConstCache {
@@ -1036,9 +1050,23 @@ static int64_t trunc_to_width(int64_t v, int width, int is_unsigned) {
     uint64_t sign = (mask >> 1) + 1;
     return (u & sign) ? (int64_t)(u | ~mask) : (int64_t)u;
 }
+static int peephole_o1_mode = 0;
+static int inst_is_pure_bit_builtin(const IRInst *inst) {
+    const char *n;
+    if (!inst || inst->op != IR_CALL || inst->is_volatile) return 0;
+    if (!inst->call_args || inst->call_nargs < 1 || inst->call_args[0] < 0)
+        return 0;
+    n = inst->call_name;
+    if (!n || runtime.strncmp(n, "__builtin_", 10) != 0) return 0;
+    return runtime.strstr(n, "clz") || runtime.strstr(n, "ctz") || runtime.strstr(n, "ffs")
+        || runtime.strstr(n, "popcount") || runtime.strstr(n, "parity")
+        || runtime.strstr(n, "clrsb") || runtime.strstr(n, "bswap");
+}
 static int inst_has_side_effect(const IRInst *inst) {
     if (inst->is_volatile) return 1;
     IROpcode op = inst->op;
+    if (op == IR_CALL && peephole_o1_mode && inst_is_pure_bit_builtin(inst))
+        return 0;
     return op == IR_RETURN || op == IR_STORE || op == IR_STORE_PTR ||
            op == IR_BR || op == IR_CBR || op == IR_BR_TABLE ||
            op == IR_JMP_PTR || op == IR_LABEL ||
@@ -1524,7 +1552,6 @@ static int exact_log2_u64(uint64_t x) {
     while (x > 1) { x >>= 1; s++; }
     return s;
 }
-static int peephole_o1_mode = 0;
 static int *build_unique_def_map(const IRFunction *fn) {
     int nv = fn->next_value_id;
     int *m = xmalloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
@@ -1774,6 +1801,40 @@ int scalar_peephole(IRFunction *fn) {
     int *udef = peephole_o1_mode ? build_unique_def_map(fn) : ((void*)0);
     if (peephole_o1_mode && udef)
         changed |= peephole_select_diff(fn, &cc, udef);
+    if (peephole_o1_mode) {
+        int nv = fn->next_value_id;
+        int *fdef = xmalloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
+        for (int v = 0; v < (nv > 0 ? nv : 1); v++) fdef[v] = -1;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *d = &fn->insts.data[i];
+            if (d->dst >= 0 && d->dst < nv) {
+                if (fdef[d->dst] == -1) fdef[d->dst] = (int)i;
+                else fdef[d->dst] = -2;
+            }
+        }
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            IRInst *inst = &fn->insts.data[i];
+            if (inst->op != IR_FSUB) continue;
+            if (!inst->is_float && !(inst->dst >= 0 && inst->dst < nv && fn->value_is_float && inst->dst < fn->value_meta_cap && fn->value_is_float[inst->dst])) continue;
+            int w = inst->width ? inst->width : 8;
+            if (w != 4 && w != 8) continue;
+            if (inst->a < 0 || inst->a >= nv || inst->b < 0 || inst->b >= nv) continue;
+            if (fdef[inst->a] < 0 || fdef[inst->b] < 0) continue;
+            const IRInst *da = &fn->insts.data[fdef[inst->a]];
+            const IRInst *db = &fn->insts.data[fdef[inst->b]];
+            if (da->op != IR_CONST || !da->is_float) continue;
+            if (db->op != IR_CONST || !db->is_float) continue;
+            int64_t sign = (w == 4) ? (int64_t)0x80000000LL : (int64_t)0x8000000000000000LL;
+            if (da->float_imm != sign) continue;
+            inst->op = IR_CONST;
+            inst->a = -1;
+            inst->b = -1;
+            inst->is_float = 1;
+            inst->float_imm = db->float_imm ^ sign;
+            changed = 1;
+        }
+        runtime.free(fdef);
+    }
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *inst = &fn->insts.data[i];
         if (peephole_o1_mode && peephole_select(fn, &cc, udef, inst)) {
@@ -1957,7 +2018,7 @@ int64_t rv;
                         }
                     }
                 }
-                else if (peephole_o1_mode) {
+                if (inst->op == IR_BAND && peephole_o1_mode) {
                     int w = inst->width ? inst->width : 4;
                     uint64_t all1 = (w >= 8) ? ~(uint64_t)0 : ((uint64_t)1 << (w * 8)) - 1;
                     if (lf && ((uint64_t)lv & all1) == all1) {
@@ -2691,6 +2752,34 @@ int scalar_cfg_simplify(IRFunction *fn) {
                         fwd[l1] = l2;
                 }
             }
+            {
+                int any_fwd = 0;
+                for (int l = 0; l < max_lbl; l++)
+                    if (fwd[l] >= 0) any_fwd = 1;
+                if (any_fwd) {
+                    CFG hcfg;
+                    cfg_build(&hcfg, &fn->insts);
+                    DomTree hdt;
+                    domtree_build_idom(&hdt, &hcfg);
+                    char *is_hdr = xmalloc((size_t)max_lbl);
+                    runtime.memset(is_hdr, 0, (size_t)max_lbl);
+                    for (size_t b = 0; b < hcfg.num; b++) {
+                        int lbl = hcfg.blocks[b].label;
+                        if (lbl < 0 || lbl >= max_lbl) continue;
+                        for (size_t pi = 0; pi < hcfg.blocks[b].num_preds; pi++) {
+                            int p = hcfg.blocks[b].preds[pi];
+                            if (p >= 0 && p != (int)b
+                                && domtree_dominates(&hdt, (int)b, p))
+                                is_hdr[lbl] = 1;
+                        }
+                    }
+                    for (int l = 0; l < max_lbl; l++)
+                        if (fwd[l] >= 0 && is_hdr[fwd[l]]) fwd[l] = -1;
+                    runtime.free(is_hdr);
+                    domtree_free(&hdt);
+                    cfg_free(&hcfg);
+                }
+            }
             for (int l = 0; l < max_lbl; l++) {
                 if (fwd[l] < 0) continue;
                 int cur = fwd[l], steps = 0;
@@ -2963,11 +3052,66 @@ void scalar_cleanup(IRFunction *fn) {
     }
     scalar_renumber(fn);
 }
+static int scalar_kill_shadowed_copies(IRFunction *fn) {
+    if (!fn || fn->insts.len < 2) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    char *kill = xmalloc(fn->insts.len);
+    runtime.memset(kill, 0, fn->insts.len);
+    int changed = 0;
+    for (size_t bi = 0; bi < cfg.num; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        for (size_t i = blk->start; i < blk->end; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if (in->op != IR_COPY || in->dst < 0) continue;
+            IRValue d = in->dst;
+            int shadowed = 0, used = 0;
+            for (size_t j = i + 1; j < blk->end; j++) {
+                IRInst *u = &fn->insts.data[j];
+                if (u->op != IR_DBG_VALUE) {
+                    if (u->op != IR_ADDR && u->a == d) used = 1;
+                    if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                        && u->b == d)
+                        used = 1;
+                    if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == d)
+                        used = 1;
+                    if (u->op == IR_CALL || u->op == IR_ASM) {
+                        if (u->op == IR_CALL && u->call_callee == d) used = 1;
+                        for (int k = 0; k < u->call_nargs; k++)
+                            if (u->call_args[k] == d) used = 1;
+                    }
+                }
+                if (used) break;
+                if (u->dst == d && u->op != IR_DBG_VALUE) {
+                    shadowed = 1;
+                    break;
+                }
+            }
+            if (shadowed && !used) {
+                kill[i] = 1;
+                changed = 1;
+            }
+        }
+    }
+    if (changed) {
+        size_t w = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            if (kill[i]) continue;
+            if (w != i) fn->insts.data[w] = fn->insts.data[i];
+            w++;
+        }
+        fn->insts.len = w;
+    }
+    runtime.free(kill);
+    cfg_free(&cfg);
+    return changed;
+}
 void scalar_opt_o1(IRFunction *fn) {
     peephole_o1_mode = 1;
     for (int iter = 0; iter < 16; iter++) {
         int changed = 0;
         mark_used_int_consts(fn);
+        changed |= scalar_kill_shadowed_copies(fn);
         changed |= scalar_copyprop(fn);
         changed |= scalar_constfold(fn);
         changed |= scalar_peephole(fn);

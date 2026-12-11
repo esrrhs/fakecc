@@ -143,6 +143,7 @@ static int g_parsed_used = 0;
 static int g_parsed_mode_size = 0;
 static int g_parsed_no_instrument = 0;
 static int g_parsed_naked = 0;
+static int g_parsed_noinline = 0;
 static int g_parsed_constructor = 0;
 static int g_parsed_destructor = 0;
 static int g_parsed_ctor_prio = 65535;
@@ -379,6 +380,10 @@ static int parse_attribute(Parser *p, int *align, int *packed, int *sso, int *ve
                 continue;
             } else if (strcmp(name, "naked") == 0 || strcmp(name, "__naked__") == 0) {
                 g_parsed_naked = 1;
+                advance(p);
+                continue;
+            } else if (strcmp(name, "noinline") == 0 || strcmp(name, "__noinline__") == 0) {
+                g_parsed_noinline = 1;
                 advance(p);
                 continue;
             } else if (strcmp(name, "constructor") == 0 || strcmp(name, "__constructor__") == 0) {
@@ -5464,6 +5469,8 @@ static FunctionDecl parse_function_decl(Parser *p) {
     g_parsed_no_instrument = 0;
     fn.is_naked = g_parsed_naked;
     g_parsed_naked = 0;
+    fn.is_noinline = g_parsed_noinline;
+    g_parsed_noinline = 0;
     fn.is_constructor = g_parsed_constructor;
     fn.is_destructor = g_parsed_destructor;
     fn.ctor_prio = g_parsed_ctor_prio;
@@ -5663,6 +5670,10 @@ static FunctionDecl parse_function_decl(Parser *p) {
     if (g_parsed_naked) {
         fn.is_naked = 1;
         g_parsed_naked = 0;
+    }
+    if (g_parsed_noinline) {
+        fn.is_noinline = 1;
+        g_parsed_noinline = 0;
     }
     if (g_parsed_constructor) {
         fn.is_constructor = 1;

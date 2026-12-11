@@ -328,6 +328,7 @@ typedef struct {
     int   ctor_prio;
     int   dtor_prio;
     int   is_naked;       /* 1 = no compiler-injected prologue/epilogue */
+    int   is_noinline;    /* 1 = __attribute__((noinline)) */
     int   has_dyn_alloca; /* 1 = function uses dynamic alloca / VLA */
     /* GNU __builtin_apply_args: save incoming arg regs at prologue (GCC
      * migrates the save to function entry so later calls cannot clobber

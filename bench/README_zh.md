@@ -45,11 +45,50 @@ bench/
     ├── fl_opcode.c # fakelua 解释器稠密 opcode switch
     ├── fl_table.c  # fakelua VarTable quick/hash/数组部分
     ├── fl_closure.c # fakelua VarClosure 间接调用 + upvalue
-    └── fl_spec.c   # fakelua 特化表 STRINGID switch / memcmp
+    ├── fl_spec.c   # fakelua 特化表 STRINGID switch / memcmp
+    ├── opt_ccp.c # 条件常量传播
+    ├── opt_forwprop.c # 向前传播
+    ├── opt_sink.c # 代码下沉
+    ├── opt_phiopt.c # SSA phi 优化
+    ├── opt_store_motion.c # 循环不变存储外提
+    ├── opt_mem2reg.c # mem2reg / SSA 提升
+    ├── opt_gvn.c # GVN / CSE
+    ├── opt_licm.c # 循环不变代码外提
+    ├── opt_dce.c # 死代码消除
+    ├── opt_copyprop.c # 复制传播
+    ├── opt_strength.c # 强度削减
+    ├── opt_ivsr.c # 归纳变量强度削减
+    ├── opt_ifconv.c # if 转换
+    ├── opt_thread.c # 跳转线程
+    ├── opt_reassoc.c # 加法重结合
+    ├── opt_sroa.c # SROA
+    ├── opt_inline.c # 静态内联
+    ├── opt_inline_called_once.c # 内联只被调用一次的较大静态函数
+    ├── opt_unused_param_copy.c # 跳过未读取的传入参数的入口拷贝
+    ├── opt_agg_ret_const.c # 聚合返回的常量低八字节直接写入 rax
+    ├── opt_licm_pure_call.c # 循环不变纯函数调用外提 / 静态函数指针去虚化
+    ├── opt_devirt_static_fp.c # 循环外经未写入的静态函数指针的调用去虚化
+    ├── opt_agg_copy.c # 绕过经局部变量中转的聚合整块拷贝
+    ├── opt_peephole.c # 窥孔优化
+    ├── opt_cfg.c # CFG 简化
+    ├── opt_dse.c # 死存储删除
+    ├── opt_rotate.c # 循环旋转
+    ├── opt_unroll.c # 循环展开
+    ├── opt_constfold.c # 常量折叠
+    ├── opt_slsr.c # 直线强度约减
+    ├── opt_builtin_dce.c # 内建调用 DCE/CSE (popcount/clz)
+    ├── opt_ipa_modref.c # IPA modref 跨纯调用载入转发
+    ├── opt_jump_tables.c # 稠密 switch 跳转表
+    ├── opt_fp_fold.c # FP 常量/指针载入折进 SSE 内存操作数
+    ├── opt_fp_const_reuse.c # 支配 FP 常量复用
+    ├── opt_funcse.c # 纯静态调用 CSE
+    ├── opt_bit_tests.c # SELECT 位测试 (test $imm)
+    ├── opt_tree_ch.c # 锁存比较融合 (header-copy 形状)
+    └── opt_malloc_dce.c # malloc/free 消除为栈槽
 ```
 
 ```bash
-# host fakecc（37 个微基准 + selfhost -O0 编译器自编译基准）
+# host fakecc（80 个微基准 + selfhost -O0 编译器自编译基准）
 bash bench/run_bench.sh ./build/fakecc
 
 # 开启红线门禁（-O0 几何平均 <= 1.15x，-O1/-O2 几何平均 <= 4.00x，selfhost -O0 <= 1.15x）

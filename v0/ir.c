@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -42,15 +53,6 @@ int fakecc_had_error(void);
 int fakecc_error_code(void);
 const char *fakecc_error_message(void);
 SourceLoc fakecc_error_loc(void);
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long int64_t;
-typedef int bool;
 typedef int IRValue;
 enum IROpcode {
     IR_CONST,
@@ -231,6 +233,7 @@ struct IRFunction {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -805,6 +808,7 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -1469,6 +1473,32 @@ static IRValue emit_fakecc_cas_old(IRFunction *fn, IRValue addr, IRValue expecte
     inst.call_args[2] = desired;
     ir_inst_array_push(&fn->insts, inst);
     set_value_type(fn, dst, width, is_unsigned);
+    return dst;
+}
+static IRValue emit_fakecc_cas_bool(IRFunction *fn, IRValue addr, IRValue expected,
+                                   IRValue desired, int kind, int width,
+                                   SourceLoc loc) {
+    IRValue dst = new_value(fn);
+    IRInst inst;
+    runtime.memset(&inst, 0, sizeof(inst));
+    inst.c = -1;
+    inst.d = -1;
+    inst.op = IR_CALL;
+    inst.dst = dst;
+    inst.a = -1;
+    inst.b = -1;
+    inst.imm = kind;
+    inst.loc = loc;
+    inst.width = width;
+    inst.is_unsigned = 1;
+    inst.call_name = xstrdup("__fakecc_cas_bool");
+    inst.call_callee = -1;
+    ir_call_reserve_args(&inst, 3);
+    inst.call_args[0] = addr;
+    inst.call_args[1] = expected;
+    inst.call_args[2] = desired;
+    ir_inst_array_push(&fn->insts, inst);
+    set_value_type(fn, dst, 4, 0);
     return dst;
 }
 static int get_value_width(const IRFunction *fn, IRValue v) {
@@ -7955,6 +7985,9 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                 IRValue old_expected = lower_expr(fn, st, e->u.call.args.data[1]);
                 IRValue new_desired = lower_expr(fn, st, e->u.call.args.data[2]);
                 if (!is_f && (val_sz == 1 || val_sz == 2 || val_sz == 4 || val_sz == 8)) {
+                    if (is_bool)
+                        return emit_fakecc_cas_bool(fn, addr, old_expected, new_desired,
+                                                   3, val_sz, e->loc);
                     IRValue oldv = emit_fakecc_cas_old(fn, addr, old_expected, new_desired,
                                                       3, val_sz, val_u, e->loc);
                     if (val_sz < 8 && !(val_u && val_sz == 4)) {
@@ -7964,8 +7997,6 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                         set_value_type(fn, n, val_sz, val_u);
                         oldv = n;
                     }
-                    if (is_bool)
-                        return emit_bin_w(fn, IR_EQ, oldv, old_expected, 4, 0, e->loc);
                     return oldv;
                 }
                 IRValue cur_val = new_value(fn);
@@ -13090,6 +13121,7 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
         irfn.is_constructor = fd->is_constructor;
         irfn.is_destructor = fd->is_destructor;
         irfn.is_naked = fd->is_naked;
+        irfn.is_noinline = fd->is_noinline;
         irfn.ctor_prio = fd->ctor_prio ? fd->ctor_prio : 65535;
         irfn.dtor_prio = fd->dtor_prio ? fd->dtor_prio : 65535;
         irfn.sret_value = -1;
