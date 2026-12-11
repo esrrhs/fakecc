@@ -1040,9 +1040,23 @@ static int64_t trunc_to_width(int64_t v, int width, int is_unsigned) {
     uint64_t sign = (mask >> 1) + 1;
     return (u & sign) ? (int64_t)(u | ~mask) : (int64_t)u;
 }
+static int peephole_o1_mode = 0;
+static int inst_is_pure_bit_builtin(const IRInst *inst) {
+    const char *n;
+    if (!inst || inst->op != IR_CALL || inst->is_volatile) return 0;
+    if (!inst->call_args || inst->call_nargs < 1 || inst->call_args[0] < 0)
+        return 0;
+    n = inst->call_name;
+    if (!n || runtime.strncmp(n, "__builtin_", 10) != 0) return 0;
+    return runtime.strstr(n, "clz") || runtime.strstr(n, "ctz") || runtime.strstr(n, "ffs")
+        || runtime.strstr(n, "popcount") || runtime.strstr(n, "parity")
+        || runtime.strstr(n, "clrsb") || runtime.strstr(n, "bswap");
+}
 static int inst_has_side_effect(const IRInst *inst) {
     if (inst->is_volatile) return 1;
     IROpcode op = inst->op;
+    if (op == IR_CALL && peephole_o1_mode && inst_is_pure_bit_builtin(inst))
+        return 0;
     return op == IR_RETURN || op == IR_STORE || op == IR_STORE_PTR ||
            op == IR_BR || op == IR_CBR || op == IR_BR_TABLE ||
            op == IR_JMP_PTR || op == IR_LABEL ||
@@ -1528,7 +1542,6 @@ static int exact_log2_u64(uint64_t x) {
     while (x > 1) { x >>= 1; s++; }
     return s;
 }
-static int peephole_o1_mode = 0;
 static int *build_unique_def_map(const IRFunction *fn) {
     int nv = fn->next_value_id;
     int *m = xmalloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));

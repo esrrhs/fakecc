@@ -4336,6 +4336,11 @@ static int gp_home(const RAResult *ra, IRValue v) {
     int r = ra->reg[v];
     return (r >= 0 && r < 16) ? r : -1;
 }
+static int gp_home_raw(const RAResult *ra, IRValue v) {
+    if (!ra || v < 0 || v >= ra->num_values) return -1;
+    int r = ra->reg[v];
+    return (r >= 0 && r < 16) ? r : -1;
+}
 static int chase_identity_br_label(const IRFunction *fn, const RAResult *ra,
                                    char *fused_skip, int *label_alias,
                                    int nlabels, int lab, int depth) {
@@ -11961,7 +11966,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         && co != IR_BNOT)
                         continue;
                     IRValue ops[2] = { di->a, di->b };
-                    int nop = (co == IR_NEG || co == IR_BNOT) ? 1 : 2;
+                    int nop = 1;
                     for (int oi = 0; oi < nop; oi++) {
                         IRValue ov = ops[oi];
                         if (ov < 0 || ov >= nvals_f || ov == cv) continue;
@@ -13536,7 +13541,7 @@ int sc;
                             }
                     }
                     if (uses) {
-                        int h = gp_home(ra, rax_holder);
+                        int h = gp_home_raw(ra, rax_holder);
                         if (h >= 0 && h != REG_RAX)
                             emit_mov_rr(&out->text, h, REG_RAX);
                         else if (h < 0)
@@ -13685,7 +13690,7 @@ int sc;
                           && (rax_holder == inst->a || rax_holder == inst->b))
                      && !cas_keeps_exp) {
                 if (rax_holder >= 0) {
-                    int h = gp_home(ra, rax_holder);
+                    int h = gp_home_raw(ra, rax_holder);
                     if (h >= 0 && h != REG_RAX)
                         emit_mov_rr(&out->text, h, REG_RAX);
                     else if (h < 0)
@@ -13962,10 +13967,21 @@ int add_r;
                             width = 4;
                     }
                     int oh = gp_home(ra, other);
-                    int in_place = (inst->op == IR_ADD && dr >= 0 && oh == dr);
+                    int64_t other_imm = 0;
+                    int other_is_const = ssa_const_imm(fn, ssa_def, other,
+                                                       &other_imm);
+                    int other_skipped = 0;
+                    if (other >= 0 && other < nvals_f && ssa_def[other] >= 0) {
+                        int od = ssa_def[other];
+                        if (od < (int)j && (skip_body[od] || fused_skip[od]))
+                            other_skipped = 1;
+                    }
+                    int in_place = (inst->op == IR_ADD && dr >= 0 && oh == dr
+                                    && !other_is_const && !other_skipped);
                     int keep_ret = (inst->op == IR_ADD && dr >= 0
                                     && dr == REG_RAX && oh >= 0
-                                    && oh != REG_RAX);
+                                    && oh != REG_RAX && !other_is_const
+                                    && !other_skipped);
                     if (in_place) {
                         emit_arith_rr_w(&out->text, 0x01, dr, REG_RAX, width);
                         finish_gp_dst(&out->text, dr, dr, inst->dst, ra, width,
@@ -13981,7 +13997,7 @@ int add_r;
                         break;
                     }
                     if (!(vh >= 0 && vh < nvals_f && cas_exp_rax[vh])) {
-                        int h = gp_home(ra, vh);
+                        int h = gp_home_raw(ra, vh);
                         if (h >= 0 && h != REG_RAX)
                             emit_mov_rr(&out->text, h, REG_RAX);
                         else if (h < 0)
@@ -17612,7 +17628,6 @@ int add_r;
                     emit_mov_imm(&out->text, REG_RAX, 1);
                     patch_rel32(&out->text, jmp, out->text.len);
                     rax_holder = -1;
-                    g_rax_holder = -1;
                     if (inst->dst >= 0) {
                         if (dr >= 0) {
                             if (dr != REG_RAX)
@@ -17713,7 +17728,6 @@ int add_r;
                     }
                     emit_setcc_r(&out->text, 0x94 , flag_r);
                     rax_holder = -1;
-                    g_rax_holder = -1;
                     if (inst->dst >= 0) {
                         if (dr >= 0) {
                             if (dr != flag_r)
@@ -17775,7 +17789,6 @@ int add_r;
                         g_rax_holder = rax_holder;
                     } else {
                         rax_holder = -1;
-                        g_rax_holder = -1;
                         if (inst->dst >= 0) {
                             if (dr >= 0) {
                                 if (dr != REG_RAX)
