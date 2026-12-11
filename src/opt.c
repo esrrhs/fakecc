@@ -21762,8 +21762,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         /* Expand each lea-friendly secondary (i*3 and i*5) to path MUL/lea. */
         for (int ex = 0; ex < 4 && has_loop && opt_iv_expand_lea_sr(fn); ex++)
             scalar_opt_o1(fn);
-        if (has_loop && opt_skip_known_trip(fn))
-            scalar_opt_o1(fn);
+        /* No late skip_known_trip re-run here: after unrolling/LFTR the
+         * EQ/NE guard proof can fire on a remainder-loop header whose
+         * stepped-IV scan only sees the local block (opt_fre -O2 lost
+         * remainder iterations).  The early call sites fold the same
+         * guards before IV shaping, where the proof is valid. */
         if (opt_commute_dying_lhs(fn))
             scalar_opt_o1(fn);
         for (int sa = 0; sa < 4 && opt_sink_add_imm_after_base(fn); sa++)
