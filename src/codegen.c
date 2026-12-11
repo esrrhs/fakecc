@@ -4904,6 +4904,7 @@ typedef struct {
     size_t pc;
     int    is_const;
     int64_t const_imm;
+    int    rsp_delta; /* curr_rsp_delta at pc (omit-fp fbreg conversion) */
 } DbgObs;
 
 /* Compute which callee-saved registers this function actually uses.
@@ -5664,8 +5665,17 @@ static int reg_to_dwarf(int r) {
  * rematerialized as DBG_LOC_FBREG_VALUE: the pointer's value is the
  * frame address itself.  isel often folds that tree into [rbp+off] and
  * never writes the ADDR dest, so a register/spill home would be stale. */
+/* rbp-relative offset -> fbreg offset under the active frame base
+ * (rsp when omit-fp), for the rsp delta in effect at the marker pc. */
+static int dbg_fbreg_off(int rbp_off, int rsp_delta) {
+    if (!curr_omit_fp) return rbp_off;
+    int o = rbp_off + 8 * curr_cs_count + curr_prologue_stack + rsp_delta;
+    if (rbp_off >= 16) o -= 8;
+    return o;
+}
+
 static void value_home(const IRFunction *fn, int v, int gp_spill_area,
-                       const int *def, const int *alloca_off,
+                       const int *def, const int *alloca_off, int rsp_delta,
                        DebugLocKind *kind, int *rbp_offset, int *dwarf_reg) {
     *kind = DBG_LOC_NONE;
     *rbp_offset = 0;
@@ -5676,7 +5686,7 @@ static void value_home(const IRFunction *fn, int v, int gp_spill_area,
         int off = 0;
         if (fold_ptr_off(fn, def, alloca_off, v, &off, 0) && off != 0) {
             *kind = DBG_LOC_FBREG_VALUE;
-            *rbp_offset = off;
+            *rbp_offset = dbg_fbreg_off(off, rsp_delta);
             return;
         }
     }
@@ -5689,7 +5699,7 @@ static void value_home(const IRFunction *fn, int v, int gp_spill_area,
             *dwarf_reg = 17 + ra_xmm->reg[v];   /* DWARF xmm0 == 17 */
         } else {
             *kind = DBG_LOC_FBREG;
-            *rbp_offset = spill_offset_xmm(ra_xmm->spill_slot[v], gp_spill_area);
+            *rbp_offset = dbg_fbreg_off(spill_offset_xmm(ra_xmm->spill_slot[v], gp_spill_area), rsp_delta);
         }
         return;
     }
@@ -5704,7 +5714,7 @@ static void value_home(const IRFunction *fn, int v, int gp_spill_area,
         *kind = DBG_LOC_NONE;
     } else if (ra->spill_slot[v] >= 0) {
         *kind = DBG_LOC_FBREG;
-        *rbp_offset = spill_offset(ra->spill_slot[v]);
+        *rbp_offset = dbg_fbreg_off(spill_offset(ra->spill_slot[v]), rsp_delta);
     }
 }
 
@@ -9701,7 +9711,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             const IRInst *ai = &fn->insts.data[ai2];
             if (ai->op == IR_ALLOCA && ai->imm >= 16) has_align16_alloca = 1;
         }
-        if (g_codegen_o1_mode && !fn->is_naked && !want_debug
+        if (g_codegen_o1_mode && !fn->is_naked
             && !fn->has_dyn_alloca && !fn->is_variadic
             && !fn->needs_apply && !fn->needs_apply_args
             && ld_area == 0 && !has_align16_alloca
@@ -14517,6 +14527,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     dbg_obs[num_dbg_obs].value = (inst->d == 2) ? -1 : inst->a;
                     dbg_obs[num_dbg_obs].addr_slot = (inst->d == 1) ? inst->b : -1;
                     dbg_obs[num_dbg_obs].pc = out->text.len;
+                    dbg_obs[num_dbg_obs].rsp_delta = curr_rsp_delta;
                     dbg_obs[num_dbg_obs].is_const = (inst->d == 2);
                     dbg_obs[num_dbg_obs].const_imm = (inst->d == 2) ? inst->float_imm : 0;
                     num_dbg_obs++;
@@ -21508,12 +21519,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                           DBG_LOC_REG, 0, dreg, 0);
                         dbg_var_add_range(&dv, prologue_end_pc, fn_end_pc,
                                           DBG_LOC_FBREG,
-                                          alloca_off[idv->alloca_ssa], -1, 0);
+                                          dbg_fbreg_off(alloca_off[idv->alloca_ssa], 0), -1, 0);
                     } else {
                         /* Arrives on the stack (or not a param): one stack
                          * slot for the whole lifetime. */
                         dv.loc_kind = DBG_LOC_FBREG;
-                        dv.rbp_offset = alloca_off[idv->alloca_ssa];
+                        dv.rbp_offset = dbg_fbreg_off(alloca_off[idv->alloca_ssa], 0);
                     }
                 } else if (idv->const_len > 0 && idv->const_bytes) {
                     dv.loc_kind = DBG_LOC_IMPLICIT;
@@ -21524,7 +21535,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     int p = idv->param_idx;
                     if (arrive_reg[p] < 0) {
                         dv.loc_kind = DBG_LOC_FBREG;
-                        dv.rbp_offset = stack_off[p];
+                        dv.rbp_offset = dbg_fbreg_off(stack_off[p], 0);
                         dv.entry_dwarf_reg = -1;
                     } else if (arrive_is_xmm[p]) {
                         dv.loc_kind = DBG_LOC_REG;
@@ -21569,7 +21580,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         && dbg_obs[k].addr_slot < fn->next_value_id
                         && alloca_off[dbg_obs[k].addr_slot] != 0) {
                         lk = DBG_LOC_FBREG_VALUE;
-                        off = alloca_off[dbg_obs[k].addr_slot];
+                        off = dbg_fbreg_off(alloca_off[dbg_obs[k].addr_slot],
+                                            dbg_obs[k].rsp_delta);
                         dreg = -1;
                     } else if (dbg_obs[k].value >= 0 && dbg_obs[k].value < nvals_f
                                && ret_only[dbg_obs[k].value]
@@ -21590,11 +21602,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             dreg = reg_to_dwarf(REG_RAX);
                         } else {
                             value_home(fn, dbg_obs[k].value, gp_spill_area,
-                                       ssa_def, alloca_off, &lk, &off, &dreg);
+                                       ssa_def, alloca_off, dbg_obs[k].rsp_delta,
+                                       &lk, &off, &dreg);
                         }
                     } else {
                         value_home(fn, dbg_obs[k].value, gp_spill_area,
-                                   ssa_def, alloca_off, &lk, &off, &dreg);
+                                   ssa_def, alloca_off, dbg_obs[k].rsp_delta,
+                                   &lk, &off, &dreg);
                     }
                     dbg_var_add_range(&dv, dbg_obs[k].pc, end, lk, off, dreg, cimm);
                 }
