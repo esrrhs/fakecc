@@ -20550,6 +20550,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
     }
     opt_inline_module(ir);
+    if (opt_dse_unloaded_static(ir)) {
+        for (size_t i = 0; i < ir->functions.len; i++)
+            scalar_opt_o1(&ir->functions.data[i]);
+    }
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
         int has_loop = fn_has_potential_loop(fn);
@@ -20844,10 +20848,6 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         opt_pair_divmod(fn);
         for (int st = 0; st < 8 && opt_sched_mask_test(fn); st++);
-    }
-    if (opt_dse_unloaded_static(ir)) {
-        for (size_t i = 0; i < ir->functions.len; i++)
-            scalar_opt_o1(&ir->functions.data[i]);
     }
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
