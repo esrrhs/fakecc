@@ -11968,6 +11968,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 needed[r->a] = 0;
                 continue;
             }
+            if (!g_codegen_o1_mode && !has_br_table) continue;
             int adj = 1;
             for (int k = def_i + 1; k < (int)uj; k++) {
                 if (skip_body[k] || fused_skip[k]) continue;
