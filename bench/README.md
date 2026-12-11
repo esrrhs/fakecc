@@ -85,7 +85,8 @@ bench/
     ├── opt_fp_const_reuse.c # dominating FP constant reuse
     ├── opt_funcse.c # pure static call CSE
     ├── opt_bit_tests.c # bit-test SELECT (test $imm)
-    └── opt_tree_ch.c # latch compare fusion (header-copy shape)
+    ├── opt_tree_ch.c # latch compare fusion (header-copy shape)
+    └── opt_malloc_dce.c # malloc/free elimination to a stack slot
 ```
 
 ```bash
