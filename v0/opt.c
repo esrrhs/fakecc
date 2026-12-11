@@ -20764,8 +20764,6 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         for (int ex = 0; ex < 4 && has_loop && opt_iv_expand_lea_sr(fn); ex++)
             scalar_opt_o1(fn);
-        if (has_loop && opt_skip_known_trip(fn))
-            scalar_opt_o1(fn);
         if (opt_commute_dying_lhs(fn))
             scalar_opt_o1(fn);
         for (int sa = 0; sa < 4 && opt_sink_add_imm_after_base(fn); sa++)
