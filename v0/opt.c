@@ -18690,29 +18690,40 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
                     if ((int)i == add_i || (int)i == copy_i || (int)i == cmp_i
                         || (int)i == cbr_i)
                         continue;
-                    if (in->op == IR_COPY) continue;
+                    if (in->op == IR_COPY) {
+                        IRValue pa = o1_peel_copy(fn, in->a, udef, def_cnt, nv, 4);
+                        if (pa == iv || pa == nxt) trip_only = 0;
+                        continue;
+                    }
                     if (in->op == IR_LT || in->op == IR_NE || in->op == IR_EQ)
                         continue;
                     empty_ok = 0;
-                    if (in->op != IR_ADDR && (in->a == iv || in->a == nxt))
-                        trip_only = 0;
-                    if (in->op != IR_CALL && in->op != IR_ASM
-                        && (in->b == iv || in->b == nxt))
-                        trip_only = 0;
-                    if ((in->op == IR_SELECT || in->op == IR_RETURN)
-                        && (in->c == iv || in->c == nxt))
-                        trip_only = 0;
-                    if (in->op == IR_CALL) {
-                        for (int k = 0; k < in->call_nargs; k++)
-                            if (in->call_args[k] == iv || in->call_args[k] == nxt)
-                                trip_only = 0;
+                    {
+                        IRValue pa = o1_peel_copy(fn, in->a, udef, def_cnt, nv, 4);
+                        IRValue pb = o1_peel_copy(fn, in->b, udef, def_cnt, nv, 4);
+                        IRValue pc = o1_peel_copy(fn, in->c, udef, def_cnt, nv, 4);
+                        if (in->op != IR_ADDR && (pa == iv || pa == nxt))
+                            trip_only = 0;
+                        if (in->op != IR_CALL && in->op != IR_ASM
+                            && (pb == iv || pb == nxt))
+                            trip_only = 0;
+                        if ((in->op == IR_SELECT || in->op == IR_RETURN)
+                            && (pc == iv || pc == nxt))
+                            trip_only = 0;
+                        if (in->op == IR_CALL) {
+                            for (int k = 0; k < in->call_nargs; k++) {
+                                IRValue pk = o1_peel_copy(fn, in->call_args[k],
+                                                          udef, def_cnt, nv, 4);
+                                if (pk == iv || pk == nxt)
+                                    trip_only = 0;
+                            }
+                        }
                     }
                 }
             }
-            if (!empty_ok) {
-                if (!trip_only || header != (int)latch) {
-                    runtime.free(in_loop); continue;
-                }
+            if (!trip_only) { runtime.free(in_loop); continue; }
+            if (!empty_ok && header != (int)latch) {
+                runtime.free(in_loop); continue;
             }
             int iv_escapes = 0;
             for (size_t i = 0; i < fn->insts.len && !iv_escapes; i++) {
