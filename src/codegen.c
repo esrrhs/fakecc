@@ -8875,8 +8875,12 @@ static void codegen_mark_inst_roots(char *needed, int *uses,
         return;
     }
     /* lock RMW/CAS on a local GADDR folds to symb(%rip) — same as a
-     * local-abs LOAD_PTR/STORE_PTR, so do not keep the lea live. */
-    if (inst->op == IR_CALL && is_lock_rmw_atomic_call(inst)
+     * local-abs LOAD_PTR/STORE_PTR, so do not keep the lea live.
+     * -O1 only: the rip fold at the lock RMW emission sites is gated
+     * on o1 mode; at -O0 the pointer register is still materialized
+     * via ensure_ptr, so skipping the lea left a garbage pointer. */
+    if (g_codegen_o1_mode && inst->op == IR_CALL
+        && is_lock_rmw_atomic_call(inst)
         && inst->call_args && inst->call_nargs >= 1) {
         const char *gn = peel_gaddr_name_unique(fn, def, inst->call_args[0]);
         if (gn && gaddr_is_local_abs(ir, gn)) {
