@@ -1848,11 +1848,13 @@ static int spill_offset(int slot) { return -8 * (slot + 1 + curr_cs_count); }
 
 static int frame_addr_off(int rbp_off) {
     if (!curr_omit_fp) return rbp_off;
-    int o = rbp_off + 8 * curr_cs_count + curr_prologue_stack + curr_rsp_delta;
-    /* Conventional incoming offs are rbp+16+8*k (ret + saved rbp).
-     * omit-fp does not push rbp, so fold that 8B out for ABI incomings. */
-    if (rbp_off >= 16)
-        o -= 8;
+    /* Framed slot addr = entry_rsp-8+rbp_off (push rbp).  Omit-fp rsp at
+     * the same point is 8 higher (no rbp push) but prologue_stack grew
+     * by 8 to compensate (see omit sizing), so the -8 here keeps every
+     * conversion on the framed address; incoming offs (rbp+16+8*k)
+     * fold the same 8 for the missing saved-rbp slot. */
+    int o = rbp_off + 8 * curr_cs_count + curr_prologue_stack
+          + curr_rsp_delta - 8;
     return o;
 }
 
@@ -5669,8 +5671,7 @@ static int reg_to_dwarf(int r) {
  * (rsp when omit-fp), for the rsp delta in effect at the marker pc. */
 static int dbg_fbreg_off(int rbp_off, int rsp_delta) {
     if (!curr_omit_fp) return rbp_off;
-    int o = rbp_off + 8 * curr_cs_count + curr_prologue_stack + rsp_delta;
-    if (rbp_off >= 16) o -= 8;
+    int o = rbp_off + 8 * curr_cs_count + curr_prologue_stack + rsp_delta - 8;
     return o;
 }
 
@@ -9727,6 +9728,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (has_calls && has_even_stack_call
                 && ((cs_count * 8 + stack_size) & 15) == 0)
                 stack_size += 8;
+            /* No push %rbp either: reserve its 8B in the frame size so
+             * the lowest slot stays at/above rsp (it sat at rsp-8 in the
+             * red zone otherwise, clobbered by call return addresses). */
+            stack_size += 8;
         } else {
             if ((cs_count & 1) != 0) stack_size += 8;
         }
@@ -13355,6 +13360,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (refined_n <= layout_cs) {
                     for (int ci = 0; ci < 7; ci++) cs_used[ci] = refined[ci];
                     if (omit_fp) {
+                        /* Dropped CS pushes must not shrink the frame:
+                         * grow the sub by their bytes so slot addresses
+                         * (via curr_prologue_stack) stay put. */
+                        prologue_stack += 8 * (layout_cs - refined_n);
                         curr_cs_count = refined_n;
                         curr_prologue_stack = prologue_stack;
                     } else {
