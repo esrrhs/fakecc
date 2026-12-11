@@ -15184,8 +15184,20 @@ int add_r;
                     if (ar_xmm >= 0) {
                         ensure_reg_xmm(&out->text, inst->b, ar_xmm, ra_xmm, gp_spill_area);
                     } else {
-                        ensure_reg_xmm(&out->text, inst->b, 14, ra_xmm, gp_spill_area);
-                        spill_if_needed_xmm(&out->text, inst->a, 14, ra_xmm, gp_spill_area);
+                        int br_xmm = (ra_xmm && inst->b >= 0 && inst->b < ra_xmm->num_values)
+                                     ? ra_xmm->reg[inst->b] : -1;
+                        if (xmm_fwd && inst->b >= 0 && inst->b < xmm_fwd_n && xmm_fwd[inst->b] >= 0)
+                            br_xmm = xmm_fwd[inst->b];
+                        if (br_xmm >= 0 && br_xmm < 16
+                            && ra_xmm && inst->a >= 0 && inst->a < ra_xmm->num_values
+                            && ra_xmm->spill_slot[inst->a] >= 0) {
+                            emit_xmm_store_spill(&out->text, br_xmm,
+                                spill_offset_xmm(ra_xmm->spill_slot[inst->a], gp_spill_area),
+                                value_vec_bytes(fn, inst->b));
+                        } else {
+                            ensure_reg_xmm(&out->text, inst->b, 14, ra_xmm, gp_spill_area);
+                            spill_if_needed_xmm(&out->text, inst->a, 14, ra_xmm, gp_spill_area);
+                        }
                     }
                     break;
                 }
@@ -15869,46 +15881,56 @@ int add_r;
                     }
                     x87_note_pop(&x87);
                 } else if (value_is_float_class(fn, inst->b)) {
-                    ensure_reg_xmm(&out->text, inst->b, 14, ra_xmm,
-                                   gp_spill_area);
+                    int src_xmm = 14;
+                    {
+                        int br_xmm = (ra_xmm && inst->b >= 0 && inst->b < ra_xmm->num_values)
+                                     ? ra_xmm->reg[inst->b] : -1;
+                        if (xmm_fwd && inst->b >= 0 && inst->b < xmm_fwd_n && xmm_fwd[inst->b] >= 0)
+                            br_xmm = xmm_fwd[inst->b];
+                        if (br_xmm >= 0 && br_xmm < 16)
+                            src_xmm = br_xmm;
+                        else
+                            ensure_reg_xmm(&out->text, inst->b, 14, ra_xmm,
+                                           gp_spill_area);
+                    }
                     if (inst->width >= 64) {
                         if (folded)
                             {
                                 int __fo = ptr_off;
                                 int __fb = frame_reg_for(&__fo);
-                                emit_evex_vmovups_mem(&out->text, 14, __fb, __fo, 1);
+                                emit_evex_vmovups_mem(&out->text, src_xmm, __fb, __fo, 1);
                             }
                         else
-                            emit_evex_vmovups_via_ptr(&out->text, 14, ptr_r, 1);
+                            emit_evex_vmovups_via_ptr(&out->text, src_xmm, ptr_r, 1);
                     } else if (inst->width >= 32) {
                         if (folded)
                             {
                                 int __fo = ptr_off;
                                 int __fb = frame_reg_for(&__fo);
-                                emit_vmovups_mem(&out->text, 14, __fb, __fo, 1);
+                                emit_vmovups_mem(&out->text, src_xmm, __fb, __fo, 1);
                             }
                         else
-                            emit_vmovups_via_ptr(&out->text, 14, ptr_r, 1);
+                            emit_vmovups_via_ptr(&out->text, src_xmm, ptr_r, 1);
                     } else if (inst->width == 16) {
                         if (folded)
-                            emit_movups_store_disp(&out->text, REG_RBP, 14, ptr_off);
+                            emit_movups_store_disp(&out->text, REG_RBP, src_xmm, ptr_off);
                         else
-                            emit_movups_store_via_ptr(&out->text, ptr_r, 14);
+                            emit_movups_store_via_ptr(&out->text, ptr_r, src_xmm);
                     } else {
                         int is_float = (inst->width == 4);
                         if (folded)
-                            emit_sse_store_disp(&out->text, REG_RBP, 14,
+                            emit_sse_store_disp(&out->text, REG_RBP, src_xmm,
                                                 ptr_off, is_float);
                         else if (af_kind == AF_RBP_IDX) {
                             int idx_r = af_idx >= 0
                                         ? ensure_index(&out->text, af_idx, ra) : -1;
                             if (af_idx >= 0)
                                 emit_sse_store_sib(&out->text, REG_RBP, idx_r,
-                                                   af_sc, af_disp, 14,
+                                                   af_sc, af_disp, src_xmm,
                                                    is_float);
                             else
                                 emit_sse_store_disp(&out->text, REG_RBP,
-                                                    14, af_disp, is_float);
+                                                    src_xmm, af_disp, is_float);
                         } else if (af_kind == AF_SIB) {
                             const char *gn = peel_gaddr_name(fn, ssa_def, af_base);
                             int gsym = (gn && gaddr_is_local_abs(ir, gn))
@@ -15919,7 +15941,7 @@ int add_r;
                                         ? ensure_index(&out->text, af_idx, ra) : -1;
                             if (abs_ok) {
                                 size_t patch = emit_sse_store_abs32(
-                                    &out->text, 14, idx_r, af_sc,
+                                    &out->text, src_xmm, idx_r, af_sc,
                                     is_float);
                                 emit_module_add_reloc(out, patch, 11,
                                                       gsym, af_disp);
@@ -15928,15 +15950,15 @@ int add_r;
                                                              idx_r, ra);
                                 if (af_idx >= 0)
                                     emit_sse_store_sib(&out->text, base_r, idx_r,
-                                                       af_sc, af_disp, 14,
+                                                       af_sc, af_disp, src_xmm,
                                                        is_float);
                                 else
                                     emit_sse_store_disp(&out->text, base_r,
-                                                        14, af_disp,
+                                                        src_xmm, af_disp,
                                                         is_float);
                             }
                         } else
-                            emit_sse_store_via_ptr(&out->text, ptr_r, 14,
+                            emit_sse_store_via_ptr(&out->text, ptr_r, src_xmm,
                                                    is_float);
                     }
                 } else if (mem_rmw_gname[j] && mem_rmw_idx[j] >= 0
