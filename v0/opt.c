@@ -18685,8 +18685,13 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
                 for (size_t i = cfg.blocks[bi].start; i < cfg.blocks[bi].end; i++) {
                     const IRInst *in = &fn->insts.data[i];
                     if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_CBR
-                        || in->op == IR_DBG_VALUE || in->op == IR_CONST)
+                        || in->op == IR_DBG_VALUE || in->op == IR_CONST) {
+                        if (in->op == IR_CBR && (int)i != cbr_i) {
+                            IRValue pa = o1_peel_copy(fn, in->a, udef, def_cnt, nv, 4);
+                            if (pa == iv || pa == nxt) trip_only = 0;
+                        }
                         continue;
+                    }
                     if ((int)i == add_i || (int)i == copy_i || (int)i == cmp_i
                         || (int)i == cbr_i)
                         continue;
@@ -18695,8 +18700,13 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
                         if (pa == iv || pa == nxt) trip_only = 0;
                         continue;
                     }
-                    if (in->op == IR_LT || in->op == IR_NE || in->op == IR_EQ)
+                    if (in->op == IR_LT || in->op == IR_NE || in->op == IR_EQ) {
+                        IRValue pa = o1_peel_copy(fn, in->a, udef, def_cnt, nv, 4);
+                        IRValue pb = o1_peel_copy(fn, in->b, udef, def_cnt, nv, 4);
+                        if (pa == iv || pa == nxt || pb == iv || pb == nxt)
+                            trip_only = 0;
                         continue;
+                    }
                     empty_ok = 0;
                     {
                         IRValue pa = o1_peel_copy(fn, in->a, udef, def_cnt, nv, 4);
