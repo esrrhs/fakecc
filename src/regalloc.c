@@ -2863,9 +2863,12 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 const IRInst *in = &fn->insts.data[i];
                 int two_addr = in->op == IR_ADD || in->op == IR_SUB || in->op == IR_MUL
                             || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR
-                            || in->op == IR_SHL || in->op == IR_SHR || in->op == IR_ROL;
+                            || in->op == IR_SHL || in->op == IR_SHR || in->op == IR_ROL
+                            || in->op == IR_FADD || in->op == IR_FSUB
+                            || in->op == IR_FMUL || in->op == IR_FDIV;
                 int comm = in->op == IR_ADD || in->op == IR_MUL
-                        || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR;
+                        || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR
+                        || in->op == IR_FADD || in->op == IR_FMUL;
                 /* ZEXT i32→i64 after BAND/BOR/BXOR: pure rename onto the
                  * AND home (SIB index).  Do not recolor every ZEXT — that
                  * pulled extra CS saves in sync. */
@@ -2884,12 +2887,28 @@ static void greedy_color(const InterfGraph *g, const int *order,
                     /* 2-address ALU: overwrite the dying operand in place.
                      * Only move the result onto an operand color. */
                     if (cu < 0) continue;
+                    int fp_two = (in->op == IR_FADD || in->op == IR_FSUB
+                                  || in->op == IR_FMUL || in->op == IR_FDIV);
+                    /* Already in place on a register operand: do not move the
+                     * result onto the other operand (a folded float constant
+                     * can still carry a color and would insert a copy). */
                     int peers[2];
                     int np = 0;
                     if (cw >= 0 && cw != cu) peers[np++] = w;
                     if (comm && in->b >= 0 && in->b < n && in->b != u) {
                         int cb = colors[in->b];
                         if (cb >= 0 && cb != cu) peers[np++] = in->b;
+                    }
+                    if (fp_two && re_def) {
+                        int kept = 0;
+                        for (int p = 0; p < np; p++) {
+                            int peer = peers[p];
+                            if (peer >= 0 && re_def[peer] >= 0
+                                && fn->insts.data[re_def[peer]].op == IR_CONST)
+                                continue;
+                            peers[kept++] = peer;
+                        }
+                        np = kept;
                     }
                     /* Prefer a dying BAND/ADD lhs over a COPY-affinity pref
                      * that glued the result onto a multi-def phi (ifconv:

@@ -3490,9 +3490,12 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 const IRInst *in = &fn->insts.data[i];
                 int two_addr = in->op == IR_ADD || in->op == IR_SUB || in->op == IR_MUL
                             || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR
-                            || in->op == IR_SHL || in->op == IR_SHR || in->op == IR_ROL;
+                            || in->op == IR_SHL || in->op == IR_SHR || in->op == IR_ROL
+                            || in->op == IR_FADD || in->op == IR_FSUB
+                            || in->op == IR_FMUL || in->op == IR_FDIV;
                 int comm = in->op == IR_ADD || in->op == IR_MUL
-                        || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR;
+                        || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR
+                        || in->op == IR_FADD || in->op == IR_FMUL;
                 int copyish = (in->op == IR_COPY);
                 if (!copyish && in->op == IR_ZEXT && (int)in->imm == 4
                     && in->a >= 0 && in->a < n && re_def && re_def[in->a] >= 0) {
@@ -3506,12 +3509,25 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 int cu = colors[u], cw = colors[w];
                 if (two_addr) {
                     if (cu < 0) continue;
+                    int fp_two = (in->op == IR_FADD || in->op == IR_FSUB
+                                  || in->op == IR_FMUL || in->op == IR_FDIV);
                     int peers[2];
                     int np = 0;
                     if (cw >= 0 && cw != cu) peers[np++] = w;
                     if (comm && in->b >= 0 && in->b < n && in->b != u) {
                         int cb = colors[in->b];
                         if (cb >= 0 && cb != cu) peers[np++] = in->b;
+                    }
+                    if (fp_two && re_def) {
+                        int kept = 0;
+                        for (int p = 0; p < np; p++) {
+                            int peer = peers[p];
+                            if (peer >= 0 && re_def[peer] >= 0
+                                && fn->insts.data[re_def[peer]].op == IR_CONST)
+                                continue;
+                            peers[kept++] = peer;
+                        }
+                        np = kept;
                     }
                     int prefer_local = (in->op == IR_BXOR || in->op == IR_BAND
                                         || in->op == IR_BOR || in->op == IR_ADD);
