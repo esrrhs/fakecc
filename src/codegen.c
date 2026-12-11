@@ -4748,6 +4748,18 @@ static int emit_rodata_fp_sym(EmitModule *out, uint64_t bits, int nbytes) {
                                   off, (uint64_t)nbytes);
 }
 
+/* addss/subss/mulss/divss xmm, [rip+disp32] (and sd forms). */
+static size_t emit_sse_arith_rip(Buffer *b, int op, int dst, int is_float) {
+    emit_byte(b, is_float ? 0xF3 : 0xF2);
+    emit_rex_if(b, 0, dst, 0, 0);
+    emit_byte(b, 0x0F);
+    emit_byte(b, op);
+    emit_modrm(b, 0, dst & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
+
 /* movss/movsd xmm, [rip+disp32]. */
 static size_t emit_sse_load_rip(Buffer *b, int dst, int is_float) {
     emit_byte(b, is_float ? 0xF3 : 0xF2);
@@ -14215,6 +14227,40 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     div_lea_rax[idx] = 1;
             }
         }
+        /* Sole-use nonzero float/double constant feeding a scalar SSE
+         * arithmetic source: emit op xmm, [rip+const] and drop the
+         * separate movss/movsd.  +0.0 stays pxor.  Commutative add/mul
+         * may take the constant on either side; sub/div only when the
+         * constant is the source (b). */
+        char *fp_rip_src = xmalloc(ninst_f ? ninst_f : 1);
+        memset(fp_rip_src, 0, ninst_f ? ninst_f : 1);
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            const IRInst *al = &fn->insts.data[uj];
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (al->op != IR_FADD && al->op != IR_FSUB
+                && al->op != IR_FMUL && al->op != IR_FDIV)
+                continue;
+            if (value_is_ld(fn, al->dst)) continue;
+            if (al->width != 4 && al->width != 8) continue;
+            if (alu_ld_at[uj] >= 0) continue;
+            int comm = (al->op == IR_FADD || al->op == IR_FMUL);
+            IRValue cands[2] = { al->b, comm ? al->a : -1 };
+            for (int ci = 0; ci < 2; ci++) {
+                IRValue cv = cands[ci];
+                if (cv < 0 || cv >= nvals_f) continue;
+                if (raw_uses[cv] != 1) continue;
+                if (!value_unique_def(fn, cv) || ssa_def[cv] < 0) continue;
+                int di = ssa_def[cv];
+                if (skip_body[di] || fused_skip[di]) continue;
+                const IRInst *cd = &fn->insts.data[di];
+                if (cd->op != IR_CONST || !cd->is_float) continue;
+                if (cd->float_imm == 0) continue;
+                if (cd->width != 4 && cd->width != 8) continue;
+                fused_skip[di] = 1;
+                fp_rip_src[uj] = (ci == 0) ? 1 : 2;
+                break;
+            }
+        }
         /* ---- Instruction loop ---- */
         int vec16_live_off = 0;
         for (size_t j = 0; j < fn->insts.len; j++) {
@@ -20362,6 +20408,24 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     && br >= 0 && br == acc && ar != acc) {
                     IRValue tv = fa_v; fa_v = fb_v; fb_v = tv;
                     int tr = ar; ar = br; br = tr;
+                }
+                if (fp_rip_src[j]) {
+                    IRValue oth = (fp_rip_src[j] == 1) ? inst->a : inst->b;
+                    IRValue cv = (fp_rip_src[j] == 1) ? inst->b : inst->a;
+                    const IRInst *cd = &fn->insts.data[ssa_def[cv]];
+                    int nbytes = (cd->width == 4) ? 4 : 8;
+                    uint64_t stored = (uint64_t)cd->float_imm;
+                    if (nbytes == 4) stored &= 0xffffffffu;
+                    int sym = emit_rodata_fp_sym(out, stored, nbytes);
+                    ensure_reg_xmm(&out->text, oth, acc, ra_xmm, gp_spill_area);
+                    size_t patch = emit_sse_arith_rip(&out->text, op, acc, is_float);
+                    emit_module_add_reloc(out, patch, R_X86_64_PC32, sym, -4);
+                    if (dr < 0)
+                        spill_if_needed_xmm(&out->text, inst->dst, acc, ra_xmm,
+                                            gp_spill_area);
+                    else if (dr != acc)
+                        emit_sse_mov_rr(&out->text, dr, acc);
+                    break;
                 }
                 int mem_off = 0, use_mem = 0;
                 if (br < 0 && ra_xmm && fb_v >= 0
