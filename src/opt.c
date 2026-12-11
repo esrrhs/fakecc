@@ -19333,30 +19333,48 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
                     if ((int)i == add_i || (int)i == copy_i || (int)i == cmp_i
                         || (int)i == cbr_i)
                         continue;
-                    if (in->op == IR_COPY) continue;
+                    /* A COPY of iv/nxt in the body is a read of the IV
+                     * (e.g. a loop-promoted global assigned from it each
+                     * iteration): the countdown rewrite would change the
+                     * values it observes.  Peel copies when comparing. */
+                    if (in->op == IR_COPY) {
+                        IRValue pa = o1_peel_copy(fn, in->a, udef, def_cnt, nv, 4);
+                        if (pa == iv || pa == nxt) trip_only = 0;
+                        continue;
+                    }
                     if (in->op == IR_LT || in->op == IR_NE || in->op == IR_EQ)
                         continue;
                     empty_ok = 0;
                     /* Body op: must not read iv/nxt for trip-only. */
-                    if (in->op != IR_ADDR && (in->a == iv || in->a == nxt))
-                        trip_only = 0;
-                    if (in->op != IR_CALL && in->op != IR_ASM
-                        && (in->b == iv || in->b == nxt))
-                        trip_only = 0;
-                    if ((in->op == IR_SELECT || in->op == IR_RETURN)
-                        && (in->c == iv || in->c == nxt))
-                        trip_only = 0;
-                    if (in->op == IR_CALL) {
-                        for (int k = 0; k < in->call_nargs; k++)
-                            if (in->call_args[k] == iv || in->call_args[k] == nxt)
-                                trip_only = 0;
+                    {
+                        IRValue pa = o1_peel_copy(fn, in->a, udef, def_cnt, nv, 4);
+                        IRValue pb = o1_peel_copy(fn, in->b, udef, def_cnt, nv, 4);
+                        IRValue pc = o1_peel_copy(fn, in->c, udef, def_cnt, nv, 4);
+                        if (in->op != IR_ADDR && (pa == iv || pa == nxt))
+                            trip_only = 0;
+                        if (in->op != IR_CALL && in->op != IR_ASM
+                            && (pb == iv || pb == nxt))
+                            trip_only = 0;
+                        if ((in->op == IR_SELECT || in->op == IR_RETURN)
+                            && (pc == iv || pc == nxt))
+                            trip_only = 0;
+                        if (in->op == IR_CALL) {
+                            for (int k = 0; k < in->call_nargs; k++) {
+                                IRValue pk = o1_peel_copy(fn, in->call_args[k],
+                                                          udef, def_cnt, nv, 4);
+                                if (pk == iv || pk == nxt)
+                                    trip_only = 0;
+                            }
+                        }
                     }
                 }
             }
-            if (!empty_ok) {
-                if (!trip_only || header != (int)latch) {
-                    free(in_loop); continue;
-                }
+            /* trip_only is required unconditionally: an "empty" body can
+             * still observe the IV through COPYs (loop-promoted globals
+             * assigned from it), and countdown inverts those values. */
+            if (!trip_only) { free(in_loop); continue; }
+            if (!empty_ok && header != (int)latch) {
+                free(in_loop); continue;
             }
 
             int iv_escapes = 0;
