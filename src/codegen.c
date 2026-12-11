@@ -9701,7 +9701,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             const IRInst *ai = &fn->insts.data[ai2];
             if (ai->op == IR_ALLOCA && ai->imm >= 16) has_align16_alloca = 1;
         }
-        if (!fn->is_naked && !want_debug && !fn->has_dyn_alloca && !fn->is_variadic
+        if (g_codegen_o1_mode && !fn->is_naked && !want_debug
+            && !fn->has_dyn_alloca && !fn->is_variadic
             && !fn->needs_apply && !fn->needs_apply_args
             && ld_area == 0 && !has_align16_alloca
             && bottom_extra == 0 && !stack_params && !needs_frame_addr

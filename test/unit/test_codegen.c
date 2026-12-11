@@ -440,7 +440,10 @@ static int fn_has_or_imm8(const EmitModule *em, const char *name, unsigned imm) 
     for (size_t i = 0; i + 2 < n; i++) {
         size_t k = i;
         if (b[k] == 0x40 || b[k] == 0x41) k++;
-        if (k + 2 < n && b[k] == 0x83 && ((b[k + 1] & 0xF8) == 0xC8)
+        /* 83 /1 ib (orl $imm, r32) or 80 /1 ib (orb $imm, r8-low;
+         * emit_arith_imm_w picks the byte form for OR/XOR imm<=0xff). */
+        if (k + 2 < n && (b[k] == 0x83 || b[k] == 0x80)
+            && ((b[k + 1] & 0xF8) == 0xC8)
             && b[k + 2] == (unsigned char)imm)
             return 1;
     }
