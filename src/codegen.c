@@ -14128,11 +14128,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             continue;
                         if (!value_unique_def(fn, av)) continue;
                         const IRInst *arm = &fn->insts.data[ssa_def[av]];
+                        /* The arm def must not overwrite the compare
+                         * operand's home register: the fused cmp re-reads
+                         * it at the SELECT, after the arm has executed
+                         * (20040309: sub arm in-place on x's register). */
+                        int av_home = gp_home(ra, av);
                         if (!a_ok && (arm->a == cmpi->a || arm->b == cmpi->a
-                                      || arm->c == cmpi->a))
+                                      || arm->c == cmpi->a)
+                            && av_home != gp_home(ra, cmpi->a))
                             a_ok = 1;
                         if (!b_ok && (arm->a == cmpi->b || arm->b == cmpi->b
-                                      || arm->c == cmpi->b))
+                                      || arm->c == cmpi->b)
+                            && av_home != gp_home(ra, cmpi->b))
                             b_ok = 1;
                     }
                 }
