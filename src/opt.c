@@ -14990,9 +14990,10 @@ static int opt_fre_div(IRFunction *fn) {
 /* Pure integer bit builtins (gcc -ftree-builtin-call-dce): codegen lowers
  * these to a single instruction sequence over call_args[0] with no call,
  * no memory access and no trap.  scalar_opt's -O1 DCE drops them when the
- * result is unused (see scalar_opt.c); here a dominated duplicate call
- * with the same name and argument becomes a COPY of the first (gcc -O1
- * folds __builtin_popcount(x) twice in a loop to one popcnt). */
+ * result is unused (see scalar_opt.c); opt_pure_call_cse below folds a
+ * dominated duplicate call with the same name and arguments into a COPY
+ * of the first (gcc -O1 folds __builtin_popcount(x) twice in a loop to
+ * one popcnt, and pure2(x)+pure2(x) to one call). */
 static int o1_is_pure_bit_builtin(const IRInst *inst) {
     const char *n;
     if (!inst || inst->op != IR_CALL || inst->is_volatile) return 0;
@@ -15005,7 +15006,38 @@ static int o1_is_pure_bit_builtin(const IRInst *inst) {
         || strstr(n, "clrsb") || strstr(n, "bswap");
 }
 
-static int opt_builtin_bit_cse(IRFunction *fn) {
+/* Pure callees whose calls may CSE (gcc -fipa-pure-const + -ffunction-cse):
+ * bit builtins (no memory access at all) and direct calls to static
+ * functions with no stores/calls/asm (licm_fn_is_pure).  The latter need
+ * the no-clobber scan below since they may read memory. */
+static int o1_call_is_pure_cse(const IRModule *ir, const IRInst *in) {
+    if (!in || in->op != IR_CALL || in->is_volatile) return 0;
+    if (!in->call_name || in->call_callee >= 0 || !in->call_args) return 0;
+    if (o1_is_pure_bit_builtin(in)) return 1;
+    const IRFunction *callee = licm_find_fn(ir, in->call_name);
+    return callee && licm_fn_is_pure(callee);
+}
+
+static int o1_range_clobbers_mem(const IRModule *ir, const IRFunction *fn,
+                                 size_t lo, size_t hi) {
+    for (size_t k = lo + 1; k < hi; k++) {
+        const IRInst *in = &fn->insts.data[k];
+        if (in->is_volatile) return 1;
+        if (in->op == IR_STORE || in->op == IR_STORE_PTR
+            || opt_op_vec_store(in->op))
+            return 1;
+        if (in->op == IR_CALL) {
+            if (!o1_call_is_pure_cse(ir, in)) return 1;
+        } else if (in->op == IR_ASM || in->op == IR_DYN_ALLOCA
+                   || in->op == IR_STACK_SAVE || in->op == IR_STACK_RESTORE
+                   || in->op == IR_LONGJMP) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int opt_pure_call_cse(const IRModule *ir, IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 2 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -15026,21 +15058,32 @@ static int opt_builtin_bit_cse(IRFunction *fn) {
     int changed = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *a = &fn->insts.data[i];
-        if (!o1_is_pure_bit_builtin(a)) continue;
+        if (!o1_call_is_pure_cse(ir, a)) continue;
         if (a->dst < 0 || a->dst >= nv || def_cnt[a->dst] != 1) continue;
         int ba = inst_blk[i];
         if (ba < 0) continue;
+        int a_is_bit = o1_is_pure_bit_builtin(a);
         for (size_t j = i + 1; j < fn->insts.len; j++) {
             IRInst *b = &fn->insts.data[j];
-            if (!o1_is_pure_bit_builtin(b)) continue;
+            if (!o1_call_is_pure_cse(ir, b)) continue;
             if (b->dst < 0 || b->dst >= nv || def_cnt[b->dst] != 1) continue;
             if (strcmp(a->call_name, b->call_name) != 0) continue;
-            if (a->call_args[0] != b->call_args[0]) continue;
+            if (a->call_nargs != b->call_nargs) continue;
+            int args_eq = 1;
+            for (int k = 0; k < a->call_nargs; k++)
+                if (a->call_args[k] != b->call_args[k]) args_eq = 0;
+            if (!args_eq) continue;
             if (opt_val_width(fn, a->dst) != opt_val_width(fn, b->dst)) continue;
             if (opt_val_unsigned(fn, a->dst) != opt_val_unsigned(fn, b->dst))
                 continue;
             int bb = inst_blk[j];
             if (bb < 0 || !domtree_dominates(&dt, ba, bb)) continue;
+            /* Bit builtins touch no memory (dominance suffices).  Pure
+             * static callees may read memory the caller writes, so they
+             * only fold within one block with no intervening write. */
+            if (!a_is_bit
+                && (bb != ba || o1_range_clobbers_mem(ir, fn, i, j)))
+                continue;
             opt_free_inst_aux(b);
             b->op = IR_COPY;
             b->a = a->dst;
@@ -15860,6 +15903,10 @@ static int opt_slsr(IRFunction *fn) {
     return total_changed;
 }
 
+/* Load PRE (gcc -ftree-fre, partial redundancy): both arms of a branch
+ * load the same address before anything clobbers it, so load once before
+ * the branch and turn each arm load into a COPY.  Address/index values
+ * must dominate the branch.  One rewrite per call. */
 static int opt_ivopts(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
@@ -21400,8 +21447,13 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         /* gcc -O1 -ftree-builtin-call-dce: duplicate pure bit builtins
          * CSE to one; the scalar DCE above/below drops unused ones. */
-        if (opt_builtin_bit_cse(fn))
+        if (opt_pure_call_cse(ir, fn)) {
             scalar_opt_o1(fn);
+            /* acc + t + t becomes acc + 2*t once the duplicate call is a
+             * COPY (gcc pure2(x)+pure2(x) lea shape). */
+            if (opt_reassoc_add(fn))
+                scalar_opt_o1(fn);
+        }
         for (int ai = 0; ai < 4 && opt_auto_inc_dec(fn); ai++)
             scalar_opt_o1(fn);
         if (has_loop && opt_move_loop_stores(ir, fn)) {
