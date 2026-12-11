@@ -981,6 +981,16 @@ void cfg_free(CFG *g);
 int cfg_find_label(const CFG *g, int label);
 void cfg_link(CFG *g, int from, int to);
 int *cfg_rpo(const CFG *g);
+struct DomTree {
+    int *idom;
+    int **df;
+    size_t *df_len;
+    size_t n;
+};typedef struct DomTree DomTree;
+void domtree_build(DomTree *dt, const CFG *cfg);
+void domtree_build_idom(DomTree *dt, const CFG *cfg);
+int domtree_dominates(const DomTree *dt, int a, int b);
+void domtree_free(DomTree *dt);
 typedef struct FILE FILE;
 typedef long fpos_t;
 struct ConstCache {
@@ -2740,6 +2750,34 @@ int scalar_cfg_simplify(IRFunction *fn) {
                     int l2 = (int)fn->insts.data[j].imm;
                     if (l1 >= 0 && l1 < max_lbl && l2 >= 0 && l2 < max_lbl && l1 != l2)
                         fwd[l1] = l2;
+                }
+            }
+            {
+                int any_fwd = 0;
+                for (int l = 0; l < max_lbl; l++)
+                    if (fwd[l] >= 0) any_fwd = 1;
+                if (any_fwd) {
+                    CFG hcfg;
+                    cfg_build(&hcfg, &fn->insts);
+                    DomTree hdt;
+                    domtree_build_idom(&hdt, &hcfg);
+                    char *is_hdr = xmalloc((size_t)max_lbl);
+                    runtime.memset(is_hdr, 0, (size_t)max_lbl);
+                    for (size_t b = 0; b < hcfg.num; b++) {
+                        int lbl = hcfg.blocks[b].label;
+                        if (lbl < 0 || lbl >= max_lbl) continue;
+                        for (size_t pi = 0; pi < hcfg.blocks[b].num_preds; pi++) {
+                            int p = hcfg.blocks[b].preds[pi];
+                            if (p >= 0 && p != (int)b
+                                && domtree_dominates(&hdt, (int)b, p))
+                                is_hdr[lbl] = 1;
+                        }
+                    }
+                    for (int l = 0; l < max_lbl; l++)
+                        if (fwd[l] >= 0 && is_hdr[fwd[l]]) fwd[l] = -1;
+                    runtime.free(is_hdr);
+                    domtree_free(&hdt);
+                    cfg_free(&hcfg);
                 }
             }
             for (int l = 0; l < max_lbl; l++) {

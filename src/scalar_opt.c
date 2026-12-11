@@ -1,6 +1,7 @@
 #include "fakecc/scalar_opt.h"
 #include "fakecc/cfg.h"
 #include "fakecc/common.h"
+#include "fakecc/domtree.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1969,6 +1970,39 @@ int scalar_cfg_simplify(IRFunction *fn) {
                     int l2 = (int)fn->insts.data[j].imm;
                     if (l1 >= 0 && l1 < max_lbl && l2 >= 0 && l2 < max_lbl && l1 != l2)
                         fwd[l1] = l2;
+                }
+            }
+            /* Never thread into a loop header: an empty arm that jumps
+             * straight to the header test re-evaluates the condition
+             * with unchanged operands (self-loop when codegen lands the
+             * header label on the test after fused-skipping the header's
+             * leading computations).  Classic join targets still thread. */
+            {
+                int any_fwd = 0;
+                for (int l = 0; l < max_lbl; l++)
+                    if (fwd[l] >= 0) any_fwd = 1;
+                if (any_fwd) {
+                    CFG hcfg;
+                    cfg_build(&hcfg, &fn->insts);
+                    DomTree hdt;
+                    domtree_build_idom(&hdt, &hcfg);
+                    char *is_hdr = xmalloc((size_t)max_lbl);
+                    memset(is_hdr, 0, (size_t)max_lbl);
+                    for (size_t b = 0; b < hcfg.num; b++) {
+                        int lbl = hcfg.blocks[b].label;
+                        if (lbl < 0 || lbl >= max_lbl) continue;
+                        for (size_t pi = 0; pi < hcfg.blocks[b].num_preds; pi++) {
+                            int p = hcfg.blocks[b].preds[pi];
+                            if (p >= 0 && p != (int)b
+                                && domtree_dominates(&hdt, (int)b, p))
+                                is_hdr[lbl] = 1;
+                        }
+                    }
+                    for (int l = 0; l < max_lbl; l++)
+                        if (fwd[l] >= 0 && is_hdr[fwd[l]]) fwd[l] = -1;
+                    free(is_hdr);
+                    domtree_free(&hdt);
+                    cfg_free(&hcfg);
                 }
             }
             for (int l = 0; l < max_lbl; l++) {
