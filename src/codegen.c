@@ -12654,6 +12654,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 needed[r->a] = 0;
                 continue;
             }
+            /* The relaxed post-def/adjacency marking below parks values
+             * in RAX on the strength of O1 register homes; at -O0 homes
+             * are stack slots that leave_in_rax never writes, so the
+             * parked value is lost.  Keep the pre-existing br_table and
+             * CONST paths at -O0, gate the rest to -O1. */
+            if (!g_codegen_o1_mode && !has_br_table) continue;
             int adj = 1;
             for (int k = def_i + 1; k < (int)uj; k++) {
                 if (skip_body[k] || fused_skip[k]) continue;
