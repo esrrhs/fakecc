@@ -4208,9 +4208,6 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                     && in->call_callee < 0) {
                     if (o1_is_pure_bit_builtin(in)) {
                         keep_slots = 1;
-                    } else {
-                        const IRFunction *callee = licm_find_fn(ir, in->call_name);
-                        if (callee && licm_fn_is_pure(callee)) keep_slots = 1;
                     }
                 }
                 if (!keep_slots) {
