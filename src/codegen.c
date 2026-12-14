@@ -11577,6 +11577,21 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         && !src_trunc_nop)
                         mask_nop[uj] = 1;
                 } else if (ex->op == IR_TRUNC && ex->is_unsigned) {
+                    /* Elision forwards the source home register (trunc_fwd
+                     * via gp_home(a)); a fused-skip'd source def may never
+                     * be materialized there (duplicate compares recomputed
+                     * from the first compare's register). */
+                    if (ex->a >= 0 && ex->a < nvals_f
+                        && ssa_def[ex->a] >= 0
+                        && (size_t)ssa_def[ex->a] < ninst_f
+                        && (fused_skip[ssa_def[ex->a]]
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_EQ
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_NE
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_LT
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_LE
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_GT
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_GE))
+                        continue;
                     /* Same pairing in the ZEXT-after-TRUNC block above:
                      * if a sole-use ZEXT of this TRUNC is already elided
                      * expecting our mask, keep the mask. */
