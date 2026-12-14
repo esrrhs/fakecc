@@ -19796,7 +19796,10 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
                         if (d->op != IR_COPY) break;
                         lhs = d->a;
                     }
-                    if (lhs != iv && lhs != nxt) continue;
+                    /* A compare on nxt (iv+1) has a different trip count:
+                     * nxt < B admits B-1 iterations, not B.  Only the
+                     * iv form rewrites cleanly to the countdown. */
+                    if (lhs != iv) continue;
                     if (in->b < 0 || in->b >= nv || !is_const[in->b]) continue;
                     int64_t b = cval[in->b];
                     if (b <= 0 || b > 0x7fffffffLL) continue;
@@ -19895,9 +19898,12 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
              * still observe the IV through COPYs (loop-promoted globals
              * assigned from it), and countdown inverts those values. */
             if (!trip_only) { free(in_loop); continue; }
-            if (!empty_ok && header != (int)latch) {
-                free(in_loop); continue;
-            }
+            /* Empty loops only: non-empty single-block loops carry body
+             * interactions the trip-only scan can miss (iv reads through
+             * deeper copy chains, downstream pass reshaping), and seed17
+             * miscompiled g9 when both main loops rewrote.  The doloop
+             * win is in the empty form. */
+            if (!empty_ok) { free(in_loop); continue; }
 
             int iv_escapes = 0;
             for (size_t i = 0; i < fn->insts.len && !iv_escapes; i++) {
@@ -19911,18 +19917,23 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
                 const IRInst *in = &fn->insts.data[i];
                 if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
                     continue;
-                if (in->op != IR_ADDR && in->a == iv) iv_escapes = 1;
+                if (in->op != IR_ADDR && (in->a == iv || in->a == nxt)) iv_escapes = 1;
                 if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
-                    && in->b == iv) iv_escapes = 1;
-                if ((in->op == IR_SELECT || in->op == IR_RETURN) && in->c == iv)
+                    && (in->b == iv || in->b == nxt)) iv_escapes = 1;
+                if ((in->op == IR_SELECT || in->op == IR_RETURN)
+                    && (in->c == iv || in->c == nxt))
                     iv_escapes = 1;
                 if (in->op == IR_CALL) {
                     for (int k = 0; k < in->call_nargs; k++)
-                        if (in->call_args[k] == iv) iv_escapes = 1;
+                        if (in->call_args[k] == iv || in->call_args[k] == nxt) iv_escapes = 1;
                 }
             }
             if (iv_escapes) { free(in_loop); continue; }
 
+            /* bound==1 gains nothing (LT+ADD vs NE+SUB is the same
+             * instruction count) and its init-const mutation interacts
+             * with latch phi copies around the loop (seed17 g9). */
+            if (bound == 1) { free(in_loop); continue; }
             /* Apply rewrite: init=N; latch `iv = iv - 1`; compare iv != 0.
              * Refuse to mutate a CONST that still has other uses. */
             {
