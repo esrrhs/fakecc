@@ -14107,7 +14107,9 @@ static int opt_bit_cbr_range(IRFunction *fn) {
         int64_t Nbound = -1;
         for (size_t ci = 0; ci < fn->insts.len; ci++) {
             const IRInst *c = &fn->insts.data[ci];
-            if ((c->op != IR_LT && c->op != IR_NE) || c->is_float) continue;
+            /* Only LT bounds the IV above: a NE(x, lim) test (e.g. the
+             * `c != (i != 15)` exit check) says nothing about x's range. */
+            if (c->op != IR_LT || c->is_float) continue;
             int64_t lim = 0; IRValue iv = -1;
             if (c->b >= 0 && c->b < nv && is_const[c->b]) { iv = c->a; lim = cval[c->b]; }
             else continue;
@@ -14168,7 +14170,9 @@ static int opt_bit_cbr_range(IRFunction *fn) {
         int64_t Nbound = -1;
         for (size_t ci = 0; ci < fn->insts.len; ci++) {
             const IRInst *c = &fn->insts.data[ci];
-            if ((c->op != IR_LT && c->op != IR_NE) || c->is_float) continue;
+            /* Only LT bounds the IV above: a NE(x, lim) test (e.g. the
+             * `c != (i != 15)` exit check) says nothing about x's range. */
+            if (c->op != IR_LT || c->is_float) continue;
             int64_t lim = 0; IRValue iv = -1;
             if (c->b >= 0 && c->b < nv && is_const[c->b]) { iv = c->a; lim = cval[c->b]; }
             else continue;
@@ -14252,7 +14256,9 @@ static int opt_bit_cbr_range(IRFunction *fn) {
         int64_t Nbound = -1;
         for (size_t ci = 0; ci < fn->insts.len; ci++) {
             const IRInst *c = &fn->insts.data[ci];
-            if ((c->op != IR_LT && c->op != IR_NE) || c->is_float) continue;
+            /* Only LT bounds the IV above: a NE(x, lim) test (e.g. the
+             * `c != (i != 15)` exit check) says nothing about x's range. */
+            if (c->op != IR_LT || c->is_float) continue;
             int64_t lim = 0; IRValue iv = -1;
             if (c->b >= 0 && c->b < nv && is_const[c->b]) { iv = c->a; lim = cval[c->b]; }
             else continue;
