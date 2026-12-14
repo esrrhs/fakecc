@@ -86,6 +86,7 @@ bench/
     ├── opt_funcse.c # pure static call CSE
     ├── opt_bit_tests.c # bit-test SELECT (test $imm)
     ├── opt_tree_ch.c # latch compare fusion (header-copy shape)
+    ├── opt_pre.c # load PRE (classic join diamonds)
     └── opt_malloc_dce.c # malloc/free elimination to a stack slot
 ```
 

@@ -84,6 +84,7 @@ bench/
     ├── opt_funcse.c # 纯静态调用 CSE
     ├── opt_bit_tests.c # SELECT 位测试 (test $imm)
     ├── opt_tree_ch.c # 锁存比较融合 (header-copy 形状)
+    ├── opt_pre.c # 载入 PRE（经典汇合菱形）
     └── opt_malloc_dce.c # malloc/free 消除为栈槽
 ```
 
