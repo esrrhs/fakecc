@@ -15132,6 +15132,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             case IR_BOR:
             case IR_BXOR:
                 if ((inst->op == IR_ADD || inst->op == IR_SUB)
+                    && rax_holder >= 0
                     && (rax_holder == inst->a || rax_holder == inst->b)
                     && !(j < ninst_f && carry_hi_at[j] >= 0)) {
                     /* Call result still in RAX.  Prefer in-place
@@ -15143,7 +15144,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     int width = inst->width > 0 ? inst->width : 8;
                     IRValue vh = rax_holder;
                     IRValue other = (vh == inst->a) ? inst->b : inst->a;
-                    if (ssa_def[vh] >= 0) {
+                    if (vh >= 0 && vh < nvals_f && ssa_def[vh] >= 0
+                        && (size_t)ssa_def[vh] < fn->insts.len) {
                         int cw = fn->insts.data[ssa_def[vh]].width;
                         if (cw > 0 && cw <= 4 && width > 4)
                             width = 4;
