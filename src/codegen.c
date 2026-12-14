@@ -5845,6 +5845,27 @@ static ShrinkWrap detect_shrink_wrap(const IRFunction *fn) {
     } else return sw;
     /* Refuse the gate when the early value cannot be rebuilt in the stub. */
     if (sw.ret_kind < 0) return sw;
+    /* The gate skips the early LABEL..RETURN block, so the gate CBR must
+     * be the only branch into it.  A second guard CBR to the same early
+     * return (qsort's three checks) would patch to a label that is
+     * never emitted (unresolved label 0 on PE/Mach-O, where omit-fp +
+     * callee-saved pushes activate the gate; ELF kept the block). */
+    {
+        int n_early = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_CBR
+                && ((int)in->imm == early || in->b == early))
+                n_early++;
+            else if (in->op == IR_BR && (int)in->imm == early)
+                n_early++;
+        }
+        if (n_early != 1) {
+            sw.active = 0;
+            sw.ret_kind = -1;
+            return sw;
+        }
+    }
     sw.active = 1; sw.early_lbl = early; sw.cbr_idx = cbr_idx; sw.cmp_idx = cmp_idx;
     sw.skip_lo = cmp_idx; sw.skip_hi = cbr_idx;
     return sw;
