@@ -11131,11 +11131,21 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 /* else: GP-held pointer — movb/movl $imm, (%reg). */
             } else {
-                /* Width 2/8 through a GP-held pointer.  Unique local/TLS
-                 * GADDR stay on the register-value rip/tls paths (imm
-                 * forms there only cover width 1/4). */
+                /* Width 2/8 through a GP-held pointer.  Any GADDR-based
+                 * address may take the abs32/rip emission paths, whose
+                 * imm forms only cover width 1/4; marking it would
+                 * fused_skip the CONST and leave the register store
+                 * reading an unwritten home (seed102 ga0[3] = (short)7
+                 * stored garbage).  Only non-GADDR GP pointers (pointer
+                 * IVs/params) keep the width 2/8 imm marking. */
                 const char *rg = peel_gaddr_name_unique(fn, ssa_def, st->a);
-                if (rg && gaddr_is_local_abs(ir, rg))
+                if (rg)
+                    continue;
+                /* ADD(GADDR, const) also reaches the abs32 emission path
+                 * (local_abs_af peels the offset), whose imm form only
+                 * covers width 1/4. */
+                if (local_abs_af(ir, fn, ssa_def, alloca_off, st->a,
+                                 NULL, NULL, NULL, NULL))
                     continue;
                 if (peel_gaddr_tls_name_unique(fn, ssa_def, st->a))
                     continue;
