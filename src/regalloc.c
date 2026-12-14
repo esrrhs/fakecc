@@ -882,13 +882,14 @@ static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
         }
         /* Keep every intermediate peeled base live: fold_gep may stop at any
          * non-adjacent ADD(base, const) layer and emit [base + disp].
-         * A GADDR is omitted here; PE adds it once below.  ELF folds a local
-         * GADDR+const to a 32-bit absolute and does not need the register.
          * A plain stack base folds to [rbp+off] and needs no register, but
          * an over-aligned (>= 32) one is runtime-realigned into a register
-         * that folded accesses re-read, so it must stay live. */
+         * that folded accesses re-read, so it must stay live.  A GADDR base
+         * likewise stays live: disp-only folding (af_disp_only_ok) reads
+         * gp_home(base)+disp even for non-adjacent accesses instead of the
+         * rip-relative absolute form, so the register must not be reused
+         * between the GADDR's last IR use and the folded access. */
         if (ptr >= 0 && ptr < fn->next_value_id
-            && !ra_is_gaddr(fn, def, ptr)
             && (!ra_is_stack_base(fn, def, ptr, 0)
                 || ra_addr_base_align(fn, def, ptr, 0) >= 32)) {
             if (n < cap) extra[n++] = ptr;
