@@ -6085,7 +6085,10 @@ static int emit_shrink_wrap_gate(Buffer *b, const IRFunction *fn, const ShrinkWr
                 if (!value_is_float_class(fn, fn->insts.data[k].dst)
                     && !value_is_ld(fn, fn->insts.data[k].dst)) gp++;
             }
-            if (gp < 6) {
+            if (target_current()->os == TOS_WINDOWS) {
+                static const int win_gp[4] = { REG_RCX, REG_RDX, REG_R8, REG_R9 };
+                if (gp < 4) reg = win_gp[gp];
+            } else if (gp < 6) {
                 static const int sysv_gp[6] = { REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9 };
                 reg = sysv_gp[gp];
             }
