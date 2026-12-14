@@ -17074,6 +17074,26 @@ static int opt_lftr(IRFunction *fn) {
             }
             if (!has_exit) continue;
 
+            /* The LT must be the compare feeding the header block's
+             * terminating CBR (the exit test).  A header block merged
+             * with the body start can also contain inner guard compares
+             * (`(i < 32) ? tab[i] : 0`) whose CBRs are not exits. */
+            int hdr_cmp = -1;
+            {
+                const CFGBlock *hb = &cfg.blocks[header];
+                size_t ti = hb->end;
+                while (ti > hb->start
+                       && fn->insts.data[ti - 1].op == IR_DBG_VALUE)
+                    ti--;
+                if (ti > hb->start) {
+                    const IRInst *term = &fn->insts.data[ti - 1];
+                    if (term->op == IR_CBR && term->a >= 0 && term->a < nv
+                        && udef[term->a] >= 0)
+                        hdr_cmp = udef[term->a];
+                }
+            }
+            if (hdr_cmp < 0) continue;
+
             /* Try every latch IV until one owns an exact-trip LT. */
             for (size_t i = cfg.blocks[latch].start;
                  i < cfg.blocks[latch].end && !changed; i++) {
@@ -17111,6 +17131,7 @@ static int opt_lftr(IRFunction *fn) {
                 int uns = opt_val_unsigned(fn, iv);
                 for (size_t ci = cfg.blocks[header].start;
                      ci < cfg.blocks[header].end; ci++) {
+                    if ((int)ci != hdr_cmp) continue;
                     IRInst *in = &fn->insts.data[ci];
                     if (in->op != IR_LT || in->is_float) continue;
                     IRValue lhs = in->a;
@@ -17942,56 +17963,47 @@ static int opt_lftr_to_pointer(IRFunction *fn) {
             }
             if (ptr < 0 || idx < 0 || idx_init < 0 || pstep < 1) continue;
             (void)ptr_copy; (void)idx_copy;
-            /* Trip test must live in the latch or header.  Preheader copies
-             * of the same compare (while-form entry) are rewritten only after
-             * that controlling test is found — otherwise a leftover index
-             * compare from an already-LFTR'd sibling loop steals the rewrite
-             * and blocks other loops in the same function. */
+            /* Trip test must be the compare feeding the latch's or the
+             * header's terminating CBR.  An inner compare on the same
+             * index (e.g. `(i < 32) ? tab[i] : 0` in the body of an
+             * i < 256 loop, possibly in the same block as the latch)
+             * is not the controlling test: rewriting it to NE(ptr, end)
+             * evaluates it past the bound where ptr has moved on. */
             int ctrl = 0;
             for (int pass = 0; pass < 2 && !ctrl; pass++) {
-                size_t bs = (pass == 0) ? cfg.blocks[latch].start
-                                        : cfg.blocks[header].start;
-                size_t be = (pass == 0) ? cfg.blocks[latch].end
-                                        : cfg.blocks[header].end;
+                int bi = (pass == 0) ? (int)latch : header;
                 if (pass == 1 && header == (int)latch) continue;
-                for (size_t i = bs; i < be; i++) {
-                    IRInst *in = &fn->insts.data[i];
-                    if ((in->op != IR_LT && in->op != IR_NE) || in->is_float)
-                        continue;
-                    IRValue lhs = in->a;
-                    int peel = 0;
-                    while (lhs >= 0 && lhs < nv && lhs != idx && peel++ < 4
-                           && udef[lhs] >= 0 && def_cnt[lhs] == 1) {
-                        IRInst *d = &fn->insts.data[udef[lhs]];
-                        if (d->op != IR_COPY) break;
-                        lhs = d->a;
+                const CFGBlock *bb = &cfg.blocks[bi];
+                size_t ti = bb->end;
+                while (ti > bb->start
+                       && fn->insts.data[ti - 1].op == IR_DBG_VALUE)
+                    ti--;
+                if (ti == bb->start) continue;
+                const IRInst *term = &fn->insts.data[ti - 1];
+                if (term->op != IR_CBR || term->a < 0 || term->a >= nv
+                    || udef[term->a] < 0)
+                    continue;
+                /* The controlling CBR must actually exit the loop: an
+                 * inner diamond CBR in the header block (both arms in
+                 * the loop) is not the trip test. */
+                {
+                    int has_exit_succ = 0;
+                    for (size_t si2 = 0; si2 < bb->num_succs; si2++) {
+                        int succ = bb->succs[si2];
+                        if (succ != header
+                            && !domtree_dominates(&dt, header, succ))
+                            has_exit_succ = 1;
                     }
-                    if (lhs != idx) continue;
-                    if (in->b < 0 || in->b >= nv || !is_const[in->b]) continue;
-                    int64_t b = cval[in->b];
-                    if (countdown) {
-                        if (b != 0 || in->op != IR_NE) continue;
-                        if (idx_init < 1) continue;
-                        bound = idx_init;
-                    } else {
-                        if (b <= idx_init) continue;
-                        bound = b;
-                    }
-                    ctrl = 1;
-                    break;
+                    if (!has_exit_succ) continue;
                 }
-            }
-            if (!ctrl || bound < 0) continue;
-
-            /* Collect all same-bound idx compares (latch, header, preheader). */
-            for (size_t i = 0; i < fn->insts.len && ncmp < 8; i++) {
-                IRInst *in = &fn->insts.data[i];
-                if ((in->op != IR_LT && in->op != IR_NE) || in->is_float) continue;
+                IRInst *in = &fn->insts.data[udef[term->a]];
+                if ((in->op != IR_LT && in->op != IR_NE) || in->is_float)
+                    continue;
                 IRValue lhs = in->a;
                 int peel = 0;
                 while (lhs >= 0 && lhs < nv && lhs != idx && peel++ < 4
                        && udef[lhs] >= 0 && def_cnt[lhs] == 1) {
-                    IRInst *d = &fn->insts.data[udef[lhs]];
+                    const IRInst *d = &fn->insts.data[udef[lhs]];
                     if (d->op != IR_COPY) break;
                     lhs = d->a;
                 }
@@ -18000,10 +18012,69 @@ static int opt_lftr_to_pointer(IRFunction *fn) {
                 int64_t b = cval[in->b];
                 if (countdown) {
                     if (b != 0 || in->op != IR_NE) continue;
+                    if (idx_init < 1) continue;
+                    bound = idx_init;
                 } else {
-                    if (b != bound) continue;
+                    if (b <= idx_init) continue;
+                    bound = b;
                 }
-                cmp_is[ncmp++] = (int)i;
+                ctrl = 1;
+            }
+            if (!ctrl || bound < 0) continue;
+
+            /* Collect the dupplicated trip compares: only compares that
+             * feed a terminating CBR of the latch, header or preheader
+             * block (while-form entry copy).  Body compares (selects,
+             * guards) on the same index are never loop-exit tests. */
+            {
+                int cblks[3] = { (int)latch, header, pre };
+                for (int cbi = 0; cbi < 3 && ncmp < 8; cbi++) {
+                    const CFGBlock *bb = &cfg.blocks[cblks[cbi]];
+                    size_t ti = bb->end;
+                    while (ti > bb->start
+                           && fn->insts.data[ti - 1].op == IR_DBG_VALUE)
+                        ti--;
+                    if (ti == bb->start) continue;
+                    const IRInst *term = &fn->insts.data[ti - 1];
+                    if (term->op != IR_CBR || term->a < 0 || term->a >= nv
+                        || udef[term->a] < 0)
+                        continue;
+                    {
+                        int has_exit_succ = 0;
+                        for (size_t si2 = 0; si2 < bb->num_succs; si2++) {
+                            int succ = bb->succs[si2];
+                            if (succ != header
+                                && !domtree_dominates(&dt, header, succ))
+                                has_exit_succ = 1;
+                        }
+                        if (!has_exit_succ) continue;
+                    }
+                    size_t i = (size_t)udef[term->a];
+                    IRInst *in = &fn->insts.data[i];
+                    if ((in->op != IR_LT && in->op != IR_NE) || in->is_float)
+                        continue;
+                    IRValue lhs = in->a;
+                    int peel = 0;
+                    while (lhs >= 0 && lhs < nv && lhs != idx && peel++ < 4
+                           && udef[lhs] >= 0 && def_cnt[lhs] == 1) {
+                        const IRInst *d = &fn->insts.data[udef[lhs]];
+                        if (d->op != IR_COPY) break;
+                        lhs = d->a;
+                    }
+                    if (lhs != idx) continue;
+                    if (in->b < 0 || in->b >= nv || !is_const[in->b])
+                        continue;
+                    int64_t b = cval[in->b];
+                    if (countdown) {
+                        if (b != 0 || in->op != IR_NE) continue;
+                    } else {
+                        if (b != bound) continue;
+                    }
+                    int dup = 0;
+                    for (int c2 = 0; c2 < ncmp; c2++)
+                        if (cmp_is[c2] == (int)i) dup = 1;
+                    if (!dup) cmp_is[ncmp++] = (int)i;
+                }
             }
             if (ncmp < 1) continue;
             /* Countdown: nbytes = init * step; upward: (bound-init)*step. */
