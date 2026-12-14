@@ -546,7 +546,10 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                 const IRInst *in = &fn->insts.data[i];
                 if (in->dst >= 0 && in->dst < nv)
                     def_cnt2[in->dst]++;
-                if ((in->op == IR_GADDR || in->op == IR_GADDR_TLS)
+                /* IR_GADDR only: TLS has no ensure_reg remat recipe, so a
+                 * pinned TLS value read outside the call-arg placer
+                 * (e.g. inlined builtin copies) would be garbage. */
+                if (in->op == IR_GADDR
                     && in->dst >= 0 && in->dst < nv
                     && !value_is_float_class(fn, in->dst))
                     g_cand[in->dst] = 1;
@@ -3651,8 +3654,15 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         int any_ga = 0;
         for (int v = 0; v < nv; v++) {
             if (colors[v] >= 0) continue;
-            if (spill_slots[v] < 0) continue;
-            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)) continue;
+            /* Pinned-skip GADDRs (call-arg pinning) have no spill slot and
+             * are out of class by construction; they still need the remat
+             * recipe or ensure_reg leaves the dst register untouched. */
+            int pinned_ga = ra_pinned_alloca_skip && v < ra_pinned_alloca_nv
+                            && ra_pinned_alloca_skip[v];
+            if (!pinned_ga && spill_slots[v] < 0) continue;
+            if (!pinned_ga
+                && !value_in_class(fn, v, 0, cls->exclude_16byte_ld))
+                continue;
             if (remat && remat[v]) continue;
             int di = def_at[v];
             if (di < 0 || !unique_def[v]) continue;
