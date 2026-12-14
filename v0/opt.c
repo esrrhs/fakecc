@@ -16667,6 +16667,13 @@ static int opt_lftr(IRFunction *fn) {
                 if (pb != (int)latch) { pre = pb; break; }
             }
             if (pre < 0) continue;
+            int has_exit = 0;
+            for (size_t si = 0; si < cfg.blocks[header].num_succs; si++) {
+                int succ = cfg.blocks[header].succs[si];
+                if (succ != header && !domtree_dominates(&dt, header, succ))
+                    has_exit = 1;
+            }
+            if (!has_exit) continue;
             for (size_t i = cfg.blocks[latch].start;
                  i < cfg.blocks[latch].end && !changed; i++) {
                 IRInst *cp = &fn->insts.data[i];
@@ -16699,7 +16706,8 @@ static int opt_lftr(IRFunction *fn) {
                 }
                 if (init < 0) continue;
                 int uns = opt_val_unsigned(fn, iv);
-                for (size_t ci = 0; ci < fn->insts.len; ci++) {
+                for (size_t ci = cfg.blocks[header].start;
+                     ci < cfg.blocks[header].end; ci++) {
                     IRInst *in = &fn->insts.data[ci];
                     if (in->op != IR_LT || in->is_float) continue;
                     IRValue lhs = in->a;
@@ -16721,7 +16729,8 @@ static int opt_lftr(IRFunction *fn) {
                         continue;
                     }
                     int linked = 0;
-                    for (size_t j = ci + 1; j < fn->insts.len && j < ci + 6; j++) {
+                    for (size_t j = ci + 1;
+                         j < cfg.blocks[header].end && j < ci + 6; j++) {
                         IRInst *cbr = &fn->insts.data[j];
                         if (cbr->op != IR_CBR || cbr->a != in->dst) continue;
                         linked = 1;
