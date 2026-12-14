@@ -11889,6 +11889,7 @@ static int opt_fold_ro_load(const IRModule *ir, IRFunction *fn) {
         IRInst *in = &fn->insts.data[i];
         if (in->op != IR_LOAD_PTR && in->op != IR_LOAD) continue;
         if (in->is_volatile || in->is_float) continue;
+        if (in->dst >= 0 && opt_val_float(fn, in->dst)) continue;
         int w = in->width;
         if (w != 1 && w != 2 && w != 4) continue;
         const char *name = ((void*)0);
@@ -12055,6 +12056,7 @@ static int opt_fold_imm_static_load(const IRModule *ir, IRFunction *fn) {
         IRInst *in = &fn->insts.data[i];
         if (in->op != IR_LOAD_PTR && in->op != IR_LOAD) continue;
         if (in->is_volatile || in->is_float) continue;
+        if (in->dst >= 0 && opt_val_float(fn, in->dst)) continue;
         int w = in->width;
         if (w != 1 && w != 2 && w != 4) continue;
         const char *name = ((void*)0);
