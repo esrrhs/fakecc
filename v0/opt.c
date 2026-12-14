@@ -19077,7 +19077,7 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
                         if (d->op != IR_COPY) break;
                         lhs = d->a;
                     }
-                    if (lhs != iv && lhs != nxt) continue;
+                    if (lhs != iv) continue;
                     if (in->b < 0 || in->b >= nv || !is_const[in->b]) continue;
                     int64_t b = cval[in->b];
                     if (b <= 0 || b > 0x7fffffffLL) continue;
@@ -19156,9 +19156,7 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
                 }
             }
             if (!trip_only) { runtime.free(in_loop); continue; }
-            if (!empty_ok && header != (int)latch) {
-                runtime.free(in_loop); continue;
-            }
+            if (!empty_ok) { runtime.free(in_loop); continue; }
             int iv_escapes = 0;
             for (size_t i = 0; i < fn->insts.len && !iv_escapes; i++) {
                 int ib = -1;
@@ -19171,17 +19169,19 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
                 const IRInst *in = &fn->insts.data[i];
                 if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
                     continue;
-                if (in->op != IR_ADDR && in->a == iv) iv_escapes = 1;
+                if (in->op != IR_ADDR && (in->a == iv || in->a == nxt)) iv_escapes = 1;
                 if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
-                    && in->b == iv) iv_escapes = 1;
-                if ((in->op == IR_SELECT || in->op == IR_RETURN) && in->c == iv)
+                    && (in->b == iv || in->b == nxt)) iv_escapes = 1;
+                if ((in->op == IR_SELECT || in->op == IR_RETURN)
+                    && (in->c == iv || in->c == nxt))
                     iv_escapes = 1;
                 if (in->op == IR_CALL) {
                     for (int k = 0; k < in->call_nargs; k++)
-                        if (in->call_args[k] == iv) iv_escapes = 1;
+                        if (in->call_args[k] == iv || in->call_args[k] == nxt) iv_escapes = 1;
                 }
             }
             if (iv_escapes) { runtime.free(in_loop); continue; }
+            if (bound == 1) { runtime.free(in_loop); continue; }
             {
                 IRInst *ic = &fn->insts.data[init_const_i];
                 if (ic->op != IR_CONST || ic->dst < 0 || ic->dst >= nv
