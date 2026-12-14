@@ -16249,6 +16249,409 @@ static int opt_malloc_dce(IRFunction *fn) {
     return total_changed;
 }
 
+/* Load PRE, classic-diamond form only (gcc -ftree-fre): GVN for loads
+ * along one path.  Both arms of a CBR are LABEL; LOAD; pure-arith*; BR
+ * to the same join block (or fall through into it), the CBR block is not
+ * a loop header, the join is not the CBR block, and both loads share the
+ * exact decomposed key with a dominating pointer operand.  Loop-tail
+ * diamonds (arms ending in the latch CBR) are deliberately excluded:
+ * emptying their loads lets later block threading collapse an arm into
+ * a self-loop at the header test.  One rewrite per call. */
+static int pre_val_dominates(const IRFunction *fn, const int *udef,
+                             const char *is_const, const int *inst_blk,
+                             const DomTree *dt, int cb_blk, int nv,
+                             IRValue v) {
+    if (v < 0) return 1;
+    if (v >= nv) return 0;
+    if (is_const[v]) return 1;
+    if (udef[v] < 0) return 0;
+    int db = inst_blk[udef[v]];
+    return db >= 0 && domtree_dominates(dt, db, cb_blk);
+}
+
+static IRValue pre_peel1(const IRFunction *fn, const int *udef,
+                         const int *def_cnt, int nv, IRValue v) {
+    if (v < 0 || v >= nv || udef[v] < 0 || def_cnt[v] != 1) return v;
+    const IRInst *d = &fn->insts.data[udef[v]];
+    return d->op == IR_COPY ? d->a : v;
+}
+
+/* Structural equality of two pure-arith value trees (per-arm index
+ * computations) whose leaves dominate the branch block. */
+static int pre_val_match(const IRFunction *fn, const int *udef,
+                         const int *def_cnt, const char *is_const,
+                         const int64_t *cval, const int *inst_blk,
+                         const DomTree *dt, int cb_blk, int nv,
+                         IRValue v1, IRValue v2, int depth) {
+    /* Peel COPYs in lockstep: arm copies of a header phi meet at the phi
+     * value (which dominates); peeling either side to the latch copy
+     * would overshoot into a non-dominating block. */
+    {
+        IRValue a = v1, b = v2;
+        for (int hop = 0; hop < 8; hop++) {
+            if (a == b)
+                return pre_val_dominates(fn, udef, is_const, inst_blk, dt,
+                                         cb_blk, nv, a);
+            IRValue na = pre_peel1(fn, udef, def_cnt, nv, a);
+            IRValue nb = pre_peel1(fn, udef, def_cnt, nv, b);
+            if (na == a && nb == b) break;
+            a = na;
+            b = nb;
+        }
+        v1 = a;
+        v2 = b;
+    }
+    if (v1 == v2)
+        return pre_val_dominates(fn, udef, is_const, inst_blk, dt, cb_blk,
+                                 nv, v1);
+    if (v1 < 0 || v1 >= nv || v2 < 0 || v2 >= nv) return 0;
+    if (is_const[v1] && is_const[v2]) return cval[v1] == cval[v2];
+    if (depth <= 0) return 0;
+    if (udef[v1] < 0 || udef[v2] < 0 || def_cnt[v1] != 1 || def_cnt[v2] != 1)
+        return 0;
+    const IRInst *d1 = &fn->insts.data[udef[v1]];
+    const IRInst *d2 = &fn->insts.data[udef[v2]];
+    if (d1->op != d2->op || d1->is_float || d1->is_volatile
+        || d2->is_volatile)
+        return 0;
+    switch (d1->op) {
+    case IR_BAND: case IR_BOR: case IR_BXOR: case IR_ADD: case IR_SUB:
+    case IR_MUL: case IR_SHL: case IR_SHR: case IR_ZEXT: case IR_SEXT:
+    case IR_TRUNC: case IR_NEG: case IR_BNOT:
+        break;
+    default:
+        return 0;
+    }
+    return pre_val_match(fn, udef, def_cnt, is_const, cval, inst_blk, dt,
+                         cb_blk, nv, d1->a, d2->a, depth - 1)
+        && pre_val_match(fn, udef, def_cnt, is_const, cval, inst_blk, dt,
+                         cb_blk, nv, d1->b, d2->b, depth - 1);
+}
+
+/* Clone the (already matched) arm_t value chain before the branch.
+ * Returns the fresh value, or -1 on failure. */
+static IRValue pre_clone_chain(IRFunction *fn, const int *udef,
+                               const int *def_cnt, const char *is_const,
+                               const int *inst_blk, const DomTree *dt,
+                               int cb_blk, int nv, IRValue v,
+                               size_t *curp, int depth) {
+    /* Stop at the first dominating value on the COPY chain (the arm_t
+     * copy of a header phi already dominates the branch). */
+    IRValue pv = v;
+    for (int hop = 0; hop < 8; hop++) {
+        if (pv < 0 || pv >= nv) return -1;
+        if (pre_val_dominates(fn, udef, is_const, inst_blk, dt, cb_blk, nv, pv))
+            return pv;
+        IRValue nx = pre_peel1(fn, udef, def_cnt, nv, pv);
+        if (nx == pv) break;
+        pv = nx;
+    }
+    if (pv < 0 || pv >= nv) return -1;
+    if (pre_val_dominates(fn, udef, is_const, inst_blk, dt, cb_blk, nv, pv))
+        return pv;
+    if (depth <= 0 || udef[pv] < 0 || def_cnt[pv] != 1) return -1;
+    const IRInst *d = &fn->insts.data[udef[pv]];
+    IRInst c = *d;
+    if (d->a >= 0) {
+        IRValue na = pre_clone_chain(fn, udef, def_cnt, is_const, inst_blk,
+                                     dt, cb_blk, nv, d->a, curp, depth - 1);
+        if (na < 0) return -1;
+        c.a = na;
+    }
+    if (d->b >= 0) {
+        IRValue nb = pre_clone_chain(fn, udef, def_cnt, is_const, inst_blk,
+                                     dt, cb_blk, nv, d->b, curp, depth - 1);
+        if (nb < 0) return -1;
+        c.b = nb;
+    }
+    IRValue nd = fn->next_value_id++;
+    opt_set_value_meta(fn, nd, opt_val_width(fn, pv),
+                       opt_val_unsigned(fn, pv), opt_val_float(fn, pv));
+    c.dst = nd;
+    c.call_name = NULL;
+    c.call_args = NULL;
+    c.call_nargs = 0;
+    c.call_callee = -1;
+    opt_slsr_insert(fn, *curp, c);
+    (*curp)++;
+    return nd;
+}
+
+static int opt_load_pre2(const IRModule *ir, IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
+    for (size_t b = 0; b < cfg.num; b++)
+        for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++)
+            inst_blk[i] = (int)b;
+
+    int changed = 0;
+    for (size_t ci = 0; ci < fn->insts.len && !changed; ci++) {
+        const IRInst *cb = &fn->insts.data[ci];
+        if (cb->op != IR_CBR) continue;
+        int cb_blk = inst_blk[ci];
+        if (cb_blk < 0) continue;
+        /* Loop-head diamonds are allowed: the load is executed exactly
+         * once per iteration either way, and scalar_cfg_simplify no
+         * longer threads empty arms into loop headers (the self-loop
+         * that originally forced this exclusion).  Arms must still be
+         * single-predecessor (checked below). */
+        int tb = cfg_find_label(&cfg, (int)cb->imm);
+        int fb = cfg_find_label(&cfg, cb->b);
+        if (tb < 0 || fb < 0 || tb == fb) continue;
+        /* Each arm must be entered only from this CBR block: the hoisted
+         * load/COPYs are defined before the branch, so an arm reachable
+         * from elsewhere would use them undefended. */
+        if (cfg.blocks[tb].num_preds != 1 || cfg.blocks[fb].num_preds != 1
+            || cfg.blocks[tb].preds[0] != cb_blk
+            || cfg.blocks[fb].preds[0] != cb_blk)
+            continue;
+
+        /* Scan each arm: first real inst is the load, then only pure
+         * arith/copy/const until BR join (or fallthrough to join). */
+        int lt = -1, lf = -1, join_lbl = -1, shape_ok = 1;
+        const int arms[2] = { tb, fb };
+        int *lts[2] = { &lt, &lf };
+        int had_br[2] = { 0, 0 };
+        int arm_join[2] = { -1, -1 };
+        for (int q = 0; q < 2 && shape_ok; q++) {
+            const CFGBlock *ab = &cfg.blocks[arms[q]];
+            if (ab->end <= ab->start) { shape_ok = 0; break; }
+            int found = -1;
+            for (size_t i = ab->start; i < ab->end; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op == IR_LABEL || in->op == IR_DBG_VALUE) continue;
+                if (found < 0
+                    && (in->op == IR_LOAD || in->op == IR_LOAD_PTR)) {
+                    found = (int)i;
+                    continue;
+                }
+                if (in->op == IR_BR) {
+                    had_br[q] = 1;
+                    arm_join[q] = (int)in->imm;
+                    break;
+                }
+                if (in->op == IR_CBR || in->op == IR_RETURN
+                    || in->op == IR_STORE || in->op == IR_STORE_PTR
+                    || in->op == IR_CALL || in->op == IR_ASM
+                    || in->is_volatile || opt_op_vec_store(in->op)
+                    || in->op == IR_BR_TABLE || in->op == IR_JMP_PTR) {
+                    shape_ok = 0;
+                    break;
+                }
+            }
+            if (found < 0) shape_ok = 0;
+            *lts[q] = found;
+        }
+        if (!shape_ok) continue;
+        if (had_br[0] && had_br[1]) {
+            if (arm_join[0] != arm_join[1]) continue;
+            join_lbl = arm_join[0];
+        } else if (had_br[0] || had_br[1]) {
+            int q = had_br[0] ? 1 : 0;
+            join_lbl = arm_join[1 - q];
+            int jb2 = cfg_find_label(&cfg, join_lbl);
+            int fall_ok = 0;
+            if (jb2 >= 0) {
+                const CFGBlock *ab = &cfg.blocks[arms[q]];
+                for (size_t si = 0; si < ab->num_succs; si++)
+                    if (ab->succs[si] == jb2) fall_ok = 1;
+            }
+            if (!fall_ok) continue;
+        } else {
+            continue;
+        }
+        if (join_lbl < 0) continue;
+        int jb = cfg_find_label(&cfg, join_lbl);
+        if (jb < 0 || jb == cb_blk) continue;
+        /* Arms must not be the join block itself. */
+        if (tb == jb || fb == jb) continue;
+
+        const IRInst *ldt = &fn->insts.data[lt];
+        const IRInst *ldf = &fn->insts.data[lf];
+        if (ldt->op != ldf->op || ldt->width != ldf->width) continue;
+        if (ldt->width != 1 && ldt->width != 2 && ldt->width != 4
+            && ldt->width != 8)
+            continue;
+        if (ldt->is_volatile || ldf->is_volatile || ldt->is_float
+            || ldf->is_float)
+            continue;
+        if (opt_val_float(fn, ldt->dst) != opt_val_float(fn, ldf->dst)) continue;
+        if (opt_val_is_ld(fn, ldt->dst) != opt_val_is_ld(fn, ldf->dst)) continue;
+        if (ldt->width < 4
+            && (ldt->is_unsigned != ldf->is_unsigned
+                || opt_val_width(fn, ldt->dst) != opt_val_width(fn, ldf->dst)))
+            continue;
+        if (ldt->dst < 0 || ldf->dst < 0 || ldt->dst >= nv || ldf->dst >= nv
+            || def_cnt[ldt->dst] != 1 || def_cnt[ldf->dst] != 1)
+            continue;
+        MemKey kt, kf;
+        if (ldt->op == IR_LOAD) {
+            memset(&kt, 0, sizeof(kt));
+            kt.obj_kind = 2; kt.base_v = ldt->a; kt.idx_v = -1;
+            kf = kt;
+        } else {
+            mem_decompose_ptr(fn, udef, is_const, cval, ldt->a, &kt);
+            mem_decompose_ptr(fn, udef, is_const, cval, ldf->a, &kf);
+        }
+        if (kt.obj_kind != kf.obj_kind || kt.base_v != kf.base_v
+            || kt.off != kf.off || kt.idx_scale != kf.idx_scale)
+            continue;
+        if (kt.obj_kind == 1
+            && (!kt.gname || !kf.gname || strcmp(kt.gname, kf.gname) != 0))
+            continue;
+        /* Only proven-valid objects are speculated above the branch:
+         * globals and locals, never arbitrary pointers. */
+        if (kt.obj_kind != 1 && kt.obj_kind != 2) continue;
+        /* kind2 (alloca) base_v is a slot id, not a pointer value: the
+         * clone below would compute the address from the id itself.
+         * Only the shared-pointer path (no clone) is safe there. */
+        if (kt.obj_kind == 2 && ldt->a != ldf->a) continue;
+        /* Per-arm index computations (idx = zext(x & 255) in each arm)
+         * unify by structural match over dominating leaves; the arm_t
+         * chain is cloned before the branch at emission. */
+        int need_clone_idx = 0;
+        IRValue unified_idx = kt.idx_v;
+        if (kt.idx_v != kf.idx_v) {
+            if (!pre_val_match(fn, udef, def_cnt, is_const, cval, inst_blk,
+                               &dt, cb_blk, nv, kt.idx_v, kf.idx_v, 3))
+                continue;
+            need_clone_idx = 1;
+        }
+        /* Index/base must dominate the branch.  The pointer operand may
+         * be a per-arm GEP; shared-ptr fast path uses it directly,
+         * otherwise the address chain is cloned below. */
+        int avail_ok = 1;
+        const IRValue need_v[2] = { need_clone_idx ? -1 : kt.idx_v, kt.base_v };
+        for (int q = 0; q < 2; q++) {
+            IRValue v = need_v[q];
+            if (v < 0) continue;
+            if (v >= nv || udef[v] < 0) { avail_ok = 0; break; }
+            int db = inst_blk[udef[v]];
+            if (db < 0 || !domtree_dominates(&dt, db, cb_blk)) {
+                avail_ok = 0;
+                break;
+            }
+        }
+        if (!avail_ok) continue;
+        /* Capture by value: inserts below may realloc insts.data,
+         * dangling ldt/ldf. */
+        const IRValue dst_t = ldt->dst, dst_f = ldf->dst;
+        const IRInst nl_proto = *ldt;
+        int shared_ptr = (ldt->a == ldf->a && ldt->a >= 0);
+        if (shared_ptr) {
+            int db = (ldt->a < nv && udef[ldt->a] >= 0)
+                         ? inst_blk[udef[ldt->a]] : -1;
+            if (db < 0 || !domtree_dominates(&dt, db, cb_blk)) shared_ptr = 0;
+        }
+
+        size_t cur = ci;
+        IRValue ptr_v = ldt->a;
+        SourceLoc lloc = ldt->loc;
+        if (!shared_ptr) {
+            if (kt.obj_kind == 1) {
+                IRValue gv = fn->next_value_id++;
+                opt_set_value_meta(fn, gv, 8, 1, 0);
+                IRInst ga = opt_make_inst(
+                    mem_global_is_tls(ir, kt.gname) ? IR_GADDR_TLS : IR_GADDR,
+                    gv, -1, -1, 0, 8, 1, 0, lloc);
+                ga.call_name = xstrdup(kt.gname);
+                opt_slsr_insert(fn, cur++, ga);
+                ptr_v = gv;
+            } else {
+                ptr_v = kt.base_v;
+            }
+            if (need_clone_idx) {
+                IRValue cl = pre_clone_chain(fn, udef, def_cnt, is_const,
+                                             inst_blk, &dt, cb_blk, nv,
+                                             kt.idx_v, &cur, 3);
+                if (cl < 0) continue;
+                unified_idx = cl;
+            }
+            if (kt.idx_v >= 0) {
+                IRValue idxv = unified_idx;
+                if (kt.idx_scale != 1) {
+                    int pow2 = 0;
+                    if (kt.idx_scale > 0
+                        && (kt.idx_scale & (kt.idx_scale - 1)) == 0) {
+                        int lg = 0;
+                        while ((1LL << lg) < kt.idx_scale) lg++;
+                        pow2 = lg;
+                    }
+                    if (kt.idx_scale <= 0) continue;
+                    if (pow2 > 0) {
+                        IRValue cv = o1_insert_const(fn, pow2, 8, 1, lloc, cur);
+                        cur++;
+                        IRValue sv = fn->next_value_id++;
+                        opt_set_value_meta(fn, sv, 8, 1, 0);
+                        opt_slsr_insert(fn, cur++, opt_make_inst(IR_SHL, sv, idxv, cv, 0,
+                                                                8, 1, 0, lloc));
+                        idxv = sv;
+                    } else {
+                        IRValue cv = o1_insert_const(fn, kt.idx_scale, 8, 1, lloc, cur);
+                        cur++;
+                        IRValue sv = fn->next_value_id++;
+                        opt_set_value_meta(fn, sv, 8, 1, 0);
+                        opt_slsr_insert(fn, cur++, opt_make_inst(IR_MUL, sv, idxv, cv, 0,
+                                                                8, 1, 0, lloc));
+                        idxv = sv;
+                    }
+                }
+                IRValue sum = fn->next_value_id++;
+                opt_set_value_meta(fn, sum, 8, 1, 0);
+                opt_slsr_insert(fn, cur++, opt_make_inst(IR_ADD, sum, ptr_v, idxv, 0,
+                                                        8, 1, 0, lloc));
+                ptr_v = sum;
+            }
+            if (kt.off != 0) {
+                IRValue cv = o1_insert_const(fn, kt.off, 8, 1, lloc, cur);
+                cur++;
+                IRValue sum = fn->next_value_id++;
+                opt_set_value_meta(fn, sum, 8, 1, 0);
+                opt_slsr_insert(fn, cur++, opt_make_inst(IR_ADD, sum, ptr_v, cv, 0,
+                                                        8, 1, 0, lloc));
+                ptr_v = sum;
+            }
+        }
+
+        IRInst nl = nl_proto;
+        IRValue nd = fn->next_value_id++;
+        opt_set_value_meta(fn, nd, opt_val_width(fn, dst_t),
+                           opt_val_unsigned(fn, dst_t),
+                           opt_val_float(fn, dst_t));
+        nl.dst = nd;
+        nl.a = ptr_v;
+        opt_slsr_insert(fn, cur, nl);
+        for (size_t i = ci + 1; i < fn->insts.len; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if (in->dst != dst_t && in->dst != dst_f) continue;
+            if (in->op != IR_LOAD && in->op != IR_LOAD_PTR) continue;
+            IRValue keep = in->dst;
+            in->op = IR_COPY;
+            in->a = nd;
+            in->b = -1;
+            in->c = -1;
+            in->d = -1;
+            in->imm = 0;
+            in->dst = keep;
+        }
+        changed = 1;
+    }
+    free(inst_blk); free(def_cnt); free(udef); free(is_const); free(cval);
+    domtree_free(&dt); cfg_free(&cfg);
+    return changed;
+}
+
 static int opt_ivopts(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
@@ -21930,6 +22333,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_cbr_same_target(fn))
             scalar_opt_o1(fn);
         if (opt_fre_div(fn))
+            scalar_opt_o1(fn);
+        /* gcc -ftree-fre load PRE, classic join diamonds only (loop-tail
+         * diamonds excluded -- see opt_load_pre2). */
+        for (int lpre = 0; lpre < 8 && opt_load_pre2(ir, fn); lpre++)
             scalar_opt_o1(fn);
         /* gcc -O1 -ftree-builtin-call-dce: duplicate pure bit builtins
          * CSE to one; the scalar DCE above/below drops unused ones. */
