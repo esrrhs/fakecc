@@ -3179,13 +3179,10 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                     if (o1_is_pure_bit_builtin(in)) {
                         keep_slots = 1;
                     }
-                    /* A licm-pure static callee also keeps slots in
-                     * principle, but extending a prior load's live range
-                     * across the call miscompiled pr68506 (the extended
-                     * value's home was reused by the inner-loop exit phi
-                     * copy, corrupting x).  Until that RA interaction is
-                     * understood, only inline bit builtins (no real call)
-                     * keep slots. */
+                    else {
+                        const IRFunction *callee = licm_find_fn(ir, in->call_name);
+                        if (callee && licm_fn_is_pure(callee)) keep_slots = 1;
+                    }
                 }
                 if (!keep_slots) {
                     nslots = 0;
