@@ -10609,7 +10609,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
             } else {
                 const char *rg = peel_gaddr_name_unique(fn, ssa_def, st->a);
-                if (rg && gaddr_is_local_abs(ir, rg))
+                if (rg)
+                    continue;
+                if (local_abs_af(ir, fn, ssa_def, alloca_off, st->a,
+                                 ((void*)0), ((void*)0), ((void*)0), ((void*)0)))
                     continue;
                 if (peel_gaddr_tls_name_unique(fn, ssa_def, st->a))
                     continue;
