@@ -6736,6 +6736,34 @@ static int value_unique_def(const IRFunction *fn, IRValue v) {
     }
     return n == 1;
 }
+static int remat_call_src_reg(const IRFunction *fn, const int *def,
+                              const RAResult *ra, IRValue v) {
+    if (!fn || !def || v < 0 || v >= fn->next_value_id || def[v] < 0)
+        return -1;
+    if (ra && v < ra->num_values && ra->remat && ra->remat[v] == 1
+        && ra->remat_base) {
+        int bv = ra->remat_base[v];
+        if (bv >= 0 && bv < ra->num_values) return gp_home(ra, bv);
+        return -1;
+    }
+    const IRInst *d = &fn->insts.data[def[v]];
+    if (d->op != IR_ADD || d->is_float) return -1;
+    IRValue base = -1;
+    int64_t imm = 0;
+    if (ssa_const_imm(fn, def, d->b, &imm)) base = d->a;
+    else if (ssa_const_imm(fn, def, d->a, &imm)) base = d->b;
+    else return -1;
+    if (base < 0 || base >= fn->next_value_id || def[base] < 0) return -1;
+    IRValue bcur = base;
+    const IRInst *bd = &fn->insts.data[def[bcur]];
+    for (int peel = 0; peel < 4 && bd->op == IR_COPY && bd->a >= 0
+         && bd->a < fn->next_value_id && def[bd->a] >= 0; peel++) {
+        bcur = bd->a;
+        bd = &fn->insts.data[def[bcur]];
+    }
+    if (bd->op == IR_PARAM && !bd->force_stack) return gp_home(ra, bcur);
+    return -1;
+}
 static int remat_add_imm(Buffer *b, const IRFunction *fn, const int *def,
                          const RAResult *ra, const int *alloca_off,
                          IRValue v, int dst) {
@@ -18501,6 +18529,7 @@ int add_r;
                     char *node_xmm = xmalloc((size_t)(nn > 0 ? nn : 1));
                     int *node_val = xmalloc((size_t)(nn > 0 ? nn : 1) * sizeof(int));
                     int *node_home = xmalloc((size_t)(nn > 0 ? nn : 1) * sizeof(int));
+                    int *node_src = xmalloc((size_t)(nn > 0 ? nn : 1) * sizeof(int));
                     int n = 0;
                     for (int k = 0; k < nargs; k++) {
                         if (target_reg[k] < 0) continue;
@@ -18525,7 +18554,16 @@ int add_r;
                                 node_home[n] = -1;
                             else
                                 node_home[n] = gp_home(ra, inst->call_args[k]);
+                            node_src[n] = (node_home[n] == -1
+                                           && !peel_gaddr_name_unique(
+                                                  fn, ssa_def,
+                                                  inst->call_args[k]))
+                                              ? remat_call_src_reg(
+                                                    fn, ssa_def, ra,
+                                                    inst->call_args[k])
+                                              : -1;
                         }
+                        if (target_is_xmm[k]) node_src[n] = -1;
                         n++;
                     }
                     if (has_callee) {
@@ -18533,6 +18571,7 @@ int add_r;
                         node_xmm[n] = 0;
                         node_val[n] = inst->call_callee;
                         node_home[n] = gp_home(ra, inst->call_callee);
+                        node_src[n] = -1;
                         n++;
                     }
                     int npending = n;
@@ -18547,6 +18586,10 @@ int add_r;
                                     || node_xmm[m] != node_xmm[k])
                                     continue;
                                 if (node_home[m] >= 0 && node_home[m] == t) {
+                                    blocked = 1;
+                                    break;
+                                }
+                                if (node_src[m] >= 0 && node_src[m] == t) {
                                     blocked = 1;
                                     break;
                                 }
@@ -18623,6 +18666,7 @@ int add_r;
                         node_home[picked] = -2;
                     }
                     runtime.free(node_tgt);
+                    runtime.free(node_src);
                     runtime.free(node_xmm);
                     runtime.free(node_val);
                     runtime.free(node_home);
