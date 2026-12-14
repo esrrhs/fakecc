@@ -6045,6 +6045,22 @@ static ShrinkWrap detect_shrink_wrap(const IRFunction *fn) {
         early = f_lbl; sw.ret_kind = fk; sw.ret_imm = fi; sw.ret_width = fw;
     } else return sw;
     if (sw.ret_kind < 0) return sw;
+    {
+        int n_early = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_CBR
+                && ((int)in->imm == early || in->b == early))
+                n_early++;
+            else if (in->op == IR_BR && (int)in->imm == early)
+                n_early++;
+        }
+        if (n_early != 1) {
+            sw.active = 0;
+            sw.ret_kind = -1;
+            return sw;
+        }
+    }
     sw.active = 1; sw.early_lbl = early; sw.cbr_idx = cbr_idx; sw.cmp_idx = cmp_idx;
     sw.skip_lo = cmp_idx; sw.skip_hi = cbr_idx;
     return sw;
