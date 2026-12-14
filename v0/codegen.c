@@ -10988,6 +10988,17 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         && !src_trunc_nop)
                         mask_nop[uj] = 1;
                 } else if (ex->op == IR_TRUNC && ex->is_unsigned) {
+                    if (ex->a >= 0 && ex->a < nvals_f
+                        && ssa_def[ex->a] >= 0
+                        && (size_t)ssa_def[ex->a] < ninst_f
+                        && (fused_skip[ssa_def[ex->a]]
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_EQ
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_NE
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_LT
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_LE
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_GT
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_GE))
+                        continue;
                     int zext_elided = 0;
                     if (raw_uses[ex->dst] == 1) {
                         for (size_t ui = 0; ui < fn->insts.len; ui++) {
