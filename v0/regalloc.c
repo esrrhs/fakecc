@@ -1567,7 +1567,7 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                 const IRInst *in = &fn->insts.data[i];
                 if (in->dst >= 0 && in->dst < nv)
                     def_cnt2[in->dst]++;
-                if ((in->op == IR_GADDR || in->op == IR_GADDR_TLS)
+                if (in->op == IR_GADDR
                     && in->dst >= 0 && in->dst < nv
                     && !value_is_float_class(fn, in->dst))
                     g_cand[in->dst] = 1;
@@ -1793,6 +1793,27 @@ static int ra_push_idx(const IRFunction *fn, const int *def, IRValue idx,
         extra[n++] = inner;
     return n;
 }
+static int ra_addr_base_align(const IRFunction *fn, const int *def,
+                              IRValue v, int depth) {
+    if (depth > 8 || v < 0 || v >= fn->next_value_id || def[v] < 0) return 0;
+    const IRInst *d = &fn->insts.data[def[v]];
+    if (d->op == IR_COPY)
+        return ra_addr_base_align(fn, def, d->a, depth + 1);
+    if (d->op == IR_ADDR) {
+        if (d->a >= 0 && d->a < fn->next_value_id && def[d->a] >= 0) {
+            const IRInst *al = &fn->insts.data[def[d->a]];
+            if (al->op == IR_ALLOCA) return (int)al->imm;
+        }
+        return 0;
+    }
+    if (d->op == IR_ADD) {
+        if (def_op_is(fn, def, d->b, IR_CONST))
+            return ra_addr_base_align(fn, def, d->a, depth + 1);
+        if (def_op_is(fn, def, d->a, IR_CONST))
+            return ra_addr_base_align(fn, def, d->b, depth + 1);
+    }
+    return 0;
+}
 static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
                             int width, IRValue *extra, int cap) {
     int n = 0;
@@ -1824,7 +1845,9 @@ static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
             if (!only_c) adj_to_const = 0;
         }
         if (ptr >= 0 && ptr < fn->next_value_id
-            && !ra_is_stack_base(fn, def, ptr, 0) && !ra_is_gaddr(fn, def, ptr)) {
+            && !ra_is_gaddr(fn, def, ptr)
+            && (!ra_is_stack_base(fn, def, ptr, 0)
+                || ra_addr_base_align(fn, def, ptr, 0) >= 32)) {
             if (n < cap) extra[n++] = ptr;
         }
     }
@@ -1841,10 +1864,16 @@ static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
     int a_stack = ra_is_stack_base(fn, def, d->a, 0);
     int b_stack = ra_is_stack_base(fn, def, d->b, 0);
     if ((a_stack && b_const) || (b_stack && a_const)) return 0;
-    if (a_stack && !b_const && ra_ok_index(fn, def, d->b))
+    if (a_stack && !b_const && ra_ok_index(fn, def, d->b)) {
+        if (ra_addr_base_align(fn, def, d->a, 0) >= 32 && n < cap)
+            extra[n++] = d->a;
         return ra_push_idx(fn, def, d->b, extra, n, cap);
-    if (b_stack && !a_const && ra_ok_index(fn, def, d->a))
+    }
+    if (b_stack && !a_const && ra_ok_index(fn, def, d->a)) {
+        if (ra_addr_base_align(fn, def, d->b, 0) >= 32 && n < cap)
+            extra[n++] = d->b;
         return ra_push_idx(fn, def, d->a, extra, n, cap);
+    }
     if (ra_is_gaddr(fn, def, d->a) && !b_const && ra_ok_index(fn, def, d->b)) {
         if (n < cap) extra[n++] = d->a;
         return ra_push_idx(fn, def, d->b, extra, n, cap);
@@ -4161,8 +4190,12 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         int any_ga = 0;
         for (int v = 0; v < nv; v++) {
             if (colors[v] >= 0) continue;
-            if (spill_slots[v] < 0) continue;
-            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)) continue;
+            int pinned_ga = ra_pinned_alloca_skip && v < ra_pinned_alloca_nv
+                            && ra_pinned_alloca_skip[v];
+            if (!pinned_ga && spill_slots[v] < 0) continue;
+            if (!pinned_ga
+                && !value_in_class(fn, v, 0, cls->exclude_16byte_ld))
+                continue;
             if (remat && remat[v]) continue;
             int di = def_at[v];
             if (di < 0 || !unique_def[v]) continue;
