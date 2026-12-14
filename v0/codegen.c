@@ -4278,6 +4278,13 @@ static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
         emit_mov_rr(b, dst_reg, trunc_fwd_reg);
         return;
     }
+    {
+        int arr = param_arrival_reg(v);
+        if (arr >= 0) {
+            if (dst_reg != arr) emit_mov_rr(b, dst_reg, arr);
+            return;
+        }
+    }
     int vr = ra->reg[v];
     if (vr == dst_reg) return;
     if (vr >= 0 && vr < 16) {
