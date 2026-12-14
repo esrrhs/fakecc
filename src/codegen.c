@@ -3664,6 +3664,17 @@ static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
         emit_mov_rr(b, dst_reg, trunc_fwd_reg);
         return;
     }
+    /* Param whose prologue home-copy was skipped (param arrival alias):
+     * the value still lives in its incoming ABI register, not in the
+     * allocator home.  Reading gp_home would copy from a register that
+     * was never written (t2's c read from r8 instead of rdx). */
+    {
+        int arr = param_arrival_reg(v);
+        if (arr >= 0) {
+            if (dst_reg != arr) emit_mov_rr(b, dst_reg, arr);
+            return;
+        }
+    }
     int vr = ra->reg[v];
     if (vr == dst_reg) return;
     if (vr >= 0 && vr < 16) {
