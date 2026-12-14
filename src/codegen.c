@@ -11594,17 +11594,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         continue;
                     /* Same pairing in the ZEXT-after-TRUNC block above:
                      * if a sole-use ZEXT of this TRUNC is already elided
-                     * expecting our mask, keep the mask. */
+                     * expecting our mask, keep the mask.  Any ZEXT/SEXT
+                     * use at all also keeps the mask: elision forwards
+                     * the source register only to the adjacent store,
+                     * while a later ZEXT (possibly in a join/exit block)
+                     * reads gp_home(trunc_dst), which elision leaves
+                     * unwritten (pr68506 x = (uchar)(i|r) read garbage). */
                     int zext_elided = 0;
-                    if (raw_uses[ex->dst] == 1) {
-                        for (size_t ui = 0; ui < fn->insts.len; ui++) {
-                            const IRInst *u = &fn->insts.data[ui];
-                            if (u->op == IR_ZEXT && u->a == ex->dst
-                                && mask_nop[ui]) {
-                                zext_elided = 1;
-                                break;
-                            }
-                        }
+                    for (size_t ui = 0; ui < fn->insts.len && !zext_elided; ui++) {
+                        const IRInst *u = &fn->insts.data[ui];
+                        if ((u->op == IR_ZEXT || u->op == IR_SEXT)
+                            && u->a == ex->dst)
+                            zext_elided = 1;
                     }
                     if ((ex->width == 1 || ex->width == 2)
                         && (int)ex->imm != ex->width
@@ -16375,7 +16376,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                 }
                 if (!already) {
-                    int ahome = gp_home(ra, inst->a);
+                    /* A mask_nop TRUNC source is forwarded in its own
+                     * source register (trunc_fwd), not its RA home:
+                     * read the forward register or movzx reads a home
+                     * that was never written (pr68506 x = (uchar)(i|r)
+                     * zero-extended from an unrelated register). */
+                    int ahome = (inst->a == trunc_fwd_v
+                                 && trunc_fwd_reg >= 0)
+                                    ? trunc_fwd_reg
+                                    : gp_home(ra, inst->a);
                     if (ahome >= 0) {
                         if (inst->op == IR_SEXT)
                             emit_movsx_rr(&out->text, target, ahome, src_w);
