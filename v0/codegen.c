@@ -11000,15 +11000,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             || fn->insts.data[ssa_def[ex->a]].op == IR_GE))
                         continue;
                     int zext_elided = 0;
-                    if (raw_uses[ex->dst] == 1) {
-                        for (size_t ui = 0; ui < fn->insts.len; ui++) {
-                            const IRInst *u = &fn->insts.data[ui];
-                            if (u->op == IR_ZEXT && u->a == ex->dst
-                                && mask_nop[ui]) {
-                                zext_elided = 1;
-                                break;
-                            }
-                        }
+                    for (size_t ui = 0; ui < fn->insts.len && !zext_elided; ui++) {
+                        const IRInst *u = &fn->insts.data[ui];
+                        if ((u->op == IR_ZEXT || u->op == IR_SEXT)
+                            && u->a == ex->dst)
+                            zext_elided = 1;
                     }
                     if ((ex->width == 1 || ex->width == 2)
                         && (int)ex->imm != ex->width
@@ -15242,7 +15238,10 @@ int add_r;
                     }
                 }
                 if (!already) {
-                    int ahome = gp_home(ra, inst->a);
+                    int ahome = (inst->a == trunc_fwd_v
+                                 && trunc_fwd_reg >= 0)
+                                    ? trunc_fwd_reg
+                                    : gp_home(ra, inst->a);
                     if (ahome >= 0) {
                         if (inst->op == IR_SEXT)
                             emit_movsx_rr(&out->text, target, ahome, src_w);
