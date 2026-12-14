@@ -1845,7 +1845,6 @@ static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
             if (!only_c) adj_to_const = 0;
         }
         if (ptr >= 0 && ptr < fn->next_value_id
-            && !ra_is_gaddr(fn, def, ptr)
             && (!ra_is_stack_base(fn, def, ptr, 0)
                 || ra_addr_base_align(fn, def, ptr, 0) >= 32)) {
             if (n < cap) extra[n++] = ptr;
