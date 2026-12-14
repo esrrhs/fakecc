@@ -2284,6 +2284,7 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                     }
                     if (bd->op != IR_PARAM || bd->force_stack) continue;
                     int only_call = 1;
+                    int call_sites = 0;
                     for (size_t ui = 0; ui < fn->insts.len && only_call; ui++) {
                         const IRInst *u = &fn->insts.data[ui];
                         if ((u->op == IR_CALL || u->op == IR_ASM)
@@ -2293,7 +2294,10 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                                 if (u->call_args[k] == ad->dst) {
                                     hit = 1; break;
                                 }
-                            if (hit) continue;
+                            if (hit) {
+                                if (++call_sites > 1) only_call = 0;
+                                continue;
+                            }
                         }
                         if (u->op == IR_LABEL || u->op == IR_BR) continue;
                         if (u->op != IR_ADDR && u->a == ad->dst) only_call = 0;
