@@ -11808,6 +11808,11 @@ static int opt_fold_ro_load(const IRModule *ir, IRFunction *fn) {
         IRInst *in = &fn->insts.data[i];
         if (in->op != IR_LOAD_PTR && in->op != IR_LOAD) continue;
         if (in->is_volatile || in->is_float) continue;
+        /* A float-class load folds its bits into an integer CONST whose
+         * value metadata still says float: XMM RA homes it but the CONST
+         * materializes in a GP register, leaving the XMM home undefined
+         * (rintf TWO23 compare read a clobbered xmm1).  Skip those. */
+        if (in->dst >= 0 && opt_val_float(fn, in->dst)) continue;
         int w = in->width;
         if (w != 1 && w != 2 && w != 4) continue;
         const char *name = NULL;
@@ -11987,6 +11992,11 @@ static int opt_fold_imm_static_load(const IRModule *ir, IRFunction *fn) {
         IRInst *in = &fn->insts.data[i];
         if (in->op != IR_LOAD_PTR && in->op != IR_LOAD) continue;
         if (in->is_volatile || in->is_float) continue;
+        /* A float-class load folds its bits into an integer CONST whose
+         * value metadata still says float: XMM RA homes it but the CONST
+         * materializes in a GP register, leaving the XMM home undefined
+         * (rintf TWO23 compare read a clobbered xmm1).  Skip those. */
+        if (in->dst >= 0 && opt_val_float(fn, in->dst)) continue;
         int w = in->width;
         if (w != 1 && w != 2 && w != 4) continue;
         const char *name = NULL;
