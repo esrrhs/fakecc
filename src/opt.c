@@ -16992,7 +16992,24 @@ static int opt_ivopts(IRFunction *fn) {
                     for (int c = 0; c < ncc; c++)
                         if (ccmp[c] == i) { is_cmp = 1; break; }
                     if (is_cmp) continue;
-                    if (in->op == IR_COPY && in->a == civ) continue;
+                    /* A COPY of the IV propagates its unscaled value to
+                     * the copy destination, whose later uses expect the
+                     * original IV (a64_mov_imm64's `first = i` feeding
+                     * the movz halfword index).  Count it as a coeff-1
+                     * use so the GCD collapses to 1 and scaling is
+                     * refused; only the latch self-copy (dst == civ)
+                     * is exempt. */
+                    if (in->op == IR_COPY && in->a == civ) {
+                        if (in->dst == civ) continue;
+                        if (nuse >= 16) { safe = 0; break; }
+                        uses[nuse].kind = U_MUL;
+                        uses[nuse].i0 = i;
+                        uses[nuse].i1 = i;
+                        uses[nuse].coeff = 1;
+                        uses[nuse].mask = 0;
+                        nuse++;
+                        continue;
+                    }
 
                     if (in->op == IR_MUL && !in->is_float) {
                         int64_t sc = 0;
