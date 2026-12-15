@@ -18288,6 +18288,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         REG_R10, REG_R8, REG_R9
                     };
                     int nargs = inst->call_nargs;
+                    int win_syscall = (target_current()->os == TOS_WINDOWS);
+                    /* On Windows rdi/rsi are callee-saved, so RA may home a
+                     * value live across this call there (ftell's FILE*).
+                     * The pop dance below writes rdi/rsi with syscall
+                     * args; preserve them around the whole sequence. */
+                    if (win_syscall && nargs > 1) {
+                        emit_push_r(&out->text, REG_RDI);
+                        emit_push_r(&out->text, REG_RSI);
+                    }
                     /* Push args in reverse order */
                     for (int k = 0; k < nargs; k++) {
                         ensure_reg(&out->text, inst->call_args[k], REG_RCX, ra);
@@ -18297,7 +18306,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     for (int k = nargs - 1; k >= 0; k--) {
                         emit_pop_r(&out->text, SYS_ARG_REGS[k]);
                     }
-                    if (target_current()->os == TOS_WINDOWS) {
+                    if (win_syscall) {
                         /* Linux `syscall` is not the Windows ABI.  The PE
                          * linker defines __fakecc_win_syscall, which reads
                          * these same registers and calls kernel32. */
@@ -18306,6 +18315,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         if (esym < 0)
                             esym = emit_module_add_undefined(out, "__fakecc_win_syscall");
                         emit_module_add_reloc(out, patch, R_X86_64_PLT32, esym, -4);
+                        if (nargs > 1) {
+                            emit_pop_r(&out->text, REG_RSI);
+                            emit_pop_r(&out->text, REG_RDI);
+                        }
                     } else {
                         /* Emit `syscall` — 0F 05 */
                         emit_byte(&out->text, 0x0F);
