@@ -10872,7 +10872,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 continue;
             mask_nop[uj] = 1;
         }
-        {
+        if (g_codegen_o1_mode) {
             int *dem = xmalloc((size_t)nvals_f * sizeof(int));
             runtime.memset(dem, 0, (size_t)nvals_f * sizeof(int));
             for (int pass = 0; pass < 8; pass++) {
@@ -10992,6 +10992,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 if (!changed) break;
             }
+            char *has_zs_use = xmalloc((size_t)(nvals_f > 0 ? nvals_f : 1));
+            runtime.memset(has_zs_use, 0, (size_t)(nvals_f > 0 ? nvals_f : 1));
+            for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                const IRInst *u = &fn->insts.data[uj];
+                if ((u->op == IR_ZEXT || u->op == IR_SEXT)
+                    && u->a >= 0 && u->a < nvals_f)
+                    has_zs_use[u->a] = 1;
+            }
             for (size_t uj = 0; uj < fn->insts.len; uj++) {
                 if (skip_body[uj] || fused_skip[uj] || mask_nop[uj]) continue;
                 const IRInst *ex = &fn->insts.data[uj];
@@ -11021,19 +11029,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             || fn->insts.data[ssa_def[ex->a]].op == IR_GT
                             || fn->insts.data[ssa_def[ex->a]].op == IR_GE))
                         continue;
-                    int zext_elided = 0;
-                    for (size_t ui = 0; ui < fn->insts.len && !zext_elided; ui++) {
-                        const IRInst *u = &fn->insts.data[ui];
-                        if ((u->op == IR_ZEXT || u->op == IR_SEXT)
-                            && u->a == ex->dst)
-                            zext_elided = 1;
-                    }
+                    int zext_elided = has_zs_use[ex->dst];
                     if ((ex->width == 1 || ex->width == 2)
                         && (int)ex->imm != ex->width
                         && dem[ex->dst] <= ex->width && !zext_elided)
                         mask_nop[uj] = 1;
                 }
             }
+            runtime.free(has_zs_use);
             runtime.free(dem);
         }
         char *mem_rmw = xmalloc(ninst_f ? ninst_f : 1);
