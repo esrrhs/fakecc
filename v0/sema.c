@@ -3823,7 +3823,28 @@ static int init_list_slot_pos(const Type *target, const StructDef *sd,
     (void)N;
     return pos;
 }
+static int g_init_list_depth = 0;
+static int init_list_depth_exceeded(SourceLoc loc) {
+    if (g_init_list_depth < 256) return 0;
+    die_at(loc.file, loc.line, loc.col,
+           "initializer nesting too deep (limit %d)", 256);
+    return 1;
+}
+static void overlay_init_list_impl(Type *target, Expr *dst, Expr *src, SourceLoc loc);
+static void normalize_init_list_impl(Type *target, Expr *list, SourceLoc loc, int is_nested);
 static void overlay_init_list(Type *target, Expr *dst, Expr *src, SourceLoc loc) {
+    if (init_list_depth_exceeded(loc)) return;
+    g_init_list_depth++;
+    overlay_init_list_impl(target, dst, src, loc);
+    g_init_list_depth--;
+}
+static void normalize_init_list(Type *target, Expr *list, SourceLoc loc, int is_nested) {
+    if (init_list_depth_exceeded(loc)) return;
+    g_init_list_depth++;
+    normalize_init_list_impl(target, list, loc, is_nested);
+    g_init_list_depth--;
+}
+static void overlay_init_list_impl(Type *target, Expr *dst, Expr *src, SourceLoc loc) {
     if (!dst || !src || dst->kind != EX_INIT_LIST || src->kind != EX_INIT_LIST)
         return;
     int n = src->u.init_list.num_elements;
@@ -3876,7 +3897,7 @@ static void overlay_init_list(Type *target, Expr *dst, Expr *src, SourceLoc loc)
         }
     }
 }
-static void normalize_init_list(Type *target, Expr *list, SourceLoc loc, int is_nested) {
+static void normalize_init_list_impl(Type *target, Expr *list, SourceLoc loc, int is_nested) {
     if (fakecc_had_error()) return;
     int n = list->u.init_list.num_elements;
     if (target->kind == TY_ARRAY && target->length < 0 && !target->vla_dim) {

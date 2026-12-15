@@ -3423,9 +3423,43 @@ static int init_list_slot_pos(const Type *target, const StructDef *sd,
     return pos;
 }
 
+/* Initializer normalization walks the target type, not just the braces: with
+ * brace elision a scalar is wrapped and descended into, so an ill-formed
+ * by-value recursive member (a union/struct containing itself, or mutual
+ * recursion) makes normalize_init_list / overlay_init_list recurse without
+ * ever consuming more input until the C stack overflows.  Valid programs
+ * cannot nest aggregate subobjects anywhere near this deep, so bound the
+ * walk and diagnose instead. */
+#define INIT_LIST_MAX_DEPTH 256
+static int g_init_list_depth = 0;
+
+static int init_list_depth_exceeded(SourceLoc loc) {
+    if (g_init_list_depth < INIT_LIST_MAX_DEPTH) return 0;
+    die_at(loc.file, loc.line, loc.col,
+           "initializer nesting too deep (limit %d)", INIT_LIST_MAX_DEPTH);
+    return 1;
+}
+
+static void overlay_init_list_impl(Type *target, Expr *dst, Expr *src, SourceLoc loc);
+static void normalize_init_list_impl(Type *target, Expr *list, SourceLoc loc, int is_nested);
+
+static void overlay_init_list(Type *target, Expr *dst, Expr *src, SourceLoc loc) {
+    if (init_list_depth_exceeded(loc)) return;
+    g_init_list_depth++;
+    overlay_init_list_impl(target, dst, src, loc);
+    g_init_list_depth--;
+}
+
+static void normalize_init_list(Type *target, Expr *list, SourceLoc loc, int is_nested) {
+    if (init_list_depth_exceeded(loc)) return;
+    g_init_list_depth++;
+    normalize_init_list_impl(target, list, loc, is_nested);
+    g_init_list_depth--;
+}
+
 /* Overlay `src` onto an already-expanded positional `dst` so a later nested
  * designator (`.i.b = 7` after `.i = {1,2}`) updates only the named subobject. */
-static void overlay_init_list(Type *target, Expr *dst, Expr *src, SourceLoc loc) {
+static void overlay_init_list_impl(Type *target, Expr *dst, Expr *src, SourceLoc loc) {
     if (!dst || !src || dst->kind != EX_INIT_LIST || src->kind != EX_INIT_LIST)
         return;
     int n = src->u.init_list.num_elements;
@@ -3479,7 +3513,7 @@ static void overlay_init_list(Type *target, Expr *dst, Expr *src, SourceLoc loc)
     }
 }
 
-static void normalize_init_list(Type *target, Expr *list, SourceLoc loc, int is_nested) {
+static void normalize_init_list_impl(Type *target, Expr *list, SourceLoc loc, int is_nested) {
     if (fakecc_had_error()) return;
     int n = list->u.init_list.num_elements;
     /* 1. Infer array length for an empty `[]` declarator. */
