@@ -12250,6 +12250,7 @@ static int opt_ivopts(IRFunction *fn) {
                 int safe = 1;
                 for (size_t i = 0; i < fn->insts.len && safe; i++) {
                     IRInst *sh = &fn->insts.data[i];
+                    if (cw != 4) continue;
                     if (sh->op != IR_SHR || sh->is_float || !sh->is_unsigned)
                         continue;
                     if (sh->dst < 0 || def_cnt[sh->dst] != 1) continue;
@@ -12493,24 +12494,49 @@ int64_t new_bound;
                     } else if (uses[u].kind == U_SHLSHR) {
                         size_t si = uses[u].i0;
                         size_t ri = uses[u].i1;
+                        int64_t nc = uses[u].coeff / G;
                         IRValue kc = o1_insert_const(fn, uses[u].mask, cw, 1,
                                                      fn->insts.data[si].loc, si);
                         ri++;
-                        IRInst *sl = &fn->insts.data[si + 1];
-                        sl->op = IR_BAND;
-                        sl->a = civ;
-                        sl->b = kc;
-                        sl->imm = 0;
-                        sl->is_unsigned = 1;
-                        IRInst *sr = &fn->insts.data[ri];
-                        if (sr->op == IR_SHR) {
-                            sr->op = IR_COPY;
-                            sr->b = -1;
+                        if (nc > 1) {
+                            IRValue kc_nc = o1_insert_const(
+                                fn, nc, cw, cuns,
+                                fn->insts.data[si + 1].loc, si + 1);
+                            ri++;
+                            IRInst *sl = &fn->insts.data[si + 2];
+                            sl->op = IR_MUL;
+                            sl->a = civ;
+                            sl->b = kc_nc;
+                            sl->imm = 0;
+                            IRInst *sr = &fn->insts.data[ri];
+                            sr->op = IR_BAND;
+                            sr->a = sl->dst;
+                            sr->b = kc;
                             sr->imm = 0;
-                        }
-                        for (int v = u + 1; v < nuse; v++) {
-                            if (uses[v].i0 >= si) uses[v].i0++;
-                            if (uses[v].i1 >= si) uses[v].i1++;
+                            sr->is_unsigned = 1;
+                            for (int v = u + 1; v < nuse; v++) {
+                                if (uses[v].i0 >= si) uses[v].i0++;
+                                if (uses[v].i1 >= si) uses[v].i1++;
+                                if (uses[v].i0 >= si + 1) uses[v].i0++;
+                                if (uses[v].i1 >= si + 1) uses[v].i1++;
+                            }
+                        } else {
+                            IRInst *sl = &fn->insts.data[si + 1];
+                            sl->op = IR_BAND;
+                            sl->a = civ;
+                            sl->b = kc;
+                            sl->imm = 0;
+                            sl->is_unsigned = 1;
+                            IRInst *sr = &fn->insts.data[ri];
+                            if (sr->op == IR_SHR) {
+                                sr->op = IR_COPY;
+                                sr->b = -1;
+                                sr->imm = 0;
+                            }
+                            for (int v = u + 1; v < nuse; v++) {
+                                if (uses[v].i0 >= si) uses[v].i0++;
+                                if (uses[v].i1 >= si) uses[v].i1++;
+                            }
                         }
                     }
                 }
