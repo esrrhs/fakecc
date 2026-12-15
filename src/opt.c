@@ -16824,7 +16824,7 @@ static int opt_ivopts(IRFunction *fn) {
             }
 
             /* (1) Rewrite MUL((iv+C), A) / MUL(iv, A) via secondary. */
-            if (pri >= 0 && sec >= 0) {
+            if (0 && pri >= 0 && sec >= 0) {
                 IRValue piv = ivs[pri].iv;
                 IRValue siv = ivs[sec].iv;
                 int64_t A = ivs[sec].step;
