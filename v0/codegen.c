@@ -17048,6 +17048,11 @@ int add_r;
                         REG_R10, REG_R8, REG_R9
                     };
                     int nargs = inst->call_nargs;
+                    int win_syscall = (target_current()->os == TOS_WINDOWS);
+                    if (win_syscall && nargs > 1) {
+                        emit_push_r(&out->text, REG_RDI);
+                        emit_push_r(&out->text, REG_RSI);
+                    }
                     for (int k = 0; k < nargs; k++) {
                         ensure_reg(&out->text, inst->call_args[k], REG_RCX, ra);
                         emit_push_r(&out->text, REG_RCX);
@@ -17055,12 +17060,16 @@ int add_r;
                     for (int k = nargs - 1; k >= 0; k--) {
                         emit_pop_r(&out->text, SYS_ARG_REGS[k]);
                     }
-                    if (target_current()->os == TOS_WINDOWS) {
+                    if (win_syscall) {
                         size_t patch = emit_call_rel32(&out->text);
                         int esym = emit_module_find_symbol(out, "__fakecc_win_syscall");
                         if (esym < 0)
                             esym = emit_module_add_undefined(out, "__fakecc_win_syscall");
                         emit_module_add_reloc(out, patch, 4, esym, -4);
+                        if (nargs > 1) {
+                            emit_pop_r(&out->text, REG_RSI);
+                            emit_pop_r(&out->text, REG_RDI);
+                        }
                     } else {
                         emit_byte(&out->text, 0x0F);
                         emit_byte(&out->text, 0x05);
