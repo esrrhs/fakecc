@@ -11472,8 +11472,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
          * every later use only reads bits the source already has in place
          * (opt_test_mem_byte fill: `(unsigned char)(0xa5u ^ (unsigned char)i)`
          * is byte xor + byte store — gcc keeps no movzx).  Width-4 ZEXT is
-         * intentionally not covered (fuzz seed 167). */
-        {
+         * intentionally not covered (fuzz seed 167).  O1 only: the
+         * analysis is O(n) passes plus per-TRUNC use scans, which showed
+         * up directly in -O0 self-host compile time. */
+        if (g_codegen_o1_mode) {
             int *dem = xmalloc((size_t)nvals_f * sizeof(int));
             memset(dem, 0, (size_t)nvals_f * sizeof(int));
             for (int pass = 0; pass < 8; pass++) {
@@ -11595,6 +11597,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 if (!changed) break;
             }
+            /* Values consumed by any ZEXT/SEXT (precomputed once; the
+             * per-TRUNC rescan was O(n^2) on large functions). */
+            char *has_zs_use = xmalloc((size_t)(nvals_f > 0 ? nvals_f : 1));
+            memset(has_zs_use, 0, (size_t)(nvals_f > 0 ? nvals_f : 1));
+            for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                const IRInst *u = &fn->insts.data[uj];
+                if ((u->op == IR_ZEXT || u->op == IR_SEXT)
+                    && u->a >= 0 && u->a < nvals_f)
+                    has_zs_use[u->a] = 1;
+            }
             for (size_t uj = 0; uj < fn->insts.len; uj++) {
                 if (skip_body[uj] || fused_skip[uj] || mask_nop[uj]) continue;
                 const IRInst *ex = &fn->insts.data[uj];
@@ -11638,19 +11650,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * while a later ZEXT (possibly in a join/exit block)
                      * reads gp_home(trunc_dst), which elision leaves
                      * unwritten (pr68506 x = (uchar)(i|r) read garbage). */
-                    int zext_elided = 0;
-                    for (size_t ui = 0; ui < fn->insts.len && !zext_elided; ui++) {
-                        const IRInst *u = &fn->insts.data[ui];
-                        if ((u->op == IR_ZEXT || u->op == IR_SEXT)
-                            && u->a == ex->dst)
-                            zext_elided = 1;
-                    }
+                    int zext_elided = has_zs_use[ex->dst];
                     if ((ex->width == 1 || ex->width == 2)
                         && (int)ex->imm != ex->width
                         && dem[ex->dst] <= ex->width && !zext_elided)
                         mask_nop[uj] = 1;
                 }
             }
+            free(has_zs_use);
             free(dem);
         }
         /* x = x + imm / x = x ^ y into a folded stack slot → addl/xorl mem. */
