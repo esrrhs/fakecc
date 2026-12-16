@@ -3402,7 +3402,16 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                             else dropped = 1;
                         }
                         nslots = w2;
+                        /* A clobbering call still invalidates load-phi
+                         * forwarding in this block (phi candidates come
+                         * from predecessor end-slots, not just slots
+                         * tracked here): mem_killed must be set even
+                         * when nothing tracked was dropped (pr34768:
+                         * retaining nothing but leaving mem_killed=0
+                         * let a phi forward a pre-call load of x across
+                         * an indirect call that writes it). */
                         if (dropped) mem_killed = 1;
+                        mem_killed = 1;
                     } else {
                         nslots = 0;
                         mem_killed = 1;

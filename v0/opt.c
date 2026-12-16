@@ -4388,6 +4388,7 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                         }
                         nslots = w2;
                         if (dropped) mem_killed = 1;
+                        mem_killed = 1;
                     } else {
                         nslots = 0;
                         mem_killed = 1;
