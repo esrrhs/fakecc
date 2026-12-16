@@ -2983,35 +2983,13 @@ static void i128_shr(IRFunction *fn, IRValue dst, IRValue a, IRValue n8,
 
 static void i128_divmod(IRFunction *fn, IRValue qdst, IRValue rdst,
                        IRValue n, IRValue d, int is_unsigned, SourceLoc loc) {
-    IRValue nsign = i64imm(fn, 0, loc);
-    IRValue dsign = i64imm(fn, 0, loc);
-    IRValue nabs = i128_alloc(fn, loc);
-    IRValue dabs = i128_alloc(fn, loc);
-    emit_struct_copy(fn, nabs, n, 16, loc);
-    emit_struct_copy(fn, dabs, d, 16, loc);
-    if (!is_unsigned) {
-        IRValue nlo, nhi;
-        i128_load2(fn, n, &nlo, &nhi, loc);
-        nsign = emit_bin_w(fn, IR_LT, nhi, i64imm(fn, 0, loc), 8, 0, loc);
-        int Ln = new_label(fn), Lafter = new_label(fn);
-        emit_cbr(fn, nsign, Ln, Lafter, loc);
-        emit_label(fn, Ln, loc);
-        i128_neg(fn, nabs, n, loc);
-        emit_br(fn, Lafter, loc);
-        emit_label(fn, Lafter, loc);
-        IRValue dlo, dhi;
-        i128_load2(fn, d, &dlo, &dhi, loc);
-        dsign = emit_bin_w(fn, IR_LT, dhi, i64imm(fn, 0, loc), 8, 0, loc);
-        int Ld = new_label(fn), Lafterd = new_label(fn);
-        emit_cbr(fn, dsign, Ld, Lafterd, loc);
-        emit_label(fn, Ld, loc);
-        i128_neg(fn, dabs, d, loc);
-        emit_br(fn, Lafterd, loc);
-        emit_label(fn, Lafterd, loc);
-    }
+    /* One runtime call handles signs + magnitudes (libgcc __divti3
+     * shape); the old inline expansion duplicated negations and
+     * branches around __fakecc_udivmodti4. */
     IRValue nlo, nhi, dlo, dhi;
-    i128_load2(fn, nabs, &nlo, &nhi, loc);
-    i128_load2(fn, dabs, &dlo, &dhi, loc);
+    i128_load2(fn, n, &nlo, &nhi, loc);
+    i128_load2(fn, d, &dlo, &dhi, loc);
+    IRValue uns = i64imm(fn, is_unsigned ? 1 : 0, loc);
     IRValue qlo_s = emit_alloca(fn, 8, 8, 1, loc);
     IRValue qhi_s = emit_alloca(fn, 8, 8, 1, loc);
     IRValue rlo_s = emit_alloca(fn, 8, 8, 1, loc);
@@ -3029,17 +3007,19 @@ static void i128_divmod(IRFunction *fn, IRValue qdst, IRValue rdst,
     inst.a = -1;
     inst.b = -1;
     inst.loc = loc;
-    inst.call_name = xstrdup("__fakecc_udivmodti4");
+    inst.call_name = xstrdup("__fakecc_divmodti4");
     inst.call_callee = -1;
-    ir_call_reserve_args(&inst, 8);
+    ir_call_reserve_args(&inst, 9);
     inst.call_args[0] = nlo;
     inst.call_args[1] = nhi;
     inst.call_args[2] = dlo;
     inst.call_args[3] = dhi;
-    inst.call_args[4] = qlo_p;
-    inst.call_args[5] = qhi_p;
-    inst.call_args[6] = rlo_p;
-    inst.call_args[7] = rhi_p;
+    inst.call_args[4] = uns;
+    inst.call_args[5] = qlo_p;
+    inst.call_args[6] = qhi_p;
+    inst.call_args[7] = rlo_p;
+    inst.call_args[8] = rhi_p;
+    inst.call_nargs = 9;
     ir_inst_array_push(&fn->insts, inst);
     IRValue qlo = new_value(fn);
     emit_inst_w(fn, IR_LOAD_PTR, qlo, qlo_p, -1, 0, 8, 1, loc);
@@ -3051,21 +3031,6 @@ static void i128_divmod(IRFunction *fn, IRValue qdst, IRValue rdst,
     emit_inst_w(fn, IR_LOAD_PTR, rhi, rhi_p, -1, 0, 8, 1, loc);
     i128_store2(fn, qdst, qlo, qhi, loc);
     i128_store2(fn, rdst, rlo, rhi, loc);
-    if (!is_unsigned) {
-        IRValue qneg = emit_bin_w(fn, IR_NE, nsign, dsign, 4, 0, loc);
-        int Lqn = new_label(fn), Laq = new_label(fn);
-        emit_cbr(fn, qneg, Lqn, Laq, loc);
-        emit_label(fn, Lqn, loc);
-        i128_neg(fn, qdst, qdst, loc);
-        emit_br(fn, Laq, loc);
-        emit_label(fn, Laq, loc);
-        int Lrn = new_label(fn), Lar = new_label(fn);
-        emit_cbr(fn, nsign, Lrn, Lar, loc);
-        emit_label(fn, Lrn, loc);
-        i128_neg(fn, rdst, rdst, loc);
-        emit_br(fn, Lar, loc);
-        emit_label(fn, Lar, loc);
-    }
 }
 
 static IRValue i128_cmp(IRFunction *fn, BinOp op, IRValue a, IRValue b,
@@ -13421,6 +13386,28 @@ static void lower_init_list(IRFunction *fn, IRSymTable *st, IRValue base,
         coerced = (rw == sw) ? rv : convert_numeric(fn, rv, rw, sw, su, 1, loc);
     else
         coerced = coerce(fn, rv, rw, ru, sw, su, loc);
+    if (sw == 16 && !df) {
+        /* __int128 element: a width-16 STORE_PTR only stores the low
+         * eightbyte in codegen, losing hi.  Split into lo/hi stores.
+         * i128-typed elements are addr-valued (load2); small scalar
+         * literals sign/zero-extend from the scalar value. */
+        IRValue lo8, hi8;
+        if (type_is_i128(e->type)) {
+            i128_load2(fn, rv, &lo8, &hi8, loc);
+        } else {
+            lo8 = coerce(fn, rv, rw, ru, 8, su, loc);
+            if (su) {
+                hi8 = new_value(fn);
+                emit_inst_w(fn, IR_CONST, hi8, -1, -1, 0, 8, 1, loc);
+            } else {
+                IRValue c63 = new_value(fn);
+                emit_inst_w(fn, IR_CONST, c63, -1, -1, 63, 8, 1, loc);
+                hi8 = emit_bin_w(fn, IR_SHR, lo8, c63, 8, 0, loc);
+            }
+        }
+        i128_store2(fn, base, lo8, hi8, loc);
+        return;
+    }
     emit_inst_w(fn, IR_STORE_PTR, -1, base, coerced, 0, sw, su, loc);
     if (df) fn->insts.data[fn->insts.len - 1].is_float = 1;
 }
