@@ -1212,6 +1212,23 @@ static void emit_sub_rsp_imm32(Buffer *b, int32_t imm) {
     }
 }
 
+/* add $imm, %rsp via lea — preserves flags (defer-pop flush before CBR). */
+static void emit_lea_add_rsp_imm32(Buffer *b, int32_t imm) {
+    if (imm == 0) return;
+    curr_rsp_delta -= imm;
+    emit_rex_w(b);
+    emit_byte(b, 0x8D); /* lea */
+    if (imm >= -128 && imm <= 127) {
+        emit_byte(b, 0x64); /* mod=01 reg=rsp rm=SIB */
+        emit_byte(b, 0x24); /* SIB: scale0 indexnone base=rsp */
+        emit_byte(b, (uint8_t)imm);
+    } else {
+        emit_byte(b, 0xA4); /* mod=10 reg=rsp rm=SIB */
+        emit_byte(b, 0x24);
+        emit_int32(b, imm);
+    }
+}
+
 /* add $imm, %rsp */
 static void emit_add_rsp_imm32(Buffer *b, int32_t imm) {
     if (imm == 0) return;
@@ -16944,6 +16961,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_JMP_PTR: {
+                /* defer-pop: flush at CFG boundary so omit-fp offsets stay valid */
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
+
                 x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 /* goto *ptr — emit `jmp *r11` (FF /4 with ModRM 0xE3).
                  * We load the pointer into R11 first. */
@@ -16956,6 +16979,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_BR_TABLE: {
+                /* defer-pop: flush at CFG boundary so omit-fp offsets stay valid */
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
+
                 x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 /* Dense switch: bounds already checked.  Emit
                  *   lea rdx, table(%rip)
@@ -18462,6 +18491,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_LABEL: {
+                /* defer-pop: flush at CFG boundary so omit-fp offsets stay valid */
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
+
                 trunc_fwd_v = -1;
                 /* Keep residency only at loop headers (backedge targets).
                  * Other joins flush so diamond/abs paths stay in sync. */
@@ -18480,6 +18515,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_BR: {
+                /* defer-pop: flush at CFG boundary so omit-fp offsets stay valid */
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
+
                 if (x87.depth > 0) {
                     int br_lab = (int)inst->imm;
                     int br_back = (br_lab >= 0 && br_lab < nlabels
@@ -18511,6 +18552,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_CBR: {
+                /* defer-pop: flush at CFG boundary so omit-fp offsets stay valid */
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
+
                 /* CBR: a = cond, imm = true_label, b = false_label.
                  * LD residency: keep x87 across backedge / header fall-through;
                  * flush only on the exit edge (inline or out-of-line stub).
@@ -19988,6 +20035,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 int need_pad = 0;
                 int call_out = 0;
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 int aligned_call = (!is_win && max_al >= 32 && n_stack > 0);
                 int stack_bytes = n_stack * 8;
                 int win_total_bytes = 0;
@@ -20514,8 +20565,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
 
                 /* Tear down stack args + padding. */
                 if (is_win) {
+                    if (deferred_rsp_cleanup > 0) {
+                        emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                        deferred_rsp_cleanup = 0;
+                    }
                     if (win_total_bytes > 0) emit_add_rsp_imm32(&out->text, win_total_bytes);
                 } else if (aligned_call) {
+                    if (deferred_rsp_cleanup > 0) {
+                        curr_rsp_delta -= deferred_rsp_cleanup;
+                        deferred_rsp_cleanup = 0;
+                    }
                     if (fn->has_dyn_alloca)
                         emit_load_spill(&out->text, REG_RSP,
                                         aligned_call_saved_sp_rbp_off);
@@ -20523,14 +20582,21 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         emit_lea_rbp(&out->text, REG_RSP, -frame_down);
                 } else {
                     int cleanup = call_out;
-                    /* defer-pop left disabled: deferring across calls broke
-                     * bootstrap rsp accounting. Keep the hook variable and
-                     * always pop immediately (still correct). */
                     if (deferred_rsp_cleanup) {
                         cleanup += deferred_rsp_cleanup;
                         deferred_rsp_cleanup = 0;
                     }
-                    if (cleanup > 0) emit_add_rsp_imm32(&out->text, cleanup);
+                    /* gcc -fdefer-pop: delay add %rsp across straight-line
+                     * ops in the same block.  Must flush at labels/branches
+                     * (below) — deferred state is emission-order, and
+                     * omit-fp offsets bake curr_rsp_delta; crossing a CFG
+                     * merge with a live defer mismatches runtime rsp. */
+                    if (g_codegen_o1_mode && cleanup > 0
+                        && !fn->has_dyn_alloca) {
+                        deferred_rsp_cleanup = cleanup;
+                    } else if (cleanup > 0) {
+                        emit_add_rsp_imm32(&out->text, cleanup);
+                    }
                 }
 
                 if (inst->x87_pair && inst->a >= 0) {
@@ -20678,6 +20744,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_RETURN: {
+                /* defer-pop: flush at CFG boundary so omit-fp offsets stay valid */
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 /* Naked: compiler must not inject epilogue/ret — the asm body
                  * owns control flow (jmp/iretq/sysretq/ret). */
                 if (fn->is_naked) break;
@@ -20776,7 +20847,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     emit_byte(&out->text, 0xC3);
                 else {
                     if (deferred_rsp_cleanup > 0) {
-                        emit_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                        emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
                         deferred_rsp_cleanup = 0;
                     }
                     if (share_epi && !((int)j == last_ret && !needs_ret)) {
@@ -21684,7 +21755,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (share_epi && epi_off == (size_t)-1)
                 epi_off = out->text.len;
             if (deferred_rsp_cleanup > 0) {
-                emit_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
                 deferred_rsp_cleanup = 0;
             }
             emit_epilogue(&out->text, prologue_stack, cs_used, fn->has_dyn_alloca, omit_fp);

@@ -2290,6 +2290,21 @@ static void emit_sub_rsp_imm32(Buffer *b, int32_t imm) {
         emit_int32(b, imm);
     }
 }
+static void emit_lea_add_rsp_imm32(Buffer *b, int32_t imm) {
+    if (imm == 0) return;
+    curr_rsp_delta -= imm;
+    emit_rex_w(b);
+    emit_byte(b, 0x8D);
+    if (imm >= -128 && imm <= 127) {
+        emit_byte(b, 0x64);
+        emit_byte(b, 0x24);
+        emit_byte(b, (uint8_t)imm);
+    } else {
+        emit_byte(b, 0xA4);
+        emit_byte(b, 0x24);
+        emit_int32(b, imm);
+    }
+}
 static void emit_add_rsp_imm32(Buffer *b, int32_t imm) {
     if (imm == 0) return;
     curr_rsp_delta -= imm;
@@ -15663,6 +15678,10 @@ int add_r;
                 break;
             }
             case IR_JMP_PTR: {
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 ensure_reg(&out->text, inst->a, REG_R11, ra);
                 emit_byte(&out->text, 0x41);
@@ -15671,6 +15690,10 @@ int add_r;
                 break;
             }
             case IR_BR_TABLE: {
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 int n = inst->call_nargs;
                 if (n <= 0 || !inst->call_args) {
@@ -17069,6 +17092,10 @@ int add_r;
                 break;
             }
             case IR_LABEL: {
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 trunc_fwd_v = -1;
                 int keep_lbl = (inst->imm >= 0 && inst->imm < nlabels
                                 && x87_loop_hdr && x87_loop_hdr[inst->imm]
@@ -17084,6 +17111,10 @@ int add_r;
                 break;
             }
             case IR_BR: {
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 if (x87.depth > 0) {
                     int br_lab = (int)inst->imm;
                     int br_back = (br_lab >= 0 && br_lab < nlabels
@@ -17109,6 +17140,10 @@ int add_r;
                 break;
             }
             case IR_CBR: {
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 uint8_t cc = 0x85;
                 if (alu_cbr_at[j] >= 0) {
                     const IRInst *alu = &fn->insts.data[alu_cbr_at[j]];
@@ -18435,6 +18470,10 @@ int add_r;
                 }
                 int need_pad = 0;
                 int call_out = 0;
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 int aligned_call = (!is_win && max_al >= 32 && n_stack > 0);
                 int stack_bytes = n_stack * 8;
                 int win_total_bytes = 0;
@@ -18897,8 +18936,16 @@ int add_r;
                     }
                 }
                 if (is_win) {
+                    if (deferred_rsp_cleanup > 0) {
+                        emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                        deferred_rsp_cleanup = 0;
+                    }
                     if (win_total_bytes > 0) emit_add_rsp_imm32(&out->text, win_total_bytes);
                 } else if (aligned_call) {
+                    if (deferred_rsp_cleanup > 0) {
+                        curr_rsp_delta -= deferred_rsp_cleanup;
+                        deferred_rsp_cleanup = 0;
+                    }
                     if (fn->has_dyn_alloca)
                         emit_load_spill(&out->text, REG_RSP,
                                         aligned_call_saved_sp_rbp_off);
@@ -18910,7 +18957,12 @@ int add_r;
                         cleanup += deferred_rsp_cleanup;
                         deferred_rsp_cleanup = 0;
                     }
-                    if (cleanup > 0) emit_add_rsp_imm32(&out->text, cleanup);
+                    if (g_codegen_o1_mode && cleanup > 0
+                        && !fn->has_dyn_alloca) {
+                        deferred_rsp_cleanup = cleanup;
+                    } else if (cleanup > 0) {
+                        emit_add_rsp_imm32(&out->text, cleanup);
+                    }
                 }
                 if (inst->x87_pair && inst->a >= 0) {
                     ensure_reg(&out->text, inst->a, REG_RCX, ra);
@@ -19027,6 +19079,10 @@ int add_r;
                 break;
             }
             case IR_RETURN: {
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 if (fn->is_naked) break;
                 if (x87.depth > 0 && !(inst->a >= 0 && x87.v[0] == inst->a
                                        && value_is_ld(fn, inst->a) && !inst->x87_pair))
@@ -19109,7 +19165,7 @@ int add_r;
                     emit_byte(&out->text, 0xC3);
                 else {
                     if (deferred_rsp_cleanup > 0) {
-                        emit_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                        emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
                         deferred_rsp_cleanup = 0;
                     }
                     if (share_epi && !((int)j == last_ret && !needs_ret)) {
@@ -19890,7 +19946,7 @@ int add_r;
             if (share_epi && epi_off == (size_t)-1)
                 epi_off = out->text.len;
             if (deferred_rsp_cleanup > 0) {
-                emit_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
                 deferred_rsp_cleanup = 0;
             }
             emit_epilogue(&out->text, prologue_stack, cs_used, fn->has_dyn_alloca, omit_fp);
