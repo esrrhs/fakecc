@@ -6307,6 +6307,7 @@ static int emit_shrink_wrap_gate(Buffer *b, const IRFunction *fn, const ShrinkWr
 }
 static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7],
                             int has_dyn_alloca, int omit_fp) {
+    int saved_rsp_delta = curr_rsp_delta;
     if (has_dyn_alloca) {
         int cs_count = (cs_used[0]?1:0) + (cs_used[1]?1:0) + (cs_used[2]?1:0)
                      + (cs_used[3]?1:0) + (cs_used[4]?1:0)
@@ -6335,6 +6336,7 @@ static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7],
     if (!omit_fp)
         emit_byte(b, 0x5D);
     emit_byte(b, 0xC3);
+    curr_rsp_delta = saved_rsp_delta;
 }
 static int *codegen_build_defs(const IRFunction *fn) {
     int nv = fn->next_value_id;

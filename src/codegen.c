@@ -6156,6 +6156,13 @@ static int emit_shrink_wrap_gate(Buffer *b, const IRFunction *fn, const ShrinkWr
 
 static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7],
                             int has_dyn_alloca, int omit_fp) {
+    /* emit_add_rsp_imm32 / emit_pop_r update curr_rsp_delta.  Probability-
+     * ordered layout can place still-reachable cold blocks after a ret in
+     * the instruction stream; those blocks must keep the in-body frame
+     * delta (omit-fp rsp offs).  Without this, add/pop here shifts
+     * curr_rsp_delta by -(prologue+CS) and cold-path spills miss by that
+     * amount (opt_ipa_modref: 0x8(%rsp) vs -0x38(%rsp)). */
+    int saved_rsp_delta = curr_rsp_delta;
     if (has_dyn_alloca) {
         int cs_count = (cs_used[0]?1:0) + (cs_used[1]?1:0) + (cs_used[2]?1:0)
                      + (cs_used[3]?1:0) + (cs_used[4]?1:0)
@@ -6186,6 +6193,7 @@ static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7],
     if (!omit_fp)
         emit_byte(b, 0x5D);   /* pop %rbp */
     emit_byte(b, 0xC3);   /* ret */
+    curr_rsp_delta = saved_rsp_delta;
 }
 
 /* Def index of each SSA value, or -1. */
