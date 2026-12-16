@@ -12730,6 +12730,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         if (prologue_stack != 0)
             emit_sub_rsp_imm32(&out->text, prologue_stack);
         curr_rsp_delta = 0;
+        int deferred_rsp_cleanup = 0;
         size_t after_sub_rsp_pc = out->text.len;
         if (fn->is_variadic) {
             if (target_current()->os == TOS_WINDOWS) {
@@ -18319,8 +18320,12 @@ int add_r;
                      runtime.strcmp(inst->call_name, "__builtin_unreachable") == 0 ||
                      runtime.strcmp(inst->call_name, "trap") == 0 ||
                      runtime.strcmp(inst->call_name, "__builtin_trap") == 0)) {
-                    emit_byte(&out->text, 0x0F);
-                    emit_byte(&out->text, 0x0B);
+                    int is_trap = (runtime.strcmp(inst->call_name, "trap") == 0
+                                   || runtime.strcmp(inst->call_name, "__builtin_trap") == 0);
+                    if (is_trap || !g_codegen_o1_mode) {
+                        emit_byte(&out->text, 0x0F);
+                        emit_byte(&out->text, 0x0B);
+                    }
                     break;
                 }
                 int nargs = inst->call_nargs;
@@ -18901,6 +18906,10 @@ int add_r;
                         emit_lea_rbp(&out->text, REG_RSP, -frame_down);
                 } else {
                     int cleanup = call_out;
+                    if (deferred_rsp_cleanup) {
+                        cleanup += deferred_rsp_cleanup;
+                        deferred_rsp_cleanup = 0;
+                    }
                     if (cleanup > 0) emit_add_rsp_imm32(&out->text, cleanup);
                 }
                 if (inst->x87_pair && inst->a >= 0) {
@@ -19098,7 +19107,12 @@ int add_r;
                 rax_holder = -1;
                 if (fn->is_naked)
                     emit_byte(&out->text, 0xC3);
-                else if (share_epi && !((int)j == last_ret && !needs_ret)) {
+                else {
+                    if (deferred_rsp_cleanup > 0) {
+                        emit_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                        deferred_rsp_cleanup = 0;
+                    }
+                    if (share_epi && !((int)j == last_ret && !needs_ret)) {
                     if (n_epi_jmps >= cap_epi_jmps) {
                         cap_epi_jmps = cap_epi_jmps ? cap_epi_jmps * 2 : 8;
                         epi_jmps = xrealloc(epi_jmps, (size_t)cap_epi_jmps * sizeof(size_t));
@@ -19109,6 +19123,7 @@ int add_r;
                         epi_off = out->text.len;
                     emit_epilogue(&out->text, prologue_stack, cs_used,
                                   fn->has_dyn_alloca, omit_fp);
+                }
                 }
                 break;
             }
@@ -19874,6 +19889,10 @@ int add_r;
         if (needs_ret && !fn->is_naked) {
             if (share_epi && epi_off == (size_t)-1)
                 epi_off = out->text.len;
+            if (deferred_rsp_cleanup > 0) {
+                emit_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                deferred_rsp_cleanup = 0;
+            }
             emit_epilogue(&out->text, prologue_stack, cs_used, fn->has_dyn_alloca, omit_fp);
         }
         if (share_epi && n_epi_jmps > 0 && epi_off != (size_t)-1) {
