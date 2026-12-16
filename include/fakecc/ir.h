@@ -207,6 +207,8 @@ typedef struct {
     /* IR_LOAD / IR_LOAD_PTR: the access is volatile and must not be DCE'd.
      * IR_ASM: volatile asm (no DCE / reordering across). */
     int      is_volatile;
+    /* IR_PARAM: pointer parameter declared restrict (pta disjointness). */
+    int      is_restrict;
     /* IR_ASM only: per-operand constraint strings (length call_nargs). */
     char   **asm_constraints;
     /* IR_ASM only: comma-separated clobber list, or NULL. */

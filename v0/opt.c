@@ -154,6 +154,7 @@ struct IRInst {
     int *call_arg_nbytes;
     int alloca_bytes;
     int is_volatile;
+    int is_restrict;
     char **asm_constraints;
     char *asm_clobbers;
 };typedef struct IRInst IRInst;
@@ -4085,6 +4086,24 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
             out->base_v = d->a;
             return;
         }
+        if (d->op == IR_CALL && d->call_name && d->call_callee < 0
+            && (runtime.strcmp(d->call_name, "malloc") == 0
+                || runtime.strcmp(d->call_name, "calloc") == 0
+                || runtime.strcmp(d->call_name, "strdup") == 0
+                || runtime.strcmp(d->call_name, "strndup") == 0
+                || runtime.strcmp(d->call_name, "aligned_alloc") == 0
+                || runtime.strcmp(d->call_name, "memalign") == 0
+                || runtime.strcmp(d->call_name, "valloc") == 0
+                || runtime.strcmp(d->call_name, "pvalloc") == 0)) {
+            out->obj_kind = 3;
+            out->base_v = udef[cur];
+            return;
+        }
+        if (d->op == IR_PARAM && d->is_restrict) {
+            out->obj_kind = 4;
+            out->base_v = cur;
+            return;
+        }
         break;
     }
     out->base_v = cur;
@@ -4134,6 +4153,13 @@ static int mem_alias(const IRModule *ir, const MemKey *a, int wa,
         return 0;
     if ((a->obj_kind == 1 && b->obj_kind == 2)
         || (a->obj_kind == 2 && b->obj_kind == 1))
+        return 0;
+    if (a->obj_kind == 3 && b->obj_kind == 3 && a->base_v != b->base_v)
+        return 0;
+    if ((a->obj_kind == 3 && (b->obj_kind == 1 || b->obj_kind == 2))
+        || (b->obj_kind == 3 && (a->obj_kind == 1 || a->obj_kind == 2)))
+        return 0;
+    if (a->obj_kind == 4 && b->obj_kind == 4 && a->base_v != b->base_v)
         return 0;
     return 1;
 }
@@ -19770,11 +19796,136 @@ static int opt_allocation_dce(IRFunction *fn) {
             changed = 1;
             continue;
         }
+        if (in->op == IR_CALL && in->call_name && in->call_callee < 0
+            && in->dst >= 0 && in->dst < nv && !used[in->dst]
+            && (runtime.strcmp(in->call_name, "malloc") == 0
+                || runtime.strcmp(in->call_name, "calloc") == 0
+                || runtime.strcmp(in->call_name, "strdup") == 0
+                || runtime.strcmp(in->call_name, "strndup") == 0
+                || runtime.strcmp(in->call_name, "aligned_alloc") == 0
+                || runtime.strcmp(in->call_name, "memalign") == 0
+                || runtime.strcmp(in->call_name, "valloc") == 0
+                || runtime.strcmp(in->call_name, "pvalloc") == 0)) {
+            changed = 1;
+            continue;
+        }
         if (w != i) fn->insts.data[w] = *in;
         w++;
     }
     fn->insts.len = w;
     runtime.free(used);
+    return changed;
+}
+static int opt_dead_alloc_stores(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    const IRModule *nomod = ((void*)0);
+    int changed = 0;
+    char *drop = xmalloc(fn->insts.len);
+    runtime.memset(drop, 0, fn->insts.len);
+    char *derived = xmalloc((size_t)nv);
+    for (size_t mi = 0; mi < fn->insts.len; mi++) {
+        IRInst *mc = &fn->insts.data[mi];
+        if (mc->op != IR_CALL || !mc->call_name || mc->call_callee >= 0
+            || mc->dst < 0 || mc->dst >= nv || def_cnt[mc->dst] != 1)
+            continue;
+        if (runtime.strcmp(mc->call_name, "malloc") != 0
+            && runtime.strcmp(mc->call_name, "calloc") != 0)
+            continue;
+        runtime.memset(derived, 0, (size_t)nv);
+        derived[mc->dst] = 1;
+        int grow = 1;
+        while (grow) {
+            grow = 0;
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                IRInst *in = &fn->insts.data[i];
+                if (in->dst < 0 || in->dst >= nv || derived[in->dst]) continue;
+                if (in->op == IR_COPY && in->a >= 0 && in->a < nv && derived[in->a]) {
+                    derived[in->dst] = 1;
+                    grow = 1;
+                } else if ((in->op == IR_ADD || in->op == IR_SUB) && !in->is_float) {
+                    if ((in->a >= 0 && in->a < nv && derived[in->a])
+                        || (in->b >= 0 && in->b < nv && derived[in->b])) {
+                        derived[in->dst] = 1;
+                        grow = 1;
+                    }
+                }
+            }
+        }
+        int ok = 1, nload = 0;
+        for (size_t i = 0; i < fn->insts.len && ok; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_LOAD || in->op == IR_LOAD_PTR) {
+                if (in->a >= 0 && in->a < nv && derived[in->a]) nload++;
+                continue;
+            }
+            if (in->op == IR_STORE || in->op == IR_STORE_PTR) {
+                if (in->b >= 0 && in->b < nv && derived[in->b]) ok = 0;
+                continue;
+            }
+            if (in->op == IR_CALL && in->call_name
+                && runtime.strcmp(in->call_name, "free") == 0 && in->call_callee < 0) {
+                continue;
+            }
+            if (in->op == IR_COPY || in->op == IR_ADD || in->op == IR_SUB)
+                continue;
+            if (in->op == IR_CALL || in->op == IR_ASM) {
+                if (in->call_callee >= 0 && in->call_callee < nv && derived[in->call_callee])
+                    ok = 0;
+                if (ok && in->call_args)
+                    for (int k = 0; k < in->call_nargs; k++)
+                        if (in->call_args[k] >= 0 && in->call_args[k] < nv
+                            && derived[in->call_args[k]])
+                            ok = 0;
+                continue;
+            }
+            if (in->op == IR_RETURN || in->op == IR_CBR || in->op == IR_SELECT
+                || in->op == IR_BR_TABLE) {
+                if ((in->a >= 0 && in->a < nv && derived[in->a])
+                    || (in->b >= 0 && in->b < nv && derived[in->b])
+                    || (in->c >= 0 && in->c < nv && derived[in->c])
+                    || (in->d >= 0 && in->d < nv && derived[in->d]))
+                    ok = 0;
+                continue;
+            }
+            if ((in->a >= 0 && in->a < nv && derived[in->a] && in->dst != mc->dst)
+                || (in->b >= 0 && in->b < nv && derived[in->b]))
+                ok = 0;
+        }
+        (void)nomod;
+        if (!ok || nload > 0) continue;
+        drop[mi] = 1;
+        changed = 1;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if ((in->op == IR_STORE || in->op == IR_STORE_PTR)
+                && in->a >= 0 && in->a < nv && derived[in->a])
+                drop[i] = 1;
+            if (in->op == IR_CALL && in->call_name
+                && runtime.strcmp(in->call_name, "free") == 0 && in->call_callee < 0
+                && in->call_args && in->call_nargs >= 1
+                && in->call_args[0] >= 0 && in->call_args[0] < nv
+                && derived[in->call_args[0]])
+                drop[i] = 1;
+        }
+    }
+    runtime.free(derived);
+    if (changed) {
+        size_t w = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            if (drop[i]) continue;
+            if (w != i) fn->insts.data[w] = fn->insts.data[i];
+            w++;
+        }
+        fn->insts.len = w;
+    }
+    runtime.free(drop);
+    runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
     return changed;
 }
 static int opt_auto_inc_dec(IRFunction *fn) {
@@ -21437,6 +21588,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (has_loop && opt_scev_exit_store(fn))
             scalar_opt_o1(fn);
         if (opt_lifetime_dse(fn))
+            scalar_opt_o1(fn);
+        if (opt_dead_alloc_stores(fn))
             scalar_opt_o1(fn);
         if (opt_allocation_dce(fn))
             scalar_opt_o1(fn);

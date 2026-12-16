@@ -154,6 +154,7 @@ struct IRInst {
     int *call_arg_nbytes;
     int alloca_bytes;
     int is_volatile;
+    int is_restrict;
     char **asm_constraints;
     char *asm_clobbers;
 };typedef struct IRInst IRInst;
@@ -13210,6 +13211,7 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
                     param_ebs[p][0] = new_value(&irfn);
                     emit_inst_w(&irfn, IR_PARAM, param_ebs[p][0], -1, -1,
                                 next_pidx++, 8, 1, ploc);
+                    irfn.insts.data[irfn.insts.len - 1].is_restrict = pty.is_restrict;
                     if (used_gp < abi_gp_nregs()) used_gp++;
                     else if (!abi_sret_uses_gp())
                         irfn.insts.data[irfn.insts.len - 1].force_stack = 1;
@@ -13222,6 +13224,7 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
                     param_ebs[p][0] = new_value(&irfn);
                     emit_inst_w(&irfn, IR_PARAM, param_ebs[p][0], -1, -1,
                                 next_pidx++, 8, 1, ploc);
+                    irfn.insts.data[irfn.insts.len - 1].is_restrict = pty.is_restrict;
                     irfn.insts.data[irfn.insts.len - 1].force_stack = 1;
                     irfn.insts.data[irfn.insts.len - 1].alloca_bytes = total;
                     {
@@ -13259,6 +13262,7 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
                     }
                     emit_inst_w(&irfn, IR_PARAM, param_ebs[p][k], -1, -1,
                                 next_pidx++, pw, 1, ploc);
+                    irfn.insts.data[irfn.insts.len - 1].is_restrict = pty.is_restrict;
                     if (!fits)
                         irfn.insts.data[irfn.insts.len - 1].force_stack = 1;
                     if (!fits && k == 0) {
@@ -13281,6 +13285,7 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
                 param_ebs[p][0] = new_value(&irfn);
                 emit_inst_w(&irfn, IR_PARAM, param_ebs[p][0], -1, -1,
                             next_pidx++, pw, pu, ploc);
+                irfn.insts.data[irfn.insts.len - 1].is_restrict = pty.is_restrict;
                 if (pty.kind == TY_FLOAT) {
                     set_value_float(&irfn, param_ebs[p][0], pty.is_decimal ? 2 : 1);
                     if (pty.width != 16 && used_xmm < 8) used_xmm++;

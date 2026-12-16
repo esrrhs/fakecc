@@ -154,6 +154,7 @@ struct IRInst {
     int *call_arg_nbytes;
     int alloca_bytes;
     int is_volatile;
+    int is_restrict;
     char **asm_constraints;
     char *asm_clobbers;
 };typedef struct IRInst IRInst;
