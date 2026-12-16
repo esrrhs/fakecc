@@ -115,15 +115,29 @@ static int ra_lookup_callee(const IRInst *inst, uint32_t *gp_mask,
     return 0;
 }
 
+/* Map a physical-register bitset onto allocator color bits.
+ * Written as a separate bit-test helper plus an unconditional OR of a
+ * precomputed color bit: Stage0 previously miscompiled the fused form
+ *   if (mask & (1u << r)) out |= 1u << i;
+ * into a (mask >> r) check whose result was overwritten, then a cmov on
+ * (1u << i) & 1 — so every matching phys reg collapsed to color 0.  That
+ * made IPA call-arg clobbers forbid RSI instead of RDI and let loop
+ * accumulators live in edi across calls (selfhost -O2 reorder bug). */
+static int ra_phys_bit_set(uint32_t mask, int r) {
+    if (r < 0 || r >= 32) return 0;
+    return (int)((mask >> (unsigned)r) & 1u);
+}
+
 static unsigned ra_physical_mask_to_colors(const RegClass *cls, uint32_t mask) {
     unsigned out = 0;
     for (int i = 0; i < cls->nregs; i++) {
-        int r = cls->regs[i];
-        if (r >= 0 && r < 32 && (mask & (1u << r)))
-            out |= 1u << i;
+        unsigned color_bit = 1u << (unsigned)i;
+        if (ra_phys_bit_set(mask, cls->regs[i]))
+            out |= color_bit;
     }
     return out;
 }
+
 
 static unsigned ra_call_arg_clobbers(const IRFunction *fn, const IRInst *inst,
                                      const RegClass *cls, int float_class,

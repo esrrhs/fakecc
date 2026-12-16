@@ -1181,12 +1181,16 @@ static int ra_lookup_callee(const IRInst *inst, uint32_t *gp_mask,
     }
     return 0;
 }
+static int ra_phys_bit_set(uint32_t mask, int r) {
+    if (r < 0 || r >= 32) return 0;
+    return (int)((mask >> (unsigned)r) & 1u);
+}
 static unsigned ra_physical_mask_to_colors(const RegClass *cls, uint32_t mask) {
     unsigned out = 0;
     for (int i = 0; i < cls->nregs; i++) {
-        int r = cls->regs[i];
-        if (r >= 0 && r < 32 && (mask & (1u << r)))
-            out |= 1u << i;
+        unsigned color_bit = 1u << (unsigned)i;
+        if (ra_phys_bit_set(mask, cls->regs[i]))
+            out |= color_bit;
     }
     return out;
 }
