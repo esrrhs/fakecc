@@ -9805,8 +9805,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 stack_size += 8;
             /* No push %rbp either: reserve its 8B in the frame size so
              * the lowest slot stays at/above rsp (it sat at rsp-8 in the
-             * red zone otherwise, clobbered by call return addresses). */
-            stack_size += 8;
+             * red zone otherwise, clobbered by call return addresses).
+             * With no slots at all (stack_size == 0) there is nothing to
+             * protect and no call can be affected (the has_even_stack_call
+             * alignment pad above still applies), so skip it: a trivial
+             * leaf then emits no sub/add rsp pair, matching gcc. */
+            if (stack_size > 0)
+                stack_size += 8;
         } else {
             if ((cs_count & 1) != 0) stack_size += 8;
         }
