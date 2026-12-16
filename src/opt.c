@@ -19709,6 +19709,184 @@ static int opt_ivcanon(IRFunction *fn) {
     return changed;
 }
 
+/* Canonicalize a rotated counted loop to guard+NE form (gcc -O1
+ * ivcanon + -fbranch-count-reg shape): when the preheader tests
+ * `init < bound` before entering and the latch steps the IV by exactly
+ * +-1, the latch test `nxt < bound` (resp. `nxt > bound`) can become
+ * `nxt != bound` -- the sequence init, init+1, ... hits bound exactly
+ * (step 1), so the NE exit is equivalent (no overshoot possible) and
+ * codegen emits the same cmp/jne as gcc instead of re-testing <.
+ * Body uses of the IV are irrelevant: values are unchanged. */
+static int opt_loop_guard_ne(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int changed = 0;
+    for (size_t latch = 0; latch < cfg.num && !changed; latch++) {
+        for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
+            int header = cfg.blocks[latch].succs[s];
+            if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (!domtree_dominates(&dt, header, (int)latch)) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
+            int pre = -1, n_out = 0;
+            for (size_t p = 0; p < cfg.blocks[header].num_preds; p++) {
+                int pb = cfg.blocks[header].preds[p];
+                if (pb == (int)latch) continue;
+                pre = pb;
+                n_out++;
+            }
+            if (n_out != 1 || pre < 0) continue;
+            /* Find the latch step: COPY iv = nxt, nxt = ADD(iv, +-1). */
+            IRValue iv = -1, nxt = -1;
+            int64_t step = 0;
+            int copy_i = -1;
+            for (size_t i = cfg.blocks[latch].start;
+                 i < cfg.blocks[latch].end; i++) {
+                IRInst *cp = &fn->insts.data[i];
+                if (cp->op != IR_COPY || cp->dst < 0 || cp->dst >= nv) continue;
+                if (def_cnt[cp->dst] < 2 || opt_val_float(fn, cp->dst)) continue;
+                IRValue cand_nxt = cp->a;
+                if (cand_nxt < 0 || cand_nxt >= nv || udef[cand_nxt] < 0) continue;
+                IRInst *ad = &fn->insts.data[udef[cand_nxt]];
+                if (ad->op != IR_ADD || ad->is_float) continue;
+                int64_t st = 0;
+                if (ad->a == cp->dst && ad->b >= 0 && ad->b < nv && is_const[ad->b])
+                    st = cval[ad->b];
+                else if (ad->b == cp->dst && ad->a >= 0 && ad->a < nv && is_const[ad->a])
+                    st = cval[ad->a];
+                else
+                    continue;
+                if (st != 1 && st != -1) continue;
+                /* step direction must match the compare we rewrite below */
+                iv = cp->dst;
+                nxt = cand_nxt;
+                step = st;
+                copy_i = (int)i;
+                break;
+            }
+            if (iv < 0) continue;
+            /* Loop membership (for bound-invariance check). */
+            char *in_loop = xmalloc(cfg.num);
+            memset(in_loop, 0, cfg.num);
+            in_loop[header] = 1;
+            in_loop[latch] = 1;
+            int *stk = xmalloc(cfg.num * sizeof(int));
+            size_t sp = 0;
+            stk[sp++] = (int)latch;
+            while (sp > 0) {
+                int cur = stk[--sp];
+                for (size_t pi = 0; pi < cfg.blocks[cur].num_preds; pi++) {
+                    int p = cfg.blocks[cur].preds[pi];
+                    if (p < 0 || (size_t)p >= cfg.num || in_loop[p]) continue;
+                    if (p == pre) continue;
+                    in_loop[p] = 1;
+                    stk[sp++] = p;
+                }
+            }
+            free(stk);
+            /* Entry guard in preheader: CBR on (init CMP bound) with one
+             * successor == header.  init_v is what pre copies into iv
+             * (COPY iv = init_v) or iv's CONST def in pre. */
+            IRValue init_v = -1;
+            for (size_t j = cfg.blocks[pre].start; j < cfg.blocks[pre].end; j++) {
+                IRInst *in = &fn->insts.data[j];
+                if (in->op == IR_COPY && in->dst == iv && in->a >= 0 && in->a < nv)
+                    init_v = in->a;
+                else if (in->op == IR_CONST && in->dst == iv)
+                    init_v = in->dst;
+            }
+            if (init_v < 0) { free(in_loop); continue; }
+            IRInst *gcmp = NULL;
+            for (size_t j = cfg.blocks[pre].start; j < cfg.blocks[pre].end; j++) {
+                IRInst *in = &fn->insts.data[j];
+                if (in->op == IR_CBR && in->a >= 0) {
+                    /* Terminating CBR of the preheader: its condition is
+                     * the entry guard (pre's succs already include the
+                     * header edge by construction). */
+                    for (size_t k = cfg.blocks[pre].start; k < j; k++) {
+                        IRInst *cin = &fn->insts.data[k];
+                        if (cin->dst != in->a) continue;
+                        if ((cin->op == IR_LT || cin->op == IR_GT) && !cin->is_float) {
+                            IRValue ga = cin->a;
+                            int peel = 0;
+                            while (ga >= 0 && ga < nv && ga != init_v && peel++ < 4
+                                   && udef[ga] >= 0 && def_cnt[ga] == 1
+                                   && fn->insts.data[udef[ga]].op == IR_COPY)
+                                ga = fn->insts.data[udef[ga]].a;
+                            if (ga == init_v || ga == iv) gcmp = cin;
+                        }
+                    }
+                }
+            }
+            if (!gcmp) { free(in_loop); continue; }
+            /* Latch compare: (nxt CMP bound) feeding latch CBR to header.
+             * Peel COPYs on the lhs; rhs must be the guard's bound value
+             * (peeled the same way) defined outside the loop. */
+            IROpcode want_op = (step == 1) ? IR_LT : IR_GT;
+            if (gcmp->op != want_op) { free(in_loop); continue; }
+            IRValue bound = gcmp->b;
+            if (bound < 0 || bound >= nv) { free(in_loop); continue; }
+            {
+                int peel = 0;
+                while (bound >= 0 && bound < nv && peel++ < 4
+                       && udef[bound] >= 0 && def_cnt[bound] == 1
+                       && fn->insts.data[udef[bound]].op == IR_COPY)
+                    bound = fn->insts.data[udef[bound]].a;
+            }
+            if (udef[bound] < 0 && def_cnt[bound] != 1) { free(in_loop); continue; }
+            /* bound must be loop-invariant: its def is outside the loop
+             * (or it is a param/const). */
+            if (udef[bound] >= 0) {
+                int db = -1;
+                for (size_t bi = 0; bi < cfg.num; bi++)
+                    if (udef[bound] >= (int)cfg.blocks[bi].start
+                        && udef[bound] < (int)cfg.blocks[bi].end) { db = (int)bi; break; }
+                if (db >= 0 && in_loop[db]) { free(in_loop); continue; }
+            }
+            IRInst *lcmp = NULL;
+            for (size_t ci = cfg.blocks[latch].start; ci < cfg.blocks[latch].end; ci++) {
+                IRInst *in = &fn->insts.data[ci];
+                if (in->op != want_op || in->is_float) continue;
+                IRValue lhs = in->a;
+                int peel = 0;
+                while (lhs >= 0 && lhs < nv && lhs != nxt && peel++ < 4
+                       && udef[lhs] >= 0 && def_cnt[lhs] == 1
+                       && fn->insts.data[udef[lhs]].op == IR_COPY)
+                    lhs = fn->insts.data[udef[lhs]].a;
+                /* Compare may read the IV variable after the latch COPY
+                 * (same value as nxt at that point). */
+                if (lhs != nxt && !(lhs == iv && (int)ci > copy_i)) continue;
+                IRValue rb = in->b;
+                peel = 0;
+                while (rb >= 0 && rb < nv && peel++ < 4
+                       && udef[rb] >= 0 && def_cnt[rb] == 1
+                       && fn->insts.data[udef[rb]].op == IR_COPY)
+                    rb = fn->insts.data[udef[rb]].a;
+                if (rb != bound) continue;
+                if (opt_val_width(fn, in->a) != opt_val_width(fn, iv)) continue;
+                lcmp = in;
+                break;
+            }
+            free(in_loop);
+            if (!lcmp) continue;
+            lcmp->op = IR_NE;
+            changed = 1;
+        }
+    }
+    free(def_cnt); free(udef); free(is_const); free(cval);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return changed;
+}
+
 /* Trip-count loop → countdown (gcc ivcanon/doloop); non-empty single-block OK.
  * When a natural loop's only real work is `iv = iv + 1` with a const trip
  * count and the IV is otherwise unused, rewrite to `iv = N; iv = iv - 1;
@@ -22345,6 +22523,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (has_loop && opt_iv_bias(fn))
             scalar_opt_o1(fn);
         if (has_loop && opt_lftr(fn))
+            scalar_opt_o1(fn);
+        /* Canonical guard+NE latch (gcc ivcanon/branch-count-reg shape)
+         * for step-1 counted loops LFTR leaves as cmp/jl. */
+        for (int gne = 0; gne < 4 && has_loop && opt_loop_guard_ne(fn); gne++)
             scalar_opt_o1(fn);
         if (has_loop && opt_iv_absorb_offset(fn))
             scalar_opt_o1(fn);
