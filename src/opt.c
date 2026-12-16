@@ -13431,6 +13431,65 @@ static IRValue o1_insert_const(IRFunction *fn, int64_t imm, int width,
     return v;
 }
 
+/* Ternary equivalence (gcc -ftree-ter, equality subset): from
+ * `c = (x == y); CBR c, T, F` with both operands single-def variables,
+ * x and y are equal on the EQ edge; substitute one for the other in
+ * every block dominated by the single-predecessor equality successor
+ * (edge dominance via the single pred).  Constant equalities are
+ * opt_ccp's job; this covers variable==variable facts, whose uses
+ * then fold (x==y tests become x==x, copies collapse). */
+static int opt_ter(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int changed = 0;
+    for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        if (blk->end == 0) continue;
+        IRInst *term = &fn->insts.data[blk->end - 1];
+        if (term->op != IR_CBR || term->a < 0 || term->a >= nv) continue;
+        int cmp_i = udef[term->a];
+        if (cmp_i < 0) continue;
+        const IRInst *cmp = &fn->insts.data[cmp_i];
+        if ((cmp->op != IR_EQ && cmp->op != IR_NE) || cmp->is_float) continue;
+        IRValue x = cmp->a, y = cmp->b;
+        if (x < 0 || x >= nv || y < 0 || y >= nv || x == y) continue;
+        if (def_cnt[x] != 1 || def_cnt[y] != 1) continue;
+        if (is_const[x] && is_const[y]) continue;
+        if (is_const[x] || is_const[y]) continue; /* opt_ccp's territory */
+        if (opt_val_float(fn, x) || opt_val_float(fn, y)) continue;
+        if (opt_val_width(fn, x) != opt_val_width(fn, y)) continue;
+        if (x == fn->sret_value || y == fn->sret_value) continue;
+        int tblk = cfg_find_label(&cfg, (int)term->imm);
+        int fblk = cfg_find_label(&cfg, term->b);
+        if (tblk < 0 || fblk < 0) continue;
+        int eq_blk = (cmp->op == IR_EQ) ? tblk : fblk;
+        if (cfg.blocks[eq_blk].num_preds != 1) continue;
+        if (!domtree_dominates(&dt, eq_blk, eq_blk)) continue;
+        /* Substitute y -> x in every block dominated by eq_blk. */
+        for (size_t db = 0; db < cfg.num; db++) {
+            if (!domtree_dominates(&dt, eq_blk, (int)db)) continue;
+            for (size_t i = cfg.blocks[db].start; i < cfg.blocks[db].end; i++) {
+                IRInst *in = &fn->insts.data[i];
+                if (in->dst == y) continue;
+                if (o1_replace_use_val(in, y, x)) changed = 1;
+            }
+        }
+    }
+    free(def_cnt); free(udef); free(is_const); free(cval);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return changed;
+}
+
 /* Conditional constant / equality propagation (gcc -ftree-ccp).
  * From `c = (x == K); CBR c, T, F`, rewrite uses of x to K in the
  * equality successor when that block has a single predecessor. */
@@ -22958,6 +23017,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_bit_disjoint_add(fn))
             scalar_opt_o1(fn);
         for (int ccp = 0; ccp < 4 && opt_ccp(fn); ccp++)
+            scalar_opt_o1(fn);
+        for (int ter = 0; ter < 4 && opt_ter(fn); ter++)
             scalar_opt_o1(fn);
         if (opt_forwprop(fn))
             scalar_opt_o1(fn);
