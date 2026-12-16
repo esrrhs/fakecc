@@ -4032,6 +4032,13 @@ static int mem_is_fresh_alloc_call(const IRInst *d) {
         || runtime.strcmp(n, "valloc") == 0
         || runtime.strcmp(n, "pvalloc") == 0;
 }
+static int mem_is_free_call(const IRInst *d) {
+    if (!d || d->op != IR_CALL || !d->call_name || d->call_callee >= 0)
+        return 0;
+    const char *n = d->call_name;
+    if (runtime.strncmp(n, "__builtin_", 10) == 0) n += 10;
+    return runtime.strcmp(n, "free") == 0 || runtime.strcmp(n, "cfree") == 0;
+}
 static int mem_ptr_is_object_base(const IRFunction *fn, const int *udef, IRValue v) {
     int nv = fn->next_value_id;
     if (v < 0 || v >= nv || !udef || udef[v] < 0) return 0;
@@ -4143,7 +4150,7 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
         }
         if (mem_is_fresh_alloc_call(d)) {
             out->obj_kind = 3;
-            out->base_v = udef[cur];
+            out->base_v = cur;
             return;
         }
         if (d->op == IR_PARAM && d->is_restrict) {
@@ -4384,6 +4391,28 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                 if (in->op == IR_CALL && !in->is_volatile && in->call_name
                     && in->call_callee < 0) {
                     if (o1_is_pure_bit_builtin(in)) {
+                        keep_slots = 1;
+                    } else if (mem_is_fresh_alloc_call(in)) {
+                        int w2 = 0;
+                        for (int s2 = 0; s2 < nslots; s2++) {
+                            if (slots[s2].from_store)
+                                slots[w2++] = slots[s2];
+                        }
+                        nslots = w2;
+                        keep_slots = 1;
+                    } else if (mem_is_free_call(in) && in->call_nargs >= 1
+                             && in->call_args) {
+                        MemKey fk;
+                        mem_decompose_ptr(fn, udef, is_const, cval,
+                                          in->call_args[0], &fk);
+                        int fw = 8;
+                        int w2 = 0;
+                        for (int s2 = 0; s2 < nslots; s2++) {
+                            if (mem_alias(ir, &fk, fw, &slots[s2].key,
+                                          slots[s2].width) == 0)
+                                slots[w2++] = slots[s2];
+                        }
+                        nslots = w2;
                         keep_slots = 1;
                     }
                 }

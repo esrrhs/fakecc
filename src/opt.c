@@ -1992,7 +1992,7 @@ typedef struct NatLoop {
 } NatLoop;
 
 typedef struct MemKey {
-    int obj_kind;     /* 0 = arbitrary base SSA, 1 = GADDR, 2 = ALLOCA */
+    int obj_kind;     /* 0=arb SSA, 1=GADDR, 2=ALLOCA, 3=malloc SSA, 4=restrict param */
     IRValue base_v;   /* base SSA or alloca id (unused for kind 1) */
     const char *gname;/* global name for kind 1 */
     IRValue idx_v;    /* optional index SSA (-1 if none) */
@@ -2976,6 +2976,15 @@ static int mem_is_fresh_alloc_call(const IRInst *d) {
         || strcmp(n, "pvalloc") == 0;
 }
 
+/* free/cfree: only the freed object is invalidated (gcc -ftree-pta). */
+static int mem_is_free_call(const IRInst *d) {
+    if (!d || d->op != IR_CALL || !d->call_name || d->call_callee >= 0)
+        return 0;
+    const char *n = d->call_name;
+    if (strncmp(n, "__builtin_", 10) == 0) n += 10;
+    return strcmp(n, "free") == 0 || strcmp(n, "cfree") == 0;
+}
+
 static int mem_ptr_is_object_base(const IRFunction *fn, const int *udef, IRValue v) {
     int nv = fn->next_value_id;
     if (v < 0 || v >= nv || !udef || udef[v] < 0) return 0;
@@ -3101,7 +3110,12 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
          * sites/params are provably disjoint (see mem_alias). */
         if (mem_is_fresh_alloc_call(d)) {
             out->obj_kind = 3;
-            out->base_v = udef[cur];
+            /* Use the malloc result's SSA id, not the instruction index.
+             * Instruction indices share the int namespace with SSA values, so
+             * "kill slots whose base_v was overwritten" treated a later
+             * def of SSA N as clobbering heap site at inst N (opt_pta:
+             * *p's store lost *q's slot). */
+            out->base_v = cur;
             return;
         }
         if (d->op == IR_PARAM && d->is_restrict) {
@@ -3397,15 +3411,40 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                     && in->call_callee < 0) {
                     if (o1_is_pure_bit_builtin(in)) {
                         keep_slots = 1;
+                    } else if (mem_is_fresh_alloc_call(in)) {
+                        /* malloc-family returns a fresh object and does not
+                         * write existing memory (gcc -ftree-pta).  Keep
+                         * store-forward slots only: their RHS SSA values are
+                         * already live across the call.  Drop load-forward
+                         * slots — extending those across a real call hit
+                         * RA home-reuse bugs (pr68506 / fuzz seed56). */
+                        int w2 = 0;
+                        for (int s2 = 0; s2 < nslots; s2++) {
+                            if (slots[s2].from_store)
+                                slots[w2++] = slots[s2];
+                        }
+                        nslots = w2;
+                        keep_slots = 1;
+                    } else if (mem_is_free_call(in) && in->call_nargs >= 1
+                             && in->call_args) {
+                        /* free(p): drop only slots that may alias p
+                         * (gcc -ftree-pta). */
+                        MemKey fk;
+                        mem_decompose_ptr(fn, udef, is_const, cval,
+                                          in->call_args[0], &fk);
+                        int fw = 8;
+                        int w2 = 0;
+                        for (int s2 = 0; s2 < nslots; s2++) {
+                            if (mem_alias(ir, &fk, fw, &slots[s2].key,
+                                          slots[s2].width) == 0)
+                                slots[w2++] = slots[s2];
+                        }
+                        nslots = w2;
+                        keep_slots = 1;
                     }
-                    /* A licm-pure static callee keeps slots in principle,
-                     * but extending a prior load's live range across a
-                     * real call miscompiled pr68506 and fuzz seed56
-                     * through downstream home reuse (the forwarded value
-                     * is read from a register the call/phi handling
-                     * clobbered).  Until that RA interaction is fully
-                     * understood, only inline bit builtins (no real
-                     * call) keep slots. */
+                    /* Real-call slot keep remains limited to inline bit
+                     * builtins and the malloc/free PTA cases above —
+                     * general licm-pure callees still kill (pr68506). */
                 }
                 if (!keep_slots) {
                     /* IPA-reference: retain tracked loads of readonly
