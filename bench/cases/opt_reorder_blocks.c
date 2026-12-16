@@ -1,5 +1,5 @@
-/* Reorder-blocks: when CBR true target is the next label, invert EQ/NE
- * so fallthrough is the other edge.  noinline callees keep calls visible. */
+/* Reorder-blocks (gcc -freorder-blocks): Phase A hot-edge layout +
+ * Phase B jump-to-next invert (EQ/NE and non-latch relational). */
 package main;
 import runtime;
 

@@ -18877,6 +18877,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 int keep = (x87.depth > 0);
                 int true_hdr = (tlab_c >= 0 && tlab_c < nlabels
                                 && x87_loop_hdr && x87_loop_hdr[tlab_c]);
+                int false_hdr = (flab_c >= 0 && flab_c < nlabels
+                                 && x87_loop_hdr && x87_loop_hdr[flab_c]);
 
                 if (keep && true_fall && true_hdr && !false_back) {
                     /* Header entry: fall through with live stack; exit via
@@ -18891,6 +18893,25 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     x87_stubs[nx87_stubs].patch_at = p1;
                     x87_stubs[nx87_stubs].after = a1;
                     x87_stubs[nx87_stubs].target_lab = flab_c;
+                    x87_stubs[nx87_stubs].st = x87;
+                    nx87_stubs++;
+                } else if (keep && false_fall && false_hdr && !true_back) {
+                    /* Header entry after freorder-blocks relational invert:
+                     * false falls into the body with a live x87 stack; the
+                     * true/exit edge goes through an out-of-line flush stub.
+                     * Flushing before the jcc (generic path) would pop st0
+                     * and make the loop reload a stale pre-fmuls spill
+                     * (pow10_exact / strtod "1e3" -> 10). */
+                    size_t p1 = emit_jcc_rel32(&out->text, cc);
+                    size_t a1 = out->text.len;
+                    if (nx87_stubs >= cap_x87_stubs) {
+                        cap_x87_stubs = cap_x87_stubs ? cap_x87_stubs * 2 : 4;
+                        x87_stubs = xrealloc(x87_stubs,
+                                             (size_t)cap_x87_stubs * sizeof(*x87_stubs));
+                    }
+                    x87_stubs[nx87_stubs].patch_at = p1;
+                    x87_stubs[nx87_stubs].after = a1;
+                    x87_stubs[nx87_stubs].target_lab = tlab_c;
                     x87_stubs[nx87_stubs].st = x87;
                     nx87_stubs++;
                 } else if (keep && false_fall && true_back && true_hdr) {

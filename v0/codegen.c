@@ -17451,6 +17451,8 @@ int add_r;
                 int keep = (x87.depth > 0);
                 int true_hdr = (tlab_c >= 0 && tlab_c < nlabels
                                 && x87_loop_hdr && x87_loop_hdr[tlab_c]);
+                int false_hdr = (flab_c >= 0 && flab_c < nlabels
+                                 && x87_loop_hdr && x87_loop_hdr[flab_c]);
                 if (keep && true_fall && true_hdr && !false_back) {
                     size_t p1 = emit_jcc_rel32(&out->text, (uint8_t)(cc ^ 1));
                     size_t a1 = out->text.len;
@@ -17462,6 +17464,19 @@ int add_r;
                     x87_stubs[nx87_stubs].patch_at = p1;
                     x87_stubs[nx87_stubs].after = a1;
                     x87_stubs[nx87_stubs].target_lab = flab_c;
+                    x87_stubs[nx87_stubs].st = x87;
+                    nx87_stubs++;
+                } else if (keep && false_fall && false_hdr && !true_back) {
+                    size_t p1 = emit_jcc_rel32(&out->text, cc);
+                    size_t a1 = out->text.len;
+                    if (nx87_stubs >= cap_x87_stubs) {
+                        cap_x87_stubs = cap_x87_stubs ? cap_x87_stubs * 2 : 4;
+                        x87_stubs = xrealloc(x87_stubs,
+                                             (size_t)cap_x87_stubs * sizeof(*x87_stubs));
+                    }
+                    x87_stubs[nx87_stubs].patch_at = p1;
+                    x87_stubs[nx87_stubs].after = a1;
+                    x87_stubs[nx87_stubs].target_lab = tlab_c;
                     x87_stubs[nx87_stubs].st = x87;
                     nx87_stubs++;
                 } else if (keep && false_fall && true_back && true_hdr) {

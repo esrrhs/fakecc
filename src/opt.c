@@ -2958,6 +2958,35 @@ static int mem_peel_scaled_idx(const IRFunction *fn, const int *udef,
     return 1;
 }
 
+/* True if v's unique def is a PTA object root: GADDR/TLS, ADDR(alloca),
+ * fresh allocation call, or restrict parameter.  Used so pointer+index
+ * peels keep the heap/restrict object identity (gcc -ftree-pta). */
+static int mem_is_fresh_alloc_call(const IRInst *d) {
+    if (!d || d->op != IR_CALL || !d->call_name || d->call_callee >= 0)
+        return 0;
+    return strcmp(d->call_name, "malloc") == 0
+        || strcmp(d->call_name, "calloc") == 0
+        || strcmp(d->call_name, "strdup") == 0
+        || strcmp(d->call_name, "strndup") == 0
+        || strcmp(d->call_name, "aligned_alloc") == 0
+        || strcmp(d->call_name, "memalign") == 0
+        || strcmp(d->call_name, "valloc") == 0
+        || strcmp(d->call_name, "pvalloc") == 0;
+}
+
+static int mem_ptr_is_object_base(const IRFunction *fn, const int *udef, IRValue v) {
+    int nv = fn->next_value_id;
+    if (v < 0 || v >= nv || !udef || udef[v] < 0) return 0;
+    const IRInst *d = &fn->insts.data[udef[v]];
+    if (d->op == IR_GADDR || d->op == IR_GADDR_TLS || d->op == IR_ADDR)
+        return 1;
+    if (mem_is_fresh_alloc_call(d))
+        return 1;
+    if (d->op == IR_PARAM && d->is_restrict)
+        return 1;
+    return 0;
+}
+
 static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
                               const char *is_const, const int64_t *cval,
                               IRValue ptr, MemKey *out) {
@@ -2989,14 +3018,10 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
             }
             /* base + scaled_index (only peel one index layer). */
             if (out->idx_v < 0) {
-                int a_is_obj = (d->a >= 0 && d->a < nv && udef[d->a] >= 0
-                                && (fn->insts.data[udef[d->a]].op == IR_GADDR
-                                    || fn->insts.data[udef[d->a]].op == IR_GADDR_TLS
-                                    || fn->insts.data[udef[d->a]].op == IR_ADDR));
-                int b_is_obj = (d->b >= 0 && d->b < nv && udef[d->b] >= 0
-                                && (fn->insts.data[udef[d->b]].op == IR_GADDR
-                                    || fn->insts.data[udef[d->b]].op == IR_GADDR_TLS
-                                    || fn->insts.data[udef[d->b]].op == IR_ADDR));
+                /* Object bases for scaled-index peel: globals/allocas and
+                 * PTA-lite classes (fresh alloc call / restrict param). */
+                int a_is_obj = mem_ptr_is_object_base(fn, udef, d->a);
+                int b_is_obj = mem_ptr_is_object_base(fn, udef, d->b);
                 if (a_is_obj && !b_is_obj) {
                     int64_t disp = 0;
                     mem_peel_scaled_idx(fn, udef, is_const, cval, d->b,
@@ -3049,15 +3074,7 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
          * cases): a fresh allocation call is its own object per call
          * site, and a restrict parameter is its own object.  Distinct
          * sites/params are provably disjoint (see mem_alias). */
-        if (d->op == IR_CALL && d->call_name && d->call_callee < 0
-            && (strcmp(d->call_name, "malloc") == 0
-                || strcmp(d->call_name, "calloc") == 0
-                || strcmp(d->call_name, "strdup") == 0
-                || strcmp(d->call_name, "strndup") == 0
-                || strcmp(d->call_name, "aligned_alloc") == 0
-                || strcmp(d->call_name, "memalign") == 0
-                || strcmp(d->call_name, "valloc") == 0
-                || strcmp(d->call_name, "pvalloc") == 0)) {
+        if (mem_is_fresh_alloc_call(d)) {
             out->obj_kind = 3;
             out->base_v = udef[cur];
             return;
@@ -13483,12 +13500,26 @@ static int opt_ter(IRFunction *fn) {
         int eq_blk = (cmp->op == IR_EQ) ? tblk : fblk;
         if (cfg.blocks[eq_blk].num_preds != 1) continue;
         if (!domtree_dominates(&dt, eq_blk, eq_blk)) continue;
-        /* Substitute y -> x in every block dominated by eq_blk. */
+        /* Substitute y -> x in every block dominated by eq_blk, and fold
+         * dominated EQ/NE of the same pair to a constant (gcc -ftree-ter
+         * equality facts used at later compares). */
         for (size_t db = 0; db < cfg.num; db++) {
             if (!domtree_dominates(&dt, eq_blk, (int)db)) continue;
             for (size_t i = cfg.blocks[db].start; i < cfg.blocks[db].end; i++) {
                 IRInst *in = &fn->insts.data[i];
                 if (in->dst == y) continue;
+                if ((in->op == IR_EQ || in->op == IR_NE) && !in->is_float
+                    && ((in->a == x && in->b == y) || (in->a == y && in->b == x))) {
+                    int eq_sense = (in->op == IR_EQ);
+                    in->op = IR_CONST;
+                    in->a = -1;
+                    in->b = -1;
+                    in->c = -1;
+                    in->imm = eq_sense ? 1 : 0;
+                    in->is_float = 0;
+                    changed = 1;
+                    continue;
+                }
                 if (o1_replace_use_val(in, y, x)) changed = 1;
             }
         }
@@ -14160,26 +14191,97 @@ static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
                 if (st->op != IR_STORE_PTR && st->op != IR_STORE) continue;
                 IRValue addr = st->a, val = st->b;
                 if (addr < 0 || val < 0 || addr >= nv) continue;
-                /* Address: GADDR/GADDR_TLS or ALLOCA/ADDR(alloca). */
+                /* Address: GADDR/GADDR_TLS or ALLOCA/ADDR(alloca), after
+                 * peeling COPY and ADD/SUB of a constant (field address of
+                 * a global/stack object -- gcc -fmove-loop-stores). */
                 if (udef[addr] < 0) continue;
                 {
-                    const IRInst *ad = &fn->insts.data[udef[addr]];
-                    if (ad->op != IR_GADDR && ad->op != IR_GADDR_TLS
-                        && ad->op != IR_ALLOCA && ad->op != IR_ADDR)
-                        continue;
-                    if (ad->op == IR_ADDR) {
-                        if (ad->a < 0 || ad->a >= nv || udef[ad->a] < 0) continue;
-                        const IRInst *al = &fn->insts.data[udef[ad->a]];
-                        if (al->op != IR_ALLOCA) continue;
+                    IRValue cur = addr;
+                    int ok_addr = 0;
+                    for (int depth = 0; depth < 6 && cur >= 0 && cur < nv
+                         && udef[cur] >= 0; depth++) {
+                        const IRInst *ad = &fn->insts.data[udef[cur]];
+                        if (ad->op == IR_COPY && ad->a >= 0) {
+                            cur = ad->a;
+                            continue;
+                        }
+                        if (ad->op == IR_ADD && !ad->is_float) {
+                            if (ad->b >= 0 && ad->b < nv && is_const[ad->b]) {
+                                cur = ad->a; continue;
+                            }
+                            if (ad->a >= 0 && ad->a < nv && is_const[ad->a]) {
+                                cur = ad->b; continue;
+                            }
+                            break;
+                        }
+                        if (ad->op == IR_SUB && !ad->is_float
+                            && ad->b >= 0 && ad->b < nv && is_const[ad->b]) {
+                            cur = ad->a;
+                            continue;
+                        }
+                        if (ad->op == IR_GADDR || ad->op == IR_GADDR_TLS) {
+                            ok_addr = 1;
+                            break;
+                        }
+                        if (ad->op == IR_ALLOCA) {
+                            ok_addr = 1;
+                            break;
+                        }
+                        if (ad->op == IR_ADDR) {
+                            if (ad->a < 0 || ad->a >= nv || udef[ad->a] < 0)
+                                break;
+                            if (fn->insts.data[udef[ad->a]].op == IR_ALLOCA)
+                                ok_addr = 1;
+                            break;
+                        }
+                        break;
                     }
+                    if (!ok_addr) continue;
                 }
 
                 int addr_inv = 1, val_inv = 1;
                 if (addr < nv && udef[addr] >= 0) {
-                    const IRInst *adef = &fn->insts.data[udef[addr]];
-                    /* GADDR/GADDR_TLS name a fixed symbol — invariant even
-                     * when the IR_GADDR itself sits inside the loop. */
-                    if (adef->op != IR_GADDR && adef->op != IR_GADDR_TLS) {
+                    /* Peel to the object root; GADDR/TLS is always invariant.
+                     * Intermediate ADD/COPY inside the loop is fine when the
+                     * root is a fixed global.  Alloca/ADDR roots must be
+                     * defined outside the loop. */
+                    IRValue cur = addr;
+                    int rooted_global = 0, rooted_local = 0, root_def = -1;
+                    for (int depth = 0; depth < 6 && cur >= 0 && cur < nv
+                         && udef[cur] >= 0; depth++) {
+                        const IRInst *adef = &fn->insts.data[udef[cur]];
+                        if (adef->op == IR_COPY && adef->a >= 0) {
+                            cur = adef->a; continue;
+                        }
+                        if (adef->op == IR_ADD && !adef->is_float) {
+                            if (adef->b >= 0 && adef->b < nv && is_const[adef->b]) {
+                                cur = adef->a; continue;
+                            }
+                            if (adef->a >= 0 && adef->a < nv && is_const[adef->a]) {
+                                cur = adef->b; continue;
+                            }
+                            break;
+                        }
+                        if (adef->op == IR_SUB && !adef->is_float
+                            && adef->b >= 0 && adef->b < nv && is_const[adef->b]) {
+                            cur = adef->a; continue;
+                        }
+                        if (adef->op == IR_GADDR || adef->op == IR_GADDR_TLS) {
+                            rooted_global = 1; break;
+                        }
+                        if (adef->op == IR_ALLOCA || adef->op == IR_ADDR) {
+                            rooted_local = 1;
+                            root_def = udef[cur];
+                            break;
+                        }
+                        break;
+                    }
+                    if (rooted_global) {
+                        addr_inv = 1;
+                    } else if (rooted_local && root_def >= 0) {
+                        int db = inst_blk[root_def];
+                        if (db >= 0 && in_loop[db]) addr_inv = 0;
+                    } else {
                         int db = inst_blk[udef[addr]];
                         if (db >= 0 && in_loop[db]) addr_inv = 0;
                     }
@@ -20028,7 +20130,7 @@ static int opt_loop_guard_ne(IRFunction *fn) {
                 n_out++;
             }
             if (n_out != 1 || pre < 0) continue;
-            /* Find the latch step: COPY iv = nxt, nxt = ADD(iv, +-1). */
+            /* Find the latch step: COPY iv = nxt, nxt = ADD(iv, step). */
             IRValue iv = -1, nxt = -1;
             int64_t step = 0;
             int copy_i = -1;
@@ -20048,8 +20150,9 @@ static int opt_loop_guard_ne(IRFunction *fn) {
                     st = cval[ad->a];
                 else
                     continue;
-                if (st != 1 && st != -1) continue;
-                /* step direction must match the compare we rewrite below */
+                if (st == 0) continue;
+                /* Non-unit steps need a later divisibility proof on const
+                 * init/bound before NE is equivalent (see below). */
                 iv = cp->dst;
                 nxt = cand_nxt;
                 step = st;
@@ -20114,7 +20217,7 @@ static int opt_loop_guard_ne(IRFunction *fn) {
             /* Latch compare: (nxt CMP bound) feeding latch CBR to header.
              * Peel COPYs on the lhs; rhs must be the guard's bound value
              * (peeled the same way) defined outside the loop. */
-            IROpcode want_op = (step == 1) ? IR_LT : IR_GT;
+            IROpcode want_op = (step > 0) ? IR_LT : IR_GT;
             if (gcmp->op != want_op) { free(in_loop); continue; }
             IRValue bound = gcmp->b;
             if (bound < 0 || bound >= nv) { free(in_loop); continue; }
@@ -20161,6 +20264,17 @@ static int opt_loop_guard_ne(IRFunction *fn) {
             }
             free(in_loop);
             if (!lcmp) continue;
+            /* Unit step always hits the bound.  For |step| > 1, NE vs bound
+             * is equivalent to the relational latch only when init and bound
+             * are constants and (bound - init) is divisible by step (gcc
+             * -fbranch-count-reg / ivcanon final-value shape). */
+            if (step != 1 && step != -1) {
+                if (!is_const[init_v] || !is_const[bound]) continue;
+                int64_t dist = cval[bound] - cval[init_v];
+                if (step < 0) dist = -dist;
+                int64_t abs_step = step < 0 ? -step : step;
+                if (abs_step == 0 || dist % abs_step != 0) continue;
+            }
             lcmp->op = IR_NE;
             changed = 1;
         }
@@ -22725,53 +22839,94 @@ static int opt_reorder_blocks(IRFunction *fn) {
         }
         cfg_free(&cfg);
     }
-    /* Phase B: jump-to-next elimination by condition inversion
-     * (EQ/NE only -- relational inversion interacted badly with
-     * unsigned/signed loop latches during bootstrap). */
-    for (size_t i = 0; i + 1 < fn->insts.len; i++) {
-        IRInst *cbr = &fn->insts.data[i];
-        if (cbr->op != IR_CBR) continue;
-        size_t j = i + 1;
-        while (j < fn->insts.len && fn->insts.data[j].op == IR_DBG_VALUE)
-            j++;
-        if (j >= fn->insts.len || fn->insts.data[j].op != IR_LABEL) continue;
-        int next_lbl = (int)fn->insts.data[j].imm;
-        if (next_lbl != (int)cbr->imm) continue; /* next is not true target */
-        if (cbr->b == next_lbl) continue;
-        int nv2 = fn->next_value_id;
-        if (cbr->a < 0 || cbr->a >= nv2) continue;
-        int *udef = xmalloc((size_t)nv2 * sizeof(int));
-        int *def_cnt = xmalloc((size_t)nv2 * sizeof(int));
-        opt_build_def_counts(fn, def_cnt, udef, NULL, NULL);
-        if (udef[cbr->a] >= 0 && def_cnt[cbr->a] == 1) {
-            IRInst *cmp = &fn->insts.data[udef[cbr->a]];
-            IROpcode nop = cmp->op;
-            switch (cmp->op) {
-            case IR_EQ: nop = IR_NE; break;
-            case IR_NE: nop = IR_EQ; break;
-            default: nop = cmp->op; break;
-            }
-            if (nop != cmp->op) {
-                int uses = 0;
-                for (size_t u = 0; u < fn->insts.len; u++) {
-                    IRInst *x = &fn->insts.data[u];
-                    if (x->a == cbr->a || (x->op != IR_CBR && x->b == cbr->a)
-                        || x->c == cbr->a)
-                        uses++;
-                }
-                if (uses == 1) {
-                    cmp->op = nop;
-                    if (cmp->br_prob_pct > 0)
-                        cmp->br_prob_pct = 102 - cmp->br_prob_pct;
-                    int t = (int)cbr->imm;
-                    cbr->imm = cbr->b;
-                    cbr->b = t;
-                    changed = 1;
-                }
-            }
+    /* Phase B: jump-to-next elimination by condition inversion.
+     * EQ/NE always; LT/LE/GT/GE when the CBR is not a loop latch
+     * (a successor dominating this block).  Latch relational invert
+     * previously broke unsigned/signed bootstrap latches.  Still
+     * requires the next insn to be the true-target LABEL (no
+     * skipping arbitrary instructions between CBR and label). */
+    {
+        CFG cfg_b;
+        DomTree dt_b;
+        int have_cfg = 0;
+        if (!fn_has_nonlocal_cf(fn)) {
+            cfg_build(&cfg_b, &fn->insts);
+            domtree_build_idom(&dt_b, &cfg_b);
+            have_cfg = 1;
         }
-        free(udef); free(def_cnt);
-        if (changed) break;
+        for (size_t i = 0; i + 1 < fn->insts.len; i++) {
+            IRInst *cbr = &fn->insts.data[i];
+            if (cbr->op != IR_CBR) continue;
+            size_t j = i + 1;
+            while (j < fn->insts.len && fn->insts.data[j].op == IR_DBG_VALUE)
+                j++;
+            if (j >= fn->insts.len || fn->insts.data[j].op != IR_LABEL) continue;
+            int next_lbl = (int)fn->insts.data[j].imm;
+            if (next_lbl != (int)cbr->imm) continue; /* next is not true target */
+            if (cbr->b == next_lbl) continue;
+            int nv2 = fn->next_value_id;
+            if (cbr->a < 0 || cbr->a >= nv2) continue;
+            int *udef = xmalloc((size_t)nv2 * sizeof(int));
+            int *def_cnt = xmalloc((size_t)nv2 * sizeof(int));
+            opt_build_def_counts(fn, def_cnt, udef, NULL, NULL);
+            if (udef[cbr->a] >= 0 && def_cnt[cbr->a] == 1) {
+                IRInst *cmp = &fn->insts.data[udef[cbr->a]];
+                IROpcode nop = cmp->op;
+                int relational = 0;
+                if (cmp->is_float) {
+                    nop = cmp->op;
+                } else switch (cmp->op) {
+                case IR_EQ: nop = IR_NE; break;
+                case IR_NE: nop = IR_EQ; break;
+                case IR_LT: nop = IR_GE; relational = 1; break;
+                case IR_GE: nop = IR_LT; relational = 1; break;
+                case IR_LE: nop = IR_GT; relational = 1; break;
+                case IR_GT: nop = IR_LE; relational = 1; break;
+                default: nop = cmp->op; break;
+                }
+                if (relational && have_cfg) {
+                    /* Refuse latch CBRs: successor dominates this block. */
+                    int cbr_blk = -1;
+                    for (size_t bi = 0; bi < cfg_b.num; bi++) {
+                        if (i >= cfg_b.blocks[bi].start && i < cfg_b.blocks[bi].end) {
+                            cbr_blk = (int)bi; break;
+                        }
+                    }
+                    int tblk = cfg_find_label(&cfg_b, (int)cbr->imm);
+                    int fblk = cfg_find_label(&cfg_b, cbr->b);
+                    if (cbr_blk >= 0
+                        && ((tblk >= 0 && domtree_dominates(&dt_b, tblk, cbr_blk))
+                            || (fblk >= 0 && domtree_dominates(&dt_b, fblk, cbr_blk))))
+                        nop = cmp->op; /* cancel invert */
+                } else if (relational && !have_cfg) {
+                    nop = cmp->op; /* no CFG: keep EQ/NE-only safety */
+                }
+                if (nop != cmp->op) {
+                    int uses = 0;
+                    for (size_t u = 0; u < fn->insts.len; u++) {
+                        IRInst *x = &fn->insts.data[u];
+                        if (x->a == cbr->a || (x->op != IR_CBR && x->b == cbr->a)
+                            || x->c == cbr->a)
+                            uses++;
+                    }
+                    if (uses == 1) {
+                        cmp->op = nop;
+                        if (cmp->br_prob_pct > 0)
+                            cmp->br_prob_pct = 102 - cmp->br_prob_pct;
+                        int t = (int)cbr->imm;
+                        cbr->imm = cbr->b;
+                        cbr->b = t;
+                        changed = 1;
+                    }
+                }
+            }
+            free(udef); free(def_cnt);
+            if (changed) break;
+        }
+        if (have_cfg) {
+            domtree_free(&dt_b);
+            cfg_free(&cfg_b);
+        }
     }
     return changed;
 }
