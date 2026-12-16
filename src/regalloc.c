@@ -3649,13 +3649,6 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
              * index, or stack params reload from the shadow homes of
              * the register args (finish_specifiers' Parser* read from
              * [rbp+0x28] instead of [rbp+0x48] on PE). */
-            int win_nslots = 1;
-            if (is_f && (in->width == 16 || in->width == 32 || in->width == 64)) {
-                int vecb = in->width;
-                win_nslots = vecb >= 64 ? 8 : vecb >= 32 ? 4 : 2;
-                if (j >= 4 && win_nslots > 1 && (win_pos % win_nslots))
-                    win_pos += win_nslots - (win_pos % win_nslots);
-            }
             if (in->force_stack || is_ld) {
                 on_stack = 1;
             } else if (is_f) {
@@ -3669,12 +3662,31 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
                 if (slot >= lim) on_stack = 1;
                 gp_i++;
             }
+            /* MEMORY-class blobs (force_stack + alloca_bytes) and long
+             * double occupy multiple eightbytes — match codegen.c's
+             * stack_arg_idx advance or later scalar remats read inside
+             * the blob (finish_specifiers Parser* at rbp+0x18 vs 0x80). */
+            int nslots = 1;
+            if (in->force_stack && in->alloca_bytes > 0) {
+                nslots = (in->alloca_bytes + 7) / 8;
+                if (nslots < 1) nslots = 1;
+            } else if (is_ld) {
+                nslots = 2; /* 16-byte ld slot */
+            } else if (is_f && (in->width == 16 || in->width == 32 || in->width == 64)) {
+                int vb = in->width;
+                nslots = vb >= 64 ? 8 : vb >= 32 ? 4 : 2;
+            }
             if (is_win) {
+                if (j >= 4 && nslots > 1 && (win_pos % nslots))
+                    win_pos += nslots - (win_pos % nslots);
                 this_stack_off = 16 + 8 * win_pos;
-                win_pos += (j < 4) ? 1 : win_nslots;
+                win_pos += (j < 4) ? 1 : nslots;
             } else if (on_stack) {
+                /* 16-byte align for ld / wide vectors (codegen stack_idx_align). */
+                if (nslots >= 2 && (stack_k & 1))
+                    stack_k++;
                 this_stack_off = 16 + 8 * stack_k;
-                stack_k++;
+                stack_k += nslots;
             }
             if (!on_stack || is_f || is_ld || in->force_stack) continue;
             if (!value_in_class(fn, in->dst, 0, cls->exclude_16byte_ld))
