@@ -2122,6 +2122,10 @@ static int bs_or_changed(BitSet *dst, const BitSet *src) {
 static void bs_copy(BitSet *dst, const BitSet *src) {
     runtime.memcpy(dst->w, src->w, (size_t)dst->num_words * sizeof(uint64_t));
 }
+static int ra_is_int_cmp_op(int op) {
+    return op == IR_EQ || op == IR_NE || op == IR_LT
+        || op == IR_LE || op == IR_GT || op == IR_GE;
+}
 static void compute_use_def(const IRFunction *fn, const CFG *cfg,
                             const int *def, BitSet *use_b, BitSet *def_b) {
     char *unique = ra_o1_mode ? ra_build_unique_def(fn) : ((void*)0);
@@ -2149,6 +2153,19 @@ static void compute_use_def(const IRFunction *fn, const CFG *cfg,
                 if (inst->op == IR_RETURN && inst->d >= 0 && inst->d < use_b[bi].nv &&
                     !bs_test(&def_b[bi], inst->d))
                     bs_set(&use_b[bi], inst->d);
+                if (ra_o1_mode && inst->op == IR_SELECT && !inst->is_float
+                    && inst->c >= 0 && inst->c < use_b[bi].nv
+                    && def && def[inst->c] >= 0) {
+                    const IRInst *cmp = &fn->insts.data[def[inst->c]];
+                    if (!cmp->is_float && ra_is_int_cmp_op(cmp->op)) {
+                        if (cmp->a >= 0 && cmp->a < use_b[bi].nv
+                            && !bs_test(&def_b[bi], cmp->a))
+                            bs_set(&use_b[bi], cmp->a);
+                        if (cmp->b >= 0 && cmp->b < use_b[bi].nv
+                            && !bs_test(&def_b[bi], cmp->b))
+                            bs_set(&use_b[bi], cmp->b);
+                    }
+                }
             }
             if (inst->op == IR_CALL || inst->op == IR_ASM) {
                 if (inst->op == IR_CALL && inst->call_callee >= 0
@@ -2450,6 +2467,21 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                 if (inst->op == IR_RETURN && inst->d >= 0 && inst->d < nv &&
                     value_in_class(fn, inst->d, float_class, cls->exclude_16byte_ld))
                     bs_set(&live, inst->d);
+                if (ra_o1_mode && !float_class && inst->op == IR_SELECT
+                    && !inst->is_float && inst->c >= 0 && inst->c < nv
+                    && ssa_def[inst->c] >= 0) {
+                    const IRInst *cmp = &fn->insts.data[ssa_def[inst->c]];
+                    if (!cmp->is_float && ra_is_int_cmp_op(cmp->op)) {
+                        if (cmp->a >= 0 && cmp->a < nv
+                            && value_in_class(fn, cmp->a, float_class,
+                                              cls->exclude_16byte_ld))
+                            bs_set(&live, cmp->a);
+                        if (cmp->b >= 0 && cmp->b < nv
+                            && value_in_class(fn, cmp->b, float_class,
+                                              cls->exclude_16byte_ld))
+                            bs_set(&live, cmp->b);
+                    }
+                }
             }
             if (inst->op == IR_CALL || inst->op == IR_ASM) {
                 if (inst->op == IR_CALL && inst->call_callee >= 0
@@ -2628,6 +2660,21 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                 if (inst->op == IR_RETURN && inst->d >= 0 && inst->d < nv &&
                     value_in_class(fn, inst->d, float_class, cls->exclude_16byte_ld))
                     bs_set(&live, inst->d);
+                if (ra_o1_mode && !float_class && inst->op == IR_SELECT
+                    && !inst->is_float && inst->c >= 0 && inst->c < nv
+                    && ssa_def[inst->c] >= 0) {
+                    const IRInst *cmp = &fn->insts.data[ssa_def[inst->c]];
+                    if (!cmp->is_float && ra_is_int_cmp_op(cmp->op)) {
+                        if (cmp->a >= 0 && cmp->a < nv
+                            && value_in_class(fn, cmp->a, float_class,
+                                              cls->exclude_16byte_ld))
+                            bs_set(&live, cmp->a);
+                        if (cmp->b >= 0 && cmp->b < nv
+                            && value_in_class(fn, cmp->b, float_class,
+                                              cls->exclude_16byte_ld))
+                            bs_set(&live, cmp->b);
+                    }
+                }
             }
             if (inst->op == IR_CALL || inst->op == IR_ASM) {
                 if (inst->op == IR_CALL && inst->call_callee >= 0
