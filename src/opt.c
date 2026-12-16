@@ -14645,11 +14645,18 @@ static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
                  * by inserting at the end of a loop block that has a
                  * single outside successor (works even when the exit
                  * target has multiple preds).  Fall back to inserting at
-                 * the entry of a single-pred exit target. */
+                 * the entry of a single-pred exit target.  Critical CBR
+                 * edges (multi-succ source, multi-pred exit) are split:
+                 * new LABEL; STORE; BR exit, and the CBR is retargeted. */
                 enum { MLS_MAX_EXITS = 16 };
                 size_t dests[MLS_MAX_EXITS];
+                char is_split[MLS_MAX_EXITS];
+                int split_cbr[MLS_MAX_EXITS];
+                char split_true[MLS_MAX_EXITS];
+                int64_t split_exit_lab[MLS_MAX_EXITS];
                 int nexit = 0;
                 int bad_exit = 0;
+                memset(is_split, 0, sizeof(is_split));
                 for (size_t b = 0; b < cfg.num && !bad_exit; b++) {
                     if (!in_loop[b]) continue;
                     if (!domtree_dominates(&dt, sb, (int)b)) continue;
@@ -14662,6 +14669,10 @@ static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
                     }
                     if (outside == 0) continue;
                     size_t dest;
+                    int do_split = 0;
+                    int cbr_i = -1;
+                    int cbr_is_true = 0;
+                    int64_t exit_lab = -1;
                     if (outside == 1 && cfg.blocks[b].num_succs == 1) {
                         /* Unconditional exit from b: insert before the
                          * terminator (last non-label inst is the jump). */
@@ -14688,46 +14699,142 @@ static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
                         if (dest < fn->insts.len
                             && fn->insts.data[dest].op == IR_LABEL)
                             dest++;
+                    } else if (outside == 1 && out_succ >= 0
+                               && cfg.blocks[b].num_succs == 2
+                               && cfg.blocks[out_succ].num_preds >= 2) {
+                        /* Critical edge CBR → multi-pred exit: split it. */
+                        size_t end = cfg.blocks[b].end;
+                        if (end == 0 || end > fn->insts.len) {
+                            bad_exit = 1; break;
+                        }
+                        cbr_i = (int)end - 1;
+                        IRInst *term = &fn->insts.data[cbr_i];
+                        if (term->op != IR_CBR) {
+                            bad_exit = 1; break;
+                        }
+                        size_t estart = cfg.blocks[out_succ].start;
+                        if (estart >= fn->insts.len
+                            || fn->insts.data[estart].op != IR_LABEL) {
+                            bad_exit = 1; break;
+                        }
+                        exit_lab = fn->insts.data[estart].imm;
+                        if (term->imm == exit_lab)
+                            cbr_is_true = 1;
+                        else if ((int64_t)term->b == exit_lab)
+                            cbr_is_true = 0;
+                        else {
+                            bad_exit = 1; break;
+                        }
+                        /* Placement is by append-at-end (see below); dest
+                         * only participates in the seen[] dedup key. */
+                        dest = estart;
+                        do_split = 1;
                     } else {
                         bad_exit = 1;
                         break;
                     }
                     int seen = 0;
                     for (int e = 0; e < nexit; e++)
-                        if (dests[e] == dest) { seen = 1; break; }
+                        if (dests[e] == dest && is_split[e] == (char)do_split
+                            && (!do_split || split_cbr[e] == cbr_i)) {
+                            seen = 1; break;
+                        }
                     if (seen) continue;
                     if (nexit >= MLS_MAX_EXITS) { bad_exit = 1; break; }
-                    dests[nexit++] = dest;
+                    dests[nexit] = dest;
+                    is_split[nexit] = (char)do_split;
+                    split_cbr[nexit] = cbr_i;
+                    split_true[nexit] = (char)cbr_is_true;
+                    split_exit_lab[nexit] = exit_lab;
+                    nexit++;
                 }
                 if (bad_exit || nexit < 1) continue;
+                /* Refuse if any loop exit source is not dominated by the
+                 * store — those edges would keep the pre-sink behaviour
+                 * only while the store still sits in the loop. */
+                for (size_t b = 0; b < cfg.num && !bad_exit; b++) {
+                    if (!in_loop[b]) continue;
+                    if (domtree_dominates(&dt, sb, (int)b)) continue;
+                    for (size_t su = 0; su < cfg.blocks[b].num_succs; su++) {
+                        if (!in_loop[cfg.blocks[b].succs[su]]) {
+                            bad_exit = 1;
+                            break;
+                        }
+                    }
+                }
+                if (bad_exit) continue;
 
                 IRInst moved = *st;
                 memmove(&fn->insts.data[i], &fn->insts.data[i + 1],
                         (fn->insts.len - i - 1) * sizeof(IRInst));
                 fn->insts.len--;
-                for (int e = 0; e < nexit; e++)
+                for (int e = 0; e < nexit; e++) {
                     if (dests[e] > i) dests[e]--;
-                if (fn->insts.len + (size_t)nexit > fn->insts.cap) {
+                    if (is_split[e] && split_cbr[e] > (int)i) split_cbr[e]--;
+                }
+                /* Budget: each split needs LABEL+STORE+BR (3), plain needs 1. */
+                size_t need = 0;
+                for (int e = 0; e < nexit; e++)
+                    need += is_split[e] ? 3 : 1;
+                if (fn->insts.len + need > fn->insts.cap) {
                     size_t nc = fn->insts.cap ? fn->insts.cap * 2 : 16;
-                    while (nc < fn->insts.len + (size_t)nexit) nc *= 2;
+                    while (nc < fn->insts.len + need) nc *= 2;
                     fn->insts.data = xrealloc(fn->insts.data, nc * sizeof(IRInst));
                     fn->insts.cap = nc;
                 }
+                /* Insert from high dest to low so earlier indices stay valid. */
                 for (int a = 0; a < nexit; a++) {
                     for (int b = a + 1; b < nexit; b++) {
                         if (dests[b] > dests[a]) {
                             size_t td = dests[a]; dests[a] = dests[b]; dests[b] = td;
+                            char ts = is_split[a]; is_split[a] = is_split[b]; is_split[b] = ts;
+                            int tc = split_cbr[a]; split_cbr[a] = split_cbr[b]; split_cbr[b] = tc;
+                            char tt = split_true[a]; split_true[a] = split_true[b]; split_true[b] = tt;
+                            int64_t tl = split_exit_lab[a];
+                            split_exit_lab[a] = split_exit_lab[b];
+                            split_exit_lab[b] = tl;
                         }
                     }
                 }
                 for (int e = 0; e < nexit; e++) {
                     size_t dest = dests[e];
                     if (dest > fn->insts.len) dest = fn->insts.len;
-                    memmove(&fn->insts.data[dest + 1], &fn->insts.data[dest],
-                            (fn->insts.len - dest) * sizeof(IRInst));
-                    fn->insts.data[dest] = moved;
-                    fn->insts.len++;
+                    if (!is_split[e]) {
+                        memmove(&fn->insts.data[dest + 1], &fn->insts.data[dest],
+                                (fn->insts.len - dest) * sizeof(IRInst));
+                        fn->insts.data[dest] = moved;
+                        fn->insts.len++;
+                        for (int f = e + 1; f < nexit; f++) {
+                            if (dests[f] >= dest) dests[f]++;
+                            if (is_split[f] && split_cbr[f] >= (int)dest)
+                                split_cbr[f]++;
+                        }
+                        continue;
+                    }
+                    /* Critical-edge split: append LABEL; STORE; BR exit
+                     * at end of the function so we do not steal fallthrough
+                     * into the exit LABEL from other predecessors. */
+                    int64_t new_lab = fn->next_label_id++;
+                    int ci = split_cbr[e];
+                    if (ci < 0 || (size_t)ci >= fn->insts.len
+                        || fn->insts.data[ci].op != IR_CBR) {
+                        bad_exit = 1;
+                        break;
+                    }
+                    if (split_true[e])
+                        fn->insts.data[ci].imm = new_lab;
+                    else
+                        fn->insts.data[ci].b = (IRValue)new_lab;
+                    size_t at = fn->insts.len;
+                    fn->insts.data[at] = opt_make_inst(
+                        IR_LABEL, -1, -1, -1, new_lab, 0, 0, 0, moved.loc);
+                    fn->insts.data[at + 1] = moved;
+                    fn->insts.data[at + 2] = opt_make_inst(
+                        IR_BR, -1, -1, -1, split_exit_lab[e], 0, 0, 0, moved.loc);
+                    fn->insts.len += 3;
+                    /* Appended past all prior indices: no dest/cbr fixups. */
                 }
+                if (bad_exit) continue;
                 changed = 1;
                 break;
             }
