@@ -5578,8 +5578,12 @@ static int licm_callee_load_keys(const IRFunction *callee, const IRFunction *cal
         } else {
             mem_decompose_ptr(callee, cudef2, cconst, ccv, in->a, &lk);
         }
-        /* Resolve alloca/param base to the matching call argument's object. */
-        if (lk.obj_kind == 2 || lk.obj_kind == 0) {
+        /* Resolve alloca / arbitrary / pointer-param bases to the matching
+         * call argument's object.  mem_decompose_ptr tags direct loads
+         * through a PARAM as obj_kind 4 (restrict) or 5 (plain ptr);
+         * those must take the same remap path as alloca/arb (0/2). */
+        if (lk.obj_kind == 2 || lk.obj_kind == 0
+            || lk.obj_kind == 4 || lk.obj_kind == 5) {
             IRValue base = lk.base_v;
             /* Peel COPY in callee. */
             for (int hop = 0; hop < 4 && base >= 0 && base < cnv; hop++) {

@@ -6290,7 +6290,8 @@ static int licm_callee_load_keys(const IRFunction *callee, const IRFunction *cal
         } else {
             mem_decompose_ptr(callee, cudef2, cconst, ccv, in->a, &lk);
         }
-        if (lk.obj_kind == 2 || lk.obj_kind == 0) {
+        if (lk.obj_kind == 2 || lk.obj_kind == 0
+            || lk.obj_kind == 4 || lk.obj_kind == 5) {
             IRValue base = lk.base_v;
             for (int hop = 0; hop < 4 && base >= 0 && base < cnv; hop++) {
                 if (cudef2[base] < 0) break;
