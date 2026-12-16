@@ -21931,6 +21931,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_commute_dying_lhs(fn))
             scalar_opt_o1(fn);
+        if (fn_count_cbr(fn) >= 1 && opt_if_convert(fn, 1))
+            scalar_opt_o1(fn);
         if (opt_reorder_blocks(fn))
             scalar_opt_o1(fn);
         if (opt_cbr_same_target(fn))

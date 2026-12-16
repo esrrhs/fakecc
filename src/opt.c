@@ -23177,6 +23177,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
          * BAND result on lhs (xor into and-result, not into peer phi b). */
         if (opt_commute_dying_lhs(fn))
             scalar_opt_o1(fn);
+        /* -fif-conversion2 shape: one final conversion pass after all
+         * folding (SLSR/reassoc/CCP) has shrunk diamond arms, mirroring
+         * GCC's post-combine RTL if-conversion. */
+        if (fn_count_cbr(fn) >= 1 && opt_if_convert(fn, 1))
+            scalar_opt_o1(fn);
         if (opt_reorder_blocks(fn))
             scalar_opt_o1(fn);
         if (opt_cbr_same_target(fn))
