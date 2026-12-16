@@ -13638,7 +13638,7 @@ int sc;
         for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
             const IRInst *add;
             IRValue other = -1, base = -1, idx = -1;
-            int ii = -1;
+            int ii = -1, sc = -1;
             const IRInst *inner;
             if (skip_body[uj] || fused_skip[uj]) continue;
             if (arith_lea_sc[uj] >= 0) continue;
@@ -13664,42 +13664,45 @@ int sc;
                     base = oth;
                     idx = inner->a;
                     other = cand;
+                    sc = 1;
                     break;
                 }
                 if (inner->op == IR_SHL && inner->a >= 0) {
                     int64_t sh = 0;
-                    if (ssa_const_imm(fn, ssa_def, inner->b, &sh) && sh == 1) {
+                    if (ssa_const_imm(fn, ssa_def, inner->b, &sh)
+                        && sh >= 1 && sh <= 3) {
                         base = oth;
                         idx = inner->a;
                         other = cand;
+                        sc = (int)sh;
                         break;
                     }
                 }
                 if (inner->op == IR_MUL && !inner->is_float) {
                     int64_t m = 0;
-                    if (ssa_const_imm(fn, ssa_def, inner->b, &m) && m == 2
-                        && inner->a >= 0) {
+                    IRValue xv = -1;
+                    if (ssa_const_imm(fn, ssa_def, inner->b, &m) && inner->a >= 0)
+                        xv = inner->a;
+                    else if (ssa_const_imm(fn, ssa_def, inner->a, &m)
+                             && inner->b >= 0)
+                        xv = inner->b;
+                    if (xv >= 0 && (m == 2 || m == 4 || m == 8)) {
                         base = oth;
-                        idx = inner->a;
+                        idx = xv;
                         other = cand;
-                        break;
-                    }
-                    if (ssa_const_imm(fn, ssa_def, inner->a, &m) && m == 2
-                        && inner->b >= 0) {
-                        base = oth;
-                        idx = inner->b;
-                        other = cand;
+                        sc = (m == 2) ? 1 : ((m == 4) ? 2 : 3);
                         break;
                     }
                 }
             }
-            if (other < 0 || base < 0 || idx < 0 || ii < 0) continue;
+            if (other < 0 || base < 0 || idx < 0 || ii < 0 || sc < 0) continue;
+            if (base == idx && sc != 1) continue;
             fused_skip[ii] = 1;
             arith_lea_base[uj] = base;
             arith_lea_idx[uj] = idx;
-            arith_lea_sc[uj] = 1;
+            arith_lea_sc[uj] = sc;
             arith_lea_disp[uj] = 0;
-            if (idx >= 0 && idx < nvals_f && value_unique_def(fn, idx)
+            if (sc == 1 && idx >= 0 && idx < nvals_f && value_unique_def(fn, idx)
                 && ssa_def[idx] >= 0) {
                 const IRInst *qd = &fn->insts.data[ssa_def[idx]];
                 if (qd->op == IR_DIV && !qd->is_float && qd->width == 4)
