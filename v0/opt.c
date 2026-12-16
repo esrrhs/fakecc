@@ -4047,7 +4047,7 @@ static int mem_ptr_is_object_base(const IRFunction *fn, const int *udef, IRValue
         return 1;
     if (mem_is_fresh_alloc_call(d))
         return 1;
-    if (d->op == IR_PARAM && d->is_restrict)
+    if (d->op == IR_PARAM && !d->is_float && (d->is_restrict || d->width == 8))
         return 1;
     return 0;
 }
@@ -4153,8 +4153,9 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
             out->base_v = cur;
             return;
         }
-        if (d->op == IR_PARAM && d->is_restrict) {
-            out->obj_kind = 4;
+        if (d->op == IR_PARAM && !d->is_float
+            && (d->is_restrict || d->width == 8)) {
+            out->obj_kind = d->is_restrict ? 4 : 5;
             out->base_v = cur;
             return;
         }
@@ -4210,8 +4211,10 @@ static int mem_alias(const IRModule *ir, const MemKey *a, int wa,
         return 0;
     if (a->obj_kind == 3 && b->obj_kind == 3 && a->base_v != b->base_v)
         return 0;
-    if ((a->obj_kind == 3 && (b->obj_kind == 1 || b->obj_kind == 2))
-        || (b->obj_kind == 3 && (a->obj_kind == 1 || a->obj_kind == 2)))
+    if ((a->obj_kind == 3 && (b->obj_kind == 1 || b->obj_kind == 2
+                              || b->obj_kind == 4 || b->obj_kind == 5))
+        || (b->obj_kind == 3 && (a->obj_kind == 1 || a->obj_kind == 2
+                              || a->obj_kind == 4 || a->obj_kind == 5)))
         return 0;
     if (a->obj_kind == 4 && b->obj_kind == 4 && a->base_v != b->base_v)
         return 0;
@@ -13627,7 +13630,45 @@ static int opt_ter_expr(IRFunction *fn) {
                 nw->b = cdst;
                 changed = 1;
             } else {
-                continue;
+                IRValue mid = fn->next_value_id++;
+                int uw = opt_val_width(fn, use->dst);
+                opt_set_value_meta(fn, mid, uw, opt_val_unsigned(fn, use->dst), 0);
+                IRValue cdst = fn->next_value_id++;
+                opt_set_value_meta(fn, cdst, uw, 1, 0);
+                IRInst cst = {0};
+                cst.op = IR_CONST;
+                cst.dst = cdst;
+                cst.a = cst.b = -1;
+                cst.imm = imm;
+                cst.width = uw;
+                cst.is_unsigned = 1;
+                IRValue orig_dst = use->dst;
+                use->dst = mid;
+                use->a = base;
+                use->b = other;
+                IRInst add2 = {0};
+                add2.op = IR_ADD;
+                add2.dst = orig_dst;
+                add2.a = mid;
+                add2.b = cdst;
+                add2.width = uw;
+                add2.is_unsigned = use->is_unsigned;
+                IRInstArray out;
+                out.cap = fn->insts.len + 4;
+                out.len = 0;
+                out.data = xmalloc(out.cap * sizeof(IRInst));
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    if ((int)j == ui) {
+                        opt_push_inst(&out, *use);
+                        opt_push_inst(&out, cst);
+                        opt_push_inst(&out, add2);
+                    } else {
+                        opt_push_inst(&out, fn->insts.data[j]);
+                    }
+                }
+                runtime.free(fn->insts.data);
+                fn->insts = out;
+                changed = 1;
             }
         } else if ((use->op == IR_BAND || use->op == IR_BOR || use->op == IR_BXOR)
                    && use->op == def->op) {
@@ -14367,33 +14408,56 @@ static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
                 }
                 if (conflict) continue;
                 enum { MLS_MAX_EXITS = 16 };
-                int exits[MLS_MAX_EXITS];
+                size_t dests[MLS_MAX_EXITS];
                 int nexit = 0;
                 int bad_exit = 0;
                 for (size_t b = 0; b < cfg.num && !bad_exit; b++) {
                     if (!in_loop[b]) continue;
                     if (!domtree_dominates(&dt, sb, (int)b)) continue;
+                    int outside = 0, out_succ = -1;
                     for (size_t su = 0; su < cfg.blocks[b].num_succs; su++) {
                         int s2 = cfg.blocks[b].succs[su];
                         if (in_loop[s2]) continue;
-                        int seen = 0;
-                        for (int e = 0; e < nexit; e++)
-                            if (exits[e] == s2) { seen = 1; break; }
-                        if (seen) continue;
-                        if (nexit >= MLS_MAX_EXITS) { bad_exit = 1; break; }
-                        if (cfg.blocks[s2].num_preds != 1) { bad_exit = 1; break; }
-                        exits[nexit++] = s2;
+                        outside++;
+                        out_succ = s2;
                     }
+                    if (outside == 0) continue;
+                    size_t dest;
+                    if (outside == 1 && cfg.blocks[b].num_succs == 1) {
+                        size_t end = cfg.blocks[b].end;
+                        dest = end > cfg.blocks[b].start ? end - 1 : end;
+                        if (dest < fn->insts.len) {
+                            IROpcode op = fn->insts.data[dest].op;
+                            if (op != IR_BR && op != IR_CBR && op != IR_RETURN
+                                && op != IR_JMP_PTR && op != IR_BR_TABLE)
+                                dest = end;
+                        }
+                    } else if (outside >= 1 && out_succ >= 0
+                               && cfg.blocks[out_succ].num_preds == 1
+                               && outside == (int)cfg.blocks[b].num_succs) {
+                        dest = cfg.blocks[out_succ].start;
+                        if (dest < fn->insts.len
+                            && fn->insts.data[dest].op == IR_LABEL)
+                            dest++;
+                    } else if (outside == 1 && out_succ >= 0
+                               && cfg.blocks[out_succ].num_preds == 1) {
+                        dest = cfg.blocks[out_succ].start;
+                        if (dest < fn->insts.len
+                            && fn->insts.data[dest].op == IR_LABEL)
+                            dest++;
+                    } else {
+                        bad_exit = 1;
+                        break;
+                    }
+                    int seen = 0;
+                    for (int e = 0; e < nexit; e++)
+                        if (dests[e] == dest) { seen = 1; break; }
+                    if (seen) continue;
+                    if (nexit >= MLS_MAX_EXITS) { bad_exit = 1; break; }
+                    dests[nexit++] = dest;
                 }
                 if (bad_exit || nexit < 1) continue;
                 IRInst moved = *st;
-                size_t dests[MLS_MAX_EXITS];
-                for (int e = 0; e < nexit; e++) {
-                    size_t dest = cfg.blocks[exits[e]].start;
-                    if (dest < fn->insts.len && fn->insts.data[dest].op == IR_LABEL)
-                        dest++;
-                    dests[e] = dest;
-                }
                 runtime.memmove(&fn->insts.data[i], &fn->insts.data[i + 1],
                         (fn->insts.len - i - 1) * sizeof(IRInst));
                 fn->insts.len--;
@@ -20280,27 +20344,43 @@ static void opt_free_function_contents(IRFunction *fn) {
     }
 }
 static void opt_toplevel_reorder(IRModule *ir) {
-    if (!ir || ir->functions.len < 2) return;
-    size_t n = ir->functions.len;
-    IRFunction *tmp = xmalloc(n * sizeof(IRFunction));
-    size_t w = 0;
-    for (size_t i = 0; i < n; i++) {
-        IRFunction *fn = &ir->functions.data[i];
-        if (fn->name && runtime.strcmp(fn->name, "main") == 0)
-            tmp[w++] = *fn;
+    if (!ir) return;
+    if (ir->functions.len >= 2) {
+        size_t n = ir->functions.len;
+        IRFunction *tmp = xmalloc(n * sizeof(IRFunction));
+        size_t w = 0;
+        for (size_t i = 0; i < n; i++) {
+            IRFunction *fn = &ir->functions.data[i];
+            if (fn->name && runtime.strcmp(fn->name, "main") == 0)
+                tmp[w++] = *fn;
+        }
+        for (size_t i = 0; i < n; i++) {
+            IRFunction *fn = &ir->functions.data[i];
+            if (fn->name && runtime.strcmp(fn->name, "main") == 0) continue;
+            if (!fn->is_static) tmp[w++] = *fn;
+        }
+        for (size_t i = 0; i < n; i++) {
+            IRFunction *fn = &ir->functions.data[i];
+            if (fn->is_static) tmp[w++] = *fn;
+        }
+        if (w == n)
+            runtime.memcpy(ir->functions.data, tmp, n * sizeof(IRFunction));
+        runtime.free(tmp);
     }
-    for (size_t i = 0; i < n; i++) {
-        IRFunction *fn = &ir->functions.data[i];
-        if (fn->name && runtime.strcmp(fn->name, "main") == 0) continue;
-        if (!fn->is_static) tmp[w++] = *fn;
+    if (ir->globals.len >= 2) {
+        size_t n = ir->globals.len;
+        IRGlobal *tmp = xmalloc(n * sizeof(IRGlobal));
+        size_t w = 0;
+        for (size_t i = 0; i < n; i++)
+            if (!ir->globals.data[i].is_static)
+                tmp[w++] = ir->globals.data[i];
+        for (size_t i = 0; i < n; i++)
+            if (ir->globals.data[i].is_static)
+                tmp[w++] = ir->globals.data[i];
+        if (w == n)
+            runtime.memcpy(ir->globals.data, tmp, n * sizeof(IRGlobal));
+        runtime.free(tmp);
     }
-    for (size_t i = 0; i < n; i++) {
-        IRFunction *fn = &ir->functions.data[i];
-        if (fn->is_static) tmp[w++] = *fn;
-    }
-    if (w != n) { runtime.free(tmp); return; }
-    runtime.memcpy(ir->functions.data, tmp, n * sizeof(IRFunction));
-    runtime.free(tmp);
 }
 static int opt_remove_unref_static(IRModule *ir) {
     if (!ir) return 0;

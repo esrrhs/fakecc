@@ -1992,7 +1992,7 @@ typedef struct NatLoop {
 } NatLoop;
 
 typedef struct MemKey {
-    int obj_kind;     /* 0=arb SSA, 1=GADDR, 2=ALLOCA, 3=malloc SSA, 4=restrict param */
+    int obj_kind;     /* 0=arb, 1=GADDR, 2=ALLOCA, 3=malloc, 4=restrict param, 5=ptr param */
     IRValue base_v;   /* base SSA or alloca id (unused for kind 1) */
     const char *gname;/* global name for kind 1 */
     IRValue idx_v;    /* optional index SSA (-1 if none) */
@@ -2993,7 +2993,8 @@ static int mem_ptr_is_object_base(const IRFunction *fn, const int *udef, IRValue
         return 1;
     if (mem_is_fresh_alloc_call(d))
         return 1;
-    if (d->op == IR_PARAM && d->is_restrict)
+    /* Pointer-sized PARAMs are object bases (restrict or not). */
+    if (d->op == IR_PARAM && !d->is_float && (d->is_restrict || d->width == 8))
         return 1;
     return 0;
 }
@@ -3118,8 +3119,12 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
             out->base_v = cur;
             return;
         }
-        if (d->op == IR_PARAM && d->is_restrict) {
-            out->obj_kind = 4;
+        if (d->op == IR_PARAM && !d->is_float
+            && (d->is_restrict || d->width == 8)) {
+            /* 4 = restrict param (disjoint from other restrict params);
+             * 5 = plain pointer param (may alias other params/globals, but
+             * never a same-function fresh malloc). */
+            out->obj_kind = d->is_restrict ? 4 : 5;
             out->base_v = cur;
             return;
         }
@@ -3183,12 +3188,15 @@ static int mem_alias(const IRModule *ir, const MemKey *a, int wa,
         || (a->obj_kind == 2 && b->obj_kind == 1))
         return 0;
     /* PTA-lite: distinct allocation sites never alias (fresh objects);
-     * heap objects never alias statics/allocas; distinct restrict
-     * parameters never alias each other (restrict semantics). */
+     * heap never aliases statics/allocas/params; distinct restrict
+     * parameters never alias each other (restrict semantics).  Plain
+     * pointer params (kind 5) may alias each other and globals. */
     if (a->obj_kind == 3 && b->obj_kind == 3 && a->base_v != b->base_v)
         return 0;
-    if ((a->obj_kind == 3 && (b->obj_kind == 1 || b->obj_kind == 2))
-        || (b->obj_kind == 3 && (a->obj_kind == 1 || a->obj_kind == 2)))
+    if ((a->obj_kind == 3 && (b->obj_kind == 1 || b->obj_kind == 2
+                              || b->obj_kind == 4 || b->obj_kind == 5))
+        || (b->obj_kind == 3 && (a->obj_kind == 1 || a->obj_kind == 2
+                              || a->obj_kind == 4 || a->obj_kind == 5)))
         return 0;
     if (a->obj_kind == 4 && b->obj_kind == 4 && a->base_v != b->base_v)
         return 0;
@@ -13708,11 +13716,47 @@ static int opt_ter_expr(IRFunction *fn) {
                 nw->b = cdst;
                 changed = 1;
             } else {
-                /* use = base + other, drop the intermediate imm add by
-                 * rewriting to (base+imm)+other only when we can keep imm
-                 * on a fresh ADD of base — two-instruction form is not a win.
-                 * Skip non-const other. */
-                continue;
+                /* Expression replace: use_dst = (base+imm)+other becomes
+                 * mid = base+other; use_dst = mid+imm (gcc -ftree-ter). */
+                IRValue mid = fn->next_value_id++;
+                int uw = opt_val_width(fn, use->dst);
+                opt_set_value_meta(fn, mid, uw, opt_val_unsigned(fn, use->dst), 0);
+                IRValue cdst = fn->next_value_id++;
+                opt_set_value_meta(fn, cdst, uw, 1, 0);
+                IRInst cst = {0};
+                cst.op = IR_CONST;
+                cst.dst = cdst;
+                cst.a = cst.b = -1;
+                cst.imm = imm;
+                cst.width = uw;
+                cst.is_unsigned = 1;
+                IRValue orig_dst = use->dst;
+                use->dst = mid;
+                use->a = base;
+                use->b = other;
+                IRInst add2 = {0};
+                add2.op = IR_ADD;
+                add2.dst = orig_dst;
+                add2.a = mid;
+                add2.b = cdst;
+                add2.width = uw;
+                add2.is_unsigned = use->is_unsigned;
+                IRInstArray out;
+                out.cap = fn->insts.len + 4;
+                out.len = 0;
+                out.data = xmalloc(out.cap * sizeof(IRInst));
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    if ((int)j == ui) {
+                        opt_push_inst(&out, *use);
+                        opt_push_inst(&out, cst);
+                        opt_push_inst(&out, add2);
+                    } else {
+                        opt_push_inst(&out, fn->insts.data[j]);
+                    }
+                }
+                free(fn->insts.data);
+                fn->insts = out;
+                changed = 1;
             }
         } else if ((use->op == IR_BAND || use->op == IR_BOR || use->op == IR_BXOR)
                    && use->op == def->op) {
@@ -14559,40 +14603,67 @@ static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
                 }
                 if (conflict) continue;
 
-                /* Collect unique exit blocks.  gcc can sink to several
-                 * exits; we require each exit has a single predecessor so
-                 * inserting at its entry is exactly the exit edge. */
+                /* Collect exit edges.  Prefer sinking onto the exit edge
+                 * by inserting at the end of a loop block that has a
+                 * single outside successor (works even when the exit
+                 * target has multiple preds).  Fall back to inserting at
+                 * the entry of a single-pred exit target. */
                 enum { MLS_MAX_EXITS = 16 };
-                int exits[MLS_MAX_EXITS];
+                size_t dests[MLS_MAX_EXITS];
                 int nexit = 0;
                 int bad_exit = 0;
                 for (size_t b = 0; b < cfg.num && !bad_exit; b++) {
                     if (!in_loop[b]) continue;
-                    /* Store must dominate every block that can exit, else
-                     * an early exit would miss the sunk store. */
                     if (!domtree_dominates(&dt, sb, (int)b)) continue;
+                    int outside = 0, out_succ = -1;
                     for (size_t su = 0; su < cfg.blocks[b].num_succs; su++) {
                         int s2 = cfg.blocks[b].succs[su];
                         if (in_loop[s2]) continue;
-                        int seen = 0;
-                        for (int e = 0; e < nexit; e++)
-                            if (exits[e] == s2) { seen = 1; break; }
-                        if (seen) continue;
-                        if (nexit >= MLS_MAX_EXITS) { bad_exit = 1; break; }
-                        if (cfg.blocks[s2].num_preds != 1) { bad_exit = 1; break; }
-                        exits[nexit++] = s2;
+                        outside++;
+                        out_succ = s2;
                     }
+                    if (outside == 0) continue;
+                    size_t dest;
+                    if (outside == 1 && cfg.blocks[b].num_succs == 1) {
+                        /* Unconditional exit from b: insert before the
+                         * terminator (last non-label inst is the jump). */
+                        size_t end = cfg.blocks[b].end;
+                        dest = end > cfg.blocks[b].start ? end - 1 : end;
+                        if (dest < fn->insts.len) {
+                            IROpcode op = fn->insts.data[dest].op;
+                            if (op != IR_BR && op != IR_CBR && op != IR_RETURN
+                                && op != IR_JMP_PTR && op != IR_BR_TABLE)
+                                dest = end; /* fallthrough; append at end */
+                        }
+                    } else if (outside >= 1 && out_succ >= 0
+                               && cfg.blocks[out_succ].num_preds == 1
+                               && outside == (int)cfg.blocks[b].num_succs) {
+                        /* All succs leave the loop and the (first) target
+                         * is single-pred — insert at target entry. */
+                        dest = cfg.blocks[out_succ].start;
+                        if (dest < fn->insts.len
+                            && fn->insts.data[dest].op == IR_LABEL)
+                            dest++;
+                    } else if (outside == 1 && out_succ >= 0
+                               && cfg.blocks[out_succ].num_preds == 1) {
+                        dest = cfg.blocks[out_succ].start;
+                        if (dest < fn->insts.len
+                            && fn->insts.data[dest].op == IR_LABEL)
+                            dest++;
+                    } else {
+                        bad_exit = 1;
+                        break;
+                    }
+                    int seen = 0;
+                    for (int e = 0; e < nexit; e++)
+                        if (dests[e] == dest) { seen = 1; break; }
+                    if (seen) continue;
+                    if (nexit >= MLS_MAX_EXITS) { bad_exit = 1; break; }
+                    dests[nexit++] = dest;
                 }
                 if (bad_exit || nexit < 1) continue;
 
                 IRInst moved = *st;
-                size_t dests[MLS_MAX_EXITS];
-                for (int e = 0; e < nexit; e++) {
-                    size_t dest = cfg.blocks[exits[e]].start;
-                    if (dest < fn->insts.len && fn->insts.data[dest].op == IR_LABEL)
-                        dest++;
-                    dests[e] = dest;
-                }
                 memmove(&fn->insts.data[i], &fn->insts.data[i + 1],
                         (fn->insts.len - i - 1) * sizeof(IRInst));
                 fn->insts.len--;
@@ -21234,32 +21305,49 @@ static void opt_free_function_contents(IRFunction *fn) {
  * fixed point so a static referenced only by another unused static goes too.
  * Must run before register allocation. */
 
-/* Reorder top-level functions (gcc -ftoplevel-reorder): emit main and
- * other non-static functions first, then statics, preserving relative
- * order inside each partition (constructors/destructors keep decl order).
- * Globals/asms are not reordered yet. */
+/* Reorder top-level functions and globals (gcc -ftoplevel-reorder):
+ * functions: main, then other non-statics, then statics (stable within
+ * each partition).  globals: non-static before static (stable within).
+ * Constructors/destructors keep relative decl order via stable partition.
+ * File-scope asms are not represented in IR yet. */
 static void opt_toplevel_reorder(IRModule *ir) {
-    if (!ir || ir->functions.len < 2) return;
-    size_t n = ir->functions.len;
-    IRFunction *tmp = xmalloc(n * sizeof(IRFunction));
-    size_t w = 0;
-    for (size_t i = 0; i < n; i++) {
-        IRFunction *fn = &ir->functions.data[i];
-        if (fn->name && strcmp(fn->name, "main") == 0)
-            tmp[w++] = *fn;
+    if (!ir) return;
+    if (ir->functions.len >= 2) {
+        size_t n = ir->functions.len;
+        IRFunction *tmp = xmalloc(n * sizeof(IRFunction));
+        size_t w = 0;
+        for (size_t i = 0; i < n; i++) {
+            IRFunction *fn = &ir->functions.data[i];
+            if (fn->name && strcmp(fn->name, "main") == 0)
+                tmp[w++] = *fn;
+        }
+        for (size_t i = 0; i < n; i++) {
+            IRFunction *fn = &ir->functions.data[i];
+            if (fn->name && strcmp(fn->name, "main") == 0) continue;
+            if (!fn->is_static) tmp[w++] = *fn;
+        }
+        for (size_t i = 0; i < n; i++) {
+            IRFunction *fn = &ir->functions.data[i];
+            if (fn->is_static) tmp[w++] = *fn;
+        }
+        if (w == n)
+            memcpy(ir->functions.data, tmp, n * sizeof(IRFunction));
+        free(tmp);
     }
-    for (size_t i = 0; i < n; i++) {
-        IRFunction *fn = &ir->functions.data[i];
-        if (fn->name && strcmp(fn->name, "main") == 0) continue;
-        if (!fn->is_static) tmp[w++] = *fn;
+    if (ir->globals.len >= 2) {
+        size_t n = ir->globals.len;
+        IRGlobal *tmp = xmalloc(n * sizeof(IRGlobal));
+        size_t w = 0;
+        for (size_t i = 0; i < n; i++)
+            if (!ir->globals.data[i].is_static)
+                tmp[w++] = ir->globals.data[i];
+        for (size_t i = 0; i < n; i++)
+            if (ir->globals.data[i].is_static)
+                tmp[w++] = ir->globals.data[i];
+        if (w == n)
+            memcpy(ir->globals.data, tmp, n * sizeof(IRGlobal));
+        free(tmp);
     }
-    for (size_t i = 0; i < n; i++) {
-        IRFunction *fn = &ir->functions.data[i];
-        if (fn->is_static) tmp[w++] = *fn;
-    }
-    if (w != n) { free(tmp); return; }
-    memcpy(ir->functions.data, tmp, n * sizeof(IRFunction));
-    free(tmp);
 }
 
 static int opt_remove_unref_static(IRModule *ir) {
