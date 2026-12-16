@@ -20035,14 +20035,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 int need_pad = 0;
                 int call_out = 0;
-                if (deferred_rsp_cleanup > 0) {
-                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
-                    deferred_rsp_cleanup = 0;
-                }
                 int aligned_call = (!is_win && max_al >= 32 && n_stack > 0);
                 int stack_bytes = n_stack * 8;
                 int win_total_bytes = 0;
                 if (is_win) {
+                    /* Win path uses a single sub of the frame; flush any
+                     * deferred SysV cleanup first so rsp/delta match. */
+                    if (deferred_rsp_cleanup > 0) {
+                        emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                        deferred_rsp_cleanup = 0;
+                    }
                     int total_slots = win_end_slot;
                     need_pad = (total_slots & 1);
                     win_total_bytes = (total_slots + need_pad) * 8;
@@ -20077,6 +20079,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         }
                     }
                 } else if (aligned_call) {
+                    /* Aligned path resets rsp from the frame; flush first. */
+                    if (deferred_rsp_cleanup > 0) {
+                        emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                        deferred_rsp_cleanup = 0;
+                    }
                     stack_idx_align(&n_stack, max_al);
                     stack_bytes = n_stack * 8;
                     int slack = max_al;
@@ -20135,9 +20142,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                  * return address push restores 0 mod 16).  Entry after our
                  * return address is 0 mod 16; prologue is rbp? + CS pushes +
                  * fixed spill sub; curr_rsp_delta covers any open adjust.
-                 * Pad when (prologue + n_stack*8) would leave rsp 0 mod 16.
-                 * combine-stack-adjustments: coalesce pad + alignment holes
-                 * into one sub before the next real push/store. */
+                 *
+                 * gcc -fdefer-pop fold: when a prior cleanup is still live,
+                 * keep it through pad math and merge into this call's
+                 * outgoing area (net = call_out - pending).  Otherwise flush
+                 * first so pad sees the post-cleanup rsp — computing pad
+                 * before flush was the SEGV bug. */
+                int pending = deferred_rsp_cleanup;
+                /* Exact-size reuse only (pending == call_out).  Decided after
+                 * pad math; otherwise flush and recompute pad. */
+                int can_fold = 0;
                 {
                     int prol = curr_prologue_stack + 8 * cs_count
                                + (omit_fp ? 0 : 8) + curr_rsp_delta;
@@ -20146,9 +20160,85 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 int rsp_hole = need_pad ? 8 : 0;
                 call_out = rsp_hole + n_stack * 8;
+                {
+                    int stack_simple = 1;
+                    for (int k = 0; k < nargs; k++) {
+                        if (target_reg[k] >= 0) continue;
+                        if (value_is_ld(fn, inst->call_args[k])
+                            || call_arg_blob_bytes(inst, k)
+                            || value_is_float_class(fn, inst->call_args[k])) {
+                            stack_simple = 0;
+                            break;
+                        }
+                    }
+                    can_fold = (g_codegen_o1_mode && !fn->has_dyn_alloca
+                                && pending > 0
+                                && !inst->call_is_variadic && n_stack > 0
+                                && stack_simple && max_al <= 16);
+                }
+                /* If we tentatively kept pending for fold but cannot fold,
+                 * flush now before the push path. */
+                if (!can_fold && pending > 0 && deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                    /* Pad was computed with pending still live — recompute. */
+                    {
+                        int prol = curr_prologue_stack + 8 * cs_count
+                                   + (omit_fp ? 0 : 8) + curr_rsp_delta;
+                        int now = prol & 15;
+                        need_pad = ((now + n_stack * 8) & 15) == 0;
+                    }
+                    rsp_hole = need_pad ? 8 : 0;
+                    call_out = rsp_hole + n_stack * 8;
+                }
 
+                if (can_fold) {
+                    deferred_rsp_cleanup = 0;
+                    int net = call_out - pending;
+                    if (net > 0)
+                        emit_sub_rsp_imm32(&out->text, net);
+                    else if (net < 0)
+                        emit_lea_add_rsp_imm32(&out->text, -net);
+                    for (int k = 0; k < nargs; k++) {
+                        if (target_reg[k] >= 0) continue;
+                        int off = 8 * arg_slot[k];
+                        if (value_is_ld(fn, inst->call_args[k])) {
+                            emit_ld_load_op(&out->text, out, fn, ssa_def,
+                                            inst->call_args[k], ld_off);
+                            emit_x87_fstpt_disp(&out->text, REG_RSP, off);
+                            x87_note_pop(&x87);
+                        } else if (call_arg_blob_bytes(inst, k)) {
+                            emit_memcpy_to_addr(&out->text, REG_RSP, off,
+                                                inst->call_args[k], ra,
+                                                call_arg_blob_bytes(inst, k));
+                        } else if (value_is_float_class(fn, inst->call_args[k])) {
+                            int vb = value_vec_bytes(fn, inst->call_args[k]);
+                            ensure_reg_xmm(&out->text, inst->call_args[k],
+                                           XMM_SCRATCH0, ra_xmm, gp_spill_area);
+                            if (vb >= 64)
+                                emit_evex_vmovups_mem(&out->text, XMM_SCRATCH0,
+                                                      REG_RSP, off, 1);
+                            else if (vb >= 32)
+                                emit_vmovups_mem(&out->text, XMM_SCRATCH0,
+                                                 REG_RSP, off, 1);
+                            else if (vb >= 16)
+                                emit_movups_store_disp(&out->text, REG_RSP,
+                                                       XMM_SCRATCH0, off);
+                            else
+                                emit_sse_store_disp(&out->text, REG_RSP,
+                                                    XMM_SCRATCH0, off, 0);
+                        } else {
+                            int sr = materialize_stack_arg_gp(
+                                &out->text, fn, ssa_def, ra, alloca_off,
+                                inst->call_args[k]);
+                            emit_store_rsp_off(&out->text, sr, off);
+                        }
+                    }
+                } else {
                 /* Push stack-passed args right-to-left, inserting 8-byte
-                 * holes so 16-aligned types sit on 16-byte boundaries. */
+                 * holes so 16-aligned types sit on 16-byte boundaries.
+                 * combine-stack-adjustments: coalesce pad + alignment holes
+                 * into one sub before the next real push/store. */
                 for (int slot = n_stack - 1; slot >= 0; ) {
                     int found = -1;
                     for (int k = 0; k < nargs; k++) {
@@ -20213,7 +20303,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     emit_sub_rsp_imm32(&out->text, rsp_hole);
                     rsp_hole = 0;
                 }
-                }
+                } /* end push path (non-fold) */
+                } /* end SysV non-aligned */
                 free(arg_slot);
                 free(arg_nslots);
 

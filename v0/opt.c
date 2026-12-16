@@ -13700,6 +13700,41 @@ static int opt_ter_expr(IRFunction *fn) {
             nw->a = base;
             nw->b = cdst;
             changed = 1;
+        } else if ((use->op == IR_EQ || use->op == IR_NE)
+                   && (def->op == IR_ADD || def->op == IR_SUB)) {
+            IRValue other = (use->a == v) ? use->b : ((use->b == v) ? use->a : -1);
+            if (other >= 0 && other < nv && is_const[other]) {
+                int64_t k = cval[other];
+                int64_t nk = (def->op == IR_ADD) ? (k - imm) : (k + imm);
+                IRValue cdst = fn->next_value_id++;
+                opt_set_value_meta(fn, cdst, opt_val_width(fn, other), 1, 0);
+                IRInst cst = {0};
+                cst.op = IR_CONST;
+                cst.dst = cdst;
+                cst.a = cst.b = -1;
+                cst.imm = nk;
+                cst.width = opt_val_width(fn, other);
+                cst.is_unsigned = 1;
+                IRInstArray out;
+                out.cap = fn->insts.len + 2;
+                out.len = 0;
+                out.data = xmalloc(out.cap * sizeof(IRInst));
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    if ((int)j == ui) opt_push_inst(&out, cst);
+                    opt_push_inst(&out, fn->insts.data[j]);
+                }
+                runtime.free(fn->insts.data);
+                fn->insts = out;
+                IRInst *nw = &fn->insts.data[ui + 1];
+                if (nw->a == v) {
+                    nw->a = base;
+                    nw->b = cdst;
+                } else {
+                    nw->b = base;
+                    nw->a = cdst;
+                }
+                changed = 1;
+            }
         }
     }
     runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
