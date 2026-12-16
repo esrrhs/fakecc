@@ -155,6 +155,7 @@ struct IRInst {
     int alloca_bytes;
     int is_volatile;
     int is_restrict;
+    int br_prob_pct;
     char **asm_constraints;
     char *asm_clobbers;
 };typedef struct IRInst IRInst;
@@ -21397,8 +21398,108 @@ static int opt_layout_band_fallthrough(IRFunction *fn) {
     cfg_free(&cfg);
     return changed;
 }
+static int reorder_cbr_true_prob(IRFunction *fn, const int *udef,
+                                 const char *is_const, const DomTree *dt,
+                                 const CFG *cfg, size_t blk, int true_succ,
+                                 int false_succ) {
+    const IRInst *cbr = &fn->insts.data[cfg->blocks[blk].end - 1];
+    if (domtree_dominates(dt, true_succ, (int)blk)) return 90;
+    if (domtree_dominates(dt, false_succ, (int)blk)) return 10;
+    IRValue cond = cbr->a;
+    if (cond < 0 || cond >= fn->next_value_id || udef[cond] < 0) return 50;
+    const IRInst *d = &fn->insts.data[udef[cond]];
+    if (d->br_prob_pct > 0) {
+        int p = d->br_prob_pct - 1;
+        if (p < 0) p = 0;
+        if (p > 100) p = 100;
+        return p;
+    }
+    if ((d->op == IR_EQ || d->op == IR_NE) && !d->is_float) {
+        int const_side = 0;
+        if (d->a >= 0 && d->a < fn->next_value_id && is_const[d->a]) const_side = 1;
+        if (d->b >= 0 && d->b < fn->next_value_id && is_const[d->b]) const_side = 1;
+        if (const_side) return d->op == IR_EQ ? 10 : 90;
+    }
+    return 50;
+}
 static int opt_reorder_blocks(IRFunction *fn) {
     int changed = 0;
+    int nv = fn->next_value_id;
+    if (nv > 0 && fn->insts.len > 0 && !fn_has_nonlocal_cf(fn)) {
+        CFG cfg;
+        cfg_build(&cfg, &fn->insts);
+        int ok = cfg.num > 1;
+        for (size_t b = 0; ok && b < cfg.num; b++) {
+            if (cfg.blocks[b].end <= cfg.blocks[b].start) { ok = 0; break; }
+            IROpcode lop = fn->insts.data[cfg.blocks[b].end - 1].op;
+            if (lop != IR_BR && lop != IR_CBR && lop != IR_BR_TABLE
+                && lop != IR_JMP_PTR && lop != IR_RETURN)
+                ok = 0;
+        }
+        if (ok) {
+            DomTree dt;
+            domtree_build_idom(&dt, &cfg);
+            int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+            int *udef = xmalloc((size_t)nv * sizeof(int));
+            char *is_const = xmalloc((size_t)nv);
+            int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+            opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+            int *order = xmalloc(cfg.num * sizeof(int));
+            char *vis = xmalloc(cfg.num);
+            runtime.memset(vis, 0, cfg.num);
+            int *stack = xmalloc((cfg.num + 1) * sizeof(int));
+            size_t norder = 0, spt = 0;
+            stack[spt++] = 0;
+            while (spt > 0) {
+                int b = stack[--spt];
+                if (b < 0 || (size_t)b >= cfg.num || vis[b]) continue;
+                vis[b] = 1;
+                order[norder++] = b;
+                const CFGBlock *blk = &cfg.blocks[b];
+                if (blk->num_succs == 2) {
+                    const IRInst *term = &fn->insts.data[blk->end - 1];
+                    int pt = 50;
+                    if (term->op == IR_CBR)
+                        pt = reorder_cbr_true_prob(fn, udef, is_const, &dt,
+                                                   &cfg, (size_t)b,
+                                                   blk->succs[0], blk->succs[1]);
+                    if (pt >= 50) {
+                        stack[spt++] = blk->succs[1];
+                        stack[spt++] = blk->succs[0];
+                    } else {
+                        stack[spt++] = blk->succs[0];
+                        stack[spt++] = blk->succs[1];
+                    }
+                } else {
+                    for (size_t si = blk->num_succs; si-- > 0;)
+                        stack[spt++] = blk->succs[si];
+                }
+            }
+            for (size_t b = 0; b < cfg.num; b++)
+                if (!vis[b]) order[norder++] = (int)b;
+            int ident = 1;
+            for (size_t b = 0; b < cfg.num; b++)
+                if (order[b] != (int)b) { ident = 0; break; }
+            if (!ident) {
+                IRInstArray out;
+                out.data = xmalloc(fn->insts.len * sizeof(IRInst));
+                out.len = 0;
+                out.cap = fn->insts.len;
+                for (size_t oi = 0; oi < cfg.num; oi++) {
+                    int b = order[oi];
+                    for (size_t ii = cfg.blocks[b].start; ii < cfg.blocks[b].end; ii++)
+                        opt_push_inst_p(&out, &fn->insts.data[ii]);
+                }
+                runtime.free(fn->insts.data);
+                fn->insts = out;
+                changed = 1;
+            }
+            runtime.free(order); runtime.free(vis); runtime.free(stack);
+            runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+            domtree_free(&dt);
+        }
+        cfg_free(&cfg);
+    }
     for (size_t i = 0; i + 1 < fn->insts.len; i++) {
         IRInst *cbr = &fn->insts.data[i];
         if (cbr->op != IR_CBR) continue;
@@ -21409,10 +21510,10 @@ static int opt_reorder_blocks(IRFunction *fn) {
         int next_lbl = (int)fn->insts.data[j].imm;
         if (next_lbl != (int)cbr->imm) continue;
         if (cbr->b == next_lbl) continue;
-        int nv = fn->next_value_id;
-        if (cbr->a < 0 || cbr->a >= nv) continue;
-        int *udef = xmalloc((size_t)nv * sizeof(int));
-        int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+        int nv2 = fn->next_value_id;
+        if (cbr->a < 0 || cbr->a >= nv2) continue;
+        int *udef = xmalloc((size_t)nv2 * sizeof(int));
+        int *def_cnt = xmalloc((size_t)nv2 * sizeof(int));
         opt_build_def_counts(fn, def_cnt, udef, ((void*)0), ((void*)0));
         if (udef[cbr->a] >= 0 && def_cnt[cbr->a] == 1) {
             IRInst *cmp = &fn->insts.data[udef[cbr->a]];
@@ -21432,6 +21533,8 @@ static int opt_reorder_blocks(IRFunction *fn) {
                 }
                 if (uses == 1) {
                     cmp->op = nop;
+                    if (cmp->br_prob_pct > 0)
+                        cmp->br_prob_pct = 102 - cmp->br_prob_pct;
                     int t = (int)cbr->imm;
                     cbr->imm = cbr->b;
                     cbr->b = t;

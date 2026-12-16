@@ -209,6 +209,10 @@ typedef struct {
     int      is_volatile;
     /* IR_PARAM: pointer parameter declared restrict (pta disjointness). */
     int      is_restrict;
+    /* Branch probability hint for the value this inst defines:
+     * 0 = unknown, else percent+1 (1..101) that the value is nonzero.
+     * Set by __builtin_expect lowering; consumed by block reordering. */
+    int      br_prob_pct;
     /* IR_ASM only: per-operand constraint strings (length call_nargs). */
     char   **asm_constraints;
     /* IR_ASM only: comma-separated clobber list, or NULL. */

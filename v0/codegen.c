@@ -428,6 +428,7 @@ struct IRInst {
     int alloca_bytes;
     int is_volatile;
     int is_restrict;
+    int br_prob_pct;
     char **asm_constraints;
     char *asm_clobbers;
 };typedef struct IRInst IRInst;

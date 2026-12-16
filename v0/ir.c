@@ -155,6 +155,7 @@ struct IRInst {
     int alloca_bytes;
     int is_volatile;
     int is_restrict;
+    int br_prob_pct;
     char **asm_constraints;
     char *asm_clobbers;
 };typedef struct IRInst IRInst;
@@ -8504,9 +8505,26 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
         }
         if (e->u.call.callee->kind == EX_VAR && runtime.strcmp(e->u.call.callee->u.var.name, "__builtin_expect") == 0) {
             if (e->u.call.args.len >= 2) {
-                IRValue exp = lower_expr(fn, st, e->u.call.args.data[1]);
-                (void)exp;
-                return lower_expr(fn, st, e->u.call.args.data[0]);
+                IRValue expv = lower_expr(fn, st, e->u.call.args.data[1]);
+                IRValue val = lower_expr(fn, st, e->u.call.args.data[0]);
+                int pct = -1;
+                if (expv >= 0) {
+                    for (size_t ei = fn->insts.len; ei-- > 0;) {
+                        IRInst *di = &fn->insts.data[ei];
+                        if (di->dst == expv) {
+                            if (di->op == IR_CONST && di->imm == 0) pct = 10;
+                            else if (di->op == IR_CONST) pct = 90;
+                            break;
+                        }
+                    }
+                }
+                if (pct >= 0 && val >= 0) {
+                    for (size_t ei = fn->insts.len; ei-- > 0;) {
+                        IRInst *di = &fn->insts.data[ei];
+                        if (di->dst == val) { di->br_prob_pct = pct + 1; break; }
+                    }
+                }
+                return val;
             }
             if (e->u.call.args.len >= 1)
                 return lower_expr(fn, st, e->u.call.args.data[0]);
