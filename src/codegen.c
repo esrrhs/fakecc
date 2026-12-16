@@ -14181,7 +14181,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         /* SSA value left in RAX for a ret_only def (no home shuttle). */
         int rax_holder = -1;
 
-        /* Share one epilogue among multiple returns (dense switch cases). */
+        /* Share one epilogue among multiple returns (dense switch cases).
+         * Ignore returns that will not be emitted: shrink-wrap marks the
+         * early-exit LABEL..RETURN as skip_body and emits a private bare
+         * ret stub instead.  Probability-ordered block layout can leave
+         * that early return last in IR order; counting it as last_ret made
+         * other returns jmp to a never-emitted full epilogue and fall into
+         * the bare stub, dropping callee-saved pops (stage1
+         * __fakecc_dir_close -> SIGSEGV on sha256.c). */
         int n_returns = 0, last_ret = -1, needs_ret = 0;
         if (fn->insts.len == 0) {
             needs_ret = 1;
@@ -14193,10 +14200,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 needs_ret = 1;
         }
         for (size_t rj = 0; rj < fn->insts.len; rj++) {
-            if (fn->insts.data[rj].op == IR_RETURN) {
-                n_returns++;
-                last_ret = (int)rj;
-            }
+            if (fn->insts.data[rj].op != IR_RETURN) continue;
+            if (skip_body[rj] || (fused_skip && fused_skip[rj])) continue;
+            n_returns++;
+            last_ret = (int)rj;
         }
         int share_epi = !fn->is_naked && (n_returns + needs_ret) >= 2;
         size_t *epi_jmps = NULL;

@@ -13251,10 +13251,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 needs_ret = 1;
         }
         for (size_t rj = 0; rj < fn->insts.len; rj++) {
-            if (fn->insts.data[rj].op == IR_RETURN) {
-                n_returns++;
-                last_ret = (int)rj;
-            }
+            if (fn->insts.data[rj].op != IR_RETURN) continue;
+            if (skip_body[rj] || (fused_skip && fused_skip[rj])) continue;
+            n_returns++;
+            last_ret = (int)rj;
         }
         int share_epi = !fn->is_naked && (n_returns + needs_ret) >= 2;
         size_t *epi_jmps = ((void*)0);
