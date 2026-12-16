@@ -3296,8 +3296,12 @@ static void greedy_color(const InterfGraph *g, const int *order,
     }
 
     /* O1: sole-use call-arg ADD(param,imm) — uncolor + remat recipe later.
-     * Param must stay colored so lea from its home is valid. */
-    if (ra_o1_mode && !float_class && fn) {
+     * Param must stay colored so lea from its home is valid.
+     * x86 only: the rematerialization recipe is ensure_reg's lea; cg64
+     * has no remat=1 recipe, so on AArch64 uncolored ADD call args fell
+     * through emit_call to frame_load(spill_off==0) == [x29]. */
+    if (ra_o1_mode && !float_class && fn
+        && target_current()->arch == TARGET_ARCH_X86_64) {
         int *ssa_def = ra_build_defs(fn);
         char *unique_def = ra_build_unique_def(fn);
         int demoted = 0;
@@ -3651,8 +3655,10 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         }
     }
 
-    /* ADD(param,imm) remat-only (demoted above): lea from param phys home. */
-    if (!float_class && fn) {
+    /* ADD(param,imm) remat-only (demoted above): lea from param phys home.
+     * x86 only, matching the demotion gate above. */
+    if (!float_class && fn
+        && target_current()->arch == TARGET_ARCH_X86_64) {
         int *def_at = build_def_index(fn);
         char *unique_def = ra_build_unique_def(fn);
         int any_add = 0;

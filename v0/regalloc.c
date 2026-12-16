@@ -3850,7 +3850,8 @@ static void greedy_color(const InterfGraph *g, const int *order,
             if (!ch) break;
         }
     }
-    if (ra_o1_mode && !float_class && fn) {
+    if (ra_o1_mode && !float_class && fn
+        && target_current()->arch == TARGET_ARCH_X86_64) {
         int *ssa_def = ra_build_defs(fn);
         char *unique_def = ra_build_unique_def(fn);
         int demoted = 0;
@@ -4141,7 +4142,8 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
             }
         }
     }
-    if (!float_class && fn) {
+    if (!float_class && fn
+        && target_current()->arch == TARGET_ARCH_X86_64) {
         int *def_at = build_def_index(fn);
         char *unique_def = ra_build_unique_def(fn);
         int any_add = 0;
