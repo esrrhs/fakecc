@@ -4062,7 +4062,8 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
             remat_imm = ((void*)0);
         }
     }
-    if (!float_class && fn && ra_o1_mode) {
+    if (!float_class && fn && ra_o1_mode
+        && target_current()->arch == TARGET_ARCH_X86_64) {
         int gp_i = 0, fp_i = 0;
         int is_win = (target_current()->os == TOS_WINDOWS);
         int stack_k = 0;

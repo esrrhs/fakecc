@@ -3552,8 +3552,15 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
 
     /* Stack-incoming scalar PARAMs: rematerialize from the ABI incoming
      * slot (remat=3, remat_imm = conventional rbp+16+8*k).  Drops CS homes
-     * and spill slots so omit-fp leaves can keep no frame (gcc sink9). */
-    if (!float_class && fn && ra_o1_mode) {
+     * and spill slots so omit-fp leaves can keep no frame (gcc sink9).
+     * x86 only: the reload recipe (ensure_reg) and the slot arithmetic
+     * are rbp-relative SysV/Win64 conventions.  On AArch64 the same code
+     * wrongly treated params past the 6th as stack params (lim=6), left
+     * them colorless and slotless, and cg64 homed them through
+     * spill_off()==0 -- a store to [x29] over the saved frame record
+     * (parse_trailing_qualifiers' vec_size param, Mach-O stage2 crash). */
+    if (!float_class && fn && ra_o1_mode
+        && target_current()->arch == TARGET_ARCH_X86_64) {
         int gp_i = 0, fp_i = 0;
         int is_win = (target_current()->os == TOS_WINDOWS);
         int stack_k = 0;
