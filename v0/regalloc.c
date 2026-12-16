@@ -4066,6 +4066,7 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         int gp_i = 0, fp_i = 0;
         int is_win = (target_current()->os == TOS_WINDOWS);
         int stack_k = 0;
+        int win_pos = 0;
         int any_sp = 0;
         for (size_t j = 0; j < fn->insts.len; j++) {
             const IRInst *in = &fn->insts.data[j];
@@ -4075,6 +4076,13 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
             int is_ld = value_is_ld(fn, in->dst);
             int on_stack = 0;
             int this_stack_off = 0;
+            int win_nslots = 1;
+            if (is_f && (in->width == 16 || in->width == 32 || in->width == 64)) {
+                int vecb = in->width;
+                win_nslots = vecb >= 64 ? 8 : vecb >= 32 ? 4 : 2;
+                if (j >= 4 && win_nslots > 1 && (win_pos % win_nslots))
+                    win_pos += win_nslots - (win_pos % win_nslots);
+            }
             if (in->force_stack || is_ld) {
                 on_stack = 1;
             } else if (is_f) {
@@ -4088,7 +4096,10 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
                 if (slot >= lim) on_stack = 1;
                 gp_i++;
             }
-            if (on_stack) {
+            if (is_win) {
+                this_stack_off = 16 + 8 * win_pos;
+                win_pos += (j < 4) ? 1 : win_nslots;
+            } else if (on_stack) {
                 this_stack_off = 16 + 8 * stack_k;
                 stack_k++;
             }
