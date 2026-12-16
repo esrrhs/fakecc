@@ -3171,6 +3171,7 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
                               IRValue ptr, MemKey *out);
 static int mem_alias(const IRModule *ir, const MemKey *a, int wa,
                      const MemKey *b, int wb);
+static int ipa_global_readonly(const char *name);
 static int opt_licm(IRModule *ir, IRFunction *fn) {
     if (fn->next_value_id <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn))
         return 0;
@@ -3387,11 +3388,13 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
             }
             if (!pass_changed) {
                 int loop_bad = 0;
+                int loop_has_call = 0;
                 for (size_t bi = 0; bi < nb && !loop_bad; bi++) {
                     if (!in_loop[bi]) continue;
                     for (size_t ii = cfg.blocks[bi].start; ii < cfg.blocks[bi].end; ii++) {
                         const IRInst *in = &fn->insts.data[ii];
-                        if (in->op == IR_CALL || in->op == IR_ASM || in->is_volatile
+                        if (in->op == IR_CALL) loop_has_call = 1;
+                        else if (in->op == IR_ASM || in->is_volatile
                             || in->op == IR_RETURN || opt_op_vec_store(in->op))
                             loop_bad = 1;
                     }
@@ -3444,6 +3447,7 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
                                             aok = 0;
                                         continue;
                                     }
+                                    if (inv_val[cur]) continue;
                                     if (def_cnt[cur] != 1 || udef_l[cur] < 0) {
                                         aok = 0;
                                         break;
@@ -3468,8 +3472,17 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
                             }
                             MemKey lk;
                             mem_decompose_ptr(fn, udef_l, is_const_l, cval_l, in->a, &lk);
-                            if (lk.idx_v >= 0)
+                            if (loop_has_call
+                                && !(lk.obj_kind == 1 && lk.gname
+                                     && ipa_global_readonly(lk.gname)))
                                 continue;
+                            if (lk.idx_v >= 0) {
+                                int idx_inv = lk.idx_v < nv
+                                    && (!def_in_loop[lk.idx_v] || inv_val[lk.idx_v]);
+                                if (!(lk.obj_kind == 1 && lk.gname && idx_inv
+                                      && ipa_global_readonly(lk.gname)))
+                                    continue;
+                            }
                             if (lk.obj_kind != 2 && lk.obj_kind != 1)
                                 continue;
                             int aliased = 0;
@@ -3513,6 +3526,8 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
                                 MemKey pk;
                                 mem_decompose_ptr(fn, udef_l, is_const_l, cval_l, p->a, &pk);
                                 if (pk.off == lk.off && pk.obj_kind == lk.obj_kind
+                                    && pk.idx_v == lk.idx_v
+                                    && pk.idx_scale == lk.idx_scale
                                     && ((lk.obj_kind == 2 && pk.base_v == lk.base_v)
                                         || (lk.obj_kind == 1 && pk.gname && lk.gname
                                             && runtime.strcmp(pk.gname, lk.gname) == 0))) {
@@ -4166,6 +4181,110 @@ static int mem_alias(const IRModule *ir, const MemKey *a, int wa,
 static int licm_fn_is_pure(const IRFunction *callee);
 static const IRFunction *licm_find_fn(const IRModule *ir, const char *name);
 static int o1_is_pure_bit_builtin(const IRInst *inst);
+static char **g_ipa_readonly = ((void*)0);
+static size_t g_ipa_n_readonly = 0;
+static int ipa_global_readonly(const char *name) {
+    if (!name) return 0;
+    for (size_t i = 0; i < g_ipa_n_readonly; i++)
+        if (runtime.strcmp(g_ipa_readonly[i], name) == 0) return 1;
+    return 0;
+}
+static int ipa_gi_of(const IRModule *ir, const IRFunction *fn,
+                     const int *udef, const char *is_const,
+                     const int64_t *cval, IRValue v) {
+    if (v < 0 || v >= fn->next_value_id) return -1;
+    MemKey k;
+    mem_decompose_ptr(fn, udef, is_const, cval, v, &k);
+    if (k.obj_kind != 1 || !k.gname) return -1;
+    for (size_t g = 0; g < ir->globals.len; g++)
+        if (ir->globals.data[g].name
+            && runtime.strcmp(ir->globals.data[g].name, k.gname) == 0)
+            return (int)g;
+    return -1;
+}
+static void ipa_compute_readonly(const IRModule *ir) {
+    g_ipa_readonly = ((void*)0);
+    g_ipa_n_readonly = 0;
+    if (!ir || ir->globals.len == 0) return;
+    size_t ng = ir->globals.len;
+    char *cand = xmalloc(ng);
+    char *stored = xmalloc(ng);
+    char *escaped = xmalloc(ng);
+    runtime.memset(cand, 0, ng);
+    runtime.memset(stored, 0, ng);
+    runtime.memset(escaped, 0, ng);
+    for (size_t gi = 0; gi < ng; gi++) {
+        const IRGlobal *g = &ir->globals.data[gi];
+        if (!g->name || g->is_weak) continue;
+        if (g->size <= 0 && !g->is_readonly) continue;
+        int aliased = 0;
+        for (size_t ai = 0; ai < ir->aliases.len; ai++) {
+            const IRAlias *al = &ir->aliases.data[ai];
+            if ((al->name && runtime.strcmp(al->name, g->name) == 0)
+                || (al->target && runtime.strcmp(al->target, g->name) == 0)) {
+                aliased = 1;
+                break;
+            }
+        }
+        if (!aliased) cand[gi] = 1;
+    }
+    for (size_t fi = 0; fi < ir->functions.len; fi++) {
+        const IRFunction *fn = &ir->functions.data[fi];
+        int nv = fn->next_value_id;
+        if (nv <= 0) continue;
+        int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+        int *udef = xmalloc((size_t)nv * sizeof(int));
+        char *is_const = xmalloc((size_t)nv);
+        int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+        opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_STORE || in->op == IR_STORE_PTR) {
+                int gi = ipa_gi_of(ir, fn, udef, is_const, cval, in->a);
+                if (gi >= 0) stored[gi] = 1;
+                int gv = ipa_gi_of(ir, fn, udef, is_const, cval, in->b);
+                if (gv >= 0) escaped[gv] = 1;
+            } else if (in->op == IR_LOAD || in->op == IR_LOAD_PTR) {
+            } else if (in->op == IR_COPY || in->op == IR_ADD || in->op == IR_SUB) {
+            } else if (in->op == IR_LT || in->op == IR_LE || in->op == IR_GT
+                       || in->op == IR_GE || in->op == IR_EQ || in->op == IR_NE
+                       || in->op == IR_CBR) {
+            } else if (in->op == IR_GADDR || in->op == IR_GADDR_TLS) {
+            } else {
+                int gi;
+                gi = ipa_gi_of(ir, fn, udef, is_const, cval, in->a); if (gi >= 0) escaped[gi] = 1;
+                gi = ipa_gi_of(ir, fn, udef, is_const, cval, in->b); if (gi >= 0) escaped[gi] = 1;
+                gi = ipa_gi_of(ir, fn, udef, is_const, cval, in->c); if (gi >= 0) escaped[gi] = 1;
+                gi = ipa_gi_of(ir, fn, udef, is_const, cval, in->d); if (gi >= 0) escaped[gi] = 1;
+                if (in->call_callee >= 0) {
+                    gi = ipa_gi_of(ir, fn, udef, is_const, cval, in->call_callee);
+                    if (gi >= 0) escaped[gi] = 1;
+                }
+                if (in->call_args)
+                    for (int k = 0; k < in->call_nargs; k++) {
+                        gi = ipa_gi_of(ir, fn, udef, is_const, cval, in->call_args[k]);
+                        if (gi >= 0) escaped[gi] = 1;
+                    }
+            }
+        }
+        runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+    }
+    size_t cnt = 0;
+    for (size_t gi = 0; gi < ng; gi++)
+        if (cand[gi] && !stored[gi] && !escaped[gi]) cnt++;
+    if (cnt) {
+        g_ipa_readonly = xmalloc(cnt * sizeof(char *));
+        for (size_t gi = 0; gi < ng; gi++)
+            if (cand[gi] && !stored[gi] && !escaped[gi])
+                g_ipa_readonly[g_ipa_n_readonly++] = ir->globals.data[gi].name;
+    }
+    runtime.free(cand); runtime.free(stored); runtime.free(escaped);
+}
+static void ipa_free_readonly(void) {
+    runtime.free(g_ipa_readonly);
+    g_ipa_readonly = ((void*)0);
+    g_ipa_n_readonly = 0;
+}
 static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_setjmp_or_asm(fn)) return 0;
@@ -4237,8 +4356,41 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                     }
                 }
                 if (!keep_slots) {
-                    nslots = 0;
-                    mem_killed = 1;
+                    if (in->op == IR_CALL && !in->is_volatile) {
+                        int w2 = 0, dropped = 0;
+                        for (int s2 = 0; s2 < nslots; s2++) {
+                            MemSlot *sl = &slots[s2];
+                            int keep = 0;
+                            if (sl->key.obj_kind == 1 && sl->key.gname
+                                && ipa_global_readonly(sl->key.gname)) {
+                                keep = 1;
+                                if (in->call_args)
+                                    for (int k = 0; k < in->call_nargs && keep; k++) {
+                                        MemKey ak;
+                                        mem_decompose_ptr(fn, udef, is_const, cval,
+                                                          in->call_args[k], &ak);
+                                        if (ak.obj_kind == 1 && ak.gname
+                                            && runtime.strcmp(ak.gname, sl->key.gname) == 0)
+                                            keep = 0;
+                                    }
+                                if (in->call_callee >= 0) {
+                                    MemKey ak;
+                                    mem_decompose_ptr(fn, udef, is_const, cval,
+                                                      in->call_callee, &ak);
+                                    if (ak.obj_kind == 1 && ak.gname
+                                        && runtime.strcmp(ak.gname, sl->key.gname) == 0)
+                                        keep = 0;
+                                }
+                            }
+                            if (keep) slots[w2++] = *sl;
+                            else dropped = 1;
+                        }
+                        nslots = w2;
+                        if (dropped) mem_killed = 1;
+                    } else {
+                        nslots = 0;
+                        mem_killed = 1;
+                    }
                 }
                 continue;
             }
@@ -21319,6 +21471,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         ra_set_o1_mode(0);
         return;
     }
+    ipa_compute_readonly(ir);
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
         opt_unpin_cgoto_scalars(fn);
@@ -21697,5 +21850,6 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     }
     ra_set_reserve_va_scratch(0);
     ra_set_module(((void*)0));
+    ipa_free_readonly();
     ra_set_o1_mode(0);
 }
