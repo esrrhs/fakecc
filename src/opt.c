@@ -22840,20 +22840,12 @@ static int opt_reorder_blocks(IRFunction *fn) {
         cfg_free(&cfg);
     }
     /* Phase B: jump-to-next elimination by condition inversion.
-     * EQ/NE always; LT/LE/GT/GE when the CBR is not a loop latch
-     * (a successor dominating this block).  Latch relational invert
-     * previously broke unsigned/signed bootstrap latches.  Still
-     * requires the next insn to be the true-target LABEL (no
-     * skipping arbitrary instructions between CBR and label). */
+     * EQ/NE and integer LT/LE/GT/GE (including loop latches).  Latch
+     * relational invert used to be refused after it broke bootstrap;
+     * with the x87 false_fall header fix and phys-mask→color fix that
+     * is no longer required — keep the invert for gcc -freorder-blocks
+     * parity.  Still requires the next insn to be the true-target LABEL. */
     {
-        CFG cfg_b;
-        DomTree dt_b;
-        int have_cfg = 0;
-        if (!fn_has_nonlocal_cf(fn)) {
-            cfg_build(&cfg_b, &fn->insts);
-            domtree_build_idom(&dt_b, &cfg_b);
-            have_cfg = 1;
-        }
         for (size_t i = 0; i + 1 < fn->insts.len; i++) {
             IRInst *cbr = &fn->insts.data[i];
             if (cbr->op != IR_CBR) continue;
@@ -22872,34 +22864,16 @@ static int opt_reorder_blocks(IRFunction *fn) {
             if (udef[cbr->a] >= 0 && def_cnt[cbr->a] == 1) {
                 IRInst *cmp = &fn->insts.data[udef[cbr->a]];
                 IROpcode nop = cmp->op;
-                int relational = 0;
                 if (cmp->is_float) {
                     nop = cmp->op;
                 } else switch (cmp->op) {
                 case IR_EQ: nop = IR_NE; break;
                 case IR_NE: nop = IR_EQ; break;
-                case IR_LT: nop = IR_GE; relational = 1; break;
-                case IR_GE: nop = IR_LT; relational = 1; break;
-                case IR_LE: nop = IR_GT; relational = 1; break;
-                case IR_GT: nop = IR_LE; relational = 1; break;
+                case IR_LT: nop = IR_GE; break;
+                case IR_GE: nop = IR_LT; break;
+                case IR_LE: nop = IR_GT; break;
+                case IR_GT: nop = IR_LE; break;
                 default: nop = cmp->op; break;
-                }
-                if (relational && have_cfg) {
-                    /* Refuse latch CBRs: successor dominates this block. */
-                    int cbr_blk = -1;
-                    for (size_t bi = 0; bi < cfg_b.num; bi++) {
-                        if (i >= cfg_b.blocks[bi].start && i < cfg_b.blocks[bi].end) {
-                            cbr_blk = (int)bi; break;
-                        }
-                    }
-                    int tblk = cfg_find_label(&cfg_b, (int)cbr->imm);
-                    int fblk = cfg_find_label(&cfg_b, cbr->b);
-                    if (cbr_blk >= 0
-                        && ((tblk >= 0 && domtree_dominates(&dt_b, tblk, cbr_blk))
-                            || (fblk >= 0 && domtree_dominates(&dt_b, fblk, cbr_blk))))
-                        nop = cmp->op; /* cancel invert */
-                } else if (relational && !have_cfg) {
-                    nop = cmp->op; /* no CFG: keep EQ/NE-only safety */
                 }
                 if (nop != cmp->op) {
                     int uses = 0;
@@ -22922,10 +22896,6 @@ static int opt_reorder_blocks(IRFunction *fn) {
             }
             free(udef); free(def_cnt);
             if (changed) break;
-        }
-        if (have_cfg) {
-            domtree_free(&dt_b);
-            cfg_free(&cfg_b);
         }
     }
     return changed;
