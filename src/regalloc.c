@@ -2652,6 +2652,43 @@ static void greedy_color(const InterfGraph *g, const int *order,
     loop_depth = NULL;
     inst_blk = NULL;
 
+    /* Coalesce-vars (gcc -ftree-coalesce-vars shape): union copy-related
+     * values whose live ranges do not interfere, then color each group
+     * with one color when conflict-free.  The soft affinity below only
+     * helps when the peer was colored first; the group color persists
+     * regardless of coloring order.  Merge is skipped for interfering
+     * pairs and for conflicting ABI prefs; per-node used-mask checks at
+     * assignment keep every member conflict-free even for transitive
+     * groups (a member whose group color is taken by its own neighbor
+     * simply colors independently). */
+    int *coal_parent = NULL;
+    int *coal_color = NULL;
+    if (ra_o1_mode && n > 0 && pref_color) {
+        coal_parent = xmalloc((size_t)n * sizeof(int));
+        coal_color = xmalloc((size_t)n * sizeof(int));
+        for (int v = 0; v < n; v++) {
+            coal_parent[v] = v;
+            coal_color[v] = -1;
+        }
+        for (int u = 0; u < n; u++) {
+            for (size_t ei = 0; ei < copy_aff.nodes[u].degree; ei++) {
+                int v = copy_aff.nodes[u].neighbors[ei];
+                if (v <= u || v >= n) continue;
+                if (pref_color[u] >= 0 && pref_color[v] >= 0
+                    && pref_color[u] != pref_color[v])
+                    continue;
+                int interf = 0;
+                for (size_t ej = 0; ej < g->nodes[u].degree; ej++)
+                    if (g->nodes[u].neighbors[ej] == v) { interf = 1; break; }
+                if (interf) continue;
+                int ru = u, rv = v;
+                while (coal_parent[ru] != ru) ru = coal_parent[ru];
+                while (coal_parent[rv] != rv) rv = coal_parent[rv];
+                if (ru != rv) coal_parent[rv] = ru;
+            }
+        }
+    }
+
     /* color = -1 means "not yet assigned / spilled pending decision"
      * We use -2 to mean "spilled" */
     for (int v = 0; v < n; v++) colors[v] = -1;
@@ -2705,10 +2742,19 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 used |= (1u << colors[w]);
         }
 
-        /* Pick color: ABI pref first (call 2nd arg → rsi), then copy/alu
-         * affinity, then first free — skipping colors still wanted by an
-         * uncolored interfering ABI-pref neighbor (temps avoid stealing rsi). */
+        /* Pick color: coalesced group color first, then ABI pref, then
+         * copy/alu affinity, then first free — skipping colors still
+         * wanted by an uncolored interfering ABI-pref neighbor. */
         int c = k;
+        int coal_root = -1;
+        if (coal_parent) {
+            coal_root = v;
+            while (coal_parent[coal_root] != coal_root)
+                coal_root = coal_parent[coal_root];
+            int gc = coal_color[coal_root];
+            if (gc >= 0 && gc < k && !(used & (1u << gc)))
+                c = gc;
+        }
         if (pref_color) {
             if (pref_color[v] >= 0 && pref_color[v] < k
                 && !(used & (1u << pref_color[v]))) {
@@ -2754,6 +2800,8 @@ static void greedy_color(const InterfGraph *g, const int *order,
 
         if (c < k) {
             colors[v] = c;
+            if (coal_parent && coal_root >= 0 && coal_color[coal_root] < 0)
+                coal_color[coal_root] = c;
         } else if (ra_o1_mode) {
             /* Total-cost eviction: evicting multiple cheap disjoint temps is
              * strictly better than spilling a hot loop-carried variable. */
@@ -3371,6 +3419,8 @@ static void greedy_color(const InterfGraph *g, const int *order,
     }
 
     if (pref_first) free(pref_first);
+    free(coal_parent);
+    free(coal_color);
     if (pref_color) {
         ig_free(&copy_aff);
         ig_free(&alu_aff);

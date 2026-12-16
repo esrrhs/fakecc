@@ -3292,6 +3292,33 @@ static void greedy_color(const InterfGraph *g, const int *order,
     def_at = ((void*)0);
     loop_depth = ((void*)0);
     inst_blk = ((void*)0);
+    int *coal_parent = ((void*)0);
+    int *coal_color = ((void*)0);
+    if (ra_o1_mode && n > 0 && pref_color) {
+        coal_parent = xmalloc((size_t)n * sizeof(int));
+        coal_color = xmalloc((size_t)n * sizeof(int));
+        for (int v = 0; v < n; v++) {
+            coal_parent[v] = v;
+            coal_color[v] = -1;
+        }
+        for (int u = 0; u < n; u++) {
+            for (size_t ei = 0; ei < copy_aff.nodes[u].degree; ei++) {
+                int v = copy_aff.nodes[u].neighbors[ei];
+                if (v <= u || v >= n) continue;
+                if (pref_color[u] >= 0 && pref_color[v] >= 0
+                    && pref_color[u] != pref_color[v])
+                    continue;
+                int interf = 0;
+                for (size_t ej = 0; ej < g->nodes[u].degree; ej++)
+                    if (g->nodes[u].neighbors[ej] == v) { interf = 1; break; }
+                if (interf) continue;
+                int ru = u, rv = v;
+                while (coal_parent[ru] != ru) ru = coal_parent[ru];
+                while (coal_parent[rv] != rv) rv = coal_parent[rv];
+                if (ru != rv) coal_parent[rv] = ru;
+            }
+        }
+    }
     for (int v = 0; v < n; v++) colors[v] = -1;
     int next_spill = 0;
     const int *color_order = order;
@@ -3333,6 +3360,15 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 used |= (1u << colors[w]);
         }
         int c = k;
+        int coal_root = -1;
+        if (coal_parent) {
+            coal_root = v;
+            while (coal_parent[coal_root] != coal_root)
+                coal_root = coal_parent[coal_root];
+            int gc = coal_color[coal_root];
+            if (gc >= 0 && gc < k && !(used & (1u << gc)))
+                c = gc;
+        }
         if (pref_color) {
             if (pref_color[v] >= 0 && pref_color[v] < k
                 && !(used & (1u << pref_color[v]))) {
@@ -3377,6 +3413,8 @@ static void greedy_color(const InterfGraph *g, const int *order,
         }
         if (c < k) {
             colors[v] = c;
+            if (coal_parent && coal_root >= 0 && coal_color[coal_root] < 0)
+                coal_color[coal_root] = c;
         } else if (ra_o1_mode) {
             int64_t evict_cost[32];
             int evict_cnt[32];
@@ -3922,6 +3960,8 @@ static void greedy_color(const InterfGraph *g, const int *order,
         runtime.free(ssa_def);
     }
     if (pref_first) runtime.free(pref_first);
+    runtime.free(coal_parent);
+    runtime.free(coal_color);
     if (pref_color) {
         ig_free(&copy_aff);
         ig_free(&alu_aff);
