@@ -13999,7 +13999,6 @@ static int opt_phiopt(IRFunction *fn) {
 static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
-    (void)ir;
     CFG cfg;
     cfg_build(&cfg, &fn->insts);
     DomTree dt;
@@ -14139,15 +14138,35 @@ static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
                     if (db >= 0 && in_loop[db]) val_inv = 0;
                 }
                 if (!addr_inv || !val_inv) continue;
+                MemKey sk;
+                mem_decompose_ptr(fn, udef, is_const, cval, addr, &sk);
+                int sw = st->width > 0 ? st->width : 8;
                 int conflict = 0;
                 for (size_t j = 0; j < fn->insts.len && !conflict; j++) {
                     if (j == i) continue;
                     int ob = inst_blk[j];
                     if (ob < 0 || !in_loop[ob]) continue;
-                    IROpcode op = fn->insts.data[j].op;
-                    if (op == IR_CALL || op == IR_ASM
-                        || op == IR_STORE_PTR || op == IR_STORE
-                        || op == IR_LOAD_PTR || op == IR_LOAD)
+                    const IRInst *ot = &fn->insts.data[j];
+                    IROpcode op = ot->op;
+                    if (op == IR_CALL || op == IR_ASM) {
+                        conflict = 1;
+                        continue;
+                    }
+                    if (op != IR_STORE_PTR && op != IR_STORE
+                        && op != IR_LOAD_PTR && op != IR_LOAD)
+                        continue;
+                    IRValue oaddr = (op == IR_STORE || op == IR_STORE_PTR)
+                        ? ot->a : ((op == IR_LOAD || op == IR_LOAD_PTR)
+                                   ? ot->a : -1);
+                    if (op == IR_LOAD || op == IR_STORE) {
+                        conflict = 1;
+                        continue;
+                    }
+                    if (oaddr < 0) { conflict = 1; continue; }
+                    MemKey ok;
+                    mem_decompose_ptr(fn, udef, is_const, cval, oaddr, &ok);
+                    int ow = ot->width > 0 ? ot->width : 8;
+                    if (mem_alias(ir, &sk, sw, &ok, ow) != 0)
                         conflict = 1;
                 }
                 if (conflict) continue;
