@@ -14275,23 +14275,55 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
 
         /* SELECT of a sole-use compare: re-emit the cmp and cmov from flags
-         * instead of setcc + test + cmov. */
-        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+         * instead of setcc + test + cmov.  O1+ only.  Arms stay in place.
+         * Fuse only when cmp operands stay readable at SELECT without XMM
+         * park (const / arm value / different-home arm use / no mid write to
+         * the home).  Parking into XMM for clobbered homes was correct but
+         * slowed opt_ter_cmp past the sete path; delaying arms broke stage2. */
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
             const IRInst *sel = &fn->insts.data[uj];
             int ci, cop;
+            IRValue cv;
             if (sel->op != IR_SELECT || skip_body[uj] || fused_skip[uj]) continue;
-            if (sel->c < 0 || sel->c >= nvals_f || raw_uses[sel->c] != 1) continue;
-            if (!value_unique_def(fn, sel->c) || ssa_def[sel->c] < 0) continue;
-            ci = ssa_def[sel->c];
+            if (fused_cmp_at[uj] >= 0 || fused_test_at[uj] >= 0) continue;
+            cv = sel->c;
+            if (cv < 0 || cv >= nvals_f) continue;
+            for (int peel = 0; peel < 4; peel++) {
+                if (cv < 0 || cv >= nvals_f || raw_uses[cv] != 1) break;
+                if (!value_unique_def(fn, cv) || ssa_def[cv] < 0) break;
+                {
+                    const IRInst *pd = &fn->insts.data[ssa_def[cv]];
+                    if (pd->op != IR_COPY || pd->a < 0) break;
+                    if (skip_body[ssa_def[cv]] || fused_skip[ssa_def[cv]]) break;
+                    cv = pd->a;
+                }
+            }
+            if (cv < 0 || cv >= nvals_f || raw_uses[cv] != 1) continue;
+            if (!value_unique_def(fn, cv) || ssa_def[cv] < 0) continue;
+            ci = ssa_def[cv];
             if (ci < 0 || skip_body[ci] || fused_skip[ci]) continue;
             cop = fn->insts.data[ci].op;
             if (cop != IR_EQ && cop != IR_NE && cop != IR_LT && cop != IR_LE
                 && cop != IR_GT && cop != IR_GE)
                 continue;
             if (fn->insts.data[ci].is_float) continue;
-            /* A compare operand is safe to re-read when it is a constant, a
-             * SELECT arm value, or an input to the unique def of a SELECT arm
-             * (e.g. CCP `acc+x` arm still holds x for the fused cmp). */
+            {
+                int blocked = 0;
+                for (size_t k = (size_t)ci + 1; k < uj; k++) {
+                    if (skip_body[k] || fused_skip[k]) continue;
+                    const IRInst *mid = &fn->insts.data[k];
+                    if (mid->op == IR_DBG_VALUE || mid->op == IR_CONST)
+                        continue;
+                    if (mid->op == IR_COPY || mid->op == IR_ADD || mid->op == IR_SUB
+                        || mid->op == IR_BAND || mid->op == IR_BOR || mid->op == IR_BXOR
+                        || mid->op == IR_MUL || mid->op == IR_SHL || mid->op == IR_SHR
+                        || mid->op == IR_NEG)
+                        continue;
+                    blocked = 1;
+                    break;
+                }
+                if (blocked) continue;
+            }
             {
                 int64_t ignore = 0;
                 const IRInst *cmpi = &fn->insts.data[ci];
@@ -14300,19 +14332,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 int b_ok = ssa_const_imm_chain(fn, ssa_def, cmpi->b, &ignore)
                            || cmpi->b == sel->a || cmpi->b == sel->b;
                 if (!a_ok || !b_ok) {
-                    IRValue arms[2];
-                    arms[0] = sel->a;
-                    arms[1] = sel->b;
+                    IRValue arms[2] = { sel->a, sel->b };
                     for (int ai = 0; ai < 2; ai++) {
                         IRValue av = arms[ai];
                         if (av < 0 || av >= nvals_f || ssa_def[av] < 0)
                             continue;
                         if (!value_unique_def(fn, av)) continue;
                         const IRInst *arm = &fn->insts.data[ssa_def[av]];
-                        /* The arm def must not overwrite the compare
-                         * operand's home register: the fused cmp re-reads
-                         * it at the SELECT, after the arm has executed
-                         * (20040309: sub arm in-place on x's register). */
                         int av_home = gp_home(ra, av);
                         if (!a_ok && (arm->a == cmpi->a || arm->b == cmpi->a
                                       || arm->c == cmpi->a)
@@ -14324,10 +14350,30 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             b_ok = 1;
                     }
                 }
+                if (!a_ok || !b_ok) {
+                    int ah = (cmpi->a >= 0 && cmpi->a < nvals_f)
+                             ? gp_home(ra, cmpi->a) : -1;
+                    int bh = (cmpi->b >= 0 && cmpi->b < nvals_f)
+                             ? gp_home(ra, cmpi->b) : -1;
+                    int a_clear = 1, b_clear = 1;
+                    for (size_t k = (size_t)ci + 1; k < uj; k++) {
+                        if (skip_body[k] || fused_skip[k]) continue;
+                        const IRInst *mid = &fn->insts.data[k];
+                        if (mid->dst < 0 || mid->dst >= nvals_f) continue;
+                        int dh = gp_home(ra, mid->dst);
+                        if (dh < 0) continue;
+                        if (!a_ok && ah >= 0 && dh == ah) a_clear = 0;
+                        if (!b_ok && bh >= 0 && dh == bh) b_clear = 0;
+                    }
+                    if (!a_ok) a_ok = a_clear;
+                    if (!b_ok) b_ok = b_clear;
+                }
                 if (!a_ok || !b_ok) continue;
             }
             fused_cmp_at[uj] = ci;
             fused_skip[ci] = 1;
+            if (cv != sel->c && ssa_def[sel->c] >= 0)
+                fused_skip[ssa_def[sel->c]] = 1;
         }
 
         /* Arithmetic LEA fusion (gcc -O1 style for tls / address-free adds):
@@ -14754,6 +14800,47 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         else if (h < 0)
                             spill_if_needed(&out->text, rax_holder, REG_RAX, ra);
                         rax_holder = -1;
+                    }
+                }
+                /* SELECT fused_cmp: park only cmp operands whose homes mid
+                 * arms overwrite.  Unclobbered homes are re-read at SELECT. */
+                if (inst->op == IR_EQ || inst->op == IR_NE || inst->op == IR_LT
+                    || inst->op == IR_LE || inst->op == IR_GT || inst->op == IR_GE) {
+                    size_t sel_j = (size_t)-1;
+                    for (size_t uj = j + 1; uj < fn->insts.len; uj++) {
+                        if (fused_cmp_at[uj] == (int)j
+                            && fn->insts.data[uj].op == IR_SELECT) {
+                            sel_j = uj; break;
+                        }
+                    }
+                    if (sel_j != (size_t)-1 && !inst->is_float) {
+                        unsigned written = 0;
+                        for (size_t k = j + 1; k < sel_j; k++) {
+                            if (skip_body[k] || fused_skip[k]) continue;
+                            const IRInst *mid = &fn->insts.data[k];
+                            if (mid->dst < 0 || mid->dst >= nvals_f) continue;
+                            int dh = gp_home(ra, mid->dst);
+                            if (dh >= 0 && dh < 16) written |= 1u << dh;
+                        }
+                        int64_t aimm = 0, bimm = 0;
+                        int a_const = ssa_const_imm_chain(fn, ssa_def, inst->a, &aimm)
+                                      && imm_fits_i32(aimm);
+                        int b_const = ssa_const_imm_chain(fn, ssa_def, inst->b, &bimm)
+                                      && imm_fits_i32(bimm);
+                        if (!a_const) {
+                            int lh = gp_home(ra, inst->a);
+                            int s1 = (lh >= 0 && lh != REG_RSP) ? lh : REG_RDX;
+                            ensure_reg(&out->text, inst->a, s1, ra);
+                            if (s1 >= 0 && s1 < 16 && (written & (1u << s1)))
+                                emit_movq_xmm_gp(&out->text, XMM_SCRATCH0, s1);
+                        }
+                        if (!b_const) {
+                            int rh = gp_home(ra, inst->b);
+                            int s2r = (rh >= 0 && rh != REG_RSP) ? rh : REG_RCX;
+                            ensure_reg(&out->text, inst->b, s2r, ra);
+                            if (s2r >= 0 && s2r < 16 && (written & (1u << s2r)))
+                                emit_movq_xmm_gp(&out->text, XMM_SCRATCH1, s2r);
+                        }
                     }
                 }
                 continue;
@@ -16267,47 +16354,60 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     int cw = cmp->width > 0 ? cmp->width : 4;
                     int w = (inst->width == 8) ? 8 : 4;
                     uint8_t cc = (uint8_t)(ir_cmp_to_setcc(cmp->op, cmp->is_unsigned) & 0x0F);
-                    /* Compare before any move: mov preserves flags, but it
-                     * can overwrite the register that held the immediate. */
                     {
+                        int ci = fused_cmp_at[j];
+                        unsigned written = 0;
+                        for (size_t k = (size_t)ci + 1; k < j; k++) {
+                            if (skip_body[k] || fused_skip[k]) continue;
+                            const IRInst *mid = &fn->insts.data[k];
+                            if (mid->dst < 0 || mid->dst >= nvals_f) continue;
+                            int dh = gp_home(ra, mid->dst);
+                            if (dh >= 0 && dh < 16) written |= 1u << dh;
+                        }
                         int64_t aimm = 0, bimm = 0;
                         int a_const = ssa_const_imm_chain(fn, ssa_def, cmp->a, &aimm)
                                       && imm_fits_i32(aimm);
                         int b_const = ssa_const_imm_chain(fn, ssa_def, cmp->b, &bimm)
                                       && imm_fits_i32(bimm);
-                        if (b_const && !a_const) {
-                            int lhs_h = gp_home(ra, cmp->a);
-                            int cmp_r = (lhs_h >= 0 && lhs_h != REG_RSP) ? lhs_h : REG_RDX;
-                            if (lhs_h != cmp_r)
-                                ensure_reg(&out->text, cmp->a, cmp_r, ra);
-                            emit_cmp_imm_w(&out->text, cmp_r, (int32_t)bimm, cw);
-                        } else if (a_const && !b_const) {
-                            int rhs_h = gp_home(ra, cmp->b);
-                            int rr = (rhs_h >= 0 && rhs_h != REG_RSP) ? rhs_h : REG_RCX;
-                            if (rhs_h != rr)
-                                ensure_reg(&out->text, cmp->b, rr, ra);
-                            emit_mov_imm32(&out->text, REG_RDX, (int32_t)aimm);
-                            emit_cmp_rr_w(&out->text, REG_RDX, rr, cw);
-                        } else {
-                            int lhs_h = gp_home(ra, cmp->a);
-                            int cmp_r = (lhs_h >= 0 && lhs_h != REG_RSP) ? lhs_h : REG_RDX;
-                            if (lhs_h != cmp_r)
-                                ensure_reg(&out->text, cmp->a, cmp_r, ra);
-                            int rhs_h = gp_home(ra, cmp->b);
-                            int rr = (rhs_h >= 0 && rhs_h != REG_RSP && rhs_h != cmp_r)
-                                     ? rhs_h : REG_RCX;
-                            if (rr == cmp_r) rr = (cmp_r == REG_RCX) ? REG_RDX : REG_RCX;
-                            if (rhs_h != rr)
-                                ensure_reg(&out->text, cmp->b, rr, ra);
-                            emit_cmp_rr_w(&out->text, cmp_r, rr, cw);
+                        int s1 = REG_RDX, s2 = REG_RCX;
+                        if (!a_const) {
+                            int lh = gp_home(ra, cmp->a);
+                            s1 = (lh >= 0 && lh != REG_RSP) ? lh : REG_RDX;
+                            if (lh >= 0 && lh < 16 && (written & (1u << lh))) {
+                                s1 = REG_RDX;
+                                emit_movq_gp_xmm(&out->text, s1, XMM_SCRATCH0);
+                            } else if (lh != s1) {
+                                ensure_reg(&out->text, cmp->a, s1, ra);
+                            }
+                        }
+                        if (!b_const) {
+                            int rh = gp_home(ra, cmp->b);
+                            if (rh >= 0 && rh < 16 && (written & (1u << rh))) {
+                                s2 = (s1 == REG_RCX) ? REG_RSI : REG_RCX;
+                                emit_movq_gp_xmm(&out->text, s2, XMM_SCRATCH1);
+                            } else {
+                                s2 = (rh >= 0 && rh != REG_RSP && rh != s1) ? rh : REG_RCX;
+                                if (s2 == s1) s2 = (s1 == REG_RCX) ? REG_RSI : REG_RCX;
+                                if (rh != s2)
+                                    ensure_reg(&out->text, cmp->b, s2, ra);
+                            }
+                        }
+                        if (b_const && !a_const)
+                            emit_cmp_imm_w(&out->text, s1, (int32_t)bimm, cw);
+                        else if (a_const && !b_const) {
+                            emit_mov_imm32(&out->text, REG_RAX, (int32_t)aimm);
+                            emit_cmp_rr_w(&out->text, REG_RAX, s2, cw);
+                        } else if (!a_const && !b_const)
+                            emit_cmp_rr_w(&out->text, s1, s2, cw);
+                        else {
+                            emit_mov_imm32(&out->text, REG_RAX, (int32_t)aimm);
+                            emit_cmp_imm_w(&out->text, REG_RAX, (int32_t)bimm, cw);
                         }
                     }
+                    {
                     int ah = gp_home(ra, inst->a);
                     int bh = gp_home(ra, inst->b);
                     int dest = (dr >= 0 && dr != REG_RSP) ? dr : REG_RAX;
-                    /* Prefer true-in-dest + inverted cmov (gcc ccp: lea true;
-                     * cmovne false).  Fall back to false-in-dest + cmov when
-                     * the result already shares the false home. */
                     if (dr >= 0 && dr == ah && dr != bh) {
                         int false_r = (bh >= 0 && bh != REG_RSP && bh != dest)
                                       ? bh : REG_RCX;
@@ -16330,6 +16430,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                     if (dr < 0)
                         spill_if_needed(&out->text, inst->dst, dest, ra);
+                    }
                     break;
                 }
                 int w = (inst->width == 8) ? 8 : 4;
