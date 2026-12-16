@@ -16642,7 +16642,6 @@ static int opt_slsr(IRFunction *fn) {
             if (pieces > 0) new_ops += pieces - 1;
             else new_ops = 1;
             if (new_ops >= tree_ops + 1) continue;
-
             /* Emit coefficient pieces before the root, combine into it. */
             size_t cur = ri;
             IRValue pv[17];
@@ -18908,11 +18907,12 @@ static int opt_iv_to_pointer(IRFunction *fn) {
 
 /* Fold `acc1 = acc0 + x; acc2 = acc1 + y` into `t = x + y; acc2 = acc0 + t`
  * when x,y are independent of the acc chain (gcc -O1 sroa: xor and sum
- * combined before the single add into acc). */
+ * combined before the single add into acc).  Also fold phi-form
+ * `acc = acc + x; acc = acc + y` the same way so SLSR can collapse
+ * affine sums such as (3*x+i)+(x+i) -> 4*x+2*i (opt_pta / gcc -O1). */
 static int opt_combine_acc_adds(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4) return 0;
-
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
     int *udef = xmalloc((size_t)nv * sizeof(int));
     char *is_const = xmalloc((size_t)nv);
@@ -18952,12 +18952,17 @@ static int opt_combine_acc_adds(IRFunction *fn) {
     int changed = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *a2 = &fn->insts.data[i];
-        if (a2->op != IR_ADD || a2->is_float || a2->width != 4) continue;
+        if (a2->op != IR_ADD || a2->is_float
+            || (a2->width != 4 && a2->width != 8)) continue;
         if (a2->a < 0 || a2->a >= nv || a2->b < 0 || a2->b >= nv) continue;
-        /* a2 = acc1 + y  (or y + acc1) */
+        /* a2 = acc1 + y  (or y + acc1) — SSA chain form */
+        int ssa_hit = 0;
         for (int side = 0; side < 2; side++) {
             IRValue acc1 = side ? a2->b : a2->a;
             IRValue y = side ? a2->a : a2->b;
+            /* y must be a single-def expression, not a loop-carried acc
+             * (re-running on acc0+t would otherwise peel t back apart). */
+            if (y < 0 || y >= nv || def_cnt[y] != 1) continue;
             if (use_cnt[acc1] != 1 || udef[acc1] < 0) continue;
             size_t ai = (size_t)udef[acc1];
             if (ai >= i || inst_blk[ai] != inst_blk[i]) continue;
@@ -18974,6 +18979,25 @@ static int opt_combine_acc_adds(IRFunction *fn) {
             } else continue;
             if (x < 0 || x >= nv || y < 0 || y >= nv || acc0 < 0) continue;
             if (x == acc0 || y == acc0 || x == acc1 || y == acc1) continue;
+            /* x must be a single-def expression.  Without this, a phi such as
+             * the trip IV in (x+i)+(3*x+i) is treated as acc0 and the rewrite
+             * destroys the SLSR shape. */
+            if (def_cnt[x] != 1 || def_cnt[acc0] < 2) continue;
+            /* Result must update the same phi as acc0 (COPY phi=a2 or
+             * in-place phi form).  Blocks treating a trip IV as acc0. */
+            {
+                int feeds_phi = (a2->dst == acc0);
+                if (!feeds_phi) {
+                    for (size_t u = i + 1; u < fn->insts.len; u++) {
+                        if (inst_blk[u] != inst_blk[i]) break;
+                        const IRInst *c = &fn->insts.data[u];
+                        if (c->op == IR_COPY && c->a == a2->dst && c->dst == acc0) {
+                            feeds_phi = 1; break;
+                        }
+                    }
+                }
+                if (!feeds_phi) continue;
+            }
             /* Keep `(acc + i) + C` for codegen `lea C(%acc,%i)`.  Pulling a
              * constant into `t = i + C; acc + t` undoes reassoc and blocks lea. */
             if (is_const[x] || is_const[y]) continue;
@@ -18992,7 +19016,70 @@ static int opt_combine_acc_adds(IRFunction *fn) {
             a2->a = acc0;
             a2->b = acc1; /* t */
             changed = 1;
+            ssa_hit = 1;
             break;
+        }
+        if (ssa_hit) break;
+
+        /* Phi-form: acc = acc + x; ...; acc = acc + y in the same block. */
+        {
+            IRValue acc = -1, y = -1;
+            if (a2->dst == a2->a && def_cnt[a2->a] >= 2) {
+                acc = a2->a; y = a2->b;
+            } else if (a2->dst == a2->b && def_cnt[a2->b] >= 2) {
+                acc = a2->b; y = a2->a;
+            } else continue;
+            if (y < 0 || y >= nv || y == acc || is_const[y]) continue;
+
+            for (size_t ai = i; ai-- > 0; ) {
+                if (inst_blk[ai] != inst_blk[i]) break;
+                IRInst *a1 = &fn->insts.data[ai];
+                if (a1->dst == acc && a1->op != IR_ADD) break;
+                if (a1->op != IR_ADD || a1->is_float || a1->width != a2->width)
+                    continue;
+                if (a1->dst != acc) continue;
+                IRValue x = -1;
+                if (a1->a == acc) x = a1->b;
+                else if (a1->b == acc) x = a1->a;
+                else break;
+                if (x < 0 || x >= nv || x == acc || x == y || is_const[x]) break;
+
+                int bad = 0;
+                for (size_t k = ai + 1; k < i && !bad; k++) {
+                    const IRInst *m = &fn->insts.data[k];
+                    if (m->dst == x || m->dst == y || m->dst == acc) {
+                        bad = 1; break;
+                    }
+                    /* Acc must not be read between the two updates: after the
+                     * rewrite those reads would see the pre-a1 value. */
+                    if (m->op == IR_LABEL || m->op == IR_BR || m->op == IR_DBG_VALUE)
+                        continue;
+                    if (m->op != IR_ADDR && m->a == acc) bad = 1;
+                    if (!bad && m->op != IR_CBR && m->op != IR_CALL && m->op != IR_ASM
+                        && m->b == acc) bad = 1;
+                    if (!bad && (m->op == IR_RETURN || m->op == IR_SELECT)
+                        && m->c == acc) bad = 1;
+                    if (!bad && m->op == IR_RETURN && m->d == acc) bad = 1;
+                    if (!bad && (m->op == IR_CALL || m->op == IR_ASM)) {
+                        if (m->op == IR_CALL && m->call_callee == acc) bad = 1;
+                        for (int ka = 0; !bad && ka < m->call_nargs; ka++)
+                            if (m->call_args[ka] == acc) bad = 1;
+                    }
+                }
+                if (bad) break;
+
+                IRValue t = fn->next_value_id++;
+                opt_set_value_meta(fn, t, a2->width, a2->is_unsigned, 0);
+                a1->dst = t;
+                a1->a = x;
+                a1->b = y;
+                a2->dst = acc;
+                a2->a = acc;
+                a2->b = t;
+                changed = 1;
+                break;
+            }
+            if (changed) break;
         }
     }
     free(inst_blk); free(use_cnt); free(def_cnt); free(udef);
@@ -23603,8 +23690,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_forwprop(fn))
             scalar_opt_o1(fn);
-        if (opt_combine_acc_adds(fn))
+        if (opt_combine_acc_adds(fn)) {
+            /* SLSR collapses the new t=x+y tree (e.g. 4*x+2*i). */
+            opt_slsr(fn);
             scalar_opt_o1(fn);
+        }
         if (opt_form_xor_ab_sum(fn))
             scalar_opt_o1(fn);
         /* CCP may fold an arm to a single ADD/const (e.g. x==K → x*3+1
@@ -23664,8 +23754,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
         if (has_loop && opt_end_add_use_ptr_iv(fn))
             scalar_opt_o1(fn);
-        if (opt_combine_acc_adds(fn))
+        if (opt_combine_acc_adds(fn)) {
+            /* SLSR collapses the new t=x+y tree (e.g. 4*x+2*i). */
+            opt_slsr(fn);
             scalar_opt_o1(fn);
+        }
         if (opt_form_xor_ab_sum(fn))
             scalar_opt_o1(fn);
         /* Expand each lea-friendly secondary (i*3 and i*5) to path MUL/lea. */
@@ -23724,6 +23817,22 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_allocation_dce(fn))
             scalar_opt_o1(fn);
+        /* After dead malloc/store/free chains drop, additive trees that
+         * previously had store uses become SLSR-eligible (opt_pta:
+         * (x+i)+(3*x+i) -> 4*x+2*i).  Re-run IV opts so 2*i can become
+         * a doubled induction variable (gcc ivopts / lea (%iv,%x,4)). */
+        if (opt_combine_acc_adds(fn)) {
+            opt_slsr(fn);
+            scalar_opt_o1(fn);
+        } else if (opt_slsr(fn)) {
+            scalar_opt_o1(fn);
+        }
+        if (has_loop) {
+            for (int ivp = 0; ivp < 4 && opt_ivopts(fn); ivp++)
+                scalar_opt_o1(fn);
+            if (opt_iv_expand_lea_sr(fn))
+                scalar_opt_o1(fn);
+        }
         if (opt_dup_latch_br(fn))
             scalar_opt_o1(fn);
         if (opt_layout_diamond_cross_jmp(fn))

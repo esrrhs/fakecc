@@ -18291,11 +18291,14 @@ static int opt_combine_acc_adds(IRFunction *fn) {
     int changed = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *a2 = &fn->insts.data[i];
-        if (a2->op != IR_ADD || a2->is_float || a2->width != 4) continue;
+        if (a2->op != IR_ADD || a2->is_float
+            || (a2->width != 4 && a2->width != 8)) continue;
         if (a2->a < 0 || a2->a >= nv || a2->b < 0 || a2->b >= nv) continue;
+        int ssa_hit = 0;
         for (int side = 0; side < 2; side++) {
             IRValue acc1 = side ? a2->b : a2->a;
             IRValue y = side ? a2->a : a2->b;
+            if (y < 0 || y >= nv || def_cnt[y] != 1) continue;
             if (use_cnt[acc1] != 1 || udef[acc1] < 0) continue;
             size_t ai = (size_t)udef[acc1];
             if (ai >= i || inst_blk[ai] != inst_blk[i]) continue;
@@ -18310,6 +18313,20 @@ static int opt_combine_acc_adds(IRFunction *fn) {
             } else continue;
             if (x < 0 || x >= nv || y < 0 || y >= nv || acc0 < 0) continue;
             if (x == acc0 || y == acc0 || x == acc1 || y == acc1) continue;
+            if (def_cnt[x] != 1 || def_cnt[acc0] < 2) continue;
+            {
+                int feeds_phi = (a2->dst == acc0);
+                if (!feeds_phi) {
+                    for (size_t u = i + 1; u < fn->insts.len; u++) {
+                        if (inst_blk[u] != inst_blk[i]) break;
+                        const IRInst *c = &fn->insts.data[u];
+                        if (c->op == IR_COPY && c->a == a2->dst && c->dst == acc0) {
+                            feeds_phi = 1; break;
+                        }
+                    }
+                }
+                if (!feeds_phi) continue;
+            }
             if (is_const[x] || is_const[y]) continue;
             int bad = 0;
             for (size_t k = ai + 1; k < i; k++) {
@@ -18323,7 +18340,63 @@ static int opt_combine_acc_adds(IRFunction *fn) {
             a2->a = acc0;
             a2->b = acc1;
             changed = 1;
+            ssa_hit = 1;
             break;
+        }
+        if (ssa_hit) break;
+        {
+            IRValue acc = -1, y = -1;
+            if (a2->dst == a2->a && def_cnt[a2->a] >= 2) {
+                acc = a2->a; y = a2->b;
+            } else if (a2->dst == a2->b && def_cnt[a2->b] >= 2) {
+                acc = a2->b; y = a2->a;
+            } else continue;
+            if (y < 0 || y >= nv || y == acc || is_const[y]) continue;
+            for (size_t ai = i; ai-- > 0; ) {
+                if (inst_blk[ai] != inst_blk[i]) break;
+                IRInst *a1 = &fn->insts.data[ai];
+                if (a1->dst == acc && a1->op != IR_ADD) break;
+                if (a1->op != IR_ADD || a1->is_float || a1->width != a2->width)
+                    continue;
+                if (a1->dst != acc) continue;
+                IRValue x = -1;
+                if (a1->a == acc) x = a1->b;
+                else if (a1->b == acc) x = a1->a;
+                else break;
+                if (x < 0 || x >= nv || x == acc || x == y || is_const[x]) break;
+                int bad = 0;
+                for (size_t k = ai + 1; k < i && !bad; k++) {
+                    const IRInst *m = &fn->insts.data[k];
+                    if (m->dst == x || m->dst == y || m->dst == acc) {
+                        bad = 1; break;
+                    }
+                    if (m->op == IR_LABEL || m->op == IR_BR || m->op == IR_DBG_VALUE)
+                        continue;
+                    if (m->op != IR_ADDR && m->a == acc) bad = 1;
+                    if (!bad && m->op != IR_CBR && m->op != IR_CALL && m->op != IR_ASM
+                        && m->b == acc) bad = 1;
+                    if (!bad && (m->op == IR_RETURN || m->op == IR_SELECT)
+                        && m->c == acc) bad = 1;
+                    if (!bad && m->op == IR_RETURN && m->d == acc) bad = 1;
+                    if (!bad && (m->op == IR_CALL || m->op == IR_ASM)) {
+                        if (m->op == IR_CALL && m->call_callee == acc) bad = 1;
+                        for (int ka = 0; !bad && ka < m->call_nargs; ka++)
+                            if (m->call_args[ka] == acc) bad = 1;
+                    }
+                }
+                if (bad) break;
+                IRValue t = fn->next_value_id++;
+                opt_set_value_meta(fn, t, a2->width, a2->is_unsigned, 0);
+                a1->dst = t;
+                a1->a = x;
+                a1->b = y;
+                a2->dst = acc;
+                a2->a = acc;
+                a2->b = t;
+                changed = 1;
+                break;
+            }
+            if (changed) break;
         }
     }
     runtime.free(inst_blk); runtime.free(use_cnt); runtime.free(def_cnt); runtime.free(udef);
@@ -22291,8 +22364,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_forwprop(fn))
             scalar_opt_o1(fn);
-        if (opt_combine_acc_adds(fn))
+        if (opt_combine_acc_adds(fn)) {
+            opt_slsr(fn);
             scalar_opt_o1(fn);
+        }
         if (opt_form_xor_ab_sum(fn))
             scalar_opt_o1(fn);
         if (fn_count_cbr(fn) >= 1 && opt_if_convert(fn, 1))
@@ -22340,8 +22415,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
         if (has_loop && opt_end_add_use_ptr_iv(fn))
             scalar_opt_o1(fn);
-        if (opt_combine_acc_adds(fn))
+        if (opt_combine_acc_adds(fn)) {
+            opt_slsr(fn);
             scalar_opt_o1(fn);
+        }
         if (opt_form_xor_ab_sum(fn))
             scalar_opt_o1(fn);
         for (int ex = 0; ex < 4 && has_loop && opt_iv_expand_lea_sr(fn); ex++)
@@ -22388,6 +22465,18 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_allocation_dce(fn))
             scalar_opt_o1(fn);
+        if (opt_combine_acc_adds(fn)) {
+            opt_slsr(fn);
+            scalar_opt_o1(fn);
+        } else if (opt_slsr(fn)) {
+            scalar_opt_o1(fn);
+        }
+        if (has_loop) {
+            for (int ivp = 0; ivp < 4 && opt_ivopts(fn); ivp++)
+                scalar_opt_o1(fn);
+            if (opt_iv_expand_lea_sr(fn))
+                scalar_opt_o1(fn);
+        }
         if (opt_dup_latch_br(fn))
             scalar_opt_o1(fn);
         if (opt_layout_diamond_cross_jmp(fn))
