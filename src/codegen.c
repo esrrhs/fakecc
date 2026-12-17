@@ -13460,8 +13460,20 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 int delta = old_spill_bytes - mra->stack_size;
                 if (delta > 0 && prologue_stack >= delta) {
+                    /* Spill area shrank after fused-slot reclaim, but pinned
+                     * alloca / ld offsets were laid out against the old
+                     * gp_spill_area.  Shift them by +delta so omit-fp
+                     * frame_addr_off still lands inside the smaller
+                     * prologue_stack; otherwise the deepest alloca becomes
+                     * lea -8(%rsp) and clobbers the caller's frame. */
                     prologue_stack -= delta;
                     curr_prologue_stack = prologue_stack;
+                    for (int vi = 0; vi < fn->next_value_id; vi++) {
+                        if (alloca_off[vi] != 0)
+                            alloca_off[vi] += delta;
+                        if (ld_off[vi] != 0)
+                            ld_off[vi] += delta;
+                    }
                 }
             }
         }

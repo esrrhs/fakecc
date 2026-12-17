@@ -12623,6 +12623,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (delta > 0 && prologue_stack >= delta) {
                     prologue_stack -= delta;
                     curr_prologue_stack = prologue_stack;
+                    for (int vi = 0; vi < fn->next_value_id; vi++) {
+                        if (alloca_off[vi] != 0)
+                            alloca_off[vi] += delta;
+                        if (ld_off[vi] != 0)
+                            ld_off[vi] += delta;
+                    }
                 }
             }
         }
