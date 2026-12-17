@@ -18613,6 +18613,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 last_mov_hold = 0;
                 spill_fwd_clear();
                 if (inst->imm >= 0 && inst->imm < nlabels) {
+                    /* gcc -O1 -falign-loops: pad backedge targets to 16 so
+                     * the hot header sits on a cache-line friendly boundary.
+                     * Fall-through executes the NOPs once; the label and all
+                     * patched jumps land after the padding. */
+                    if (g_codegen_o1_mode && x87_loop_hdr
+                        && x87_loop_hdr[inst->imm]) {
+                        while (out->text.len & 15)
+                            emit_byte(&out->text, 0x90);
+                    }
                     label_off[inst->imm] = out->text.len;
                 }
                 break;

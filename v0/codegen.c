@@ -17213,6 +17213,11 @@ int add_r;
                 last_mov_hold = 0;
                 spill_fwd_clear();
                 if (inst->imm >= 0 && inst->imm < nlabels) {
+                    if (g_codegen_o1_mode && x87_loop_hdr
+                        && x87_loop_hdr[inst->imm]) {
+                        while (out->text.len & 15)
+                            emit_byte(&out->text, 0x90);
+                    }
                     label_off[inst->imm] = out->text.len;
                 }
                 break;
