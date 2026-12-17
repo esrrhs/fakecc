@@ -1370,13 +1370,239 @@ static int spill_fwd_hold = 0;
 static int last_mov_dst = -1, last_mov_src = -1, last_mov_hold = 0;
 static size_t last_mov_at = 0;
 static int trunc_fwd_v = -1, trunc_fwd_reg = -1;
+static int g_codegen_o1_mode = 0;
+struct RegCpropState {
+    int hold;
+    int active;
+    const Buffer *buf;
+    uint32_t tick;
+    uint16_t gp_eq64[16];
+    uint16_t gp_eq32[16];
+    uint16_t gp_zext32;
+    uint32_t gp_age[16];
+    uint16_t xmm_eq[16];
+    uint32_t xmm_age[16];
+};typedef struct RegCpropState RegCpropState;
+static RegCpropState g_rcp;
 struct JtCgPend { size_t ro_off; int n; int *labs; };
 typedef struct JtCgPend JtCgPend;
+static void rcp_reset_table(void) {
+    g_rcp.active = 0;
+}
+static void rcp_activate(const Buffer *b) {
+    if (g_rcp.buf != b) {
+        g_rcp.hold = 0;
+        rcp_reset_table();
+        g_rcp.buf = b;
+    }
+    if (!g_rcp.active) {
+        g_rcp.gp_zext32 = 0;
+        g_rcp.tick = 0;
+        for (int r = 0; r < 16; r++) {
+            uint16_t bit = (uint16_t)(1u << r);
+            g_rcp.gp_eq64[r] = bit;
+            g_rcp.gp_eq32[r] = bit;
+            g_rcp.gp_age[r] = 0;
+            g_rcp.xmm_eq[r] = bit;
+            g_rcp.xmm_age[r] = 0;
+        }
+        g_rcp.active = 1;
+    }
+}
+static void rcp_clear(void) {
+    if (!g_rcp.hold) rcp_reset_table();
+}
+static void rcp_force_clear(void) {
+    g_rcp.hold = 0;
+    rcp_reset_table();
+}
+static void rcp_ensure_buf(const Buffer *b) {
+    if (g_rcp.buf != b) {
+        rcp_force_clear();
+        g_rcp.buf = b;
+    }
+}
+static  void rcp_clobber_gp(int r) {
+    if (!g_rcp.active || r < 0 || r >= 16 || r == REG_RSP) return;
+    uint16_t bit = (uint16_t)(1u << r);
+    uint16_t nbit = (uint16_t)(~bit);
+    uint16_t m = (uint16_t)((g_rcp.gp_eq64[r] | g_rcp.gp_eq32[r]) & nbit);
+    if (m) {
+        for (int k = 0; k < 16; k++) {
+            if (m & (uint16_t)(1u << k)) {
+                g_rcp.gp_eq64[k] &= nbit;
+                g_rcp.gp_eq32[k] &= nbit;
+            }
+        }
+    }
+    g_rcp.gp_eq64[r] = bit;
+    g_rcp.gp_eq32[r] = bit;
+    g_rcp.gp_zext32 &= nbit;
+    g_rcp.gp_age[r] = ++g_rcp.tick;
+}
+static  void rcp_mark_zext32(const Buffer *b, int r) {
+    if (!g_codegen_o1_mode || r < 0 || r >= 16 || r == REG_RSP) return;
+    rcp_activate(b);
+    g_rcp.gp_zext32 |= (uint16_t)(1u << r);
+}
+static  void rcp_note_copy64(const Buffer *b, int dst, int src) {
+    if (!g_codegen_o1_mode || dst == src) return;
+    if (dst < 0 || dst >= 16 || src < 0 || src >= 16) return;
+    if (dst == REG_RSP || src == REG_RSP) return;
+    rcp_activate(b);
+    rcp_clobber_gp(dst);
+    uint16_t dbit = (uint16_t)(1u << dst);
+    uint16_t sbit = (uint16_t)(1u << src);
+    uint16_t cls64 = (uint16_t)(g_rcp.gp_eq64[src] | dbit);
+    for (int k = 0; k < 16; k++) {
+        if (cls64 & (uint16_t)(1u << k))
+            g_rcp.gp_eq64[k] = cls64;
+    }
+    uint16_t cls32 = (uint16_t)(g_rcp.gp_eq32[src] | dbit);
+    for (int k = 0; k < 16; k++) {
+        if (cls32 & (uint16_t)(1u << k))
+            g_rcp.gp_eq32[k] = cls32;
+    }
+    if (g_rcp.gp_zext32 & sbit)
+        g_rcp.gp_zext32 |= dbit;
+    else
+        g_rcp.gp_zext32 &= (uint16_t)(~dbit);
+    g_rcp.gp_age[dst] = ++g_rcp.tick;
+}
+static  void rcp_note_copy32(const Buffer *b, int dst, int src, uint16_t saved_eq32) {
+    if (!g_codegen_o1_mode) return;
+    if (dst < 0 || dst >= 16 || src < 0 || src >= 16) return;
+    if (dst == REG_RSP || src == REG_RSP) return;
+    rcp_activate(b);
+    uint16_t dbit = (uint16_t)(1u << dst);
+    uint16_t cls32;
+    if (dst == src) {
+        cls32 = (uint16_t)(saved_eq32 | dbit);
+    } else {
+        rcp_clobber_gp(dst);
+        cls32 = (uint16_t)(g_rcp.gp_eq32[src] | dbit);
+    }
+    for (int k = 0; k < 16; k++) {
+        if (cls32 & (uint16_t)(1u << k))
+            g_rcp.gp_eq32[k] = cls32;
+    }
+    g_rcp.gp_zext32 |= dbit;
+    uint16_t cls64 = dbit;
+    for (int k = 0; k < 16; k++) {
+        uint16_t kbit = (uint16_t)(1u << k);
+        if ((cls32 & kbit) && (g_rcp.gp_zext32 & kbit))
+            cls64 |= g_rcp.gp_eq64[k];
+    }
+    for (int k = 0; k < 16; k++) {
+        if (cls64 & (uint16_t)(1u << k))
+            g_rcp.gp_eq64[k] = cls64;
+    }
+    g_rcp.gp_age[dst] = ++g_rcp.tick;
+}
+static int rcp_is_eq64(const Buffer *b, int a, int c) {
+    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return 0;
+    if (a < 0 || a >= 16 || c < 0 || c >= 16) return 0;
+    if (a == REG_RSP || c == REG_RSP) return 0;
+    return (g_rcp.gp_eq64[a] & (uint16_t)(1u << c)) != 0;
+}
+static int rcp_is_eq32(const Buffer *b, int a, int c) {
+    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return 0;
+    if (a < 0 || a >= 16 || c < 0 || c >= 16) return 0;
+    if (a == REG_RSP || c == REG_RSP) return 0;
+    return (g_rcp.gp_eq32[a] & (uint16_t)(1u << c)) != 0;
+}
+static int rcp_is_zext32(const Buffer *b, int r) {
+    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return 0;
+    if (r < 0 || r >= 16 || r == REG_RSP) return 0;
+    return (g_rcp.gp_zext32 & (uint16_t)(1u << r)) != 0;
+}
+static  int rcp_oldest_gp(const Buffer *b, int r, int width,
+                         int is_mem_base, int is_mem_index) {
+    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return r;
+    if (r < 0 || r >= 16 || r == REG_RSP) return r;
+    uint16_t mask = (width > 0 && width <= 4) ? g_rcp.gp_eq32[r] : g_rcp.gp_eq64[r];
+    mask &= (uint16_t)(~(1u << REG_RSP));
+    if (mask == (uint16_t)(1u << r)) return r;
+    int best = r;
+    uint32_t best_age = g_rcp.gp_age[r];
+    for (int k = 0; k < 16; k++) {
+        if (k == r || !(mask & (uint16_t)(1u << k))) continue;
+        if (is_mem_base) {
+            if ((k & 7) == 4 && (r & 7) != 4) continue;
+            if ((k & 7) == 5 && (r & 7) != 5) continue;
+            if (k >= 8 && r < 8) continue;
+        } else if (is_mem_index) {
+            if ((k & 7) == 4) continue;
+            if (k >= 8 && r < 8) continue;
+        } else if (width == 1) {
+            if (k >= 4 && r < 4) continue;
+        } else if (width > 0 && width <= 4) {
+            if (k >= 8 && r < 8) continue;
+        }
+        uint32_t ka = g_rcp.gp_age[k];
+        if (ka < best_age || (ka == best_age && k < 8 && best >= 8)) {
+            best = k;
+            best_age = ka;
+        }
+    }
+    return best;
+}
+static  void rcp_clobber_xmm(int r) {
+    if (!g_rcp.active || r < 0 || r >= 16) return;
+    uint16_t bit = (uint16_t)(1u << r);
+    uint16_t m = (uint16_t)(g_rcp.xmm_eq[r] & (uint16_t)(~bit));
+    if (m) {
+        for (int k = 0; k < 16; k++) {
+            if (m & (uint16_t)(1u << k))
+                g_rcp.xmm_eq[k] &= (uint16_t)(~bit);
+        }
+    }
+    g_rcp.xmm_eq[r] = bit;
+    g_rcp.xmm_age[r] = ++g_rcp.tick;
+}
+static  void rcp_note_xmm_copy(const Buffer *b, int dst, int src) {
+    if (!g_codegen_o1_mode || dst == src) return;
+    if (dst < 0 || dst >= 16 || src < 0 || src >= 16) return;
+    rcp_activate(b);
+    rcp_clobber_xmm(dst);
+    uint16_t dbit = (uint16_t)(1u << dst);
+    uint16_t cls = (uint16_t)(g_rcp.xmm_eq[src] | dbit);
+    for (int k = 0; k < 16; k++) {
+        if (cls & (uint16_t)(1u << k))
+            g_rcp.xmm_eq[k] = cls;
+    }
+    g_rcp.xmm_age[dst] = ++g_rcp.tick;
+}
+static int rcp_is_xmm_eq(const Buffer *b, int a, int c) {
+    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return 0;
+    if (a < 0 || a >= 16 || c < 0 || c >= 16) return 0;
+    return (g_rcp.xmm_eq[a] & (uint16_t)(1u << c)) != 0;
+}
+static  int rcp_oldest_xmm(const Buffer *b, int r) {
+    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return r;
+    if (r < 0 || r >= 16) return r;
+    uint16_t mask = g_rcp.xmm_eq[r];
+    if (mask == (uint16_t)(1u << r)) return r;
+    int best = r;
+    uint32_t best_age = g_rcp.xmm_age[r];
+    for (int k = 0; k < 16; k++) {
+        if (k == r || !(mask & (uint16_t)(1u << k))) continue;
+        if (k >= 8 && r < 8) continue;
+        uint32_t ka = g_rcp.xmm_age[k];
+        if (ka < best_age || (ka == best_age && k < 8 && best >= 8)) {
+            best = k;
+            best_age = ka;
+        }
+    }
+    return best;
+}
 static void spill_fwd_clear(void) {
     if (!spill_fwd_hold) spill_fwd_n = 0;
     if (!last_mov_hold) last_mov_dst = -1;
+    rcp_clear();
 }
 static void spill_fwd_clobber(int reg) {
+    rcp_clobber_gp(reg);
     if (reg < 0 || spill_fwd_n <= 0) return;
     int w = 0;
     for (int i = 0; i < spill_fwd_n; i++) {
@@ -1414,19 +1640,23 @@ static int spill_fwd_begin_dst(int dst) {
     (void)dst;
     int saved = spill_fwd_hold;
     if (spill_fwd_n > 0) spill_fwd_hold = 1;
+    g_rcp.hold++;
     return saved;
 }
 static void spill_fwd_end_dst(int saved, int dst) {
     spill_fwd_hold = saved;
+    if (g_rcp.hold > 0) g_rcp.hold--;
     spill_fwd_clobber(dst);
 }
 static int spill_fwd_begin_keep(void) {
     int saved = spill_fwd_hold;
     if (spill_fwd_n > 0) spill_fwd_hold = 1;
+    g_rcp.hold++;
     return saved;
 }
 static void spill_fwd_end_keep(int saved) {
     spill_fwd_hold = saved;
+    if (g_rcp.hold > 0) g_rcp.hold--;
 }
 static void emit_byte(Buffer *b, uint8_t val) {
     spill_fwd_clear();
@@ -1444,7 +1674,6 @@ static int frame_addr_off(int rbp_off);
 static void frame_base_off(int *base, int *off);
 static void emit_modrm_indirect(Buffer *b, int reg_field, int base);
 static int g_code_model_kernel = 0;
-static int g_codegen_o1_mode = 0;
 void codegen_set_code_model(int kernel) {
     g_code_model_kernel = kernel ? 1 : 0;
 }
@@ -1463,6 +1692,17 @@ static void emit_rex_wrb(Buffer *b, int w, int r_reg, int rm_reg) {
 static void emit_rex_w(Buffer *b) { emit_byte(b, 0x48); }
 static void emit_mov_rr(Buffer *b, int dst, int src) {
     if (dst == src) return;
+    rcp_ensure_buf(b);
+    if (g_codegen_o1_mode && rcp_is_eq64(b, dst, src)) {
+        last_mov_dst = -1;
+        return;
+    }
+    if (g_codegen_o1_mode)
+        src = rcp_oldest_gp(b, src, 8, 0, 0);
+    if (dst == src) {
+        last_mov_dst = -1;
+        return;
+    }
     if (last_mov_dst == dst && last_mov_src == src) return;
     if (trunc_fwd_reg == dst) trunc_fwd_v = -1;
     last_mov_at = b->len;
@@ -1476,6 +1716,8 @@ static void emit_mov_rr(Buffer *b, int dst, int src) {
         if (spill_fwd[i].reg == src)
             spill_fwd[i].reg = dst;
     }
+    if (g_codegen_o1_mode)
+        rcp_note_copy64(b, dst, src);
     last_mov_hold = 0;
     last_mov_dst = dst;
     last_mov_src = src;
@@ -1488,12 +1730,14 @@ static int peep_narrow_store_src(Buffer *b, int src, int width) {
         b->len = last_mov_at;
     spill_fwd_hold = 0;
     spill_fwd_n = 0;
+    rcp_force_clear();
     src = last_mov_src;
     last_mov_dst = -1;
     last_mov_src = -1;
     return src;
 }
 static void emit_add_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 8, 0, 0);
     int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x01);
@@ -1501,6 +1745,7 @@ static void emit_add_rr(Buffer *b, int dst, int src) {
     spill_fwd_end_dst(sf, dst);
 }
 static void emit_sub_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 8, 0, 0);
     int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x29);
@@ -1508,6 +1753,7 @@ static void emit_sub_rr(Buffer *b, int dst, int src) {
     spill_fwd_end_dst(sf, dst);
 }
 static void emit_imul_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 8, 0, 0);
     int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, dst, src);
     emit_byte(b, 0x0F);
@@ -1536,6 +1782,7 @@ static void emit_mov_imm64(Buffer *b, int dst_reg, int64_t imm) {
     spill_fwd_end_dst(sf, dst_reg);
 }
 static void emit_and_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 8, 0, 0);
     int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x21);
@@ -1543,6 +1790,7 @@ static void emit_and_rr(Buffer *b, int dst, int src) {
     spill_fwd_end_dst(sf, dst);
 }
 static void emit_or_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 8, 0, 0);
     int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x09);
@@ -1550,6 +1798,7 @@ static void emit_or_rr(Buffer *b, int dst, int src) {
     spill_fwd_end_dst(sf, dst);
 }
 static void emit_bitxor_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 8, 0, 0);
     int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x31);
@@ -1566,11 +1815,20 @@ static void emit_rex_if(Buffer *b, int w, int r_reg, int index, int rm_reg) {
 static int alu_w64(int width) { return width >= 8 ? 1 : 0; }
 static void emit_movl_rr(Buffer *b, int dst, int src) {
     if (dst == src) return;
+    rcp_ensure_buf(b);
+    if (g_codegen_o1_mode && rcp_is_zext32(b, dst) && rcp_is_eq32(b, dst, src)) {
+        last_mov_dst = -1;
+        return;
+    }
+    if (g_codegen_o1_mode)
+        src = rcp_oldest_gp(b, src, 4, 0, 0);
     int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, 0, src, 0, dst);
     emit_byte(b, 0x89);
     emit_modrm(b, 3, src, dst);
     spill_fwd_end_dst(sf, dst);
+    if (g_codegen_o1_mode)
+        rcp_note_copy32(b, dst, src, 0);
 }
 static void emit_rol_rcx(Buffer *b, int dst, int width) {
     int sf = spill_fwd_begin_dst(dst);
@@ -1590,11 +1848,14 @@ static void emit_rol_rcx(Buffer *b, int dst, int width) {
     spill_fwd_end_dst(sf, dst);
 }
 static void emit_arith_rr_w(Buffer *b, uint8_t op, int dst, int src, int width) {
+    int w64 = alu_w64(width);
+    src = rcp_oldest_gp(b, src, w64 ? 8 : 4, 0, 0);
     int sf = spill_fwd_begin_dst(dst);
-    emit_rex_if(b, alu_w64(width), src, 0, dst);
+    emit_rex_if(b, w64, src, 0, dst);
     emit_byte(b, op);
     emit_modrm(b, 3, src, dst);
     spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_arith_imm_w(Buffer *b, int ext, int dst, int32_t imm, int width) {
     int sf = spill_fwd_begin_dst(dst);
@@ -1610,7 +1871,8 @@ static void emit_arith_imm_w(Buffer *b, int ext, int dst, int32_t imm, int width
         spill_fwd_end_dst(sf, dst);
         return;
     }
-    emit_rex_if(b, alu_w64(width), 0, 0, dst);
+    int w64 = alu_w64(width);
+    emit_rex_if(b, w64, 0, 0, dst);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
         emit_modrm(b, 3, ext, dst);
@@ -1621,18 +1883,24 @@ static void emit_arith_imm_w(Buffer *b, int ext, int dst, int32_t imm, int width
         emit_int32(b, imm);
     }
     spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_imul_rr_w(Buffer *b, int dst, int src, int width) {
+    int w64 = alu_w64(width);
+    src = rcp_oldest_gp(b, src, w64 ? 8 : 4, 0, 0);
     int sf = spill_fwd_begin_dst(dst);
-    emit_rex_if(b, alu_w64(width), dst, 0, src);
+    emit_rex_if(b, w64, dst, 0, src);
     emit_byte(b, 0x0F);
     emit_byte(b, 0xAF);
     emit_modrm(b, 3, dst, src);
     spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_imul_rri_w(Buffer *b, int dst, int src, int32_t imm, int width) {
+    int w64 = alu_w64(width);
+    src = rcp_oldest_gp(b, src, w64 ? 8 : 4, 0, 0);
     int sf = spill_fwd_begin_dst(dst);
-    emit_rex_if(b, alu_w64(width), dst, 0, src);
+    emit_rex_if(b, w64, dst, 0, src);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x6B);
         emit_modrm(b, 3, dst, src);
@@ -1643,28 +1911,34 @@ static void emit_imul_rri_w(Buffer *b, int dst, int src, int32_t imm, int width)
         emit_int32(b, imm);
     }
     spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_imul_imm_w(Buffer *b, int dst, int32_t imm, int width) {
     emit_imul_rri_w(b, dst, dst, imm, width);
 }
 static void emit_unary_f7_w(Buffer *b, int ext, int dst, int width) {
+    int w64 = alu_w64(width);
     int sf = spill_fwd_begin_dst(dst);
-    emit_rex_if(b, alu_w64(width), 0, 0, dst);
+    emit_rex_if(b, w64, 0, 0, dst);
     emit_byte(b, 0xF7);
     emit_modrm(b, 3, ext, dst);
     spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_shift_cl_w(Buffer *b, int ext, int dst, int width) {
+    int w64 = alu_w64(width);
     int sf = spill_fwd_begin_dst(dst);
-    emit_rex_if(b, alu_w64(width), 0, 0, dst);
+    emit_rex_if(b, w64, 0, 0, dst);
     emit_byte(b, 0xD3);
     emit_modrm(b, 3, ext, dst);
     spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_shift_imm_w(Buffer *b, int ext, int dst, int imm, int width) {
+    int w64 = alu_w64(width);
     int sf = spill_fwd_begin_dst(dst);
-    emit_rex_if(b, alu_w64(width), 0, 0, dst);
-    int mask = alu_w64(width) ? 63 : 31;
+    emit_rex_if(b, w64, 0, 0, dst);
+    int mask = w64 ? 63 : 31;
     imm &= mask;
     if (imm == 1) {
         emit_byte(b, 0xD1);
@@ -1675,26 +1949,47 @@ static void emit_shift_imm_w(Buffer *b, int ext, int dst, int imm, int width) {
         emit_byte(b, (uint8_t)imm);
     }
     spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_cmp_rr_w(Buffer *b, int dst, int src, int width) {
-    emit_rex_if(b, alu_w64(width), src, 0, dst);
+    int w64 = alu_w64(width);
+    dst = rcp_oldest_gp(b, dst, w64 ? 8 : 4, 0, 0);
+    src = rcp_oldest_gp(b, src, w64 ? 8 : 4, 0, 0);
+    int sfk = spill_fwd_begin_keep();
+    emit_rex_if(b, w64, src, 0, dst);
     emit_byte(b, 0x39);
     emit_modrm(b, 3, src, dst);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_cmp_r_disp(Buffer *b, int reg, int base, int off, int width) {
+    int w64 = alu_w64(width);
+    reg = rcp_oldest_gp(b, reg, w64 ? 8 : 4, 0, 0);
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
     frame_base_off(&base, &off);
-    emit_rex_if(b, alu_w64(width), reg, 0, base);
+    int sfk = spill_fwd_begin_keep();
+    emit_rex_if(b, w64, reg, 0, base);
     emit_byte(b, 0x3B);
     emit_modrm_disp(b, reg, base, off);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_cmp_disp_r(Buffer *b, int base, int off, int reg, int width) {
+    int w64 = alu_w64(width);
+    reg = rcp_oldest_gp(b, reg, w64 ? 8 : 4, 0, 0);
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
     frame_base_off(&base, &off);
-    emit_rex_if(b, alu_w64(width), reg, 0, base);
+    int sfk = spill_fwd_begin_keep();
+    emit_rex_if(b, w64, reg, 0, base);
     emit_byte(b, 0x39);
     emit_modrm_disp(b, reg, base, off);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_cmp_imm_w(Buffer *b, int dst, int32_t imm, int width) {
-    emit_rex_if(b, alu_w64(width), 0, 0, dst);
+    int w64 = alu_w64(width);
+    dst = rcp_oldest_gp(b, dst, w64 ? 8 : 4, 0, 0);
+    int sfk = spill_fwd_begin_keep();
+    emit_rex_if(b, w64, 0, 0, dst);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
         emit_modrm(b, 3, 7, dst);
@@ -1704,14 +1999,21 @@ static void emit_cmp_imm_w(Buffer *b, int dst, int32_t imm, int width) {
         emit_modrm(b, 3, 7, dst);
         emit_int32(b, imm);
     }
+    spill_fwd_end_keep(sfk);
 }
 static void emit_test_r_w(Buffer *b, int r, int width) {
-    emit_rex_if(b, alu_w64(width), r, 0, r);
+    int w64 = alu_w64(width);
+    r = rcp_oldest_gp(b, r, w64 ? 8 : 4, 0, 0);
+    int sfk = spill_fwd_begin_keep();
+    emit_rex_if(b, w64, r, 0, r);
     emit_byte(b, 0x85);
     emit_modrm(b, 3, r, r);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_test_imm_w(Buffer *b, int r, int32_t imm, int width) {
+    int sfk = spill_fwd_begin_keep();
     if (width >= 4 && imm >= 0 && imm <= 0xff) {
+        r = rcp_oldest_gp(b, r, 1, 0, 0);
         if (r >= 8)
             emit_rex_if(b, 0, 0, 0, r);
         else if (r >= 4)
@@ -1719,20 +2021,27 @@ static void emit_test_imm_w(Buffer *b, int r, int32_t imm, int width) {
         emit_byte(b, 0xF6);
         emit_modrm(b, 3, 0, r);
         emit_byte(b, (uint8_t)imm);
+        spill_fwd_end_keep(sfk);
         return;
     }
-    emit_rex_if(b, alu_w64(width), 0, 0, r);
+    int w64 = alu_w64(width);
+    r = rcp_oldest_gp(b, r, w64 ? 8 : 4, 0, 0);
+    emit_rex_if(b, w64, 0, 0, r);
     emit_byte(b, 0xF7);
     emit_modrm(b, 3, 0, r);
     emit_int32(b, imm);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_cmov_rr_w(Buffer *b, uint8_t cc, int dst, int src, int width) {
+    int w64 = alu_w64(width);
+    src = rcp_oldest_gp(b, src, w64 ? 8 : 4, 0, 0);
     int sf = spill_fwd_begin_dst(dst);
-    emit_rex_if(b, alu_w64(width), dst, 0, src);
+    emit_rex_if(b, w64, dst, 0, src);
     emit_byte(b, 0x0F);
     emit_byte(b, (uint8_t)(0x40 | (cc & 0x0F)));
     emit_modrm(b, 3, dst, src);
     spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_mov_imm32(Buffer *b, int dst, int32_t imm) {
     int sf = spill_fwd_begin_dst(dst);
@@ -1740,6 +2049,7 @@ static void emit_mov_imm32(Buffer *b, int dst, int32_t imm) {
     emit_byte(b, (uint8_t)(0xB8 + (dst & 7)));
     emit_int32(b, imm);
     spill_fwd_end_dst(sf, dst);
+    rcp_mark_zext32(b, dst);
 }
 static void emit_cqto(Buffer *b) {
     int sf = spill_fwd_begin_dst(REG_RDX);
@@ -1755,6 +2065,7 @@ static void emit_idiv_rcx(Buffer *b) {
     spill_fwd_clobber(REG_RDX);
 }
 static void emit_cmp_imm32(Buffer *b, int reg, int32_t imm) {
+    reg = rcp_oldest_gp(b, reg, 8, 0, 0);
     int sfk = spill_fwd_begin_keep();
     emit_rex_wrb(b, 1, 0, reg);
     emit_byte(b, 0x81);
@@ -1916,6 +2227,7 @@ static void patch_rel32(Buffer *b, size_t patch_off, size_t target_off) {
     rel_local_note(patch_off, target_off);
 }
 static void emit_test_rr(Buffer *b, int r) {
+    r = rcp_oldest_gp(b, r, 8, 0, 0);
     int sfk = spill_fwd_begin_keep();
     emit_rex_wrb(b, 1, r, r);
     emit_byte(b, 0x85);
@@ -1991,6 +2303,7 @@ static void emit_xor_rr(Buffer *b, int r) {
     emit_byte(b, 0x31);
     emit_modrm(b, 3, r, r);
     spill_fwd_end_dst(sf, r);
+    rcp_mark_zext32(b, r);
     if (g_emit_cc) cc_kill(g_emit_cc);
 }
 static void emit_xor8_rr(Buffer *b, int dst, int src) {
@@ -2003,10 +2316,20 @@ static void emit_xor8_rr(Buffer *b, int dst, int src) {
     if (g_emit_cc) cc_kill(g_emit_cc);
 }
 static void emit_sse_mov_rr(Buffer *b, int dst, int src) {
+    if (dst == src) return;
+    rcp_ensure_buf(b);
+    if (g_codegen_o1_mode && rcp_is_xmm_eq(b, dst, src)) return;
+    if (g_codegen_o1_mode)
+        src = rcp_oldest_xmm(b, src);
+    if (dst == src) return;
+    int sfk = spill_fwd_begin_keep();
     emit_rex_wrb(b, 0, dst, src);
     emit_byte(b, 0x0F);
     emit_byte(b, 0x28);
     emit_modrm(b, 3, dst & 7, src & 7);
+    spill_fwd_end_keep(sfk);
+    if (g_codegen_o1_mode)
+        rcp_note_xmm_copy(b, dst, src);
 }
 static void emit_vex_0f(Buffer *b, int xmm, int base, int L) {
     int R = (xmm >> 3) & 1;
@@ -2077,53 +2400,78 @@ static void emit_vmovaps_rr(Buffer *b, int dst, int src) {
 static void emit_sse_load_spill(Buffer *b, int dst, int off) {
     int base = REG_RBP;
     frame_base_off(&base, &off);
+    int sfk = spill_fwd_begin_keep();
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
     emit_byte(b, 0x10);
     emit_modrm_disp(b, dst, base, off);
+    spill_fwd_end_keep(sfk);
+    rcp_clobber_xmm(dst);
 }
 static void emit_sse_store_spill(Buffer *b, int src, int off) {
+    src = rcp_oldest_xmm(b, src);
     int base = REG_RBP;
     frame_base_off(&base, &off);
+    int sfk = spill_fwd_begin_keep();
     emit_rex_wrb(b, 0, src, base);
     emit_byte(b, 0x0F);
     emit_byte(b, 0x11);
     emit_modrm_disp(b, src, base, off);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_sse_arith(Buffer *b, int op, int dst, int src, int is_float) {
+    src = rcp_oldest_xmm(b, src);
+    int sfk = spill_fwd_begin_keep();
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_wrb(b, 0, dst, src);
     emit_byte(b, 0x0F);
     emit_byte(b, op);
     emit_modrm(b, 3, dst & 7, src & 7);
+    spill_fwd_end_keep(sfk);
+    rcp_clobber_xmm(dst);
 }
 static void emit_sse_arith_disp(Buffer *b, int op, int dst, int base, int off,
                                 int is_float) {
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
     frame_base_off(&base, &off);
+    int sfk = spill_fwd_begin_keep();
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
     emit_byte(b, op);
     emit_modrm_disp(b, dst, base, off);
+    spill_fwd_end_keep(sfk);
+    rcp_clobber_xmm(dst);
 }
 static void emit_modrm_sib_disp(Buffer *b, int reg_field, int base, int index,
                                 int scale2, int disp);
 static void emit_sse_arith_sib(Buffer *b, int op, int dst, int base, int idx,
                                int scale2, int disp, int is_float) {
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
+    idx = rcp_oldest_gp(b, idx, 8, 0, 1);
     frame_base_off(&base, &disp);
+    int sfk = spill_fwd_begin_keep();
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_if(b, 0, dst, idx, base);
     emit_byte(b, 0x0F);
     emit_byte(b, op);
     emit_modrm_sib_disp(b, dst, base, idx, scale2, disp);
+    spill_fwd_end_keep(sfk);
+    rcp_clobber_xmm(dst);
 }
 static void emit_sse_arith_via_ptr(Buffer *b, int op, int dst, int ptr,
                                    int is_float) {
+    ptr = rcp_oldest_gp(b, ptr, 8, 1, 0);
+    int sfk = spill_fwd_begin_keep();
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_wrb(b, 0, dst, ptr);
     emit_byte(b, 0x0F);
     emit_byte(b, op);
     emit_modrm_indirect(b, dst, ptr);
+    spill_fwd_end_keep(sfk);
+    rcp_clobber_xmm(dst);
 }
 static size_t emit_arith_rm_abs32(Buffer *b, uint8_t op, int dst,
                                   int index, int scale2, int width) {
@@ -2325,10 +2673,12 @@ static size_t emit_jmp_rel32(Buffer *b) {
     return patch;
 }
 static size_t emit_jcc_rel32(Buffer *b, uint8_t cc_opcode) {
+    int sfk = spill_fwd_begin_keep();
     emit_byte(b, 0x0F);
     emit_byte(b, cc_opcode);
     size_t patch = b->len;
     emit_int32(b, 0);
+    spill_fwd_end_keep(sfk);
     return patch;
 }
 static int emit_jmp_short_to(Buffer *b, size_t target) {
@@ -2426,14 +2776,20 @@ static void emit_xmm_pop(Buffer *b, int xmm, int nbytes) {
 static size_t emit_call_rel32(Buffer *b) {
     spill_fwd_hold = 0;
     spill_fwd_n = 0;
+    rcp_force_clear();
     emit_byte(b, 0xE8);
     size_t patch = b->len;
     emit_int32(b, 0);
     return patch;
 }
 static void emit_indirect_call(Buffer *b, int reg) {
+    {
+        int cand = rcp_oldest_gp(b, reg, 8, 0, 0);
+        if (cand < 8 || reg >= 8) reg = cand;
+    }
     spill_fwd_hold = 0;
     spill_fwd_n = 0;
+    rcp_force_clear();
     if (reg >= 8) emit_byte(b, 0x41);
     emit_byte(b, 0xFF);
     emit_modrm(b, 3, 2, reg & 7);
@@ -2865,6 +3221,7 @@ static int frame_reg_for(int *off) {
     return base;
 }
 static void emit_store_spill(Buffer *b, int reg, int off) {
+    reg = rcp_oldest_gp(b, reg, 8, 0, 0);
     int base = REG_RBP, aoff = off;
     frame_base_off(&base, &aoff);
     int sf = spill_fwd_begin_keep();
@@ -2904,6 +3261,7 @@ static void emit_lea_rbp(Buffer *b, int dst, int off) {
 static int emit_lea_reg_disp(Buffer *b, int dst, int base, int32_t disp, int width) {
     if (base == REG_RSP || base == REG_RBP) return 0;
     int w64 = alu_w64(width);
+    base = rcp_oldest_gp(b, base, w64 ? 8 : 4, 1, 0);
     int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, w64, dst, 0, base);
     emit_byte(b, 0x8D);
@@ -2921,6 +3279,7 @@ static int emit_lea_reg_disp(Buffer *b, int dst, int base, int32_t disp, int wid
             emit_int32(b, disp);
         }
         spill_fwd_end_dst(sf, dst);
+        if (!w64) rcp_mark_zext32(b, dst);
         return 1;
     }
     if (disp == 0 && (base & 7) != 5) {
@@ -2933,12 +3292,15 @@ static int emit_lea_reg_disp(Buffer *b, int dst, int base, int32_t disp, int wid
         emit_int32(b, disp);
     }
     spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
     return 1;
 }
 static int emit_lea_reg_reg(Buffer *b, int dst, int r1, int r2, int width) {
     if (r1 == REG_RSP || r2 == REG_RSP) return 0;
-    if ((r1 & 7) == 5 && (r2 & 7) != 5) { int t = r1; r1 = r2; r2 = t; }
     int w64 = alu_w64(width);
+    r1 = rcp_oldest_gp(b, r1, w64 ? 8 : 4, 1, 0);
+    r2 = rcp_oldest_gp(b, r2, w64 ? 8 : 4, 0, 1);
+    if ((r1 & 7) == 5 && (r2 & 7) != 5) { int t = r1; r1 = r2; r2 = t; }
     int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, w64, dst, r2, r1);
     emit_byte(b, 0x8D);
@@ -2951,6 +3313,7 @@ static int emit_lea_reg_reg(Buffer *b, int dst, int r1, int r2, int width) {
         emit_byte(b, (uint8_t)(((r2 & 7) << 3) | (r1 & 7)));
     }
     spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
     return 1;
 }
 static int emit_lea_sib(Buffer *b, int dst, int base, int index, int scale2,
@@ -2958,6 +3321,9 @@ static int emit_lea_sib(Buffer *b, int dst, int base, int index, int scale2,
     if (index == REG_RSP || scale2 < 0 || scale2 > 3) return 0;
     if (base >= 0 && base == REG_RSP) return 0;
     int w64 = alu_w64(width);
+    if (base >= 0 && base != REG_RBP)
+        base = rcp_oldest_gp(b, base, w64 ? 8 : 4, 1, 0);
+    index = rcp_oldest_gp(b, index, w64 ? 8 : 4, 0, 1);
     int sf = spill_fwd_begin_dst(dst);
     if (base < 0) {
         emit_rex_if(b, w64, dst, index, 0);
@@ -3151,6 +3517,8 @@ static void emit_sse_psrlw8(Buffer *b, int xmm) {
 }
 static void emit_store_via_ptr(Buffer *b, int ptr, int src, int width) {
     src = peep_narrow_store_src(b, src, width);
+    ptr = rcp_oldest_gp(b, ptr, 8, 1, 0);
+    src = rcp_oldest_gp(b, src, width, 0, 0);
     int sfk = spill_fwd_begin_keep();
     switch (width) {
     case 1: {
@@ -3193,6 +3561,8 @@ static void emit_modrm_disp(Buffer *b, int reg_field, int base, int off) {
     else emit_int32(b, off);
 }
 static void emit_load_disp(Buffer *b, int dst, int base, int off, int width, int is_unsigned) {
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
     frame_base_off(&base, &off);
     int sf = spill_fwd_begin_dst(dst);
     switch (width) {
@@ -3221,9 +3591,14 @@ static void emit_load_disp(Buffer *b, int dst, int base, int off, int width, int
         break;
     }
     spill_fwd_end_dst(sf, dst);
+    if (width == 4 || ((width == 1 || width == 2) && is_unsigned))
+        rcp_mark_zext32(b, dst);
 }
 static void emit_store_disp(Buffer *b, int base, int src, int off, int width) {
     src = peep_narrow_store_src(b, src, width);
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
+    src = rcp_oldest_gp(b, src, width, 0, 0);
     frame_base_off(&base, &off);
     int sfk = spill_fwd_begin_keep();
     switch (width) {
@@ -3845,6 +4220,7 @@ static void emit_x87_fstpt_disp(Buffer *b, int base, int off) {
     emit_modrm_disp(b, 7, base, off);
 }
 static void emit_load_via_ptr(Buffer *b, int dst, int ptr, int width, int is_unsigned) {
+    ptr = rcp_oldest_gp(b, ptr, 8, 1, 0);
     int sf = spill_fwd_begin_dst(dst);
     switch (width) {
     case 1:
@@ -3872,6 +4248,8 @@ static void emit_load_via_ptr(Buffer *b, int dst, int ptr, int width, int is_uns
         break;
     }
     spill_fwd_end_dst(sf, dst);
+    if (width == 4 || ((width == 1 || width == 2) && is_unsigned))
+        rcp_mark_zext32(b, dst);
 }
 static void emit_modrm_sib_disp(Buffer *b, int reg_field, int base, int index,
                                 int scale2, int off) {
@@ -3887,6 +4265,9 @@ static void emit_modrm_sib_disp(Buffer *b, int reg_field, int base, int index,
 }
 static void emit_load_sib(Buffer *b, int dst, int base, int index, int scale2,
                           int off, int width, int is_unsigned) {
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
+    index = rcp_oldest_gp(b, index, 8, 0, 1);
     frame_base_off(&base, &off);
     int sf = spill_fwd_begin_dst(dst);
     switch (width) {
@@ -3915,10 +4296,16 @@ static void emit_load_sib(Buffer *b, int dst, int base, int index, int scale2,
         break;
     }
     spill_fwd_end_dst(sf, dst);
+    if (width == 4 || ((width == 1 || width == 2) && is_unsigned))
+        rcp_mark_zext32(b, dst);
 }
 static void emit_store_sib(Buffer *b, int base, int index, int scale2,
                            int off, int src, int width) {
     src = peep_narrow_store_src(b, src, width);
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
+    index = rcp_oldest_gp(b, index, 8, 0, 1);
+    src = rcp_oldest_gp(b, src, width, 0, 0);
     frame_base_off(&base, &off);
     int sfk = spill_fwd_begin_keep();
     switch (width) {
@@ -4182,44 +4569,64 @@ static void emit_movsxd_disp(Buffer *b, int dst, int base, int off) {
     emit_modrm_disp(b, dst, base, off);
 }
 static void emit_movsx_rr(Buffer *b, int dst, int src, int src_w) {
-    if (src_w == 4) {
-        emit_rex_wrb(b, 1, dst, src);
-        emit_byte(b, 0x63);
-        emit_modrm(b, 3, dst, src);
-    } else if (src_w == 2) {
-        emit_rex_wrb(b, 1, dst, src);
-        emit_byte(b, 0x0F);
-        emit_byte(b, 0xBF);
-        emit_modrm(b, 3, dst, src);
-    } else if (src_w == 1) {
-        emit_rex_wrb(b, 1, dst, src);
-        emit_byte(b, 0x0F);
-        emit_byte(b, 0xBE);
-        emit_modrm(b, 3, dst, src);
+    if (src_w == 4 || src_w == 2 || src_w == 1) {
+        src = rcp_oldest_gp(b, src, src_w, 0, 0);
+        int sf = spill_fwd_begin_dst(dst);
+        if (src_w == 4) {
+            emit_rex_wrb(b, 1, dst, src);
+            emit_byte(b, 0x63);
+            emit_modrm(b, 3, dst, src);
+        } else if (src_w == 2) {
+            emit_rex_wrb(b, 1, dst, src);
+            emit_byte(b, 0x0F);
+            emit_byte(b, 0xBF);
+            emit_modrm(b, 3, dst, src);
+        } else {
+            emit_rex_wrb(b, 1, dst, src);
+            emit_byte(b, 0x0F);
+            emit_byte(b, 0xBE);
+            emit_modrm(b, 3, dst, src);
+        }
+        spill_fwd_end_dst(sf, dst);
     } else {
         if (dst != src) emit_mov_rr(b, dst, src);
     }
 }
 static void emit_movzx_rr(Buffer *b, int dst, int src, int src_w) {
     if (src_w == 4) {
+        rcp_ensure_buf(b);
+        if (g_codegen_o1_mode && rcp_is_zext32(b, dst) && rcp_is_eq32(b, dst, src)) {
+            last_mov_dst = -1;
+            return;
+        }
+        if (g_codegen_o1_mode)
+            src = rcp_oldest_gp(b, src, 4, 0, 0);
+        uint16_t saved_eq32 = (g_rcp.active && dst >= 0 && dst < 16)
+                                  ? g_rcp.gp_eq32[dst]
+                                  : (uint16_t)(1u << (dst & 15));
+        int sf = spill_fwd_begin_dst(dst);
         if (dst >= 8 || src >= 8) emit_rex_wrb(b, 0, src, dst);
         emit_byte(b, 0x89);
         emit_modrm(b, 3, src, dst);
-    } else if (src_w == 2) {
+        spill_fwd_end_dst(sf, dst);
+        if (g_codegen_o1_mode)
+            rcp_note_copy32(b, dst, src, saved_eq32);
+    } else if (src_w == 2 || src_w == 1) {
+        src = rcp_oldest_gp(b, src, src_w, 0, 0);
+        int sf = spill_fwd_begin_dst(dst);
         emit_rex_wrb(b, 1, dst, src);
         emit_byte(b, 0x0F);
-        emit_byte(b, 0xB7);
+        emit_byte(b, src_w == 2 ? 0xB7 : 0xB6);
         emit_modrm(b, 3, dst, src);
-    } else if (src_w == 1) {
-        emit_rex_wrb(b, 1, dst, src);
-        emit_byte(b, 0x0F);
-        emit_byte(b, 0xB6);
-        emit_modrm(b, 3, dst, src);
+        spill_fwd_end_dst(sf, dst);
+        rcp_mark_zext32(b, dst);
     } else {
         if (dst != src) emit_mov_rr(b, dst, src);
     }
 }
 static void emit_movzbl_rr(Buffer *b, int dst, int src, int src_w) {
+    src = rcp_oldest_gp(b, src, src_w == 2 ? 2 : 1, 0, 0);
+    int sf = spill_fwd_begin_dst(dst);
     if (src_w == 2) {
         emit_rex_if(b, 0, dst, 0, src);
         emit_byte(b, 0x0F);
@@ -4234,6 +4641,8 @@ static void emit_movzbl_rr(Buffer *b, int dst, int src, int src_w) {
         emit_byte(b, 0xB6);
         emit_modrm(b, 3, dst, src);
     }
+    spill_fwd_end_dst(sf, dst);
+    rcp_mark_zext32(b, dst);
 }
 static void mask_to_width(Buffer *b, int reg, int width, int is_unsigned) {
     if (width >= 8 || width <= 0) return;
@@ -8348,9 +8757,12 @@ static int can_remat_rmw_operand(const IRFunction *fn, const int *def,
     return remat_rmw_operand(((void*)0), fn, def, ra, alloca_off, v, REG_RAX, 0);
 }
 static void emit_movsxd_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 4, 0, 0);
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, dst, src);
     emit_byte(b, 0x63);
     emit_modrm(b, 3, dst & 7, src & 7);
+    spill_fwd_end_dst(sf, dst);
 }
 static int remat_sib_index(Buffer *b, const IRFunction *fn, const int *def,
                            const RAResult *ra, const int *alloca_off,
@@ -9782,6 +10194,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         curr_out = out;
         spill_fwd_n = 0;
         spill_fwd_hold = 0;
+        rcp_force_clear();
         last_mov_dst = -1;
         trunc_fwd_v = -1;
         trunc_fwd_reg = -1;
@@ -17880,6 +18293,7 @@ int add_r;
                     x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 spill_fwd_hold = 0;
                 last_mov_hold = 0;
+                rcp_force_clear();
                 spill_fwd_clear();
                 if (inst->imm >= 0 && inst->imm < nlabels) {
                     if (g_codegen_o1_mode && x87_loop_hdr
