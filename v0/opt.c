@@ -16544,7 +16544,8 @@ static int opt_compare_elim(IRFunction *fn) {
                 t = cmp->b;
             if (t >= 0 && udef[t] >= 0 && def_cnt[t] == 1 && use_cnt[t] == 1) {
                 IRInst *sub = &fn->insts.data[udef[t]];
-                if (sub->op == IR_SUB && !sub->is_float && sub->a >= 0 && sub->b >= 0) {
+                if ((sub->op == IR_SUB || sub->op == IR_BXOR) && !sub->is_float
+                    && sub->a >= 0 && sub->b >= 0) {
                     cmp->a = sub->a;
                     cmp->b = sub->b;
                     changed = 1;

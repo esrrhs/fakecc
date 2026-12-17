@@ -17046,10 +17046,10 @@ static int opt_bit_mask_ifconv(IRFunction *fn) {
 }
 
 /* Compare elimination at IR: t = a - b; c = (t == 0) -> c = (a == b)
- * (and !=).  Avoids a separate subtract when only the flag is needed
- * (gcc -fcompare-elim). */
+ * (and !=); same for t = a ^ b.  Avoids a separate sub/xor when only
+ * the flag is needed (gcc -fcompare-elim). */
 /* Compare-elim (gcc -fcompare-elim / tree reassoc on predicates):
- *   (a-b)==0 → a==b
+ *   (a-b)==0 → a==b; (a^b)==0 → a==b
  *   EQ/NE(ADD(x,u), ADD(x,v)) → EQ/NE(u,v)  (cancel common addend)
  *   CBR(EQ/NE(BAND(x,m), 0|1)) → CBR(BAND) [swap when true on zero]
  *   so BAND+CBR fuses to `test $m, %reg` (any imm mask; peel TRUNC). */
@@ -17088,7 +17088,9 @@ static int opt_compare_elim(IRFunction *fn) {
                 t = cmp->b;
             if (t >= 0 && udef[t] >= 0 && def_cnt[t] == 1 && use_cnt[t] == 1) {
                 IRInst *sub = &fn->insts.data[udef[t]];
-                if (sub->op == IR_SUB && !sub->is_float && sub->a >= 0 && sub->b >= 0) {
+                /* (a-b)==0 → a==b; (a^b)==0 → a==b (gcc compare-elim). */
+                if ((sub->op == IR_SUB || sub->op == IR_BXOR) && !sub->is_float
+                    && sub->a >= 0 && sub->b >= 0) {
                     cmp->a = sub->a;
                     cmp->b = sub->b;
                     changed = 1;

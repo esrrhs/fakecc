@@ -1906,12 +1906,67 @@ static void emit_setcc_r(Buffer *b, uint8_t cc_opcode, int r) {
     emit_modrm(b, 3, 0, r & 7);
     spill_fwd_end_dst(sf, r);
 }
+struct CcState {
+    IRValue val;
+    int width;
+    int zf_sf;
+    int of_zero;
+};typedef struct CcState CcState;
+static CcState *g_emit_cc;
+static void cc_kill(CcState *cc) {
+    if (!cc) return;
+    cc->val = -1;
+    cc->width = 0;
+    cc->zf_sf = 0;
+    cc->of_zero = 0;
+}
+static void cc_set_alu(CcState *cc, IRValue v, int width, int of_zero) {
+    if (!cc || v < 0) return;
+    cc->val = v;
+    cc->width = width > 0 ? width : 8;
+    cc->zf_sf = 1;
+    cc->of_zero = of_zero ? 1 : 0;
+}
+static int cc_matches_val(const CcState *cc, IRValue v) {
+    return cc && cc->zf_sf && cc->val >= 0 && v >= 0 && v == cc->val;
+}
+static uint8_t cc_jcc_vs0(const CcState *cc, IRValue v, int width,
+                          int cmp_op, int is_unsigned, int invert) {
+    if (!cc_matches_val(cc, v)) return 0;
+    int w = width > 0 ? width : 8;
+    if (cc->width != w) return 0;
+    uint8_t op = 0;
+    if (cmp_op < 0) {
+        op = 0x85;
+    } else if (cmp_op == IR_EQ) {
+        op = 0x84;
+    } else if (cmp_op == IR_NE) {
+        op = 0x85;
+    } else if (is_unsigned) {
+        return 0;
+    } else if (cmp_op == IR_LT) {
+        op = 0x88;
+    } else if (cmp_op == IR_GE) {
+        op = 0x89;
+    } else if (cmp_op == IR_LE) {
+        if (!cc->of_zero) return 0;
+        op = 0x8E;
+    } else if (cmp_op == IR_GT) {
+        if (!cc->of_zero) return 0;
+        op = 0x8F;
+    } else {
+        return 0;
+    }
+    if (invert) op ^= 1;
+    return op;
+}
 static void emit_xor_rr(Buffer *b, int r) {
     int sf = spill_fwd_begin_dst(r);
     emit_rex_wrb(b, 1, r, r);
     emit_byte(b, 0x31);
     emit_modrm(b, 3, r, r);
     spill_fwd_end_dst(sf, r);
+    if (g_emit_cc) cc_kill(g_emit_cc);
 }
 static void emit_xor8_rr(Buffer *b, int dst, int src) {
     int sf = spill_fwd_begin_dst(dst);
@@ -1920,6 +1975,7 @@ static void emit_xor8_rr(Buffer *b, int dst, int src) {
     emit_byte(b, 0x30);
     emit_modrm(b, 3, src & 7, dst & 7);
     spill_fwd_end_dst(sf, dst);
+    if (g_emit_cc) cc_kill(g_emit_cc);
 }
 static void emit_sse_mov_rr(Buffer *b, int dst, int src) {
     emit_rex_wrb(b, 0, dst, src);
@@ -9782,6 +9838,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         int *fused_ovf_at = xmalloc(ninst_f * sizeof(int));
         int *alu_setcc_at = xmalloc(ninst_f * sizeof(int));
         int *alu_cbr_at = xmalloc(ninst_f * sizeof(int));
+        char *alu_need_flags = xmalloc(ninst_f ? ninst_f : 1);
+        runtime.memset(alu_need_flags, 0, ninst_f ? ninst_f : 1);
         int *alu_mem_off = xmalloc(ninst_f * sizeof(int));
         char *alu_mem_side = xmalloc(ninst_f);
         char *ovf_keep_flags = xmalloc(ninst_f);
@@ -11499,6 +11557,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (blocked) continue;
             alu_setcc_at[uj] = ai;
             fused_skip[ai] = 1;
+            if (ai >= 0 && ai < (int)ninst_f) alu_need_flags[ai] = 1;
             mark_reg(needed, ssa_uses_f, nvals_f, alu->a);
             if (alu->op != IR_NEG)
                 mark_reg(needed, ssa_uses_f, nvals_f, alu->b);
@@ -11557,6 +11616,75 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (cmp->b >= 0 && cmp->b < nvals_f && raw_uses[cmp->b] == 1)
                 needed[cmp->b] = 0;
             fused_inv_at[uj] = (char)(cmp->op == IR_EQ);
+            if (ai >= 0 && ai < (int)ninst_f) alu_need_flags[ai] = 1;
+        }
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            const IRInst *cons = &fn->insts.data[uj];
+            IRValue v = -1;
+            int via_cmp = -1;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (cons->op == IR_CBR) {
+                if (fused_cmp_at[uj] >= 0) {
+                    via_cmp = fused_cmp_at[uj];
+                    const IRInst *cmp = &fn->insts.data[via_cmp];
+                    int64_t z = 1;
+                    if ((cmp->op == IR_EQ || cmp->op == IR_NE || cmp->op == IR_LT
+                         || cmp->op == IR_LE || cmp->op == IR_GT || cmp->op == IR_GE)
+                        && !cmp->is_float
+                        && ssa_const_imm(fn, ssa_def, cmp->b, &z) && z == 0)
+                        v = cmp->a;
+                    else if ((cmp->op == IR_EQ || cmp->op == IR_NE || cmp->op == IR_LT
+                              || cmp->op == IR_LE || cmp->op == IR_GT || cmp->op == IR_GE)
+                             && !cmp->is_float
+                             && ssa_const_imm(fn, ssa_def, cmp->a, &z) && z == 0)
+                        v = cmp->b;
+                } else if (cons->a >= 0) {
+                    v = cons->a;
+                }
+            } else if (cons->op == IR_SELECT && !cons->is_float
+                       && fused_cmp_at[uj] >= 0) {
+                via_cmp = fused_cmp_at[uj];
+                const IRInst *cmp = &fn->insts.data[via_cmp];
+                int64_t z = 1;
+                if ((cmp->op == IR_EQ || cmp->op == IR_NE || cmp->op == IR_LT
+                     || cmp->op == IR_LE || cmp->op == IR_GT || cmp->op == IR_GE)
+                    && !cmp->is_float
+                    && ssa_const_imm(fn, ssa_def, cmp->b, &z) && z == 0)
+                    v = cmp->a;
+            }
+            if (v < 0 || v >= nvals_f || ssa_def[v] < 0) continue;
+            int ai = ssa_def[v];
+            if (ai >= (int)uj) continue;
+            for (int peel = 0; peel < 4 && ai >= 0 && ai < (int)uj; peel++) {
+                if (skip_body[ai]) break;
+                const IRInst *pe = &fn->insts.data[ai];
+                if (pe->op == IR_COPY && pe->a >= 0 && pe->a < nvals_f
+                    && ssa_def[pe->a] >= 0 && ssa_def[pe->a] < (int)uj) {
+                    ai = ssa_def[pe->a];
+                    continue;
+                }
+                break;
+            }
+            if (ai < 0 || ai >= (int)uj || skip_body[ai]) continue;
+            const IRInst *alu = &fn->insts.data[ai];
+            if (alu->is_float) continue;
+            if (alu->op != IR_ADD && alu->op != IR_SUB && alu->op != IR_NEG
+                && alu->op != IR_BAND && alu->op != IR_BOR && alu->op != IR_BXOR)
+                continue;
+            int blocked = 0;
+            for (int k = ai + 1; k < (int)uj; k++) {
+                if (skip_body[k] || fused_skip[k]) continue;
+                if (via_cmp >= 0 && k == via_cmp) continue;
+                const IRInst *m = &fn->insts.data[k];
+                if (m->op == IR_DBG_VALUE || m->op == IR_CONST || m->op == IR_COPY)
+                    continue;
+                if (m->op == IR_LABEL || m->op == IR_BR || m->op == IR_CBR
+                    || m->op == IR_CALL || m->op == IR_ASM || m->op == IR_BR_TABLE) {
+                    blocked = 1; break;
+                }
+                blocked = 1; break;
+            }
+            if (!blocked) alu_need_flags[ai] = 1;
         }
         if (g_codegen_o1_mode) {
             for (size_t uj = 0; uj < fn->insts.len; uj++) {
@@ -13281,6 +13409,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
         }
         int rax_holder = -1;
+        CcState cc_st;
+        cc_kill(&cc_st);
+        g_emit_cc = &cc_st;
         int n_returns = 0, last_ret = -1, needs_ret = 0;
         if (fn->insts.len == 0) {
             needs_ret = 1;
@@ -14471,10 +14602,24 @@ int add_r;
                                           width, inst->is_unsigned);
                         }
                     }
-                } else
+                } else {
+                int nf = ((inst->op == IR_ADD || inst->op == IR_SUB)
+                          && carry_hi_at[j] >= 0)
+                         || (j < ninst_f && alu_need_flags[j]);
                 isel_arith(&out->text, inst, fn, ssa_def, ra, alloca_off, dr, 0,
-                           (inst->op == IR_ADD || inst->op == IR_SUB)
-                           && carry_hi_at[j] >= 0);
+                           nf);
+                if (nf && !inst->is_float && inst->dst >= 0) {
+                    int ofz = (inst->op == IR_BAND || inst->op == IR_BOR
+                               || inst->op == IR_BXOR);
+                    cc_set_alu(&cc_st, inst->dst,
+                               inst->width > 0 ? inst->width : 8, ofz);
+                } else if (!inst->is_float
+                           && (inst->op == IR_ADD || inst->op == IR_SUB
+                               || inst->op == IR_BAND || inst->op == IR_BOR
+                               || inst->op == IR_BXOR)) {
+                    cc_kill(&cc_st);
+                }
+                }
                 if ((inst->op == IR_ADD || inst->op == IR_SUB)
                     && carry_hi_at[j] >= 0) {
                     const IRInst *hi = &fn->insts.data[carry_hi_at[j]];
@@ -14698,6 +14843,10 @@ int add_r;
                 emit_unary_f7_w(&out->text, 3, acc, width);
                 finish_gp_dst(&out->text, acc, dr, inst->dst, ra, width,
                               inst->is_unsigned);
+                if (j < ninst_f && alu_need_flags[j] && inst->dst >= 0)
+                    cc_set_alu(&cc_st, inst->dst, width, 0);
+                else
+                    cc_kill(&cc_st);
                 break;
             }
             case IR_BNOT: {
@@ -14826,6 +14975,10 @@ int add_r;
             case IR_ALLOCA:
                 break;
             case IR_COPY: {
+                if (cc_st.val >= 0 && inst->a == cc_st.val && inst->dst >= 0)
+                    cc_st.val = inst->dst;
+                else if (cc_st.val >= 0 && inst->dst == cc_st.val)
+                    cc_kill(&cc_st);
                 if (value_is_ld(fn, inst->dst) || (inst->a >= 0 && value_is_ld(fn, inst->a))) {
                     int src = inst->a;
                     int idx = x87_find(&x87, src);
@@ -17247,6 +17400,7 @@ int add_r;
                     emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
                     deferred_rsp_cleanup = 0;
                 }
+                cc_kill(&cc_st);
                 trunc_fwd_v = -1;
                 int keep_lbl = (inst->imm >= 0 && inst->imm < nlabels
                                 && x87_loop_hdr && x87_loop_hdr[inst->imm]
@@ -17309,6 +17463,12 @@ int add_r;
                                dest, 0, 1 );
                     if (ah < 0)
                         spill_if_needed(&out->text, alu->dst, dest, ra);
+                    {
+                        int ofz = (alu->op == IR_BAND || alu->op == IR_BOR
+                                   || alu->op == IR_BXOR);
+                        cc_set_alu(&cc_st, alu->dst,
+                                   alu->width > 0 ? alu->width : 8, ofz);
+                    }
                     cc = fused_inv_at[j] ? 0x84 : 0x85 ;
                 } else if (fused_ovf_at[j] >= 0) {
                     const IRInst *ovf = &fn->insts.data[fused_ovf_at[j]];
@@ -17518,19 +17678,33 @@ int add_r;
                                             & 0x0F));
                     if (fused_inv_at[j])
                         cc ^= 1;
-                    if (a_mem)
+                    {
+                        uint8_t reuse = 0;
+                        if (!a_mem && !b_mem && !a_rm && cfb && cimmv == 0)
+                            reuse = cc_jcc_vs0(&cc_st, cmp->a,
+                                               cwidth, cmp->op, cmp->is_unsigned,
+                                               fused_inv_at[j]);
+                        if (reuse) {
+                            cc = reuse;
+                        } else if (a_mem)
                         emit_arith_imm32_disp(&out->text, 7, REG_RBP,
                                               (int32_t)cimmv, a_off);
                     else if (b_mem)
                         emit_cmp_r_disp(&out->text, ar, REG_RBP, b_off, cwidth);
                     else if (a_rm)
                         emit_cmp_disp_r(&out->text, REG_RBP, a_rm_off, br, cwidth);
-                    else if (cfb && cimmv == 0)
+                    else if (cfb && cimmv == 0) {
                         emit_test_r_w(&out->text, ar, cwidth);
-                    else if (cfb)
+                        cc_set_alu(&cc_st, cmp->a, cwidth, 1);
+                    } else if (cfb)
                         emit_cmp_imm_w(&out->text, ar, (int32_t)cimmv, cwidth);
                     else
                         emit_cmp_rr_w(&out->text, ar, br, cwidth);
+                    if (!reuse && !(cfb && cimmv == 0 && !a_mem && !b_mem && !a_rm)) {
+                        if (!(cfb && cimmv == 0 && !a_mem && !b_mem && !a_rm))
+                            cc_kill(&cc_st);
+                    }
+                    }
                 } else {
                     int cwidth = 8, c_off = 0, c_mem = 0;
                     if (inst->a >= 0 && inst->a < fn->next_value_id
@@ -17544,16 +17718,25 @@ int add_r;
                                             &c_off, 0))
                             c_mem = 1;
                     }
-                    if (c_mem) {
+                    {
+                        uint8_t reuse = cc_jcc_vs0(&cc_st, inst->a,
+                                                   cwidth, -1, 0, 0);
+                        if (reuse) {
+                            cc = reuse;
+                        } else if (c_mem) {
                         emit_arith_imm32_disp(&out->text, 7, REG_RBP, 0, c_off);
+                        cc_kill(&cc_st);
                     } else if (rax_holder == inst->a) {
                         emit_test_r_w(&out->text, REG_RAX, cwidth);
+                        cc_set_alu(&cc_st, inst->a, cwidth, 1);
                         rax_holder = -1;
                     } else {
                         int ch = gp_home(ra, inst->a);
                         int tr = (ch >= 0) ? ch : REG_RAX;
                         ensure_reg(&out->text, inst->a, tr, ra);
                         emit_test_r_w(&out->text, tr, cwidth);
+                        cc_set_alu(&cc_st, inst->a, cwidth, 1);
+                    }
                     }
                 }
                 size_t ncbr = j + 1;
@@ -17757,6 +17940,7 @@ int add_r;
                 break;
             case IR_CALL: {
                 trunc_fwd_v = -1;
+                cc_kill(&cc_st);
                 x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 if (inst->call_name && runtime.strcmp(inst->call_name, "__fakecc_dmb") == 0) {
                     emit_lock_or0_rsp(&out->text);
@@ -20157,6 +20341,7 @@ int add_r;
             }
         }
         g_rax_holder = -1;
+        g_emit_cc = ((void*)0);
         for (int si = 0; si < nx87_stubs; si++) {
             X87FlushStub *st = &x87_stubs[si];
             size_t stub_off = out->text.len;
@@ -20451,6 +20636,7 @@ int dreg;
         runtime.free(fused_ovf_at);
         runtime.free(alu_setcc_at);
         runtime.free(alu_cbr_at);
+        runtime.free(alu_need_flags);
         runtime.free(alu_mem_off);
         runtime.free(alu_mem_side);
         runtime.free(call_store_off);

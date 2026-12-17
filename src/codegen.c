@@ -716,12 +716,89 @@ static void emit_setcc_r(Buffer *b, uint8_t cc_opcode, int r) {
 }
 
 /* xor %r, %r  →  REX 31 [ModRM: reg=r, rm=r, mod=11] — zero r */
+/* ---- gcc -O1 -fcompare-elim: live EFLAGS within a machine BB ----
+ * After a flags-setting ALU, ZF/SF describe the result.  OF is cleared by
+ * and/or/xor/test and set meaningfully by add/sub/neg.  A later test/cmp
+ * against 0 can be omitted when the live flags still match that value:
+ *   ==0/!=0 → je/jne (any ALU that sets ZF)
+ *   <0/>=0  → js/jns (SF; NOT jl/jge — those are SF!=OF after add/sub)
+ *   <=0/>0  → jle/jg only when OF is known 0 (and/or/xor/test)
+ * mov/lea preserve flags; xor-zeroing and any other flag write kill them. */
+typedef struct {
+    IRValue val; /* SSA whose magnitude the flags describe, or -1 */
+    int width;   /* 1/2/4/8 */
+    int zf_sf;   /* ZF and SF valid for val */
+    int of_zero; /* OF known cleared */
+} CcState;
+
+static CcState *g_emit_cc;
+
+static void cc_kill(CcState *cc) {
+    if (!cc) return;
+    cc->val = -1;
+    cc->width = 0;
+    cc->zf_sf = 0;
+    cc->of_zero = 0;
+}
+
+static void cc_set_alu(CcState *cc, IRValue v, int width, int of_zero) {
+    if (!cc || v < 0) return;
+    cc->val = v;
+    cc->width = width > 0 ? width : 8;
+    cc->zf_sf = 1;
+    cc->of_zero = of_zero ? 1 : 0;
+}
+
+/* Exact SSA match only.  ssa_def[] is last-def and must not be used to
+ * peel COPYs (post-decrement: later sword=new would wrongly alias old).
+ * IR_COPY emit updates cc.val when moving the flagged value. */
+static int cc_matches_val(const CcState *cc, IRValue v) {
+    return cc && cc->zf_sf && cc->val >= 0 && v >= 0 && v == cc->val;
+}
+
+/* Near jcc opcode (0x84..0x8f), or 0 if the live flags cannot replace
+ * a test/cmp-vs-0 for this consumer.  cmp_op < 0 means plain CBR(v)
+ * (branch taken when v != 0). */
+static uint8_t cc_jcc_vs0(const CcState *cc, IRValue v, int width,
+                          int cmp_op, int is_unsigned, int invert) {
+    if (!cc_matches_val(cc, v)) return 0;
+    int w = width > 0 ? width : 8;
+    if (cc->width != w) return 0;
+    uint8_t op = 0;
+    if (cmp_op < 0) {
+        op = 0x85; /* jne: nonzero */
+    } else if (cmp_op == IR_EQ) {
+        op = 0x84; /* je */
+    } else if (cmp_op == IR_NE) {
+        op = 0x85; /* jne */
+    } else if (is_unsigned) {
+        /* Unsigned relational vs 0 needs CF; we only track ZF/SF/OF. */
+        return 0;
+    } else if (cmp_op == IR_LT) {
+        op = 0x88; /* js — (result < 0) is SF, not SF!=OF */
+    } else if (cmp_op == IR_GE) {
+        op = 0x89; /* jns */
+    } else if (cmp_op == IR_LE) {
+        if (!cc->of_zero) return 0;
+        op = 0x8E; /* jle */
+    } else if (cmp_op == IR_GT) {
+        if (!cc->of_zero) return 0;
+        op = 0x8F; /* jg */
+    } else {
+        return 0;
+    }
+    if (invert) op ^= 1;
+    return op;
+}
+
 static void emit_xor_rr(Buffer *b, int r) {
     int sf = spill_fwd_begin_dst(r);
     emit_rex_wrb(b, 1, r, r);
     emit_byte(b, 0x31);
     emit_modrm(b, 3, r, r);
     spill_fwd_end_dst(sf, r);
+    /* xor %r,%r clears OF/CF and sets ZF — kills any prior compare-elim state. */
+    if (g_emit_cc) cc_kill(g_emit_cc);
 }
 
 /* xor %src_l, %dst_l — byte XOR.  REX forces sil/dil/bpl/spl for r4-r7. */
@@ -732,6 +809,7 @@ static void emit_xor8_rr(Buffer *b, int dst, int src) {
     emit_byte(b, 0x30); /* xor r/m8, r8 */
     emit_modrm(b, 3, src & 7, dst & 7);
     spill_fwd_end_dst(sf, dst);
+    if (g_emit_cc) cc_kill(g_emit_cc);
 }
 
 /* ---- SSE scalar emitters ---------------------------------------- */
@@ -10235,6 +10313,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         int *alu_setcc_at = xmalloc(ninst_f * sizeof(int));
         /* ADD/SUB sole-use → EQ/NE 0 → CBR: alu; jcc (empty-loop countdown). */
         int *alu_cbr_at = xmalloc(ninst_f * sizeof(int));
+        /* ALU whose EFLAGS must be materialised (no lea/movzbl) because a
+         * later same-BB compare-elim consumer will reuse them. */
+        char *alu_need_flags = xmalloc(ninst_f ? ninst_f : 1);
+        memset(alu_need_flags, 0, ninst_f ? ninst_f : 1);
         int *alu_mem_off = xmalloc(ninst_f * sizeof(int));
         char *alu_mem_side = xmalloc(ninst_f); /* 0=none 1=b 2=a */
         char *ovf_keep_flags = xmalloc(ninst_f);
@@ -12190,6 +12272,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (blocked) continue;
             alu_setcc_at[uj] = ai;
             fused_skip[ai] = 1;
+            if (ai >= 0 && ai < (int)ninst_f) alu_need_flags[ai] = 1;
             mark_reg(needed, ssa_uses_f, nvals_f, alu->a);
             if (alu->op != IR_NEG)
                 mark_reg(needed, ssa_uses_f, nvals_f, alu->b);
@@ -12255,6 +12338,82 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (cmp->b >= 0 && cmp->b < nvals_f && raw_uses[cmp->b] == 1)
                 needed[cmp->b] = 0;
             fused_inv_at[uj] = (char)(cmp->op == IR_EQ);
+            if (ai >= 0 && ai < (int)ninst_f) alu_need_flags[ai] = 1;
+        }
+        /* General -fcompare-elim: mark ALUs whose flags a later same-BB
+         * CBR/SELECT can reuse (EQ/NE/LT/GE vs 0, LE/GT vs 0 when OF cleared,
+         * or plain CBR(v)).  Forces need_flags so isel does not lower to lea. */
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            const IRInst *cons = &fn->insts.data[uj];
+            IRValue v = -1;
+            int via_cmp = -1;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (cons->op == IR_CBR) {
+                if (fused_cmp_at[uj] >= 0) {
+                    via_cmp = fused_cmp_at[uj];
+                    const IRInst *cmp = &fn->insts.data[via_cmp];
+                    int64_t z = 1;
+                    if ((cmp->op == IR_EQ || cmp->op == IR_NE || cmp->op == IR_LT
+                         || cmp->op == IR_LE || cmp->op == IR_GT || cmp->op == IR_GE)
+                        && !cmp->is_float
+                        && ssa_const_imm(fn, ssa_def, cmp->b, &z) && z == 0)
+                        v = cmp->a;
+                    else if ((cmp->op == IR_EQ || cmp->op == IR_NE || cmp->op == IR_LT
+                              || cmp->op == IR_LE || cmp->op == IR_GT || cmp->op == IR_GE)
+                             && !cmp->is_float
+                             && ssa_const_imm(fn, ssa_def, cmp->a, &z) && z == 0)
+                        v = cmp->b;
+                } else if (cons->a >= 0) {
+                    v = cons->a;
+                }
+            } else if (cons->op == IR_SELECT && !cons->is_float
+                       && fused_cmp_at[uj] >= 0) {
+                via_cmp = fused_cmp_at[uj];
+                const IRInst *cmp = &fn->insts.data[via_cmp];
+                int64_t z = 1;
+                if ((cmp->op == IR_EQ || cmp->op == IR_NE || cmp->op == IR_LT
+                     || cmp->op == IR_LE || cmp->op == IR_GT || cmp->op == IR_GE)
+                    && !cmp->is_float
+                    && ssa_const_imm(fn, ssa_def, cmp->b, &z) && z == 0)
+                    v = cmp->a;
+            }
+            if (v < 0 || v >= nvals_f || ssa_def[v] < 0) continue;
+            /* Use only a def that appears before this consumer.  ssa_def is
+             * last-def; a later redef of the same id (post-dec sword=new)
+             * must not be treated as the value tested here. */
+            int ai = ssa_def[v];
+            if (ai >= (int)uj) continue;
+            for (int peel = 0; peel < 4 && ai >= 0 && ai < (int)uj; peel++) {
+                if (skip_body[ai]) break;
+                const IRInst *pe = &fn->insts.data[ai];
+                if (pe->op == IR_COPY && pe->a >= 0 && pe->a < nvals_f
+                    && ssa_def[pe->a] >= 0 && ssa_def[pe->a] < (int)uj) {
+                    ai = ssa_def[pe->a];
+                    continue;
+                }
+                break;
+            }
+            if (ai < 0 || ai >= (int)uj || skip_body[ai]) continue;
+            const IRInst *alu = &fn->insts.data[ai];
+            if (alu->is_float) continue;
+            if (alu->op != IR_ADD && alu->op != IR_SUB && alu->op != IR_NEG
+                && alu->op != IR_BAND && alu->op != IR_BOR && alu->op != IR_BXOR)
+                continue;
+            int blocked = 0;
+            for (int k = ai + 1; k < (int)uj; k++) {
+                if (skip_body[k] || fused_skip[k]) continue;
+                if (via_cmp >= 0 && k == via_cmp) continue;
+                const IRInst *m = &fn->insts.data[k];
+                if (m->op == IR_DBG_VALUE || m->op == IR_CONST || m->op == IR_COPY)
+                    continue;
+                if (m->op == IR_LABEL || m->op == IR_BR || m->op == IR_CBR
+                    || m->op == IR_CALL || m->op == IR_ASM || m->op == IR_BR_TABLE) {
+                    blocked = 1; break;
+                }
+                /* Any other real insn may clobber EFLAGS. */
+                blocked = 1; break;
+            }
+            if (!blocked) alu_need_flags[ai] = 1;
         }
         /* Sole-use ADD+imm consumed only as a call arg (stack or GP reg):
          * skip the early lea(+spill) and rematerialize at the call.  Covers
@@ -14245,6 +14404,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
 
         /* SSA value left in RAX for a ret_only def (no home shuttle). */
         int rax_holder = -1;
+        CcState cc_st;
+        cc_kill(&cc_st);
+        g_emit_cc = &cc_st;
 
         /* Share one epilogue among multiple returns (dense switch cases).
          * Ignore returns that will not be emitted: shrink-wrap marks the
@@ -15581,10 +15743,26 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                           width, inst->is_unsigned);
                         }
                     }
-                } else
+                } else {
+                int nf = ((inst->op == IR_ADD || inst->op == IR_SUB)
+                          && carry_hi_at[j] >= 0)
+                         || (j < ninst_f && alu_need_flags[j]);
                 isel_arith(&out->text, inst, fn, ssa_def, ra, alloca_off, dr, 0,
-                           (inst->op == IR_ADD || inst->op == IR_SUB)
-                           && carry_hi_at[j] >= 0);
+                           nf);
+                /* Record EFLAGS when we forced a flags-setting form. */
+                if (nf && !inst->is_float && inst->dst >= 0) {
+                    int ofz = (inst->op == IR_BAND || inst->op == IR_BOR
+                               || inst->op == IR_BXOR);
+                    cc_set_alu(&cc_st, inst->dst,
+                               inst->width > 0 ? inst->width : 8, ofz);
+                } else if (!inst->is_float
+                           && (inst->op == IR_ADD || inst->op == IR_SUB
+                               || inst->op == IR_BAND || inst->op == IR_BOR
+                               || inst->op == IR_BXOR)) {
+                    /* May have been lea/movzbl — flags unknown. */
+                    cc_kill(&cc_st);
+                }
+                }
                 if ((inst->op == IR_ADD || inst->op == IR_SUB)
                     && carry_hi_at[j] >= 0) {
                     /* CF still belongs to the low add/sub: finish_gp_dst
@@ -15831,6 +16009,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 emit_unary_f7_w(&out->text, 3, acc, width);
                 finish_gp_dst(&out->text, acc, dr, inst->dst, ra, width,
                               inst->is_unsigned);
+                /* neg sets ZF/SF/OF (not CF-preserving for compare-elim vs 0
+                 * of SF/ZF).  OF is not known zero. */
+                if (j < ninst_f && alu_need_flags[j] && inst->dst >= 0)
+                    cc_set_alu(&cc_st, inst->dst, width, 0);
+                else
+                    cc_kill(&cc_st);
                 break;
             }
 
@@ -15973,6 +16157,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 break;
 
             case IR_COPY: {
+                /* compare-elim: mov preserves flags; rename tracked value. */
+                if (cc_st.val >= 0 && inst->a == cc_st.val && inst->dst >= 0)
+                    cc_st.val = inst->dst;
+                else if (cc_st.val >= 0 && inst->dst == cc_st.val)
+                    cc_kill(&cc_st);
                 if (value_is_ld(fn, inst->dst) || (inst->a >= 0 && value_is_ld(fn, inst->a))) {
                     int src = inst->a;
                     int idx = x87_find(&x87, src);
@@ -18654,6 +18843,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
                     deferred_rsp_cleanup = 0;
                 }
+                cc_kill(&cc_st);
 
                 trunc_fwd_v = -1;
                 /* Keep residency only at loop headers (backedge targets).
@@ -18742,6 +18932,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                dest, 0, 1 /* need_flags */);
                     if (ah < 0)
                         spill_if_needed(&out->text, alu->dst, dest, ra);
+                    {
+                        int ofz = (alu->op == IR_BAND || alu->op == IR_BOR
+                                   || alu->op == IR_BXOR);
+                        cc_set_alu(&cc_st, alu->dst,
+                                   alu->width > 0 ? alu->width : 8, ofz);
+                    }
                     cc = fused_inv_at[j] ? 0x84 /* je */ : 0x85 /* jne */;
                 } else if (fused_ovf_at[j] >= 0) {
                     const IRInst *ovf = &fn->insts.data[fused_ovf_at[j]];
@@ -18961,19 +19157,36 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                             & 0x0F));
                     if (fused_inv_at[j])
                         cc ^= 1;
-                    if (a_mem)
+                    /* -fcompare-elim: reuse live ALU flags for cmp-vs-0. */
+                    {
+                        uint8_t reuse = 0;
+                        if (!a_mem && !b_mem && !a_rm && cfb && cimmv == 0)
+                            reuse = cc_jcc_vs0(&cc_st, cmp->a,
+                                               cwidth, cmp->op, cmp->is_unsigned,
+                                               fused_inv_at[j]);
+                        if (reuse) {
+                            cc = reuse;
+                        } else if (a_mem)
                         emit_arith_imm32_disp(&out->text, 7, REG_RBP,
                                               (int32_t)cimmv, a_off);
                     else if (b_mem)
                         emit_cmp_r_disp(&out->text, ar, REG_RBP, b_off, cwidth);
                     else if (a_rm)
                         emit_cmp_disp_r(&out->text, REG_RBP, a_rm_off, br, cwidth);
-                    else if (cfb && cimmv == 0)
+                    else if (cfb && cimmv == 0) {
                         emit_test_r_w(&out->text, ar, cwidth);
-                    else if (cfb)
+                        cc_set_alu(&cc_st, cmp->a, cwidth, 1);
+                    } else if (cfb)
                         emit_cmp_imm_w(&out->text, ar, (int32_t)cimmv, cwidth);
                     else
                         emit_cmp_rr_w(&out->text, ar, br, cwidth);
+                    if (!reuse && !(cfb && cimmv == 0 && !a_mem && !b_mem && !a_rm)) {
+                        /* cmp a,b / cmp imm / mem forms: prior ALU flags gone.
+                         * test-vs-0 already updated cc_st above. */
+                        if (!(cfb && cimmv == 0 && !a_mem && !b_mem && !a_rm))
+                            cc_kill(&cc_st);
+                    }
+                    }
                 } else {
                     /* Prefer testing the cond's home (avoid rax bounce) and
                      * cmpl $0, mem for a sole-use frame load (gcc -O0). */
@@ -18989,16 +19202,25 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                             &c_off, 0))
                             c_mem = 1;
                     }
-                    if (c_mem) {
+                    {
+                        uint8_t reuse = cc_jcc_vs0(&cc_st, inst->a,
+                                                   cwidth, -1, 0, 0);
+                        if (reuse) {
+                            cc = reuse;
+                        } else if (c_mem) {
                         emit_arith_imm32_disp(&out->text, 7, REG_RBP, 0, c_off);
+                        cc_kill(&cc_st);
                     } else if (rax_holder == inst->a) {
                         emit_test_r_w(&out->text, REG_RAX, cwidth);
+                        cc_set_alu(&cc_st, inst->a, cwidth, 1);
                         rax_holder = -1;
                     } else {
                         int ch = gp_home(ra, inst->a);
                         int tr = (ch >= 0) ? ch : REG_RAX;
                         ensure_reg(&out->text, inst->a, tr, ra);
                         emit_test_r_w(&out->text, tr, cwidth);
+                        cc_set_alu(&cc_st, inst->a, cwidth, 1);
+                    }
                     }
                 }
                 size_t ncbr = j + 1;
@@ -19222,6 +19444,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
 
             case IR_CALL: {
                 trunc_fwd_v = -1;
+                cc_kill(&cc_st);
                 x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 /* Arm64 memory barrier.  x86 uses lock orq $0,(%rsp)
                  * like gcc -O1 for __sync_synchronize (full barrier). */
@@ -21980,6 +22203,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
         } /* for insts */
         g_rax_holder = -1;
+        g_emit_cc = NULL;
 
         /* Out-of-line x87 flush stubs for CBR exit edges that must not
          * disturb header fall-through residency. */
@@ -22313,6 +22537,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         free(fused_ovf_at);
         free(alu_setcc_at);
         free(alu_cbr_at);
+        free(alu_need_flags);
         free(alu_mem_off);
         free(alu_mem_side);
         free(call_store_off);
