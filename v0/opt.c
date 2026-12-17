@@ -16116,6 +16116,339 @@ static int opt_bit_cbr_range(IRFunction *fn) {
     cfg_free(&cfg);
     return changed;
 }
+struct BitLat {
+    uint64_t zeros;
+    uint64_t ones;
+};typedef struct BitLat BitLat;
+static uint64_t bitlat_width_mask(int w) {
+    if (w >= 8) return ~(uint64_t)0;
+    if (w <= 0) w = 4;
+    if (w >= 8) return ~(uint64_t)0;
+    return (1ull << (unsigned)(w * 8)) - 1ull;
+}
+static BitLat bitlat_unknown(void) {
+    BitLat r;
+    r.zeros = 0;
+    r.ones = 0;
+    return r;
+}
+static BitLat bitlat_const(int64_t imm, int w) {
+    uint64_t m = bitlat_width_mask(w);
+    uint64_t v = (uint64_t)imm & m;
+    BitLat r;
+    r.ones = v;
+    r.zeros = (~v) & m;
+    return r;
+}
+static int bitlat_eq(BitLat a, BitLat b) {
+    return a.zeros == b.zeros && a.ones == b.ones;
+}
+static BitLat bitlat_meet(BitLat a, BitLat b) {
+    BitLat r;
+    r.zeros = a.zeros & b.zeros;
+    r.ones = a.ones & b.ones;
+    return r;
+}
+static BitLat bitlat_clamp(BitLat a, int w) {
+    uint64_t m = bitlat_width_mask(w);
+    a.zeros &= m;
+    a.ones &= m;
+    a.ones &= ~a.zeros;
+    return a;
+}
+static int bitlat_is_const(BitLat a, int w, uint64_t *val_out) {
+    uint64_t m = bitlat_width_mask(w);
+    if (((a.zeros | a.ones) & m) != m) return 0;
+    if (val_out) *val_out = a.ones & m;
+    return 1;
+}
+static BitLat bitlat_band(BitLat a, BitLat b, int w) {
+    BitLat r;
+    r.zeros = a.zeros | b.zeros;
+    r.ones = a.ones & b.ones;
+    return bitlat_clamp(r, w);
+}
+static BitLat bitlat_bor(BitLat a, BitLat b, int w) {
+    BitLat r;
+    r.zeros = a.zeros & b.zeros;
+    r.ones = a.ones | b.ones;
+    return bitlat_clamp(r, w);
+}
+static BitLat bitlat_bxor(BitLat a, BitLat b, int w) {
+    BitLat r;
+    r.zeros = (a.zeros & b.zeros) | (a.ones & b.ones);
+    r.ones = (a.zeros & b.ones) | (a.ones & b.zeros);
+    return bitlat_clamp(r, w);
+}
+static BitLat bitlat_bnot(BitLat a, int w) {
+    BitLat r;
+    r.zeros = a.ones;
+    r.ones = a.zeros;
+    return bitlat_clamp(r, w);
+}
+static BitLat bitlat_shl_const(BitLat a, unsigned sh, int w) {
+    uint64_t m = bitlat_width_mask(w);
+    unsigned lim = (w >= 8) ? 64u : (unsigned)(w * 8);
+    BitLat r = bitlat_unknown();
+    if (sh >= lim) return bitlat_const(0, w);
+    r.zeros = (a.zeros << sh) & m;
+    r.ones = (a.ones << sh) & m;
+    if (sh > 0) {
+        uint64_t low = (sh >= 64) ? m : ((1ull << sh) - 1ull);
+        r.zeros |= low & m;
+    }
+    return bitlat_clamp(r, w);
+}
+static BitLat bitlat_lshr_const(BitLat a, unsigned sh, int w) {
+    uint64_t m = bitlat_width_mask(w);
+    unsigned lim = (w >= 8) ? 64u : (unsigned)(w * 8);
+    BitLat r = bitlat_unknown();
+    if (sh >= lim) return bitlat_const(0, w);
+    r.zeros = (a.zeros >> sh) & m;
+    r.ones = (a.ones >> sh) & m;
+    if (sh > 0 && lim > sh) {
+        uint64_t high = m & ~((1ull << (lim - sh)) - 1ull);
+        r.zeros |= high;
+    } else if (sh > 0) {
+        r.zeros = m;
+        r.ones = 0;
+    }
+    return bitlat_clamp(r, w);
+}
+static BitLat bitlat_ashr_const(BitLat a, unsigned sh, int w) {
+    uint64_t m = bitlat_width_mask(w);
+    unsigned lim = (w >= 8) ? 64u : (unsigned)(w * 8);
+    if (sh >= lim) {
+        uint64_t sign = 1ull << (lim - 1);
+        if (a.ones & sign) return bitlat_const((int64_t)m, w);
+        if (a.zeros & sign) return bitlat_const(0, w);
+        return bitlat_unknown();
+    }
+    BitLat r = bitlat_lshr_const(a, sh, w);
+    uint64_t sign = 1ull << (lim - 1);
+    if (a.ones & sign) {
+        uint64_t high = m & ~((1ull << (lim - sh)) - 1ull);
+        r.ones |= high;
+        r.zeros &= ~high;
+    } else if (a.zeros & sign) {
+    } else {
+        uint64_t high = m & ~((1ull << (lim - sh)) - 1ull);
+        r.zeros &= ~high;
+        r.ones &= ~high;
+    }
+    return bitlat_clamp(r, w);
+}
+static BitLat bitlat_zext(BitLat a, int src_w, int dst_w) {
+    uint64_t sm = bitlat_width_mask(src_w);
+    BitLat r;
+    r.zeros = a.zeros & sm;
+    r.ones = a.ones & sm;
+    r.zeros |= bitlat_width_mask(dst_w) & ~sm;
+    return bitlat_clamp(r, dst_w);
+}
+static BitLat bitlat_sext(BitLat a, int src_w, int dst_w) {
+    uint64_t sm = bitlat_width_mask(src_w);
+    unsigned slim = (src_w >= 8) ? 64u : (unsigned)(src_w * 8);
+    uint64_t sign = 1ull << (slim - 1);
+    BitLat r;
+    r.zeros = a.zeros & sm;
+    r.ones = a.ones & sm;
+    uint64_t upper = bitlat_width_mask(dst_w) & ~sm;
+    if (a.ones & sign) {
+        r.ones |= upper;
+    } else if (a.zeros & sign) {
+        r.zeros |= upper;
+    }
+    return bitlat_clamp(r, dst_w);
+}
+static BitLat bitlat_trunc(BitLat a, int dst_w) {
+    return bitlat_clamp(a, dst_w);
+}
+static BitLat bitlat_add(BitLat a, BitLat b, int w) {
+uint64_t va;
+uint64_t vb;
+    if (bitlat_is_const(a, w, &va) && bitlat_is_const(b, w, &vb)) {
+        uint64_t m = bitlat_width_mask(w);
+        return bitlat_const((int64_t)((va + vb) & m), w);
+    }
+    BitLat r = bitlat_unknown();
+    uint64_t m = bitlat_width_mask(w);
+    uint64_t low_zeros = a.zeros & b.zeros & m;
+    unsigned tz = 0;
+    while (tz < 64 && (low_zeros & (1ull << tz))) tz++;
+    if (tz > 0) {
+        uint64_t low = (tz >= 64) ? m : ((1ull << tz) - 1ull);
+        r.zeros = low & m;
+    }
+    return bitlat_clamp(r, w);
+}
+static BitLat bitlat_sub(BitLat a, BitLat b, int w) {
+uint64_t va;
+uint64_t vb;
+    if (bitlat_is_const(a, w, &va) && bitlat_is_const(b, w, &vb)) {
+        uint64_t m = bitlat_width_mask(w);
+        return bitlat_const((int64_t)((va - vb) & m), w);
+    }
+    return bitlat_unknown();
+}
+static BitLat bitlat_neg(BitLat a, int w) {
+    uint64_t va;
+    if (bitlat_is_const(a, w, &va)) {
+        uint64_t m = bitlat_width_mask(w);
+        return bitlat_const((int64_t)((0 - va) & m), w);
+    }
+    return bitlat_unknown();
+}
+static BitLat bitlat_transfer_inst(const IRFunction *fn, const IRInst *in,
+                                  const BitLat *lat, const char *is_const,
+                                  const int64_t *cval, int nv) {
+    int w = in->width > 0 ? in->width : opt_val_width(fn, in->dst);
+    if (w <= 0) w = 4;
+    if (in->is_float || opt_val_float(fn, in->dst)) return bitlat_unknown();
+    if (w > 8) return bitlat_unknown();
+    switch (in->op) {
+    case IR_CONST:
+        if (!in->is_float) return bitlat_const(in->imm, w);
+        return bitlat_unknown();
+    case IR_COPY:
+        if (in->a >= 0 && in->a < nv) return bitlat_clamp(lat[in->a], w);
+        return bitlat_unknown();
+    case IR_BAND:
+    case IR_BOR:
+    case IR_BXOR: {
+        if (in->a < 0 || in->a >= nv || in->b < 0 || in->b >= nv)
+            return bitlat_unknown();
+        BitLat la = lat[in->a], lb = lat[in->b];
+        if (in->op == IR_BAND) return bitlat_band(la, lb, w);
+        if (in->op == IR_BOR) return bitlat_bor(la, lb, w);
+        return bitlat_bxor(la, lb, w);
+    }
+    case IR_BNOT:
+        if (in->a < 0 || in->a >= nv) return bitlat_unknown();
+        return bitlat_bnot(lat[in->a], w);
+    case IR_SHL:
+    case IR_SHR:
+    case IR_ROL: {
+        if (in->a < 0 || in->a >= nv) return bitlat_unknown();
+        int sh_known = 0;
+        unsigned sh = 0;
+        if (in->b >= 0 && in->b < nv && is_const[in->b]) {
+            sh_known = 1;
+            sh = (unsigned)(cval[in->b] & 63);
+        } else if (in->b >= 0 && in->b < nv) {
+            uint64_t sv;
+            if (bitlat_is_const(lat[in->b], opt_val_width(fn, in->b), &sv)) {
+                sh_known = 1;
+                sh = (unsigned)(sv & 63);
+            }
+        }
+        if (!sh_known) {
+            return bitlat_unknown();
+        }
+        if (in->op == IR_SHL) return bitlat_shl_const(lat[in->a], sh, w);
+        if (in->op == IR_ROL) {
+            uint64_t va;
+            if (bitlat_is_const(lat[in->a], w, &va)) {
+                unsigned lim = (w >= 8) ? 64u : (unsigned)(w * 8);
+                sh %= lim;
+                uint64_t m = bitlat_width_mask(w);
+                uint64_t r = ((va << sh) | (va >> (lim - sh))) & m;
+                return bitlat_const((int64_t)r, w);
+            }
+            return bitlat_unknown();
+        }
+        if (in->is_unsigned || opt_val_unsigned(fn, in->a) || opt_val_unsigned(fn, in->dst))
+            return bitlat_lshr_const(lat[in->a], sh, w);
+        return bitlat_ashr_const(lat[in->a], sh, w);
+    }
+    case IR_ZEXT:
+        if (in->a < 0 || in->a >= nv) return bitlat_unknown();
+        return bitlat_zext(lat[in->a], opt_val_width(fn, in->a), w);
+    case IR_SEXT:
+        if (in->a < 0 || in->a >= nv) return bitlat_unknown();
+        return bitlat_sext(lat[in->a], opt_val_width(fn, in->a), w);
+    case IR_TRUNC:
+        if (in->a < 0 || in->a >= nv) return bitlat_unknown();
+        return bitlat_trunc(lat[in->a], w);
+    case IR_ADD:
+        if (in->a < 0 || in->a >= nv || in->b < 0 || in->b >= nv)
+            return bitlat_unknown();
+        return bitlat_add(lat[in->a], lat[in->b], w);
+    case IR_SUB:
+        if (in->a < 0 || in->a >= nv || in->b < 0 || in->b >= nv)
+            return bitlat_unknown();
+        return bitlat_sub(lat[in->a], lat[in->b], w);
+    case IR_NEG:
+        if (in->a < 0 || in->a >= nv) return bitlat_unknown();
+        return bitlat_neg(lat[in->a], w);
+    case IR_SELECT: {
+        if (in->a < 0 || in->a >= nv || in->b < 0 || in->b >= nv)
+            return bitlat_unknown();
+        return bitlat_clamp(bitlat_meet(lat[in->a], lat[in->b]), w);
+    }
+    case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE: {
+        if (in->a >= 0 && in->a < nv && in->b >= 0 && in->b < nv) {
+uint64_t va;
+uint64_t vb;
+            int wa = opt_val_width(fn, in->a);
+            int wb = opt_val_width(fn, in->b);
+            if (bitlat_is_const(lat[in->a], wa, &va)
+                && bitlat_is_const(lat[in->b], wb, &vb)) {
+                int64_t sa = (int64_t)va, sb = (int64_t)vb;
+                if (!in->is_unsigned && wa > 0 && wa < 8) {
+                    unsigned bits = (unsigned)(wa * 8);
+                    uint64_t sign = 1ull << (bits - 1);
+                    uint64_t mask = bitlat_width_mask(wa);
+                    if (va & sign) sa = (int64_t)(va | ~mask);
+                    else sa = (int64_t)(va & mask);
+                    if (vb & sign) sb = (int64_t)(vb | ~mask);
+                    else sb = (int64_t)(vb & mask);
+                }
+                int res = 0;
+                switch (in->op) {
+                case IR_EQ: res = (va == vb); break;
+                case IR_NE: res = (va != vb); break;
+                case IR_LT: res = in->is_unsigned ? (va < vb) : (sa < sb); break;
+                case IR_LE: res = in->is_unsigned ? (va <= vb) : (sa <= sb); break;
+                case IR_GT: res = in->is_unsigned ? (va > vb) : (sa > sb); break;
+                case IR_GE: res = in->is_unsigned ? (va >= vb) : (sa >= sb); break;
+                default: break;
+                }
+                return bitlat_const(res ? 1 : 0, w > 0 ? w : 4);
+            }
+            if (in->op == IR_EQ || in->op == IR_NE) {
+                uint64_t conflict = (lat[in->a].ones & lat[in->b].zeros)
+                                  | (lat[in->a].zeros & lat[in->b].ones);
+                if (conflict) {
+                    return bitlat_const(in->op == IR_NE ? 1 : 0, w > 0 ? w : 4);
+                }
+            }
+        }
+        BitLat r = bitlat_unknown();
+        r.zeros = bitlat_width_mask(w > 0 ? w : 4) & ~1ull;
+        return bitlat_clamp(r, w > 0 ? w : 4);
+    }
+    default:
+        return bitlat_unknown();
+    }
+}
+static int bitlat_inst_uses_val(const IRInst *in, IRValue v) {
+    if (v < 0) return 0;
+    if (in->op != IR_LABEL && in->op != IR_BR && in->op != IR_ADDR && in->a == v)
+        return 1;
+    if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM && in->b == v)
+        return 1;
+    if ((in->op == IR_RETURN || in->op == IR_SELECT || ir_op_with_overflow(in->op))
+        && in->c == v)
+        return 1;
+    if (in->op == IR_RETURN && in->d == v) return 1;
+    if (in->op == IR_CALL || in->op == IR_ASM) {
+        if (in->op == IR_CALL && in->call_callee == v) return 1;
+        for (int k = 0; k < in->call_nargs; k++)
+            if (in->call_args[k] == v) return 1;
+    }
+    return 0;
+}
 static int opt_bit_ccp(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
@@ -16126,7 +16459,236 @@ static int opt_bit_ccp(IRFunction *fn) {
     char *is_const = xmalloc((size_t)nv);
     int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
     opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    BitLat *lat = xmalloc((size_t)nv * sizeof(BitLat));
+    for (int v = 0; v < nv; v++) lat[v] = bitlat_unknown();
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_CONST && !in->is_float && in->dst >= 0 && in->dst < nv
+            && def_cnt[in->dst] == 1) {
+            int w = in->width > 0 ? in->width : opt_val_width(fn, in->dst);
+            lat[in->dst] = bitlat_const(in->imm, w);
+        }
+    }
+    size_t use_cap = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_LABEL && in->op != IR_BR && in->op != IR_ADDR
+            && in->a >= 0 && in->a < nv)
+            use_cap++;
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+            && in->b >= 0 && in->b < nv)
+            use_cap++;
+        if ((in->op == IR_RETURN || in->op == IR_SELECT || ir_op_with_overflow(in->op))
+            && in->c >= 0 && in->c < nv)
+            use_cap++;
+        if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
+            use_cap++;
+        if (in->op == IR_CALL || in->op == IR_ASM) {
+            if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv)
+                use_cap++;
+            for (int k = 0; k < in->call_nargs; k++)
+                if (in->call_args[k] >= 0 && in->call_args[k] < nv)
+                    use_cap++;
+        }
+    }
+    if (use_cap < 1) use_cap = 1;
+    int *use_head = xmalloc((size_t)nv * sizeof(int));
+    int *use_next = xmalloc(use_cap * sizeof(int));
+    int *use_inst = xmalloc(use_cap * sizeof(int));
+    int nuses = 0;
+    for (int v = 0; v < nv; v++) use_head[v] = -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_LABEL && in->op != IR_BR && in->op != IR_ADDR)
+            do { IRValue _bv = (in->a); if (_bv >= 0 && _bv < nv && (size_t)nuses < use_cap) { use_inst[nuses] = (int)i; use_next[nuses] = use_head[_bv]; use_head[_bv] = nuses++; } } while (0);
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM)
+            do { IRValue _bv = (in->b); if (_bv >= 0 && _bv < nv && (size_t)nuses < use_cap) { use_inst[nuses] = (int)i; use_next[nuses] = use_head[_bv]; use_head[_bv] = nuses++; } } while (0);
+        if (in->op == IR_RETURN || in->op == IR_SELECT || ir_op_with_overflow(in->op))
+            do { IRValue _bv = (in->c); if (_bv >= 0 && _bv < nv && (size_t)nuses < use_cap) { use_inst[nuses] = (int)i; use_next[nuses] = use_head[_bv]; use_head[_bv] = nuses++; } } while (0);
+        if (in->op == IR_RETURN)
+            do { IRValue _bv = (in->d); if (_bv >= 0 && _bv < nv && (size_t)nuses < use_cap) { use_inst[nuses] = (int)i; use_next[nuses] = use_head[_bv]; use_head[_bv] = nuses++; } } while (0);
+        if (in->op == IR_CALL || in->op == IR_ASM) {
+            if (in->op == IR_CALL)
+                do { IRValue _bv = (in->call_callee); if (_bv >= 0 && _bv < nv && (size_t)nuses < use_cap) { use_inst[nuses] = (int)i; use_next[nuses] = use_head[_bv]; use_head[_bv] = nuses++; } } while (0);
+            for (int k = 0; k < in->call_nargs; k++)
+                do { IRValue _bv = (in->call_args[k]); if (_bv >= 0 && _bv < nv && (size_t)nuses < use_cap) { use_inst[nuses] = (int)i; use_next[nuses] = use_head[_bv]; use_head[_bv] = nuses++; } } while (0);
+        }
+    }
+    int *def_head = xmalloc((size_t)nv * sizeof(int));
+    int *def_next = xmalloc(fn->insts.len * sizeof(int));
+    int *def_inst = xmalloc(fn->insts.len * sizeof(int));
+    int ndefs = 0;
+    for (int v = 0; v < nv; v++) def_head[v] = -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->dst >= 0 && in->dst < nv && !opt_op_vec_store(in->op)
+            && in->op != IR_DBG_VALUE) {
+            def_inst[ndefs] = (int)i;
+            def_next[ndefs] = def_head[in->dst];
+            def_head[in->dst] = ndefs++;
+        }
+    }
+    int *work = xmalloc((size_t)nv * sizeof(int));
+    char *in_work = xmalloc((size_t)nv);
+    runtime.memset(in_work, 0, (size_t)nv);
+    int wlen = 0;
+    for (int v = 0; v < nv; v++) {
+        if (def_head[v] >= 0) {
+            work[wlen++] = v;
+            in_work[v] = 1;
+        }
+    }
+    int iter;
+    for (iter = 0; iter < nv * 8 + 64 && wlen > 0; iter++) {
+        int v = work[--wlen];
+        in_work[v] = 0;
+        BitLat old = lat[v];
+        BitLat neu = bitlat_unknown();
+        int first = 1;
+        for (int di = def_head[v]; di >= 0; di = def_next[di]) {
+            const IRInst *in = &fn->insts.data[def_inst[di]];
+            BitLat t = bitlat_transfer_inst(fn, in, lat, is_const, cval, nv);
+            if (first) {
+                neu = t;
+                first = 0;
+            } else {
+                neu = bitlat_meet(neu, t);
+            }
+        }
+        if (first) continue;
+        if (bitlat_eq(old, neu)) continue;
+        lat[v] = neu;
+        for (int ui = use_head[v]; ui >= 0; ui = use_next[ui]) {
+            const IRInst *uin = &fn->insts.data[use_inst[ui]];
+            if (uin->dst >= 0 && uin->dst < nv && !in_work[uin->dst]) {
+                work[wlen++] = uin->dst;
+                in_work[uin->dst] = 1;
+            }
+        }
+    }
     int changed = 0;
+    for (int v = 0; v < nv && !changed; v++) {
+        if (def_cnt[v] != 1 || udef[v] < 0) continue;
+        const IRInst *def = &fn->insts.data[udef[v]];
+        if (def->op == IR_CONST || def->is_float) continue;
+        if (opt_val_float(fn, v)) continue;
+        int w = opt_val_width(fn, v);
+        if (w > 8) continue;
+        uint64_t c;
+        if (!bitlat_is_const(lat[v], w, &c)) continue;
+        int any = 0;
+        for (int ui = use_head[v]; ui >= 0; ui = use_next[ui]) {
+            if (bitlat_inst_uses_val(&fn->insts.data[use_inst[ui]], v)) {
+                any = 1;
+                break;
+            }
+        }
+        if (!any) continue;
+        size_t ins = (size_t)udef[v] + 1;
+        int u = opt_val_unsigned(fn, v);
+        IRValue cv = o1_insert_const(fn, (int64_t)c, w, u, fn->loc, ins);
+        for (size_t i = ins + 1; i < fn->insts.len; i++) {
+            if (o1_replace_use_val(&fn->insts.data[i], v, cv))
+                changed = 1;
+        }
+        break;
+    }
+    for (size_t i = 0; i < fn->insts.len && !changed; i++) {
+        IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_BAND || in->is_float) continue;
+        if (in->dst < 0 || in->dst >= nv || def_cnt[in->dst] != 1) continue;
+        IRValue x = -1;
+        int64_t C = 0;
+        int have = 0;
+        if (in->b >= 0 && in->b < nv && is_const[in->b]
+            && in->a >= 0 && in->a < nv) {
+            x = in->a; C = cval[in->b]; have = 1;
+        } else if (in->a >= 0 && in->a < nv && is_const[in->a]
+                   && in->b >= 0 && in->b < nv) {
+            x = in->b; C = cval[in->a]; have = 1;
+        }
+        if (!have || x < 0) continue;
+        int w = opt_val_width(fn, in->dst);
+        if (w > 8) continue;
+        uint64_t m = bitlat_width_mask(w);
+        uint64_t Cu = (uint64_t)C & m;
+        BitLat lx = lat[x];
+        if ((lx.zeros & Cu) == Cu && Cu != 0) {
+            in->op = IR_COPY;
+            size_t ins = i;
+            IRValue z = o1_insert_const(fn, 0, w, 1, fn->loc, ins);
+            IRInst *nin = &fn->insts.data[i + 1];
+            nin->op = IR_COPY;
+            nin->a = z;
+            nin->b = -1;
+            changed = 1;
+            break;
+        }
+        if ((lx.ones & Cu) == Cu && Cu != 0) {
+            size_t ins = i;
+            IRValue cv = o1_insert_const(fn, (int64_t)Cu, w, 1, fn->loc, ins);
+            IRInst *nin = &fn->insts.data[i + 1];
+            nin->op = IR_COPY;
+            nin->a = cv;
+            nin->b = -1;
+            changed = 1;
+            break;
+        }
+        uint64_t C2 = Cu & ~lx.zeros;
+        if (C2 != Cu && C2 != 0) {
+            size_t ins = i;
+            IRValue cv = o1_insert_const(fn, (int64_t)C2, w, 1, fn->loc, ins);
+            IRInst *nin = &fn->insts.data[i + 1];
+            nin->a = x;
+            nin->b = cv;
+            changed = 1;
+            break;
+        }
+        if (C2 == 0 && Cu != 0) {
+            size_t ins = i;
+            IRValue z = o1_insert_const(fn, 0, w, 1, fn->loc, ins);
+            IRInst *nin = &fn->insts.data[i + 1];
+            nin->op = IR_COPY;
+            nin->a = z;
+            nin->b = -1;
+            changed = 1;
+            break;
+        }
+    }
+    for (size_t i = 0; i < fn->insts.len && !changed; i++) {
+        IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_BOR || in->is_float) continue;
+        if (in->dst < 0 || in->dst >= nv || def_cnt[in->dst] != 1) continue;
+        IRValue x = -1;
+        int64_t C = 0;
+        int have = 0;
+        if (in->b >= 0 && in->b < nv && is_const[in->b]
+            && in->a >= 0 && in->a < nv) {
+            x = in->a; C = cval[in->b]; have = 1;
+        } else if (in->a >= 0 && in->a < nv && is_const[in->a]
+                   && in->b >= 0 && in->b < nv) {
+            x = in->b; C = cval[in->a]; have = 1;
+        }
+        if (!have || x < 0) continue;
+        int w = opt_val_width(fn, in->dst);
+        if (w > 8) continue;
+        uint64_t m = bitlat_width_mask(w);
+        uint64_t Cu = (uint64_t)C & m;
+        if (Cu == 0) {
+            in->op = IR_COPY;
+            in->a = x;
+            in->b = -1;
+            changed = 1;
+            break;
+        }
+        if ((lat[x].ones & Cu) == Cu) {
+            in->op = IR_COPY;
+            in->a = x;
+            in->b = -1;
+            changed = 1;
+            break;
+        }
+    }
     for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
         const CFGBlock *blk = &cfg.blocks[bi];
         if (blk->end == 0) continue;
@@ -16137,7 +16699,6 @@ static int opt_bit_ccp(IRFunction *fn) {
         const IRInst *cmp = &fn->insts.data[cmp_i];
         if ((cmp->op != IR_EQ && cmp->op != IR_NE) || cmp->is_float) continue;
         IRValue tval = -1;
-        int64_t zero = 0;
         int have = 0;
         if (cmp->b >= 0 && cmp->b < nv && is_const[cmp->b] && cval[cmp->b] == 0
             && cmp->a >= 0 && cmp->a < nv) {
@@ -16155,24 +16716,58 @@ static int opt_bit_ccp(IRFunction *fn) {
         if (zblk < 0 || cfg.blocks[zblk].num_preds != 1) continue;
         const CFGBlock *eb = &cfg.blocks[zblk];
         int any = 0;
-        for (size_t i = eb->start; i < eb->end; i++) {
-            const IRInst *in = &fn->insts.data[i];
-            if (in->dst == tval) continue;
-            if ((in->op != IR_LABEL && in->op != IR_BR && in->op != IR_ADDR && in->a == tval)
-                || (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM && in->b == tval)
-                || ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c == tval))
+        for (size_t j = eb->start; j < eb->end; j++) {
+            if (bitlat_inst_uses_val(&fn->insts.data[j], tval)
+                && fn->insts.data[j].dst != tval)
                 any = 1;
         }
         if (!any) continue;
         size_t ins = eb->start;
         if (ins < fn->insts.len && fn->insts.data[ins].op == IR_LABEL) ins++;
         int w = opt_val_width(fn, tval);
-        IRValue z = o1_insert_const(fn, zero, w, 0, fn->loc, ins);
+        IRValue z = o1_insert_const(fn, 0, w, 0, fn->loc, ins);
         size_t endb = eb->end + 1;
         if (endb > fn->insts.len) endb = fn->insts.len;
-        for (size_t i = ins + 1; i < endb; i++) {
-            if (o1_replace_use_val(&fn->insts.data[i], tval, z))
+        for (size_t j = ins + 1; j < endb; j++) {
+            if (o1_replace_use_val(&fn->insts.data[j], tval, z))
                 changed = 1;
+        }
+        if (!changed) {
+            IRValue x = -1;
+            int64_t K = 0;
+            if (band->b >= 0 && band->b < nv && is_const[band->b]) {
+                x = band->a; K = cval[band->b];
+            } else if (band->a >= 0 && band->a < nv && is_const[band->a]) {
+                x = band->b; K = cval[band->a];
+            }
+            if (x >= 0 && K != 0) {
+                for (size_t j = ins + 1; j < endb && !changed; j++) {
+                    IRInst *uin = &fn->insts.data[j];
+                    if (uin->op != IR_BAND || uin->is_float) continue;
+                    IRValue y = -1;
+                    int64_t M = 0;
+                    if (uin->b >= 0 && uin->b < nv && is_const[uin->b]
+                        && uin->a == x) {
+                        y = x; M = cval[uin->b];
+                    } else if (uin->a >= 0 && uin->a < nv && is_const[uin->a]
+                               && uin->b == x) {
+                        y = x; M = cval[uin->a];
+                    }
+                    if (y != x) continue;
+                    uint64_t Mu = (uint64_t)M;
+                    uint64_t Ku = (uint64_t)K;
+                    if ((Mu & Ku) == Mu && Mu != 0) {
+                        int bw = opt_val_width(fn, uin->dst);
+                        IRValue zz = o1_insert_const(fn, 0, bw, 1, fn->loc, j);
+                        IRInst *nin = &fn->insts.data[j + 1];
+                        nin->op = IR_COPY;
+                        nin->a = zz;
+                        nin->b = -1;
+                        changed = 1;
+                        break;
+                    }
+                }
+            }
         }
         break;
     }
@@ -16203,7 +16798,7 @@ static int opt_bit_ccp(IRFunction *fn) {
         } else if (band->a >= 0 && band->a < nv && is_const[band->a]) {
             mask = cval[band->a]; have_m = 1;
         }
-        if (!have_m || mask != 1) continue;
+        if (!have_m) continue;
         int zblk = cfg_find_label(&cfg, term->b);
         if (zblk < 0 || cfg.blocks[zblk].num_preds != 1) continue;
         const CFGBlock *eb = &cfg.blocks[zblk];
@@ -16213,29 +16808,17 @@ static int opt_bit_ccp(IRFunction *fn) {
         reps[nrep++] = band_dst;
         if (term->a != band_dst) reps[nrep++] = term->a;
         int any = 0;
-        for (size_t i = eb->start; i < eb->end; i++) {
-            const IRInst *in = &fn->insts.data[i];
+        for (size_t j = eb->start; j < eb->end; j++) {
             for (int r = 0; r < nrep; r++) {
-                IRValue tv = reps[r];
-                if (in->dst == tv) continue;
-                if ((in->op != IR_LABEL && in->op != IR_BR && in->op != IR_ADDR
-                     && in->a == tv)
-                    || (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
-                        && in->b == tv)
-                    || ((in->op == IR_RETURN || in->op == IR_SELECT)
-                        && in->c == tv))
+                if (bitlat_inst_uses_val(&fn->insts.data[j], reps[r])
+                    && fn->insts.data[j].dst != reps[r])
                     any = 1;
-                if (in->op == IR_CALL || in->op == IR_ASM) {
-                    if (in->op == IR_CALL && in->call_callee == tv) any = 1;
-                    for (int k = 0; k < in->call_nargs; k++)
-                        if (in->call_args[k] == tv) any = 1;
-                }
             }
         }
         {
             int folded = 0;
-            for (size_t i = blk->start; i + 1 < blk->end; i++) {
-                IRInst *ad = &fn->insts.data[i];
+            for (size_t j = blk->start; j + 1 < blk->end; j++) {
+                IRInst *ad = &fn->insts.data[j];
                 if (ad->op != IR_ADD || ad->is_float) continue;
                 IRValue y = -1;
                 if (ad->a == band_dst) y = ad->b;
@@ -16244,19 +16827,8 @@ static int opt_bit_ccp(IRFunction *fn) {
                 if (y < 0) continue;
                 int ok = 1, saw = 0;
                 for (size_t ui = 0; ui < fn->insts.len; ui++) {
-                    const IRInst *u = &fn->insts.data[ui];
-                    int uses = 0;
-                    if (u->op != IR_LABEL && u->op != IR_BR && u->op != IR_ADDR
-                        && u->a == ad->dst) uses = 1;
-                    if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
-                        && u->b == ad->dst) uses = 1;
-                    if ((u->op == IR_RETURN || u->op == IR_SELECT)
-                        && u->c == ad->dst) uses = 1;
-                    if (u->op == IR_CALL || u->op == IR_ASM) {
-                        for (int k = 0; k < u->call_nargs; k++)
-                            if (u->call_args[k] == ad->dst) uses = 1;
-                    }
-                    if (!uses) continue;
+                    if (!bitlat_inst_uses_val(&fn->insts.data[ui], ad->dst))
+                        continue;
                     saw = 1;
                     if (ui < eb->start || ui >= eb->end) { ok = 0; break; }
                 }
@@ -16276,14 +16848,19 @@ static int opt_bit_ccp(IRFunction *fn) {
         IRValue z = o1_insert_const(fn, 0, w, 0, fn->loc, ins);
         size_t endb = eb->end + 1;
         if (endb > fn->insts.len) endb = fn->insts.len;
-        for (size_t i = ins + 1; i < endb; i++) {
+        for (size_t j = ins + 1; j < endb; j++) {
             for (int r = 0; r < nrep; r++) {
-                if (o1_replace_use_val(&fn->insts.data[i], reps[r], z))
+                if (o1_replace_use_val(&fn->insts.data[j], reps[r], z))
                     changed = 1;
             }
         }
+        (void)mask;
         break;
     }
+    runtime.free(work); runtime.free(in_work);
+    runtime.free(def_head); runtime.free(def_next); runtime.free(def_inst);
+    runtime.free(use_head); runtime.free(use_next); runtime.free(use_inst);
+    runtime.free(lat);
     runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
     cfg_free(&cfg);
     return changed;
