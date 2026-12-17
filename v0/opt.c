@@ -1263,6 +1263,16 @@ void domtree_build(DomTree *dt, const CFG *cfg);
 void domtree_build_idom(DomTree *dt, const CFG *cfg);
 int domtree_dominates(const DomTree *dt, int a, int b);
 void domtree_free(DomTree *dt);
+struct BranchProfile {
+    size_t nblocks;
+    int **succ_prob;
+    int *succ_prob_flat;
+    int *block_freq;
+};typedef struct BranchProfile BranchProfile;
+void branch_profile_compute(BranchProfile *bp, const CFG *cfg,
+                            const IRFunction *fn);
+void branch_profile_free(BranchProfile *bp);
+int branch_profile_edge_prob(const BranchProfile *bp, size_t from, size_t si);
 struct PhiArg { IRValue val; int pred; };typedef struct PhiArg PhiArg;
 struct IRPhi {
     IRValue dst;
@@ -16865,6 +16875,738 @@ static int opt_bit_ccp(IRFunction *fn) {
     cfg_free(&cfg);
     return changed;
 }
+static uint64_t backprop_low_mask(uint64_t dm) {
+    if (dm == 0) return 0;
+    uint64_t m = dm;
+    m |= m >> 1;
+    m |= m >> 2;
+    m |= m >> 4;
+    m |= m >> 8;
+    m |= m >> 16;
+    m |= m >> 32;
+    return m;
+}
+static uint64_t backprop_val_mask(const IRFunction *fn, IRValue v) {
+    if (v < 0 || v >= fn->next_value_id) return ~0ull;
+    if (opt_val_float(fn, v)) return ~0ull;
+    int w = opt_val_width(fn, v);
+    if (w <= 0 || w > 8) return ~0ull;
+    return bitlat_width_mask(w);
+}
+static void backprop_add_demand(IRValue v, uint64_t add, uint64_t *demanded,
+                                int *work, char *in_work, int *wlen, int nv,
+                                const IRFunction *fn) {
+    if (v < 0 || v >= nv || add == 0) return;
+    add &= backprop_val_mask(fn, v);
+    if (add == 0) return;
+    uint64_t neu = demanded[v] | add;
+    if (neu != demanded[v]) {
+        demanded[v] = neu;
+        if (!in_work[v]) {
+            work[(*wlen)++] = v;
+            in_work[v] = 1;
+        }
+    }
+}
+static void backprop_demand_all_uses(const IRFunction *fn, const IRInst *in,
+                                     uint64_t *demanded, int *work,
+                                     char *in_work, int *wlen, int nv) {
+    switch (in->op) {
+    case IR_DBG_VALUE:
+    case IR_LABEL:
+    case IR_BR:
+    case IR_CONST:
+    case IR_PARAM:
+    case IR_ALLOCA:
+    case IR_GADDR:
+    case IR_GADDR_TLS:
+    case IR_FADDR:
+    case IR_LADDR:
+    case IR_FRAME_ADDR:
+    case IR_RETURN_ADDR:
+    case IR_STACK_SAVE:
+        return;
+    case IR_CALL:
+        backprop_add_demand(in->call_callee, ~0ull, demanded, work, in_work, wlen, nv, fn);
+        for (int k = 0; k < in->call_nargs; k++)
+            backprop_add_demand(in->call_args[k], ~0ull, demanded, work, in_work, wlen, nv, fn);
+        return;
+    case IR_ASM:
+        for (int k = 0; k < in->call_nargs; k++)
+            backprop_add_demand(in->call_args[k], ~0ull, demanded, work, in_work, wlen, nv, fn);
+        return;
+    case IR_BR_TABLE:
+    case IR_CBR:
+        backprop_add_demand(in->a, ~0ull, demanded, work, in_work, wlen, nv, fn);
+        return;
+    case IR_RETURN:
+        backprop_add_demand(in->a, ~0ull, demanded, work, in_work, wlen, nv, fn);
+        backprop_add_demand(in->b, ~0ull, demanded, work, in_work, wlen, nv, fn);
+        backprop_add_demand(in->c, ~0ull, demanded, work, in_work, wlen, nv, fn);
+        backprop_add_demand(in->d, ~0ull, demanded, work, in_work, wlen, nv, fn);
+        return;
+    case IR_SELECT:
+        backprop_add_demand(in->a, ~0ull, demanded, work, in_work, wlen, nv, fn);
+        backprop_add_demand(in->b, ~0ull, demanded, work, in_work, wlen, nv, fn);
+        backprop_add_demand(in->c, ~0ull, demanded, work, in_work, wlen, nv, fn);
+        return;
+    default:
+        if (opt_op_vec_store(in->op)) {
+            backprop_add_demand(in->dst, ~0ull, demanded, work, in_work, wlen, nv, fn);
+            backprop_add_demand(in->a, ~0ull, demanded, work, in_work, wlen, nv, fn);
+            backprop_add_demand(in->b, ~0ull, demanded, work, in_work, wlen, nv, fn);
+            if (in->op == IR_VNARROW) {
+                backprop_add_demand(in->c, ~0ull, demanded, work, in_work, wlen, nv, fn);
+                backprop_add_demand(in->d, ~0ull, demanded, work, in_work, wlen, nv, fn);
+                for (int k = 0; k < in->call_nargs; k++)
+                    backprop_add_demand(in->call_args[k], ~0ull, demanded, work, in_work, wlen, nv, fn);
+            }
+            return;
+        }
+        backprop_add_demand(in->a, ~0ull, demanded, work, in_work, wlen, nv, fn);
+        backprop_add_demand(in->b, ~0ull, demanded, work, in_work, wlen, nv, fn);
+        return;
+    }
+}
+static void backprop_mark_sign_sensitive(IRValue v, char *sign_ag, int *q,
+                                         int *qtail, int nv) {
+    if (v < 0 || v >= nv) return;
+    if (sign_ag[v]) {
+        sign_ag[v] = 0;
+        q[(*qtail)++] = v;
+    }
+}
+static void backprop_mark_all_uses_sign_sensitive(const IRInst *in,
+                                                  char *sign_ag, int *q,
+                                                  int *qtail, int nv) {
+    switch (in->op) {
+    case IR_DBG_VALUE:
+    case IR_LABEL:
+    case IR_BR:
+    case IR_CONST:
+    case IR_PARAM:
+    case IR_ALLOCA:
+    case IR_GADDR:
+    case IR_GADDR_TLS:
+    case IR_FADDR:
+    case IR_LADDR:
+    case IR_FRAME_ADDR:
+    case IR_RETURN_ADDR:
+    case IR_STACK_SAVE:
+        return;
+    case IR_CALL:
+        backprop_mark_sign_sensitive(in->call_callee, sign_ag, q, qtail, nv);
+        for (int k = 0; k < in->call_nargs; k++)
+            backprop_mark_sign_sensitive(in->call_args[k], sign_ag, q, qtail, nv);
+        return;
+    case IR_ASM:
+        for (int k = 0; k < in->call_nargs; k++)
+            backprop_mark_sign_sensitive(in->call_args[k], sign_ag, q, qtail, nv);
+        return;
+    case IR_BR_TABLE:
+    case IR_CBR:
+        backprop_mark_sign_sensitive(in->a, sign_ag, q, qtail, nv);
+        return;
+    case IR_RETURN:
+        backprop_mark_sign_sensitive(in->a, sign_ag, q, qtail, nv);
+        backprop_mark_sign_sensitive(in->b, sign_ag, q, qtail, nv);
+        backprop_mark_sign_sensitive(in->c, sign_ag, q, qtail, nv);
+        backprop_mark_sign_sensitive(in->d, sign_ag, q, qtail, nv);
+        return;
+    case IR_SELECT:
+        backprop_mark_sign_sensitive(in->a, sign_ag, q, qtail, nv);
+        backprop_mark_sign_sensitive(in->b, sign_ag, q, qtail, nv);
+        backprop_mark_sign_sensitive(in->c, sign_ag, q, qtail, nv);
+        return;
+    default:
+        if (opt_op_vec_store(in->op)) {
+            backprop_mark_sign_sensitive(in->dst, sign_ag, q, qtail, nv);
+            backprop_mark_sign_sensitive(in->a, sign_ag, q, qtail, nv);
+            backprop_mark_sign_sensitive(in->b, sign_ag, q, qtail, nv);
+            if (in->op == IR_VNARROW) {
+                backprop_mark_sign_sensitive(in->c, sign_ag, q, qtail, nv);
+                backprop_mark_sign_sensitive(in->d, sign_ag, q, qtail, nv);
+                for (int k = 0; k < in->call_nargs; k++)
+                    backprop_mark_sign_sensitive(in->call_args[k], sign_ag, q, qtail, nv);
+            }
+            return;
+        }
+        backprop_mark_sign_sensitive(in->a, sign_ag, q, qtail, nv);
+        backprop_mark_sign_sensitive(in->b, sign_ag, q, qtail, nv);
+        return;
+    }
+}
+static int backprop_is_fconst_zero(const IRFunction *fn, IRValue v,
+                                   const char *is_fconst,
+                                   const int64_t *fval_bits, int nv) {
+    if (v < 0 || v >= nv || !is_fconst[v]) return 0;
+    int w = opt_val_width(fn, v);
+    uint64_t bits = (uint64_t)fval_bits[v];
+    if (w == 4) return (bits & 0x7fffffffu) == 0;
+    if (w == 8) return (bits & 0x7fffffffffffffffull) == 0;
+    return 0;
+}
+static IRValue backprop_strip_operand_mask(const IRFunction *fn, IRValue opv,
+                                           uint64_t need_mask,
+                                           const int *def_cnt, const int *udef,
+                                           const char *is_const,
+                                           const int64_t *cval, int nv) {
+    if (opv < 0 || opv >= nv || def_cnt[opv] != 1 || udef[opv] < 0) return -1;
+    if (opt_val_float(fn, opv)) return -1;
+    int ow = opt_val_width(fn, opv);
+    if (ow <= 0 || ow > 8) return -1;
+    uint64_t nm = need_mask & bitlat_width_mask(ow);
+    if (nm == 0) return -1;
+    const IRInst *d = &fn->insts.data[udef[opv]];
+    if (d->is_float) return -1;
+    if (d->op != IR_BAND && d->op != IR_BOR && d->op != IR_BXOR) return -1;
+    IRValue x = -1;
+    int64_t K = 0;
+    int have = 0;
+    if (d->b >= 0 && d->b < nv && is_const[d->b] && d->a >= 0 && d->a < nv) {
+        x = d->a; K = cval[d->b]; have = 1;
+    } else if (d->a >= 0 && d->a < nv && is_const[d->a] && d->b >= 0 && d->b < nv) {
+        x = d->b; K = cval[d->a]; have = 1;
+    }
+    if (!have || x < 0 || x >= nv || def_cnt[x] != 1) return -1;
+    if (opt_val_float(fn, x) || opt_val_width(fn, x) != ow) return -1;
+    uint64_t Ku = (uint64_t)K & bitlat_width_mask(ow);
+    if (d->op == IR_BAND) {
+        if ((nm & ~Ku) == 0) return x;
+    } else {
+        if ((nm & Ku) == 0) return x;
+    }
+    return -1;
+}
+static int opt_ssa_backprop(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    char *is_fconst = xmalloc((size_t)nv);
+    int64_t *fval_bits = xmalloc((size_t)nv * sizeof(int64_t));
+    runtime.memset(is_fconst, 0, (size_t)nv);
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_CONST && in->is_float && in->dst >= 0 && in->dst < nv
+            && def_cnt[in->dst] == 1) {
+            is_fconst[in->dst] = 1;
+            fval_bits[in->dst] = in->float_imm;
+        }
+    }
+    int *def_head = xmalloc((size_t)nv * sizeof(int));
+    int *def_next = xmalloc(fn->insts.len * sizeof(int));
+    int *def_inst = xmalloc(fn->insts.len * sizeof(int));
+    int ndefs = 0;
+    for (int v = 0; v < nv; v++) def_head[v] = -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->dst >= 0 && in->dst < nv && !opt_op_vec_store(in->op)
+            && in->op != IR_DBG_VALUE) {
+            def_inst[ndefs] = (int)i;
+            def_next[ndefs] = def_head[in->dst];
+            def_head[in->dst] = ndefs++;
+        }
+    }
+    int changed = 0;
+    {
+        char *sign_ag = xmalloc((size_t)nv);
+        int *q = xmalloc((size_t)nv * sizeof(int));
+        int qhead = 0, qtail = 0;
+        runtime.memset(sign_ag, 1, (size_t)nv);
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            switch (in->op) {
+            case IR_DBG_VALUE:
+            case IR_LABEL:
+            case IR_BR:
+            case IR_CONST:
+            case IR_PARAM:
+            case IR_ALLOCA:
+            case IR_GADDR:
+            case IR_GADDR_TLS:
+            case IR_FADDR:
+            case IR_LADDR:
+            case IR_FRAME_ADDR:
+            case IR_RETURN_ADDR:
+            case IR_STACK_SAVE:
+                break;
+            case IR_CBR:
+                break;
+            case IR_EQ:
+            case IR_NE:
+                if (!in->is_float
+                    && ((in->b >= 0 && in->b < nv && is_const[in->b] && cval[in->b] == 0)
+                        || (in->a >= 0 && in->a < nv && is_const[in->a] && cval[in->a] == 0))) {
+                } else {
+                    backprop_mark_all_uses_sign_sensitive(in, sign_ag, q, &qtail, nv);
+                }
+                break;
+            case IR_FCMP:
+                if ((in->is_unsigned == 4 || in->is_unsigned == 5)
+                    && (backprop_is_fconst_zero(fn, in->b, is_fconst, fval_bits, nv)
+                        || backprop_is_fconst_zero(fn, in->a, is_fconst, fval_bits, nv))) {
+                } else {
+                    backprop_mark_all_uses_sign_sensitive(in, sign_ag, q, &qtail, nv);
+                }
+                break;
+            case IR_COPY:
+            case IR_NEG:
+            case IR_TRUNC:
+            case IR_SELECT:
+                break;
+            case IR_FSUB:
+                if (backprop_is_fconst_zero(fn, in->a, is_fconst, fval_bits, nv)) {
+                    backprop_mark_sign_sensitive(in->a, sign_ag, q, &qtail, nv);
+                } else {
+                    backprop_mark_all_uses_sign_sensitive(in, sign_ag, q, &qtail, nv);
+                }
+                break;
+            case IR_MUL:
+                if (!in->is_float) {
+                } else {
+                    backprop_mark_all_uses_sign_sensitive(in, sign_ag, q, &qtail, nv);
+                }
+                break;
+            case IR_FMUL:
+            case IR_FDIV:
+                break;
+            case IR_CALL:
+                if (in->call_callee < 0 && in->call_name != ((void*)0) && in->call_nargs == 1
+                    && (runtime.strcmp(in->call_name, "fabs") == 0
+                        || runtime.strcmp(in->call_name, "fabsf") == 0)) {
+                } else {
+                    backprop_mark_all_uses_sign_sensitive(in, sign_ag, q, &qtail, nv);
+                }
+                break;
+            default:
+                backprop_mark_all_uses_sign_sensitive(in, sign_ag, q, &qtail, nv);
+                break;
+            }
+        }
+        while (qhead < qtail) {
+            int v = q[qhead++];
+            for (int di = def_head[v]; di >= 0; di = def_next[di]) {
+                const IRInst *in = &fn->insts.data[def_inst[di]];
+                if (in->dst != v) continue;
+                switch (in->op) {
+                case IR_COPY:
+                case IR_NEG:
+                case IR_TRUNC:
+                    backprop_mark_sign_sensitive(in->a, sign_ag, q, &qtail, nv);
+                    break;
+                case IR_SELECT:
+                    backprop_mark_sign_sensitive(in->a, sign_ag, q, &qtail, nv);
+                    backprop_mark_sign_sensitive(in->b, sign_ag, q, &qtail, nv);
+                    break;
+                case IR_FSUB:
+                    if (backprop_is_fconst_zero(fn, in->a, is_fconst, fval_bits, nv))
+                        backprop_mark_sign_sensitive(in->b, sign_ag, q, &qtail, nv);
+                    break;
+                case IR_MUL:
+                    if (!in->is_float && in->a != in->b) {
+                        backprop_mark_sign_sensitive(in->a, sign_ag, q, &qtail, nv);
+                        backprop_mark_sign_sensitive(in->b, sign_ag, q, &qtail, nv);
+                    }
+                    break;
+                case IR_FMUL:
+                case IR_FDIV:
+                    if (in->a != in->b) {
+                        backprop_mark_sign_sensitive(in->a, sign_ag, q, &qtail, nv);
+                        backprop_mark_sign_sensitive(in->b, sign_ag, q, &qtail, nv);
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if (in->dst < 0 || in->dst >= nv || def_cnt[in->dst] != 1
+                || udef[in->dst] != (int)i || !sign_ag[in->dst])
+                continue;
+            if (in->op == IR_NEG && !in->is_float) {
+                if (in->a >= 0 && in->a < nv && !opt_val_float(fn, in->a)
+                    && opt_val_width(fn, in->a) == opt_val_width(fn, in->dst)) {
+                    in->op = IR_COPY;
+                    in->b = -1;
+                    changed = 1;
+                }
+            } else if (in->op == IR_FSUB
+                       && backprop_is_fconst_zero(fn, in->a, is_fconst, fval_bits, nv)) {
+                if (in->b >= 0 && in->b < nv && opt_val_float(fn, in->b)
+                    && opt_val_width(fn, in->b) == opt_val_width(fn, in->dst)) {
+                    in->op = IR_COPY;
+                    in->a = in->b;
+                    in->b = -1;
+                    in->is_float = 1;
+                    changed = 1;
+                }
+            }
+        }
+        runtime.free(sign_ag);
+        runtime.free(q);
+    }
+    if (changed) {
+        runtime.free(def_head); runtime.free(def_next); runtime.free(def_inst);
+        runtime.free(is_fconst); runtime.free(fval_bits);
+        runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+        return 1;
+    }
+    uint64_t *demanded = xmalloc((size_t)nv * sizeof(uint64_t));
+    runtime.memset(demanded, 0, (size_t)nv * sizeof(uint64_t));
+    int *work = xmalloc((size_t)nv * sizeof(int));
+    char *in_work = xmalloc((size_t)nv);
+    runtime.memset(in_work, 0, (size_t)nv);
+    int wlen = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        switch (in->op) {
+        case IR_DBG_VALUE:
+        case IR_LABEL:
+        case IR_BR:
+        case IR_CONST:
+        case IR_PARAM:
+        case IR_ALLOCA:
+        case IR_GADDR:
+        case IR_GADDR_TLS:
+        case IR_FADDR:
+        case IR_LADDR:
+        case IR_FRAME_ADDR:
+        case IR_RETURN_ADDR:
+        case IR_STACK_SAVE:
+            break;
+        case IR_STORE:
+        case IR_STORE_PTR: {
+            backprop_add_demand(in->a, ~0ull, demanded, work, in_work, &wlen, nv, fn);
+            uint64_t smask = ~0ull;
+            if (in->width > 0 && in->width <= 8 && !in->is_float
+                && in->b >= 0 && in->b < nv && !opt_val_float(fn, in->b))
+                smask = bitlat_width_mask(in->width);
+            backprop_add_demand(in->b, smask, demanded, work, in_work, &wlen, nv, fn);
+            break;
+        }
+        case IR_RETURN:
+        case IR_CBR:
+        case IR_BR_TABLE:
+        case IR_JMP_PTR:
+        case IR_STACK_RESTORE:
+        case IR_LONGJMP:
+        case IR_DYN_ALLOCA:
+        case IR_CALL:
+        case IR_ASM:
+        case IR_LOAD:
+        case IR_LOAD_PTR:
+        case IR_ADDR:
+        case IR_DIV:
+        case IR_MOD:
+        case IR_ADDO:
+        case IR_SUBO:
+        case IR_MULO:
+            backprop_demand_all_uses(fn, in, demanded, work, in_work, &wlen, nv);
+            break;
+        default:
+            if (opt_op_vec_store(in->op) || in->is_volatile)
+                backprop_demand_all_uses(fn, in, demanded, work, in_work, &wlen, nv);
+            break;
+        }
+    }
+    int iter_limit = nv * 16 + 256;
+    int iter;
+    for (iter = 0; iter < iter_limit && wlen > 0; iter++) {
+        int v = work[--wlen];
+        in_work[v] = 0;
+        for (int di = def_head[v]; di >= 0; di = def_next[di]) {
+            const IRInst *in = &fn->insts.data[def_inst[di]];
+            if (in->dst != v) continue;
+            int w = in->width > 0 ? in->width : opt_val_width(fn, v);
+            if (in->is_float || opt_val_float(fn, v) || w <= 0 || w > 8) {
+                backprop_demand_all_uses(fn, in, demanded, work, in_work, &wlen, nv);
+                continue;
+            }
+            uint64_t wm = bitlat_width_mask(w);
+            uint64_t dm = demanded[v] & wm;
+            if (dm == 0) continue;
+            switch (in->op) {
+            case IR_COPY:
+            case IR_TRUNC:
+            case IR_BNOT:
+                backprop_add_demand(in->a, dm, demanded, work, in_work, &wlen, nv, fn);
+                break;
+            case IR_SELECT:
+                backprop_add_demand(in->c, ~0ull, demanded, work, in_work, &wlen, nv, fn);
+                backprop_add_demand(in->a, dm, demanded, work, in_work, &wlen, nv, fn);
+                backprop_add_demand(in->b, dm, demanded, work, in_work, &wlen, nv, fn);
+                break;
+            case IR_ZEXT: {
+                int sw = (int)in->imm;
+                if (sw <= 0 || sw > 8) sw = opt_val_width(fn, in->a);
+                uint64_t sm = (sw > 0 && sw <= 8) ? bitlat_width_mask(sw) : ~0ull;
+                backprop_add_demand(in->a, dm & sm, demanded, work, in_work, &wlen, nv, fn);
+                break;
+            }
+            case IR_SEXT: {
+                int sw = (int)in->imm;
+                if (sw <= 0 || sw > 8) sw = opt_val_width(fn, in->a);
+                if (sw > 0 && sw <= 8) {
+                    uint64_t sm = bitlat_width_mask(sw);
+                    uint64_t need = dm & sm;
+                    if (dm & ~sm) need |= (1ull << (unsigned)(sw * 8 - 1));
+                    backprop_add_demand(in->a, need, demanded, work, in_work, &wlen, nv, fn);
+                } else {
+                    backprop_add_demand(in->a, ~0ull, demanded, work, in_work, &wlen, nv, fn);
+                }
+                break;
+            }
+            case IR_BAND:
+                if (in->b >= 0 && in->b < nv && is_const[in->b]) {
+                    backprop_add_demand(in->a, dm & ((uint64_t)cval[in->b] & wm),
+                                        demanded, work, in_work, &wlen, nv, fn);
+                    backprop_add_demand(in->b, dm, demanded, work, in_work, &wlen, nv, fn);
+                } else if (in->a >= 0 && in->a < nv && is_const[in->a]) {
+                    backprop_add_demand(in->b, dm & ((uint64_t)cval[in->a] & wm),
+                                        demanded, work, in_work, &wlen, nv, fn);
+                    backprop_add_demand(in->a, dm, demanded, work, in_work, &wlen, nv, fn);
+                } else {
+                    backprop_add_demand(in->a, dm, demanded, work, in_work, &wlen, nv, fn);
+                    backprop_add_demand(in->b, dm, demanded, work, in_work, &wlen, nv, fn);
+                }
+                break;
+            case IR_BOR:
+                if (in->b >= 0 && in->b < nv && is_const[in->b]) {
+                    backprop_add_demand(in->a, dm & ~((uint64_t)cval[in->b]) & wm,
+                                        demanded, work, in_work, &wlen, nv, fn);
+                    backprop_add_demand(in->b, dm, demanded, work, in_work, &wlen, nv, fn);
+                } else if (in->a >= 0 && in->a < nv && is_const[in->a]) {
+                    backprop_add_demand(in->b, dm & ~((uint64_t)cval[in->a]) & wm,
+                                        demanded, work, in_work, &wlen, nv, fn);
+                    backprop_add_demand(in->a, dm, demanded, work, in_work, &wlen, nv, fn);
+                } else {
+                    backprop_add_demand(in->a, dm, demanded, work, in_work, &wlen, nv, fn);
+                    backprop_add_demand(in->b, dm, demanded, work, in_work, &wlen, nv, fn);
+                }
+                break;
+            case IR_BXOR:
+                backprop_add_demand(in->a, dm, demanded, work, in_work, &wlen, nv, fn);
+                backprop_add_demand(in->b, dm, demanded, work, in_work, &wlen, nv, fn);
+                break;
+            case IR_SHL:
+                if (in->b >= 0 && in->b < nv && is_const[in->b]
+                    && cval[in->b] >= 0 && cval[in->b] < (int64_t)(w * 8)) {
+                    unsigned s = (unsigned)cval[in->b];
+                    backprop_add_demand(in->a, dm >> s, demanded, work, in_work, &wlen, nv, fn);
+                    backprop_add_demand(in->b, ~0ull, demanded, work, in_work, &wlen, nv, fn);
+                } else {
+                    backprop_add_demand(in->a, backprop_low_mask(dm),
+                                        demanded, work, in_work, &wlen, nv, fn);
+                    backprop_add_demand(in->b, ~0ull, demanded, work, in_work, &wlen, nv, fn);
+                }
+                break;
+            case IR_SHR:
+                if (in->b >= 0 && in->b < nv && is_const[in->b]
+                    && cval[in->b] >= 0 && cval[in->b] < (int64_t)(w * 8)) {
+                    unsigned s = (unsigned)cval[in->b];
+                    uint64_t need = (dm << s) & wm;
+                    if (!in->is_unsigned && s > 0
+                        && (dm >> (unsigned)(w * 8 - (int)s)) != 0)
+                        need |= (1ull << (unsigned)(w * 8 - 1));
+                    backprop_add_demand(in->a, need, demanded, work, in_work, &wlen, nv, fn);
+                    backprop_add_demand(in->b, ~0ull, demanded, work, in_work, &wlen, nv, fn);
+                } else {
+                    backprop_demand_all_uses(fn, in, demanded, work, in_work, &wlen, nv);
+                }
+                break;
+            case IR_ADD:
+            case IR_SUB:
+            case IR_MUL: {
+                uint64_t lm = backprop_low_mask(dm);
+                backprop_add_demand(in->a, lm, demanded, work, in_work, &wlen, nv, fn);
+                backprop_add_demand(in->b, lm, demanded, work, in_work, &wlen, nv, fn);
+                break;
+            }
+            case IR_NEG:
+                backprop_add_demand(in->a, backprop_low_mask(dm),
+                                    demanded, work, in_work, &wlen, nv, fn);
+                break;
+            default:
+                backprop_demand_all_uses(fn, in, demanded, work, in_work, &wlen, nv);
+                break;
+            }
+        }
+    }
+    if (wlen == 0) {
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_STORE || in->op == IR_STORE_PTR) {
+                if (in->width > 0 && in->width <= 8 && !in->is_float
+                    && in->b >= 0 && in->b < nv) {
+                    IRValue rep = backprop_strip_operand_mask(
+                        fn, in->b, bitlat_width_mask(in->width),
+                        def_cnt, udef, is_const, cval, nv);
+                    if (rep >= 0) { in->b = rep; changed = 1; }
+                }
+                continue;
+            }
+            if (in->dst < 0 || in->dst >= nv || def_cnt[in->dst] != 1
+                || udef[in->dst] != (int)i || in->is_float
+                || opt_val_float(fn, in->dst))
+                continue;
+            int w = in->width > 0 ? in->width : opt_val_width(fn, in->dst);
+            if (w <= 0 || w > 8) continue;
+            uint64_t wm = bitlat_width_mask(w);
+            uint64_t dm = demanded[in->dst] & wm;
+            if (dm == 0) continue;
+            if (in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR) {
+                IRValue x = -1;
+                int64_t K = 0;
+                int have = 0;
+                if (in->b >= 0 && in->b < nv && is_const[in->b]
+                    && in->a >= 0 && in->a < nv) {
+                    x = in->a; K = cval[in->b]; have = 1;
+                } else if (in->a >= 0 && in->a < nv && is_const[in->a]
+                           && in->b >= 0 && in->b < nv) {
+                    x = in->b; K = cval[in->a]; have = 1;
+                }
+                if (have && x >= 0 && !opt_val_float(fn, x)
+                    && opt_val_width(fn, x) == w) {
+                    uint64_t Ku = (uint64_t)K & wm;
+                    if (in->op == IR_BAND && (dm & ~Ku) == 0) {
+                        in->op = IR_COPY;
+                        in->a = x;
+                        in->b = -1;
+                        changed = 1;
+                        continue;
+                    }
+                    if ((in->op == IR_BOR || in->op == IR_BXOR)
+                        && (dm & Ku) == 0) {
+                        in->op = IR_COPY;
+                        in->a = x;
+                        in->b = -1;
+                        changed = 1;
+                        continue;
+                    }
+                }
+            } else if (in->op == IR_SEXT) {
+                int sw = (int)in->imm;
+                if (sw == w && in->a >= 0 && in->a < nv
+                    && !opt_val_float(fn, in->a)
+                    && opt_val_width(fn, in->a) == w) {
+                    in->op = IR_COPY;
+                    in->b = -1;
+                    changed = 1;
+                    continue;
+                }
+                if (sw == 4 && w == 8 && (dm & ~0xffffffffull) == 0) {
+                    in->op = IR_ZEXT;
+                    changed = 1;
+                    continue;
+                }
+            } else if (in->op == IR_TRUNC) {
+                IRValue rep = backprop_strip_operand_mask(
+                    fn, in->a, dm, def_cnt, udef, is_const, cval, nv);
+                if (rep >= 0) { in->a = rep; changed = 1; continue; }
+            } else if (in->op == IR_ADD || in->op == IR_SUB || in->op == IR_MUL) {
+                uint64_t lm = backprop_low_mask(dm);
+                IRValue ra = backprop_strip_operand_mask(
+                    fn, in->a, lm, def_cnt, udef, is_const, cval, nv);
+                if (ra >= 0) { in->a = ra; changed = 1; }
+                IRValue rb = backprop_strip_operand_mask(
+                    fn, in->b, lm, def_cnt, udef, is_const, cval, nv);
+                if (rb >= 0) { in->b = rb; changed = 1; }
+            } else if (in->op == IR_SHL) {
+                uint64_t need = backprop_low_mask(dm);
+                if (in->b >= 0 && in->b < nv && is_const[in->b]
+                    && cval[in->b] >= 0 && cval[in->b] < (int64_t)(w * 8))
+                    need = dm >> (unsigned)cval[in->b];
+                IRValue ra = backprop_strip_operand_mask(
+                    fn, in->a, need, def_cnt, udef, is_const, cval, nv);
+                if (ra >= 0) { in->a = ra; changed = 1; }
+            }
+        }
+        for (size_t i = 0; i < fn->insts.len && !changed; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if (in->dst < 0 || in->dst >= nv || def_cnt[in->dst] != 1
+                || udef[in->dst] != (int)i || in->is_float
+                || opt_val_float(fn, in->dst))
+                continue;
+            int w = in->width > 0 ? in->width : opt_val_width(fn, in->dst);
+            if (w <= 0 || w > 8) continue;
+            uint64_t wm = bitlat_width_mask(w);
+            uint64_t dm = demanded[in->dst] & wm;
+            if (dm == 0) continue;
+            if (in->op == IR_BAND || in->op == IR_BOR) {
+                int64_t K = 0;
+                int have = 0;
+                if (in->b >= 0 && in->b < nv && is_const[in->b]
+                    && in->a >= 0 && in->a < nv) {
+                    K = cval[in->b]; have = 1;
+                } else if (in->a >= 0 && in->a < nv && is_const[in->a]
+                           && in->b >= 0 && in->b < nv) {
+                    K = cval[in->a]; have = 1;
+                }
+                if (!have) continue;
+                uint64_t Ku = (uint64_t)K & wm;
+                if (in->op == IR_BAND && (dm & Ku) == 0) {
+                    IRValue z = o1_insert_const(fn, 0, w, opt_val_unsigned(fn, in->dst), fn->loc, i);
+                    IRInst *nin = &fn->insts.data[i + 1];
+                    nin->op = IR_COPY;
+                    nin->a = z;
+                    nin->b = -1;
+                    changed = 1;
+                    break;
+                }
+                if (in->op == IR_BOR && (dm & ~Ku) == 0) {
+                    IRValue cv = o1_insert_const(fn, (int64_t)Ku, w, opt_val_unsigned(fn, in->dst), fn->loc, i);
+                    IRInst *nin = &fn->insts.data[i + 1];
+                    nin->op = IR_COPY;
+                    nin->a = cv;
+                    nin->b = -1;
+                    changed = 1;
+                    break;
+                }
+            } else if (in->op == IR_SHL) {
+                if (in->b >= 0 && in->b < nv && is_const[in->b]
+                    && cval[in->b] >= 0 && cval[in->b] < (int64_t)(w * 8)) {
+                    unsigned s = (unsigned)cval[in->b];
+                    if ((dm >> s) == 0) {
+                        IRValue z = o1_insert_const(fn, 0, w, opt_val_unsigned(fn, in->dst), fn->loc, i);
+                        IRInst *nin = &fn->insts.data[i + 1];
+                        nin->op = IR_COPY;
+                        nin->a = z;
+                        nin->b = -1;
+                        changed = 1;
+                        break;
+                    }
+                }
+            } else if (in->op == IR_SHR && in->is_unsigned) {
+                if (in->b >= 0 && in->b < nv && is_const[in->b]
+                    && cval[in->b] >= 0 && cval[in->b] < (int64_t)(w * 8)) {
+                    unsigned s = (unsigned)cval[in->b];
+                    if (((dm << s) & wm) == 0) {
+                        IRValue z = o1_insert_const(fn, 0, w, opt_val_unsigned(fn, in->dst), fn->loc, i);
+                        IRInst *nin = &fn->insts.data[i + 1];
+                        nin->op = IR_COPY;
+                        nin->a = z;
+                        nin->b = -1;
+                        changed = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    runtime.free(demanded);
+    runtime.free(work);
+    runtime.free(in_work);
+    runtime.free(def_head); runtime.free(def_next); runtime.free(def_inst);
+    runtime.free(is_fconst); runtime.free(fval_bits);
+    runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+    return changed;
+}
 static int opt_bit_mask_ifconv(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
@@ -23952,30 +24694,6 @@ static int opt_layout_band_fallthrough(IRFunction *fn) {
     cfg_free(&cfg);
     return changed;
 }
-static int reorder_cbr_true_prob(IRFunction *fn, const int *udef,
-                                 const char *is_const, const DomTree *dt,
-                                 const CFG *cfg, size_t blk, int true_succ,
-                                 int false_succ) {
-    const IRInst *cbr = &fn->insts.data[cfg->blocks[blk].end - 1];
-    if (domtree_dominates(dt, true_succ, (int)blk)) return 90;
-    if (domtree_dominates(dt, false_succ, (int)blk)) return 10;
-    IRValue cond = cbr->a;
-    if (cond < 0 || cond >= fn->next_value_id || udef[cond] < 0) return 50;
-    const IRInst *d = &fn->insts.data[udef[cond]];
-    if (d->br_prob_pct > 0) {
-        int p = d->br_prob_pct - 1;
-        if (p < 0) p = 0;
-        if (p > 100) p = 100;
-        return p;
-    }
-    if ((d->op == IR_EQ || d->op == IR_NE) && !d->is_float) {
-        int const_side = 0;
-        if (d->a >= 0 && d->a < fn->next_value_id && is_const[d->a]) const_side = 1;
-        if (d->b >= 0 && d->b < fn->next_value_id && is_const[d->b]) const_side = 1;
-        if (const_side) return d->op == IR_EQ ? 10 : 90;
-    }
-    return 50;
-}
 static int opt_reorder_blocks(IRFunction *fn) {
     int changed = 0;
     int nv = fn->next_value_id;
@@ -23991,13 +24709,8 @@ static int opt_reorder_blocks(IRFunction *fn) {
                 ok = 0;
         }
         if (ok) {
-            DomTree dt;
-            domtree_build_idom(&dt, &cfg);
-            int *def_cnt = xmalloc((size_t)nv * sizeof(int));
-            int *udef = xmalloc((size_t)nv * sizeof(int));
-            char *is_const = xmalloc((size_t)nv);
-            int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
-            opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+            BranchProfile bp;
+            branch_profile_compute(&bp, &cfg, fn);
             int *order = xmalloc(cfg.num * sizeof(int));
             char *vis = xmalloc(cfg.num);
             runtime.memset(vis, 0, cfg.num);
@@ -24011,13 +24724,8 @@ static int opt_reorder_blocks(IRFunction *fn) {
                 order[norder++] = b;
                 const CFGBlock *blk = &cfg.blocks[b];
                 if (blk->num_succs == 2) {
-                    const IRInst *term = &fn->insts.data[blk->end - 1];
-                    int pt = 50;
-                    if (term->op == IR_CBR)
-                        pt = reorder_cbr_true_prob(fn, udef, is_const, &dt,
-                                                   &cfg, (size_t)b,
-                                                   blk->succs[0], blk->succs[1]);
-                    if (pt >= 50) {
+                    int p0 = branch_profile_edge_prob(&bp, (size_t)b, 0);
+                    if (p0 >= (10000 / 2)) {
                         stack[spt++] = blk->succs[1];
                         stack[spt++] = blk->succs[0];
                     } else {
@@ -24031,6 +24739,27 @@ static int opt_reorder_blocks(IRFunction *fn) {
             }
             for (size_t b = 0; b < cfg.num; b++)
                 if (!vis[b]) order[norder++] = (int)b;
+            if (norder == cfg.num && bp.block_freq) {
+                int thresh = 10000 / 100;
+                if (thresh < 1) thresh = 1;
+                int *hot = xmalloc(cfg.num * sizeof(int));
+                int *cold = xmalloc(cfg.num * sizeof(int));
+                size_t nhot = 0, ncold = 0;
+                for (size_t oi = 0; oi < norder; oi++) {
+                    int b = order[oi];
+                    if (b != 0 && bp.block_freq[b] < thresh)
+                        cold[ncold++] = b;
+                    else
+                        hot[nhot++] = b;
+                }
+                if (ncold > 0 && nhot > 0) {
+                    size_t k = 0;
+                    for (size_t i = 0; i < nhot; i++) order[k++] = hot[i];
+                    for (size_t i = 0; i < ncold; i++) order[k++] = cold[i];
+                }
+                runtime.free(hot);
+                runtime.free(cold);
+            }
             int ident = 1;
             for (size_t b = 0; b < cfg.num; b++)
                 if (order[b] != (int)b) { ident = 0; break; }
@@ -24049,8 +24778,7 @@ static int opt_reorder_blocks(IRFunction *fn) {
                 changed = 1;
             }
             runtime.free(order); runtime.free(vis); runtime.free(stack);
-            runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
-            domtree_free(&dt);
+            branch_profile_free(&bp);
         }
         cfg_free(&cfg);
     }
@@ -24333,6 +25061,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_bit_disjoint_add(fn))
             scalar_opt_o1(fn);
         for (int bccp = 0; bccp < 4 && opt_bit_ccp(fn); bccp++)
+            scalar_opt_o1(fn);
+        for (int bp = 0; bp < 4 && opt_ssa_backprop(fn); bp++)
             scalar_opt_o1(fn);
         if (opt_bit_test_var(fn))
             scalar_opt_o1(fn);

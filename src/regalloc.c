@@ -3,6 +3,7 @@
 #include "fakecc/target.h"
 #include "fakecc/cfg.h"
 #include "fakecc/domtree.h"
+#include "fakecc/predict.h"
 #include "fakecc/common.h"
 #include "fakecc/ast.h"
 
@@ -2089,57 +2090,8 @@ static int *compute_mcs_order(const InterfGraph *g) {
     return order;
 }
 
-/* ================================================================== */
-/* Loop-nesting depth (used for spill-cost estimation)                  */
-/* ================================================================== */
-
-static int *compute_natural_loop_depths(const CFG *cfg) {
-    size_t n = cfg->num;
-    int *depth = xmalloc((n ? n : 1) * sizeof(int));
-    memset(depth, 0, (n ? n : 1) * sizeof(int));
-    if (n == 0) return depth;
-
-    DomTree dt;
-    domtree_build_idom(&dt, cfg);
-
-    char *in_loop = xmalloc(n);
-    int *stack = xmalloc(n * sizeof(int));
-
-    for (size_t bi = 0; bi < n; bi++) {
-        const CFGBlock *b = &cfg->blocks[bi];
-        for (size_t si = 0; si < b->num_succs; si++) {
-            int h = b->succs[si];
-            if (h < 0 || (size_t)h >= n) continue;
-            if (!domtree_dominates(&dt, h, (int)bi)) continue;
-            /* Natural loop for backedge bi -> h. */
-            memset(in_loop, 0, n);
-            in_loop[h] = 1;
-            size_t sp = 0;
-            if (!in_loop[bi]) {
-                in_loop[bi] = 1;
-                stack[sp++] = (int)bi;
-            }
-            while (sp > 0) {
-                int cur = stack[--sp];
-                const CFGBlock *cb = &cfg->blocks[cur];
-                for (size_t pi = 0; pi < cb->num_preds; pi++) {
-                    int p = cb->preds[pi];
-                    if (p >= 0 && (size_t)p < n && !in_loop[p]) {
-                        in_loop[p] = 1;
-                        stack[sp++] = p;
-                    }
-                }
-            }
-            for (size_t k = 0; k < n; k++)
-                if (in_loop[k]) depth[k]++;
-        }
-    }
-
-    free(stack);
-    free(in_loop);
-    domtree_free(&dt);
-    return depth;
-}
+/* Natural-loop depth helper kept for the non-O1 spill fallback below;
+ * -O1 spill costs use BranchProfile frequencies instead. */
 
 static int estimate_loop_depth(int block_id, const CFG *cfg) {
     int depth = 0;
@@ -2203,34 +2155,40 @@ static int ssa_is_frame_ext(const IRFunction *fn, int v, const int *def_at) {
     return 0;
 }
 
-static int loop_weight(int d) {
-    if (d <= 0) return 1;
-    if (d > 5) d = 5;
-    return 1 << (d * 3); /* 1, 8, 64, 512, 4096, 32768 */
+static int freq_weight(int freq) {
+    /* Quantize static frequency onto the same 8^k ladder the previous
+     * natural-loop-depth heuristic used (1,8,64,...,32768).  Branch
+     * probability still decides the weight — a cold block inside a
+     * syntactic loop stays cheap to spill — without changing the
+     * magnitude classes RA's eviction thresholds expect. */
+    if (freq <= 0) return 1;
+    if (freq <= BR_PROB_BASE) return 1;
+    if (freq <= BR_PROB_BASE * 20) return 8;
+    if ((int64_t)freq <= (int64_t)BR_PROB_BASE * 200) return 64;
+    if ((int64_t)freq <= (int64_t)BR_PROB_BASE * 2000) return 512;
+    if ((int64_t)freq <= (int64_t)BR_PROB_BASE * 20000) return 4096;
+    return 32768;
 }
 
 static int compute_spill_cost(int v, const LiveInfo *liv, const CFG *cfg,
                               const IRFunction *fn, const int *def_at,
-                              const int *loop_depth, const int *inst_blk) {
+                              const int *inst_blk, const int *block_freq) {
     const LiveInfo *l = &liv[v];
     int64_t cost = 0;
-    if (ra_o1_mode && loop_depth && inst_blk) {
+    if (ra_o1_mode && inst_blk && block_freq) {
         for (size_t i = 0; i < l->num_uses; i++) {
             int pt = l->use_points[i];
             int blk = (pt >= 0 && (size_t)pt < fn->insts.len) ? inst_blk[pt] : 0;
-            cost += loop_weight(loop_depth[blk]);
+            cost += freq_weight(block_freq[blk]);
         }
         if (l->def_point >= 0 && (size_t)l->def_point < fn->insts.len) {
             int blk = inst_blk[l->def_point];
-            cost += loop_weight(loop_depth[blk]);
-            /* A value defined in a loop and used in another loop block is
-             * live across the body.  Reloading it every trip costs more than
-             * spilling a temporary that dies in one block. */
-            if (loop_depth[blk] > 0) {
+            cost += freq_weight(block_freq[blk]);
+            if (block_freq[blk] > BR_PROB_BASE) {
                 for (size_t i = 0; i < l->num_uses; i++) {
                     int pt = l->use_points[i];
                     int ub = (pt >= 0 && (size_t)pt < fn->insts.len) ? inst_blk[pt] : blk;
-                    if (ub != blk && loop_depth[ub] > 0) {
+                    if (ub != blk && block_freq[ub] > BR_PROB_BASE) {
                         cost *= 8;
                         break;
                     }
@@ -2303,10 +2261,13 @@ static void greedy_color(const InterfGraph *g, const int *order,
         exit(1);
     }
 
-    int *loop_depth = NULL;
     int *inst_blk = NULL;
+    int *block_freq = NULL;
+    BranchProfile bp;
+    memset(&bp, 0, sizeof(bp));
     if (ra_o1_mode && fn) {
-        loop_depth = compute_natural_loop_depths(cfg);
+        branch_profile_compute(&bp, cfg, fn);
+        block_freq = bp.block_freq;
         inst_blk = xmalloc((fn->insts.len ? fn->insts.len : 1) * sizeof(int));
         memset(inst_blk, 0, (fn->insts.len ? fn->insts.len : 1) * sizeof(int));
         for (size_t bi = 0; bi < cfg->num; bi++) {
@@ -2320,7 +2281,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
     int *spill_cost = xmalloc(n * sizeof(int));
     for (int v = 0; v < n; v++)
         spill_cost[v] = compute_spill_cost(v, liv, cfg, fn, def_at,
-                                           loop_depth, inst_blk);
+                                           inst_blk, block_freq);
     /* Two COPY defs and nothing else is a loop phi.  It is reloaded on every
      * trip if it spills, so it outranks values that merely cross one block. */
     if (ra_o1_mode && fn && n > 0) {
@@ -2448,7 +2409,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
         free(gep_cand);
         free(dc);
     }
-    /* def_at / loop_depth / inst_blk stay alive through outgoing ABI prefs
+    /* def_at / inst_blk stay alive through outgoing ABI prefs
      * (confined-to-call-block / remat checks below), then freed. */
 
     /* O1 biased coloring metadata: copy-affinity pairs, 2-addr ALU affinity, & ABI param hints. */
@@ -2712,10 +2673,10 @@ static void greedy_color(const InterfGraph *g, const int *order,
         }
     }
     free(def_at);
-    free(loop_depth);
+    branch_profile_free(&bp);
+    block_freq = NULL;
     free(inst_blk);
     def_at = NULL;
-    loop_depth = NULL;
     inst_blk = NULL;
 
     /* Coalesce-vars (gcc -ftree-coalesce-vars shape): union copy-related

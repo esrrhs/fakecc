@@ -1103,6 +1103,16 @@ void domtree_build(DomTree *dt, const CFG *cfg);
 void domtree_build_idom(DomTree *dt, const CFG *cfg);
 int domtree_dominates(const DomTree *dt, int a, int b);
 void domtree_free(DomTree *dt);
+struct BranchProfile {
+    size_t nblocks;
+    int **succ_prob;
+    int *succ_prob_flat;
+    int *block_freq;
+};typedef struct BranchProfile BranchProfile;
+void branch_profile_compute(BranchProfile *bp, const CFG *cfg,
+                            const IRFunction *fn);
+void branch_profile_free(BranchProfile *bp);
+int branch_profile_edge_prob(const BranchProfile *bp, size_t from, size_t si);
 typedef struct FILE FILE;
 typedef long fpos_t;
 typedef RaRegClass RegClass;
@@ -2800,48 +2810,6 @@ static int *compute_mcs_order(const InterfGraph *g) {
     runtime.free(picked);
     return order;
 }
-static int *compute_natural_loop_depths(const CFG *cfg) {
-    size_t n = cfg->num;
-    int *depth = xmalloc((n ? n : 1) * sizeof(int));
-    runtime.memset(depth, 0, (n ? n : 1) * sizeof(int));
-    if (n == 0) return depth;
-    DomTree dt;
-    domtree_build_idom(&dt, cfg);
-    char *in_loop = xmalloc(n);
-    int *stack = xmalloc(n * sizeof(int));
-    for (size_t bi = 0; bi < n; bi++) {
-        const CFGBlock *b = &cfg->blocks[bi];
-        for (size_t si = 0; si < b->num_succs; si++) {
-            int h = b->succs[si];
-            if (h < 0 || (size_t)h >= n) continue;
-            if (!domtree_dominates(&dt, h, (int)bi)) continue;
-            runtime.memset(in_loop, 0, n);
-            in_loop[h] = 1;
-            size_t sp = 0;
-            if (!in_loop[bi]) {
-                in_loop[bi] = 1;
-                stack[sp++] = (int)bi;
-            }
-            while (sp > 0) {
-                int cur = stack[--sp];
-                const CFGBlock *cb = &cfg->blocks[cur];
-                for (size_t pi = 0; pi < cb->num_preds; pi++) {
-                    int p = cb->preds[pi];
-                    if (p >= 0 && (size_t)p < n && !in_loop[p]) {
-                        in_loop[p] = 1;
-                        stack[sp++] = p;
-                    }
-                }
-            }
-            for (size_t k = 0; k < n; k++)
-                if (in_loop[k]) depth[k]++;
-        }
-    }
-    runtime.free(stack);
-    runtime.free(in_loop);
-    domtree_free(&dt);
-    return depth;
-}
 static int estimate_loop_depth(int block_id, const CFG *cfg) {
     int depth = 0;
     const CFGBlock *b = &cfg->blocks[block_id];
@@ -2895,30 +2863,34 @@ static int ssa_is_frame_ext(const IRFunction *fn, int v, const int *def_at) {
     }
     return 0;
 }
-static int loop_weight(int d) {
-    if (d <= 0) return 1;
-    if (d > 5) d = 5;
-    return 1 << (d * 3);
+static int freq_weight(int freq) {
+    if (freq <= 0) return 1;
+    if (freq <= 10000) return 1;
+    if (freq <= 10000 * 20) return 8;
+    if ((int64_t)freq <= (int64_t)10000 * 200) return 64;
+    if ((int64_t)freq <= (int64_t)10000 * 2000) return 512;
+    if ((int64_t)freq <= (int64_t)10000 * 20000) return 4096;
+    return 32768;
 }
 static int compute_spill_cost(int v, const LiveInfo *liv, const CFG *cfg,
                               const IRFunction *fn, const int *def_at,
-                              const int *loop_depth, const int *inst_blk) {
+                              const int *inst_blk, const int *block_freq) {
     const LiveInfo *l = &liv[v];
     int64_t cost = 0;
-    if (ra_o1_mode && loop_depth && inst_blk) {
+    if (ra_o1_mode && inst_blk && block_freq) {
         for (size_t i = 0; i < l->num_uses; i++) {
             int pt = l->use_points[i];
             int blk = (pt >= 0 && (size_t)pt < fn->insts.len) ? inst_blk[pt] : 0;
-            cost += loop_weight(loop_depth[blk]);
+            cost += freq_weight(block_freq[blk]);
         }
         if (l->def_point >= 0 && (size_t)l->def_point < fn->insts.len) {
             int blk = inst_blk[l->def_point];
-            cost += loop_weight(loop_depth[blk]);
-            if (loop_depth[blk] > 0) {
+            cost += freq_weight(block_freq[blk]);
+            if (block_freq[blk] > 10000) {
                 for (size_t i = 0; i < l->num_uses; i++) {
                     int pt = l->use_points[i];
                     int ub = (pt >= 0 && (size_t)pt < fn->insts.len) ? inst_blk[pt] : blk;
-                    if (ub != blk && loop_depth[ub] > 0) {
+                    if (ub != blk && block_freq[ub] > 10000) {
                         cost *= 8;
                         break;
                     }
@@ -2978,10 +2950,13 @@ static void greedy_color(const InterfGraph *g, const int *order,
         runtime.fprintf(runtime.stderr, "fakecc: register class has %d regs (max 32)\n", k);
         runtime.exit(1);
     }
-    int *loop_depth = ((void*)0);
     int *inst_blk = ((void*)0);
+    int *block_freq = ((void*)0);
+    BranchProfile bp;
+    runtime.memset(&bp, 0, sizeof(bp));
     if (ra_o1_mode && fn) {
-        loop_depth = compute_natural_loop_depths(cfg);
+        branch_profile_compute(&bp, cfg, fn);
+        block_freq = bp.block_freq;
         inst_blk = xmalloc((fn->insts.len ? fn->insts.len : 1) * sizeof(int));
         runtime.memset(inst_blk, 0, (fn->insts.len ? fn->insts.len : 1) * sizeof(int));
         for (size_t bi = 0; bi < cfg->num; bi++) {
@@ -2993,7 +2968,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
     int *spill_cost = xmalloc(n * sizeof(int));
     for (int v = 0; v < n; v++)
         spill_cost[v] = compute_spill_cost(v, liv, cfg, fn, def_at,
-                                           loop_depth, inst_blk);
+                                           inst_blk, block_freq);
     if (ra_o1_mode && fn && n > 0) {
         int *ndef = xmalloc((size_t)n * sizeof(int));
         runtime.memset(ndef, 0, (size_t)n * sizeof(int));
@@ -3338,10 +3313,10 @@ static void greedy_color(const InterfGraph *g, const int *order,
         }
     }
     runtime.free(def_at);
-    runtime.free(loop_depth);
+    branch_profile_free(&bp);
+    block_freq = ((void*)0);
     runtime.free(inst_blk);
     def_at = ((void*)0);
-    loop_depth = ((void*)0);
     inst_blk = ((void*)0);
     int *coal_parent = ((void*)0);
     int *coal_color = ((void*)0);

@@ -13226,6 +13226,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         apply_saved_sp_rbp_off += delta;
                     if (aligned_call_saved_sp_rbp_off < 0)
                         aligned_call_saved_sp_rbp_off += delta;
+                    for (size_t uj = 0; uj < ninst_f; uj++) {
+                        if (fused_cmp_mem_off[uj] < 0)
+                            fused_cmp_mem_off[uj] += delta;
+                        if (alu_mem_off[uj] < 0)
+                            alu_mem_off[uj] += delta;
+                        if (ovf_wrap_off[uj] < 0)
+                            ovf_wrap_off[uj] += delta;
+                    }
                 }
             }
         }
