@@ -14016,6 +14016,453 @@ static int opt_ter_expr(IRFunction *fn) {
     cfg_free(&cfg);
     return changed;
 }
+enum {
+    DOMF_EQ_CONST = 1,
+    DOMF_NE_CONST = 2,
+    DOMF_EQ_VAL = 3,
+    DOMF_NE_VAL = 4,
+    DOMF_PRED = 5
+};
+struct DomFact {
+    int kind;
+    IRValue x;
+    IRValue y;
+    int64_t k;
+    IRValue const_ssa;
+    IROpcode pred_op;
+    IRValue pred_a;
+    IRValue pred_b;
+    int pred_true;
+    int is_unsigned;
+    int edge_blk;
+};typedef struct DomFact DomFact;
+enum { DOM_FACT_MAX = 96 };
+static IROpcode dom_invert_cmp(IROpcode op) {
+    switch (op) {
+    case IR_EQ: return IR_NE;
+    case IR_NE: return IR_EQ;
+    case IR_LT: return IR_GE;
+    case IR_LE: return IR_GT;
+    case IR_GT: return IR_LE;
+    case IR_GE: return IR_LT;
+    default: return op;
+    }
+}
+static IROpcode dom_swap_cmp(IROpcode op) {
+    switch (op) {
+    case IR_EQ: case IR_NE: return op;
+    case IR_LT: return IR_GT;
+    case IR_LE: return IR_GE;
+    case IR_GT: return IR_LT;
+    case IR_GE: return IR_LE;
+    default: return op;
+    }
+}
+static int dom_match_pred(IROpcode cop, IRValue ca, IRValue cb, int cu,
+                          IROpcode pop, IRValue pa, IRValue pb, int pu,
+                          int holds) {
+    if (cu != pu) return -1;
+    if (ca == pa && cb == pb) {
+        if (cop == pop) return holds ? 1 : 0;
+        if (cop == dom_invert_cmp(pop)) return holds ? 0 : 1;
+        return -1;
+    }
+    if (ca == pb && cb == pa) {
+        IROpcode sw = dom_swap_cmp(pop);
+        if (cop == sw) return holds ? 1 : 0;
+        if (cop == dom_invert_cmp(sw)) return holds ? 0 : 1;
+        return -1;
+    }
+    return -1;
+}
+static int dom_ssa_def_dominates(const DomTree *dt, const CFG *cfg,
+                                const int *udef, IRValue v, int blk) {
+    if (v < 0 || udef[v] < 0) return 0;
+    int di = udef[v];
+    for (size_t b = 0; b < cfg->num; b++) {
+        if (di >= (int)cfg->blocks[b].start && di < (int)cfg->blocks[b].end)
+            return domtree_dominates(dt, (int)b, blk);
+    }
+    return 0;
+}
+static void dom_order_equiv(const DomTree *dt, const CFG *cfg, const int *udef,
+                            IRValue *keep, IRValue *repl) {
+    IRValue a = *keep, b = *repl;
+    int da = -1, db = -1;
+    if (a >= 0 && udef[a] >= 0) {
+        int di = udef[a];
+        for (size_t b = 0; b < cfg->num; b++)
+            if (di >= (int)cfg->blocks[b].start && di < (int)cfg->blocks[b].end) {
+                da = (int)b; break;
+            }
+    }
+    if (b >= 0 && udef[b] >= 0) {
+        int di = udef[b];
+        for (size_t bb = 0; bb < cfg->num; bb++)
+            if (di >= (int)cfg->blocks[bb].start && di < (int)cfg->blocks[bb].end) {
+                db = (int)bb; break;
+            }
+    }
+    if (da >= 0 && db >= 0 && da != db) {
+        if (domtree_dominates(dt, da, db)) {
+            *keep = a; *repl = b; return;
+        }
+        if (domtree_dominates(dt, db, da)) {
+            *keep = b; *repl = a; return;
+        }
+    }
+    if (a <= b) { *keep = a; *repl = b; }
+    else { *keep = b; *repl = a; }
+}
+static int dom_blk_is_latch(const CFG *cfg, const DomTree *dt, int blk) {
+    if (!cfg || !dt || blk < 0 || (size_t)blk >= cfg->num) return 0;
+    const CFGBlock *b = &cfg->blocks[blk];
+    for (size_t si = 0; si < b->num_succs; si++) {
+        int s = b->succs[si];
+        if (s >= 0 && (size_t)s < cfg->num && domtree_dominates(dt, s, blk))
+            return 1;
+    }
+    return 0;
+}
+static int dom_val_is_latch_cond(const IRFunction *fn, const CFG *cfg,
+                                const DomTree *dt, IRValue v) {
+    if (!fn || v < 0) return 0;
+    for (size_t bi = 0; bi < cfg->num; bi++) {
+        const CFGBlock *b = &cfg->blocks[bi];
+        if (b->end == 0) continue;
+        const IRInst *term = &fn->insts.data[b->end - 1];
+        if (term->op != IR_CBR || term->a != v) continue;
+        if (dom_blk_is_latch(cfg, dt, (int)bi)) return 1;
+    }
+    return 0;
+}
+static int dom_fold_inst_to_const(IRInst *in, int64_t imm) {
+    if (!in || in->dst < 0) return 0;
+    in->op = IR_CONST;
+    in->a = -1;
+    in->b = -1;
+    in->c = -1;
+    in->d = -1;
+    in->imm = imm;
+    in->is_float = 0;
+    return 1;
+}
+static int dom_apply_facts_inst(IRFunction *fn, IRInst *in, int blk,
+                                const DomFact *facts, int nfacts,
+                                const DomTree *dt, const CFG *cfg,
+                                const int *udef, int nv) {
+    if (!in || in->op == IR_LABEL || in->op == IR_BR) return 0;
+    int changed = 0;
+    if (!in->is_float
+        && (in->op == IR_EQ || in->op == IR_NE || in->op == IR_LT
+            || in->op == IR_LE || in->op == IR_GT || in->op == IR_GE)
+        && in->a >= 0 && in->a < nv && in->b >= 0 && in->b < nv) {
+        for (int fi = 0; fi < nfacts; fi++) {
+            const DomFact *f = &facts[fi];
+            if (!domtree_dominates(dt, f->edge_blk, blk)) continue;
+            if (f->kind == DOMF_PRED) {
+                int m = dom_match_pred(in->op, in->a, in->b, in->is_unsigned,
+                                       f->pred_op, f->pred_a, f->pred_b,
+                                       f->is_unsigned, f->pred_true);
+                if (m >= 0 && !dom_val_is_latch_cond(fn, cfg, dt, in->dst)
+                    && !dom_blk_is_latch(cfg, dt, blk)) {
+                    changed |= dom_fold_inst_to_const(in, m);
+                    break;
+                }
+            } else if (f->kind == DOMF_EQ_CONST || f->kind == DOMF_NE_CONST) {
+                IRValue xv = f->x;
+                int64_t kv = f->k;
+                int eq_holds = (f->kind == DOMF_EQ_CONST);
+                {
+                    int peer = -1;
+                    if (in->a == xv) peer = in->b;
+                    else if (in->b == xv) peer = in->a;
+                    int match = 0;
+                    if (peer >= 0 && f->const_ssa >= 0 && peer == f->const_ssa)
+                        match = 1;
+                    else if (peer >= 0 && udef && udef[peer] >= 0) {
+                        const IRInst *pc = &fn->insts.data[udef[peer]];
+                        if (pc->op == IR_CONST && !pc->is_float && pc->imm == kv)
+                            match = 1;
+                    }
+                    if (match && (in->op == IR_EQ || in->op == IR_NE)
+                        && !dom_val_is_latch_cond(fn, cfg, dt, in->dst)
+                        && !dom_blk_is_latch(cfg, dt, blk)) {
+                        int want = (in->op == IR_EQ) ? (eq_holds ? 1 : 0)
+                                                     : (eq_holds ? 0 : 1);
+                        changed |= dom_fold_inst_to_const(in, want);
+                        break;
+                    }
+                }
+            } else if (f->kind == DOMF_EQ_VAL || f->kind == DOMF_NE_VAL) {
+                int pair = ((in->a == f->x && in->b == f->y)
+                            || (in->a == f->y && in->b == f->x));
+                if (pair && !dom_val_is_latch_cond(fn, cfg, dt, in->dst)
+                    && !dom_blk_is_latch(cfg, dt, blk)) {
+                    int eq_holds = (f->kind == DOMF_EQ_VAL);
+                    if (in->op == IR_EQ) {
+                        changed |= dom_fold_inst_to_const(in, eq_holds ? 1 : 0);
+                        break;
+                    }
+                    if (in->op == IR_NE) {
+                        changed |= dom_fold_inst_to_const(in, eq_holds ? 0 : 1);
+                        break;
+                    }
+                }
+            }
+        }
+        if (changed) return 1;
+    }
+    for (int fi = 0; fi < nfacts; fi++) {
+        const DomFact *f = &facts[fi];
+        if (f->kind != DOMF_EQ_VAL || f->x < 0 || f->y < 0) continue;
+        if (!domtree_dominates(dt, f->edge_blk, blk)) continue;
+        IRValue keep = f->x, repl = f->y;
+        if (in->dst == repl) continue;
+        if (o1_replace_use_val(in, repl, keep)) changed = 1;
+    }
+    (void)fn; (void)cfg; (void)udef;
+    return changed;
+}
+static int dom_push_edge_facts(IRFunction *fn, const CFG *cfg, const DomTree *dt,
+                               const int *def_cnt, const int *udef,
+                               const char *is_const, const int64_t *cval,
+                               int pred_blk, int succ_blk,
+                               DomFact *stack, int *nsp) {
+    int nv = fn->next_value_id;
+    if (pred_blk < 0 || succ_blk < 0) return 0;
+    if (cfg->blocks[succ_blk].num_preds != 1) return 0;
+    const CFGBlock *pb = &cfg->blocks[pred_blk];
+    if (pb->end == 0) return 0;
+    const IRInst *term = &fn->insts.data[pb->end - 1];
+    if (term->op != IR_CBR || term->a < 0 || term->a >= nv) return 0;
+    int tblk = cfg_find_label(cfg, (int)term->imm);
+    int fblk = cfg_find_label(cfg, term->b);
+    if (tblk < 0 || fblk < 0 || tblk == fblk) return 0;
+    if (succ_blk != tblk && succ_blk != fblk) return 0;
+    int taken_true = (succ_blk == tblk);
+    int pushed = 0;
+    int cmp_i = udef[term->a];
+    const IRInst *cmp = (cmp_i >= 0 && (size_t)cmp_i < fn->insts.len)
+                        ? &fn->insts.data[cmp_i] : ((void*)0);
+    if (cmp && !cmp->is_float
+        && (cmp->op == IR_EQ || cmp->op == IR_NE || cmp->op == IR_LT
+            || cmp->op == IR_LE || cmp->op == IR_GT || cmp->op == IR_GE)
+        && cmp->a >= 0 && cmp->a < nv && cmp->b >= 0 && cmp->b < nv
+        && def_cnt[cmp->dst] == 1) {
+        if (*nsp < DOM_FACT_MAX && !dom_blk_is_latch(cfg, dt, succ_blk)) {
+            DomFact *f = &stack[(*nsp)++];
+            runtime.memset(f, 0, sizeof(*f));
+            f->kind = DOMF_PRED;
+            f->pred_op = cmp->op;
+            f->pred_a = cmp->a;
+            f->pred_b = cmp->b;
+            f->pred_true = taken_true;
+            f->is_unsigned = cmp->is_unsigned;
+            f->edge_blk = succ_blk;
+            f->const_ssa = -1;
+            f->x = f->y = -1;
+            pushed++;
+        }
+        int eq_edge = 0, ne_edge = 0;
+        if (cmp->op == IR_EQ) {
+            eq_edge = taken_true;
+            ne_edge = !taken_true;
+        } else if (cmp->op == IR_NE) {
+            ne_edge = taken_true;
+            eq_edge = !taken_true;
+        }
+        if (eq_edge || ne_edge) {
+            IRValue var = -1, cssa = -1;
+            int64_t k = 0;
+            if (is_const[cmp->a] && !is_const[cmp->b] && def_cnt[cmp->b] == 1) {
+                var = cmp->b; cssa = cmp->a; k = cval[cmp->a];
+            } else if (is_const[cmp->b] && !is_const[cmp->a] && def_cnt[cmp->a] == 1) {
+                var = cmp->a; cssa = cmp->b; k = cval[cmp->b];
+            }
+            if (var >= 0 && cssa >= 0 && *nsp < DOM_FACT_MAX) {
+                DomFact *f = &stack[(*nsp)++];
+                runtime.memset(f, 0, sizeof(*f));
+                f->kind = eq_edge ? DOMF_EQ_CONST : DOMF_NE_CONST;
+                f->x = var;
+                f->y = -1;
+                f->k = k;
+                f->const_ssa = cssa;
+                f->edge_blk = succ_blk;
+                f->is_unsigned = cmp->is_unsigned;
+                pushed++;
+            } else if (!is_const[cmp->a] && !is_const[cmp->b]
+                       && def_cnt[cmp->a] == 1 && def_cnt[cmp->b] == 1
+                       && opt_val_width(fn, cmp->a) == opt_val_width(fn, cmp->b)
+                       && !opt_val_float(fn, cmp->a) && !opt_val_float(fn, cmp->b)
+                       && *nsp < DOM_FACT_MAX) {
+                DomFact *f = &stack[(*nsp)++];
+                runtime.memset(f, 0, sizeof(*f));
+                f->kind = eq_edge ? DOMF_EQ_VAL : DOMF_NE_VAL;
+                f->edge_blk = succ_blk;
+                f->const_ssa = -1;
+                f->is_unsigned = cmp->is_unsigned;
+                if (eq_edge) {
+                    IRValue keep = cmp->a, repl = cmp->b;
+                    dom_order_equiv(dt, cfg, udef, &keep, &repl);
+                    f->x = keep;
+                    f->y = repl;
+                } else {
+                    f->x = cmp->a;
+                    f->y = cmp->b;
+                }
+                pushed++;
+            }
+        }
+    } else if (term->a >= 0 && term->a < nv && def_cnt[term->a] == 1
+               && !opt_val_float(fn, term->a) && *nsp < DOM_FACT_MAX) {
+        IRValue xv = term->a;
+        if (!taken_true) {
+            IRValue zssa = -1;
+            int w = opt_val_width(fn, xv);
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *c = &fn->insts.data[i];
+                if (c->op == IR_CONST && !c->is_float && c->imm == 0
+                    && c->width == w && c->dst >= 0 && is_const[c->dst]
+                    && dom_ssa_def_dominates(dt, cfg, udef, c->dst, succ_blk)) {
+                    zssa = c->dst;
+                    break;
+                }
+            }
+            DomFact *f = &stack[(*nsp)++];
+            runtime.memset(f, 0, sizeof(*f));
+            f->kind = DOMF_EQ_CONST;
+            f->x = xv;
+            f->k = 0;
+            f->const_ssa = zssa;
+            f->edge_blk = succ_blk;
+            if (zssa < 0) {
+                f->kind = DOMF_NE_CONST;
+                (*nsp)--;
+            } else {
+                pushed++;
+            }
+        } else if (*nsp < DOM_FACT_MAX) {
+            IRValue zssa = -1;
+            int w = opt_val_width(fn, xv);
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *c = &fn->insts.data[i];
+                if (c->op == IR_CONST && !c->is_float && c->imm == 0
+                    && c->width == w && c->dst >= 0 && is_const[c->dst]
+                    && dom_ssa_def_dominates(dt, cfg, udef, c->dst, succ_blk)) {
+                    zssa = c->dst;
+                    break;
+                }
+            }
+            if (zssa >= 0) {
+                DomFact *f = &stack[(*nsp)++];
+                runtime.memset(f, 0, sizeof(*f));
+                f->kind = DOMF_NE_CONST;
+                f->x = xv;
+                f->k = 0;
+                f->const_ssa = zssa;
+                f->edge_blk = succ_blk;
+                pushed++;
+            }
+        }
+    }
+    (void)cval;
+    return pushed;
+}
+struct DomWalkCtx {
+    IRFunction *fn;
+    CFG *cfg;
+    DomTree *dt;
+    int *def_cnt;
+    int *udef;
+    char *is_const;
+    int64_t *cval;
+    int **children;
+    int *nchild;
+    DomFact *stack;
+    int *nsp;
+    int changed;
+};typedef struct DomWalkCtx DomWalkCtx;
+static void dom_dfs(DomWalkCtx *cx, int blk) {
+    int sp0 = *cx->nsp;
+    if (cx->cfg->blocks[blk].num_preds == 1) {
+        int p = cx->cfg->blocks[blk].preds[0];
+        dom_push_edge_facts(cx->fn, cx->cfg, cx->dt, cx->def_cnt, cx->udef,
+                            cx->is_const, cx->cval, p, blk,
+                            cx->stack, cx->nsp);
+    }
+    int nv = cx->fn->next_value_id;
+    const CFGBlock *b = &cx->cfg->blocks[blk];
+    for (size_t i = b->start; i < b->end; i++) {
+        IRInst *in = &cx->fn->insts.data[i];
+        if (dom_apply_facts_inst(cx->fn, in, blk, cx->stack, *cx->nsp,
+                                 cx->dt, cx->cfg, cx->udef, nv))
+            cx->changed = 1;
+    }
+    for (int ci = 0; ci < cx->nchild[blk]; ci++)
+        dom_dfs(cx, cx->children[blk][ci]);
+    *cx->nsp = sp0;
+}
+static int opt_dom_opts(IRFunction *fn) {
+    if (g_opt_o2_mode) return 0;
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    if (cfg.num == 0) { cfg_free(&cfg); return 0; }
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    size_t nb = cfg.num;
+    int **children = xmalloc(nb * sizeof(int *));
+    int *nchild = xmalloc(nb * sizeof(int));
+    int *cap = xmalloc(nb * sizeof(int));
+    runtime.memset(nchild, 0, nb * sizeof(int));
+    runtime.memset(cap, 0, nb * sizeof(int));
+    for (size_t i = 0; i < nb; i++) children[i] = ((void*)0);
+    for (size_t b = 0; b < nb; b++) {
+        int p = dt.idom[b];
+        if (p < 0 || (size_t)p >= nb) continue;
+        if (nchild[p] >= cap[p]) {
+            cap[p] = cap[p] ? cap[p] * 2 : 4;
+            children[p] = xrealloc(children[p], (size_t)cap[p] * sizeof(int));
+        }
+        children[p][nchild[p]++] = (int)b;
+    }
+    DomFact stack[DOM_FACT_MAX];
+    int nsp = 0;
+    DomWalkCtx cx;
+    cx.fn = fn;
+    cx.cfg = &cfg;
+    cx.dt = &dt;
+    cx.def_cnt = def_cnt;
+    cx.udef = udef;
+    cx.is_const = is_const;
+    cx.cval = cval;
+    cx.children = children;
+    cx.nchild = nchild;
+    cx.stack = stack;
+    cx.nsp = &nsp;
+    cx.changed = 0;
+    int entry = cfg.entry;
+    if (entry >= 0 && (size_t)entry < nb)
+        dom_dfs(&cx, entry);
+    for (size_t i = 0; i < nb; i++) runtime.free(children[i]);
+    runtime.free(children);
+    runtime.free(nchild);
+    runtime.free(cap);
+    runtime.free(def_cnt);
+    runtime.free(udef);
+    runtime.free(is_const);
+    runtime.free(cval);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return cx.changed;
+}
 static int opt_ccp(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
@@ -22724,6 +23171,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_select_xor1(fn))
             scalar_opt_o1(fn);
         if (opt_bit_disjoint_add(fn))
+            scalar_opt_o1(fn);
+        for (int dom = 0; dom < 4 && opt_dom_opts(fn); dom++)
             scalar_opt_o1(fn);
         for (int ccp = 0; ccp < 4 && opt_ccp(fn); ccp++)
             scalar_opt_o1(fn);

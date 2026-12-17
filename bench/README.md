@@ -48,6 +48,7 @@ bench/
     ├── fl_table.c  # fakelua VarTable quick/hash/array part
     ├── fl_closure.c # fakelua VarClosure indirect call + upvalues
     ├── fl_spec.c   # fakelua specialized-table STRINGID switch / memcmp
+    ├── opt_dom_opts.c # dominator-tree condition propagation
     ├── opt_ccp.c # conditional constant propagation
     ├── opt_forwprop.c # forward propagation
     ├── opt_sink.c # code sinking
