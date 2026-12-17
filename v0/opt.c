@@ -4327,6 +4327,273 @@ static void ipa_free_readonly(void) {
     g_ipa_readonly = ((void*)0);
     g_ipa_n_readonly = 0;
 }
+enum {
+    IPA_MR_WRITES_UNKNOWN = 1u,
+    IPA_MR_UNKNOWN_CALL = 2u
+};
+enum { IPA_MR_MAX_WG = 16 };
+struct IpaModrefSum {
+    const char *name;
+    unsigned flags;
+    uint32_t write_param_bits;
+    const char *wgnames[IPA_MR_MAX_WG];
+    int n_wg;
+    int eligible;
+};typedef struct IpaModrefSum IpaModrefSum;
+static IpaModrefSum *g_ipa_modref = ((void*)0);
+static size_t g_ipa_n_modref = 0;
+static IpaModrefSum *ipa_modref_find(const char *name) {
+    if (!name) return ((void*)0);
+    for (size_t i = 0; i < g_ipa_n_modref; i++) {
+        if (g_ipa_modref[i].eligible && g_ipa_modref[i].name
+            && runtime.strcmp(g_ipa_modref[i].name, name) == 0)
+            return &g_ipa_modref[i];
+    }
+    return ((void*)0);
+}
+static void ipa_modref_add_global(IpaModrefSum *s, const char *gname) {
+    if (!s || !gname) return;
+    for (int i = 0; i < s->n_wg; i++)
+        if (runtime.strcmp(s->wgnames[i], gname) == 0) return;
+    if (s->n_wg >= IPA_MR_MAX_WG) {
+        s->flags |= IPA_MR_WRITES_UNKNOWN;
+        return;
+    }
+    s->wgnames[s->n_wg++] = xstrdup(gname);
+}
+static int ipa_modref_param_index(const IRFunction *fn, IRValue param_ssa) {
+    if (!fn || param_ssa < 0) return -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_PARAM) break;
+        if (in->dst == param_ssa) return (int)in->imm;
+    }
+    return -1;
+}
+static void ipa_modref_note_store(IpaModrefSum *s, const IRFunction *fn,
+                                 const int *udef, const char *is_const,
+                                 const int64_t *cval, const IRInst *in) {
+    if (!s || !in) return;
+    if (in->is_volatile) {
+        s->flags |= IPA_MR_WRITES_UNKNOWN;
+        return;
+    }
+    MemKey k;
+    if (in->op == IR_STORE) {
+        runtime.memset(&k, 0, sizeof(k));
+        k.obj_kind = 2;
+        k.base_v = in->a;
+        k.idx_v = -1;
+    } else if (in->op == IR_STORE_PTR) {
+        mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
+    } else {
+        s->flags |= IPA_MR_WRITES_UNKNOWN;
+        return;
+    }
+    if (k.obj_kind == 2 || k.obj_kind == 3) {
+        return;
+    }
+    if (k.obj_kind == 1 && k.gname) {
+        ipa_modref_add_global(s, k.gname);
+        return;
+    }
+    if (k.obj_kind == 4 || k.obj_kind == 5) {
+        int pidx = ipa_modref_param_index(fn, k.base_v);
+        if (pidx >= 0 && pidx < 32) {
+            s->write_param_bits |= (1u << pidx);
+            return;
+        }
+        s->flags |= IPA_MR_WRITES_UNKNOWN;
+        return;
+    }
+    s->flags |= IPA_MR_WRITES_UNKNOWN;
+}
+static void ipa_modref_analyze_body(IpaModrefSum *s, const IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0) return;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ASM || (in->is_volatile
+                                 && (in->op == IR_STORE || in->op == IR_STORE_PTR
+                                     || in->op == IR_LOAD || in->op == IR_LOAD_PTR))) {
+            s->flags |= IPA_MR_WRITES_UNKNOWN;
+            continue;
+        }
+        if (opt_op_vec_store(in->op)) {
+            s->flags |= IPA_MR_WRITES_UNKNOWN;
+            continue;
+        }
+        if (in->op == IR_STORE || in->op == IR_STORE_PTR)
+            ipa_modref_note_store(s, fn, udef, is_const, cval, in);
+    }
+    runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+}
+static void ipa_modref_merge_from(IpaModrefSum *dst, const IpaModrefSum *src) {
+    if (!dst || !src) return;
+    dst->flags |= src->flags;
+    dst->write_param_bits |= src->write_param_bits;
+    for (int i = 0; i < src->n_wg; i++)
+        ipa_modref_add_global(dst, src->wgnames[i]);
+}
+static int ipa_modref_merge_calls(IpaModrefSum *s, const IRFunction *fn,
+                                 const IRModule *ir) {
+    int changed = 0;
+    unsigned old_flags = s->flags;
+    uint32_t old_bits = s->write_param_bits;
+    int old_wg = s->n_wg;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_CALL || in->is_volatile) {
+            if (in->op == IR_CALL && in->is_volatile)
+                s->flags |= IPA_MR_UNKNOWN_CALL;
+            continue;
+        }
+        if (o1_is_pure_bit_builtin(in))
+            continue;
+        if (mem_is_fresh_alloc_call(in) || mem_is_free_call(in))
+            continue;
+        if (in->call_callee >= 0 || !in->call_name) {
+            s->flags |= IPA_MR_UNKNOWN_CALL;
+            continue;
+        }
+        IpaModrefSum *cal = ipa_modref_find(in->call_name);
+        if (!cal) {
+            s->flags |= IPA_MR_UNKNOWN_CALL;
+            continue;
+        }
+        if (cal->write_param_bits)
+            s->flags |= IPA_MR_WRITES_UNKNOWN;
+        unsigned before = s->flags;
+        int before_wg = s->n_wg;
+        ipa_modref_merge_from(s, cal);
+        (void)before; (void)before_wg;
+    }
+    if (s->flags != old_flags || s->write_param_bits != old_bits
+        || s->n_wg != old_wg)
+        changed = 1;
+    return changed;
+}
+static void ipa_compute_modref(const IRModule *ir) {
+    g_ipa_modref = ((void*)0);
+    g_ipa_n_modref = 0;
+    if (!ir || ir->functions.len == 0) return;
+    size_t n = ir->functions.len;
+    g_ipa_modref = xmalloc(n * sizeof(IpaModrefSum));
+    runtime.memset(g_ipa_modref, 0, n * sizeof(IpaModrefSum));
+    g_ipa_n_modref = n;
+    for (size_t i = 0; i < n; i++) {
+        const IRFunction *fn = &ir->functions.data[i];
+        IpaModrefSum *s = &g_ipa_modref[i];
+        s->name = fn->name;
+        if (!fn->name || fn->is_weak || fn->is_naked || fn->needs_apply
+            || fn->needs_apply_args) {
+            s->eligible = 0;
+            s->flags = IPA_MR_WRITES_UNKNOWN | IPA_MR_UNKNOWN_CALL;
+            continue;
+        }
+        s->eligible = 1;
+        ipa_modref_analyze_body(s, fn);
+    }
+    for (int iter = 0; iter < 8; iter++) {
+        int any = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (!g_ipa_modref[i].eligible) continue;
+            if (ipa_modref_merge_calls(&g_ipa_modref[i], &ir->functions.data[i], ir))
+                any = 1;
+        }
+        if (!any) break;
+    }}
+static void ipa_free_modref(void) {
+    if (g_ipa_modref) {
+        for (size_t i = 0; i < g_ipa_n_modref; i++) {
+            for (int g = 0; g < g_ipa_modref[i].n_wg; g++)
+                runtime.free((void *)g_ipa_modref[i].wgnames[g]);
+        }
+    }
+    runtime.free(g_ipa_modref);
+    g_ipa_modref = ((void*)0);
+    g_ipa_n_modref = 0;
+}
+static int ipa_modref_filter_slots(const IRModule *ir, const IRFunction *fn,
+                                  const int *udef, const char *is_const,
+                                  const int64_t *cval, const IRInst *call,
+                                  MemSlot *slots, int *nslots_io,
+                                  size_t call_idx) {
+    if (!call || !call->call_name || call->call_callee >= 0) return 0;
+    IpaModrefSum *s = ipa_modref_find(call->call_name);
+    if (!s || !s->eligible) return 0;
+    if (s->flags & (IPA_MR_WRITES_UNKNOWN | IPA_MR_UNKNOWN_CALL)) return 0;
+    int nslots = *nslots_io;
+    enum { MAX_POST = 16 };
+    MemKey post_stores[MAX_POST];
+    int n_post = 0;
+    for (size_t j = call_idx + 1; j < fn->insts.len && n_post < MAX_POST; j++) {
+        const IRInst *n = &fn->insts.data[j];
+        if (n->op == IR_BR || n->op == IR_CBR || n->op == IR_RETURN
+            || n->op == IR_CALL || n->op == IR_ASM || n->op == IR_LABEL
+            || n->op == IR_BR_TABLE || n->op == IR_JMP_PTR)
+            break;
+        if (n->op != IR_STORE && n->op != IR_STORE_PTR) continue;
+        MemKey pk;
+        if (n->op == IR_STORE) {
+            runtime.memset(&pk, 0, sizeof(pk));
+            pk.obj_kind = 2;
+            pk.base_v = n->a;
+            pk.idx_v = -1;
+        } else {
+            mem_decompose_ptr(fn, udef, is_const, cval, n->a, &pk);
+        }
+        post_stores[n_post++] = pk;
+    }
+    int w2 = 0;
+    for (int si = 0; si < nslots; si++) {
+        MemSlot *sl = &slots[si];
+        if (sl->from_store) continue;
+        if (sl->key.obj_kind != 1 && sl->key.obj_kind != 3) continue;
+        int kill = 0;
+        if (call->call_args) {
+            for (int k = 0; k < call->call_nargs; k++) {
+                if (call->call_args[k] == sl->val) { kill = 1; break; }
+            }
+        }
+        if (kill) continue;
+        if (sl->key.obj_kind == 1 && sl->key.gname) {
+            for (int g = 0; g < s->n_wg; g++) {
+                if (runtime.strcmp(sl->key.gname, s->wgnames[g]) == 0) {
+                    kill = 1;
+                    break;
+                }
+            }
+        }
+        if (!kill && s->write_param_bits && call->call_args) {
+            for (int k = 0; k < call->call_nargs && k < 32; k++) {
+                if (!(s->write_param_bits & (1u << k))) continue;
+                MemKey ak;
+                mem_decompose_ptr(fn, udef, is_const, cval, call->call_args[k], &ak);
+                if (mem_alias(ir, &ak, 8, &sl->key, sl->width) != 0) {
+                    kill = 1;
+                    break;
+                }
+            }
+        }
+        if (!kill) {
+            for (int p = 0; p < n_post; p++) {
+                if (mem_alias(ir, &post_stores[p], 8, &sl->key, sl->width) != 0) {
+                    kill = 1;
+                    break;
+                }
+            }
+        }
+        if (!kill) slots[w2++] = *sl;
+    }
+    *nslots_io = w2;
+    return 1;
+}
 static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_setjmp_or_asm(fn)) return 0;
@@ -4417,8 +4684,14 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                         }
                         nslots = w2;
                         keep_slots = 1;
+                    } else if (ipa_modref_filter_slots(ir, fn, udef, is_const,
+                                                       cval, in, slots,
+                                                       &nslots, i)) {
+                        keep_slots = 1;
                     }
                 }
+                if (keep_slots)
+                    mem_killed = 1;
                 if (!keep_slots) {
                     if (in->op == IR_CALL && !in->is_volatile) {
                         int w2 = 0, dropped = 0;
@@ -22278,6 +22551,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         return;
     }
     ipa_compute_readonly(ir);
+    ipa_compute_modref(ir);
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
         opt_unpin_cgoto_scalars(fn);
@@ -22679,5 +22953,6 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     ra_set_reserve_va_scratch(0);
     ra_set_module(((void*)0));
     ipa_free_readonly();
+    ipa_free_modref();
     ra_set_o1_mode(0);
 }

@@ -3327,6 +3327,323 @@ static void ipa_free_readonly(void) {
     g_ipa_n_readonly = 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* gcc -fipa-modref: per-function memory read/write summaries for     */
+/* same-TU non-weak definitions.  Used by FRE (opt_local_mem) so a    */
+/* direct call only kills caller slots that may alias what the callee */
+/* actually writes.  Unknown/external/indirect calls stay clobbering. */
+/* Non-restrict pointer params remain may-alias (via mem_alias).      */
+/* ------------------------------------------------------------------ */
+enum {
+    IPA_MR_WRITES_UNKNOWN = 1u, /* store we could not classify, asm, volatile */
+    IPA_MR_UNKNOWN_CALL   = 2u  /* call without a usable same-TU summary */
+};
+
+enum { IPA_MR_MAX_WG = 16 };
+
+typedef struct IpaModrefSum {
+    const char *name;           /* IRFunction::name */
+    unsigned flags;
+    uint32_t write_param_bits;  /* params 0..31 whose pointees may be written */
+    const char *wgnames[IPA_MR_MAX_WG];
+    int n_wg;
+    int eligible;               /* 1 = same-TU !weak definition we summarized */
+} IpaModrefSum;
+
+static IpaModrefSum *g_ipa_modref = NULL;
+static size_t g_ipa_n_modref = 0;
+
+static IpaModrefSum *ipa_modref_find(const char *name) {
+    if (!name) return NULL;
+    for (size_t i = 0; i < g_ipa_n_modref; i++) {
+        if (g_ipa_modref[i].eligible && g_ipa_modref[i].name
+            && strcmp(g_ipa_modref[i].name, name) == 0)
+            return &g_ipa_modref[i];
+    }
+    return NULL;
+}
+
+static void ipa_modref_add_global(IpaModrefSum *s, const char *gname) {
+    if (!s || !gname) return;
+    for (int i = 0; i < s->n_wg; i++)
+        if (strcmp(s->wgnames[i], gname) == 0) return;
+    if (s->n_wg >= IPA_MR_MAX_WG) {
+        s->flags |= IPA_MR_WRITES_UNKNOWN;
+        return;
+    }
+    s->wgnames[s->n_wg++] = xstrdup(gname);
+}
+
+/* Map a PARAM SSA (dst) to its formal index (IR_PARAM.imm). */
+static int ipa_modref_param_index(const IRFunction *fn, IRValue param_ssa) {
+    if (!fn || param_ssa < 0) return -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_PARAM) break; /* PARAMs are a leading prefix */
+        if (in->dst == param_ssa) return (int)in->imm;
+    }
+    return -1;
+}
+
+/* Classify one store into the summary.  Callee-local allocas / fresh
+ * heap objects do not affect the caller's pre-call memory. */
+static void ipa_modref_note_store(IpaModrefSum *s, const IRFunction *fn,
+                                 const int *udef, const char *is_const,
+                                 const int64_t *cval, const IRInst *in) {
+    if (!s || !in) return;
+    if (in->is_volatile) {
+        s->flags |= IPA_MR_WRITES_UNKNOWN;
+        return;
+    }
+    MemKey k;
+    if (in->op == IR_STORE) {
+        memset(&k, 0, sizeof(k));
+        k.obj_kind = 2;
+        k.base_v = in->a;
+        k.idx_v = -1;
+    } else if (in->op == IR_STORE_PTR) {
+        mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
+    } else {
+        s->flags |= IPA_MR_WRITES_UNKNOWN;
+        return;
+    }
+    if (k.obj_kind == 2 || k.obj_kind == 3) {
+        /* Local alloca or callee-fresh malloc: invisible to caller. */
+        return;
+    }
+    if (k.obj_kind == 1 && k.gname) {
+        ipa_modref_add_global(s, k.gname);
+        return;
+    }
+    if (k.obj_kind == 4 || k.obj_kind == 5) {
+        int pidx = ipa_modref_param_index(fn, k.base_v);
+        if (pidx >= 0 && pidx < 32) {
+            s->write_param_bits |= (1u << pidx);
+            return;
+        }
+        s->flags |= IPA_MR_WRITES_UNKNOWN;
+        return;
+    }
+    s->flags |= IPA_MR_WRITES_UNKNOWN;
+}
+
+static void ipa_modref_analyze_body(IpaModrefSum *s, const IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0) return;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ASM || (in->is_volatile
+                                 && (in->op == IR_STORE || in->op == IR_STORE_PTR
+                                     || in->op == IR_LOAD || in->op == IR_LOAD_PTR))) {
+            s->flags |= IPA_MR_WRITES_UNKNOWN;
+            continue;
+        }
+        if (opt_op_vec_store(in->op)) {
+            s->flags |= IPA_MR_WRITES_UNKNOWN;
+            continue;
+        }
+        if (in->op == IR_STORE || in->op == IR_STORE_PTR)
+            ipa_modref_note_store(s, fn, udef, is_const, cval, in);
+        /* Calls are merged in the fixed-point pass below. */
+    }
+    free(def_cnt); free(udef); free(is_const); free(cval);
+}
+
+static void ipa_modref_merge_from(IpaModrefSum *dst, const IpaModrefSum *src) {
+    if (!dst || !src) return;
+    dst->flags |= src->flags;
+    dst->write_param_bits |= src->write_param_bits;
+    for (int i = 0; i < src->n_wg; i++)
+        ipa_modref_add_global(dst, src->wgnames[i]);
+}
+
+/* Merge effects of direct calls inside fn.  Returns 1 if summary changed. */
+static int ipa_modref_merge_calls(IpaModrefSum *s, const IRFunction *fn,
+                                 const IRModule *ir) {
+    int changed = 0;
+    unsigned old_flags = s->flags;
+    uint32_t old_bits = s->write_param_bits;
+    int old_wg = s->n_wg;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_CALL || in->is_volatile) {
+            if (in->op == IR_CALL && in->is_volatile)
+                s->flags |= IPA_MR_UNKNOWN_CALL;
+            continue;
+        }
+        if (o1_is_pure_bit_builtin(in))
+            continue;
+        if (mem_is_fresh_alloc_call(in) || mem_is_free_call(in))
+            continue; /* PTA: no write to existing caller-visible memory */
+        if (in->call_callee >= 0 || !in->call_name) {
+            s->flags |= IPA_MR_UNKNOWN_CALL;
+            continue;
+        }
+        IpaModrefSum *cal = ipa_modref_find(in->call_name);
+        if (!cal) {
+            /* External or weak / unsummarized: conservative. */
+            s->flags |= IPA_MR_UNKNOWN_CALL;
+            continue;
+        }
+        /* Same-TU summary: merge write effects.  Param-pointee writes in
+         * the callee are treated as unknown at this merge level (they
+         * depend on how we passed arguments); record as WRITES_UNKNOWN
+         * unless the callee writes nothing through params. */
+        if (cal->write_param_bits)
+            s->flags |= IPA_MR_WRITES_UNKNOWN;
+        unsigned before = s->flags;
+        int before_wg = s->n_wg;
+        ipa_modref_merge_from(s, cal);
+        (void)before; (void)before_wg;
+    }
+    if (s->flags != old_flags || s->write_param_bits != old_bits
+        || s->n_wg != old_wg)
+        changed = 1;
+    return changed;
+}
+
+static void ipa_compute_modref(const IRModule *ir) {
+    g_ipa_modref = NULL;
+    g_ipa_n_modref = 0;
+    if (!ir || ir->functions.len == 0) return;
+    size_t n = ir->functions.len;
+    g_ipa_modref = xmalloc(n * sizeof(IpaModrefSum));
+    memset(g_ipa_modref, 0, n * sizeof(IpaModrefSum));
+    g_ipa_n_modref = n;
+    for (size_t i = 0; i < n; i++) {
+        const IRFunction *fn = &ir->functions.data[i];
+        IpaModrefSum *s = &g_ipa_modref[i];
+        s->name = fn->name;
+        if (!fn->name || fn->is_weak || fn->is_naked || fn->needs_apply
+            || fn->needs_apply_args) {
+            s->eligible = 0;
+            s->flags = IPA_MR_WRITES_UNKNOWN | IPA_MR_UNKNOWN_CALL;
+            continue;
+        }
+        s->eligible = 1;
+        ipa_modref_analyze_body(s, fn);
+    }
+    /* Fixed-point propagation of call effects through same-TU summaries. */
+    for (int iter = 0; iter < 8; iter++) {
+        int any = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (!g_ipa_modref[i].eligible) continue;
+            if (ipa_modref_merge_calls(&g_ipa_modref[i], &ir->functions.data[i], ir))
+                any = 1;
+        }
+        if (!any) break;
+    }}
+
+static void ipa_free_modref(void) {
+    if (g_ipa_modref) {
+        for (size_t i = 0; i < g_ipa_n_modref; i++) {
+            for (int g = 0; g < g_ipa_modref[i].n_wg; g++)
+                free((void *)g_ipa_modref[i].wgnames[g]);
+        }
+    }
+    free(g_ipa_modref);
+    g_ipa_modref = NULL;
+    g_ipa_n_modref = 0;
+}
+
+/* Apply a callee modref summary at a direct call site: drop only slots
+ * that may alias what the callee writes.  Returns 1 if the summary was
+ * precise enough to use (caller should keep remaining slots). */
+static int ipa_modref_filter_slots(const IRModule *ir, const IRFunction *fn,
+                                  const int *udef, const char *is_const,
+                                  const int64_t *cval, const IRInst *call,
+                                  MemSlot *slots, int *nslots_io,
+                                  size_t call_idx) {
+    if (!call || !call->call_name || call->call_callee >= 0) return 0;
+    IpaModrefSum *s = ipa_modref_find(call->call_name);
+    if (!s || !s->eligible) return 0;
+    if (s->flags & (IPA_MR_WRITES_UNKNOWN | IPA_MR_UNKNOWN_CALL)) return 0;
+
+    int nslots = *nslots_io;
+    /* Collect globals (and exact keys) stored later in this block before
+     * the next CF boundary.  The caller often assigns the call's return
+     * into a global/static the callee itself never writes; keeping a
+     * pre-call load-forward across the call then lets FRE replace the
+     * post-assignment field loads with the stale SSA (bitfield_imm_insert). */
+    enum { MAX_POST = 16 };
+    MemKey post_stores[MAX_POST];
+    int n_post = 0;
+    for (size_t j = call_idx + 1; j < fn->insts.len && n_post < MAX_POST; j++) {
+        const IRInst *n = &fn->insts.data[j];
+        if (n->op == IR_BR || n->op == IR_CBR || n->op == IR_RETURN
+            || n->op == IR_CALL || n->op == IR_ASM || n->op == IR_LABEL
+            || n->op == IR_BR_TABLE || n->op == IR_JMP_PTR)
+            break;
+        if (n->op != IR_STORE && n->op != IR_STORE_PTR) continue;
+        MemKey pk;
+        if (n->op == IR_STORE) {
+            memset(&pk, 0, sizeof(pk));
+            pk.obj_kind = 2;
+            pk.base_v = n->a;
+            pk.idx_v = -1;
+        } else {
+            mem_decompose_ptr(fn, udef, is_const, cval, n->a, &pk);
+        }
+        post_stores[n_post++] = pk;
+    }
+
+    /* Retain load-forward slots of globals/heap that the summary does not
+     * write and that are not stored again later in this block. */
+    int w2 = 0;
+    for (int si = 0; si < nslots; si++) {
+        MemSlot *sl = &slots[si];
+        if (sl->from_store) continue;
+        if (sl->key.obj_kind != 1 && sl->key.obj_kind != 3) continue;
+        int kill = 0;
+        /* If this forwarded SSA is also a call argument, the caller may
+         * store the return over the same object; keeping the arg's load
+         * lets later field extracts reuse the pre-call value
+         * (bitfield_imm_insert: t = set_b(t)). */
+        if (call->call_args) {
+            for (int k = 0; k < call->call_nargs; k++) {
+                if (call->call_args[k] == sl->val) { kill = 1; break; }
+            }
+        }
+        if (kill) continue;
+        if (sl->key.obj_kind == 1 && sl->key.gname) {
+            for (int g = 0; g < s->n_wg; g++) {
+                if (strcmp(sl->key.gname, s->wgnames[g]) == 0) {
+                    kill = 1;
+                    break;
+                }
+            }
+        }
+        if (!kill && s->write_param_bits && call->call_args) {
+            for (int k = 0; k < call->call_nargs && k < 32; k++) {
+                if (!(s->write_param_bits & (1u << k))) continue;
+                MemKey ak;
+                mem_decompose_ptr(fn, udef, is_const, cval, call->call_args[k], &ak);
+                if (mem_alias(ir, &ak, 8, &sl->key, sl->width) != 0) {
+                    kill = 1;
+                    break;
+                }
+            }
+        }
+        if (!kill) {
+            for (int p = 0; p < n_post; p++) {
+                if (mem_alias(ir, &post_stores[p], 8, &sl->key, sl->width) != 0) {
+                    kill = 1;
+                    break;
+                }
+            }
+        }
+        if (!kill) slots[w2++] = *sl;
+    }
+    *nslots_io = w2;
+    return 1;
+}
+
+
 static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_setjmp_or_asm(fn)) return 0;
@@ -3449,11 +3766,18 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                         }
                         nslots = w2;
                         keep_slots = 1;
+                    } else if (ipa_modref_filter_slots(ir, fn, udef, is_const,
+                                                       cval, in, slots,
+                                                       &nslots, i)) {
+                        /* gcc -fipa-modref: keep non-clobbered global/heap loads. */
+                        keep_slots = 1;
                     }
-                    /* Real-call slot keep remains limited to inline bit
-                     * builtins and the malloc/free PTA cases above —
-                     * general licm-pure callees still kill (pr68506). */
                 }
+                /* Even when modref keeps selected global/heap slots,
+                 * mark mem_killed so load-phi cannot stitch pre-call
+                 * forwards across the call boundary. */
+                if (keep_slots)
+                    mem_killed = 1;
                 if (!keep_slots) {
                     /* IPA-reference: retain tracked loads of readonly
                      * globals whose address this call does not receive
@@ -23576,6 +23900,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
 
     /* IPA reference analysis: readonly globals for load retention. */
     ipa_compute_readonly(ir);
+    /* IPA modref: same-TU callee memory write summaries for FRE. */
+    ipa_compute_modref(ir);
 
     /* -O1 Phase 1: per-function mem2reg + SROA + scalar cleanup. */
     for (size_t i = 0; i < ir->functions.len; i++) {
@@ -24083,5 +24409,6 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     ra_set_reserve_va_scratch(0);
     ra_set_module(NULL);
     ipa_free_readonly();
+    ipa_free_modref();
     ra_set_o1_mode(0);
 }
