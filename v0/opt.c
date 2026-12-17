@@ -3173,6 +3173,10 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
 static int mem_alias(const IRModule *ir, const MemKey *a, int wa,
                      const MemKey *b, int wb);
 static int ipa_global_readonly(const char *name);
+static int ipa_modref_call_may_clobber(const IRModule *ir, const IRFunction *fn,
+                                      const int *udef, const char *is_const,
+                                      const int64_t *cval, const IRInst *call,
+                                      const MemKey *key, int width);
 static int opt_licm(IRModule *ir, IRFunction *fn) {
     if (fn->next_value_id <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn))
         return 0;
@@ -3473,10 +3477,28 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
                             }
                             MemKey lk;
                             mem_decompose_ptr(fn, udef_l, is_const_l, cval_l, in->a, &lk);
-                            if (loop_has_call
-                                && !(lk.obj_kind == 1 && lk.gname
-                                     && ipa_global_readonly(lk.gname)))
-                                continue;
+                            if (loop_has_call) {
+                                int call_ok = (lk.obj_kind == 1 && lk.gname
+                                               && ipa_global_readonly(lk.gname));
+                                if (!call_ok) {
+                                    call_ok = 1;
+                                    for (size_t cb = 0; cb < nb && call_ok; cb++) {
+                                        if (!in_loop[cb]) continue;
+                                        for (size_t ci = cfg.blocks[cb].start;
+                                             ci < cfg.blocks[cb].end; ci++) {
+                                            const IRInst *c = &fn->insts.data[ci];
+                                            if (c->op != IR_CALL) continue;
+                                            if (ipa_modref_call_may_clobber(
+                                                    ir, fn, udef_l, is_const_l,
+                                                    cval_l, c, &lk, w)) {
+                                                call_ok = 0;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!call_ok) continue;
+                            }
                             if (lk.idx_v >= 0) {
                                 int idx_inv = lk.idx_v < nv
                                     && (!def_in_loop[lk.idx_v] || inv_val[lk.idx_v]);
@@ -4592,6 +4614,49 @@ static int ipa_modref_filter_slots(const IRModule *ir, const IRFunction *fn,
         if (!kill) slots[w2++] = *sl;
     }
     *nslots_io = w2;
+    return 1;
+}
+static int ipa_modref_call_may_clobber(const IRModule *ir, const IRFunction *fn,
+                                      const int *udef, const char *is_const,
+                                      const int64_t *cval, const IRInst *call,
+                                      const MemKey *key, int width) {
+    if (!call || !key) return 1;
+    if (call->is_volatile) return 1;
+    if (o1_is_pure_bit_builtin(call)) return 0;
+    if (mem_is_fresh_alloc_call(call) || mem_is_free_call(call)) return 0;
+    if (call->call_callee >= 0 || !call->call_name) return 1;
+    {
+        const IRFunction *callee = licm_find_fn(ir, call->call_name);
+        if (callee && licm_fn_is_pure(callee)) return 0;
+    }
+    IpaModrefSum *s = ipa_modref_find(call->call_name);
+    if (!s || !s->eligible) return 1;
+    if (s->flags & (IPA_MR_WRITES_UNKNOWN | IPA_MR_UNKNOWN_CALL)) return 1;
+    if (key->obj_kind == 1 && key->gname) {
+        for (int g = 0; g < s->n_wg; g++)
+            if (runtime.strcmp(key->gname, s->wgnames[g]) == 0) return 1;
+    }
+    if (s->write_param_bits && call->call_args) {
+        for (int k = 0; k < call->call_nargs && k < 32; k++) {
+            if (!(s->write_param_bits & (1u << k))) continue;
+            MemKey ak;
+            mem_decompose_ptr(fn, udef, is_const, cval, call->call_args[k], &ak);
+            if (mem_alias(ir, &ak, 8, key, width) != 0) return 1;
+        }
+    }
+    if (key->obj_kind == 2 || key->obj_kind == 3)
+        return 0;
+    if (key->obj_kind == 4 || key->obj_kind == 5) {
+        for (int g = 0; g < s->n_wg; g++) {
+            MemKey gk;
+            runtime.memset(&gk, 0, sizeof(gk));
+            gk.obj_kind = 1;
+            gk.gname = s->wgnames[g];
+            gk.idx_v = -1;
+            if (mem_alias(ir, &gk, 8, key, width) != 0) return 1;
+        }
+        return 0;
+    }
     return 1;
 }
 static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
