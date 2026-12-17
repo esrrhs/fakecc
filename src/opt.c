@@ -5,6 +5,7 @@
 #include "fakecc/common.h"
 #include "fakecc/domtree.h"
 #include "fakecc/predict.h"
+#include "fakecc/pta.h"
 #include "fakecc/ir.h"
 #include "fakecc/mem2reg.h"
 #include "fakecc/scalar_opt.h"
@@ -2545,6 +2546,7 @@ typedef struct NatLoop {
 typedef struct MemKey {
     int obj_kind;     /* 0=arb, 1=GADDR, 2=ALLOCA, 3=malloc, 4=restrict param, 5=ptr param */
     IRValue base_v;   /* base SSA or alloca id (unused for kind 1) */
+    IRValue ptr_v;    /* original pointer SSA passed to mem_decompose_ptr (-1 if direct alloca/synthetic) */
     const char *gname;/* global name for kind 1 */
     IRValue idx_v;    /* optional index SSA (-1 if none) */
     int64_t idx_scale;/* byte scale of idx_v */
@@ -2555,13 +2557,18 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
                               IRValue ptr, MemKey *out);
 static int mem_alias(const IRModule *ir, const MemKey *a, int wa,
                      const MemKey *b, int wb);
+static int mem_alias_pta(const IRModule *ir, const PtaResult *pta,
+                         const MemKey *a, int wa, const MemKey *b, int wb);
+static int opt_pta_callee_query(void *ctx, const char *name, PtaCalleeInfo *out);
 
 static int ipa_global_readonly(const char *name);
 static int ipa_modref_call_may_clobber(const IRModule *ir, const IRFunction *fn,
+                                      const PtaResult *pta,
                                       const int *udef, const char *is_const,
                                       const int64_t *cval, const IRInst *call,
                                       const MemKey *key, int width);
 static int ipa_modref_call_may_read(const IRModule *ir, const IRFunction *fn,
+                                    const PtaResult *pta,
                                     const int *udef, const char *is_const,
                                     const int64_t *cval, const IRInst *call,
                                     const MemKey *key, int width);
@@ -2652,6 +2659,8 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
         char *is_const_l = xmalloc((size_t)nv);
         int64_t *cval_l = xmalloc((size_t)nv * sizeof(int64_t));
         opt_build_def_counts(fn, def_cnt, udef_l, is_const_l, cval_l);
+        PtaResult pta;
+        pta_build(&pta, ir, fn, opt_pta_callee_query, (void *)ir);
 
         int pass_changed = 0;
         for (int li = 0; li < nloops; li++) {
@@ -2923,7 +2932,7 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
                                             const IRInst *c = &fn->insts.data[ci];
                                             if (c->op != IR_CALL) continue;
                                             if (ipa_modref_call_may_clobber(
-                                                    ir, fn, udef_l, is_const_l,
+                                                    ir, fn, &pta, udef_l, is_const_l,
                                                     cval_l, c, &lk, w)) {
                                                 call_ok = 0;
                                                 break;
@@ -2933,7 +2942,8 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
                                 }
                                 if (!call_ok) continue;
                             }
-                            /* Fixed alloca slot, or a scalar global.  Indexed
+                            /* Fixed alloca slot, or a scalar global (or PTA-proven
+                             * alloca/global-only pointer with zero offset).  Indexed
                              * addresses change every trip -- unless the
                              * index itself is loop-invariant and the
                              * global is provably readonly module-wide
@@ -2948,7 +2958,9 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
                                       && ipa_global_readonly(lk.gname)))
                                     continue;
                             }
-                            if (lk.obj_kind != 2 && lk.obj_kind != 1)
+                            if (lk.obj_kind != 2 && lk.obj_kind != 1
+                                && !(lk.idx_v < 0 && lk.off == 0
+                                     && pta_points_only_nontrap(&pta, lk.ptr_v)))
                                 continue;
                             int aliased = 0;
                             for (size_t sb = 0; sb < nb && !aliased; sb++) {
@@ -2969,12 +2981,13 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
                                         memset(&sk, 0, sizeof(sk));
                                         sk.obj_kind = 2;
                                         sk.base_v = st->a;
+                                        sk.ptr_v = -1;
                                         sk.idx_v = -1;
                                     } else {
                                         mem_decompose_ptr(fn, udef_l, is_const_l, cval_l,
                                                           st->a, &sk);
                                     }
-                                    if (mem_alias(ir, &lk, w, &sk, sw) != 0) {
+                                    if (mem_alias_pta(ir, &pta, &lk, w, &sk, sw) != 0) {
                                         aliased = 1;
                                         break;
                                     }
@@ -3097,6 +3110,7 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
             if (pass_changed) break; /* CFG offsets shifted; rebuild next pass */
         }
 
+        pta_free(&pta);
         free(def_cnt);
         free(udef_l);
         free(is_const_l);
@@ -3593,6 +3607,7 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
     memset(out, 0, sizeof(*out));
     out->obj_kind = 0;
     out->base_v = ptr;
+    out->ptr_v = ptr;
     out->idx_v = -1;
     out->idx_scale = 0;
     out->off = 0;
@@ -3788,6 +3803,18 @@ static int mem_alias(const IRModule *ir, const MemKey *a, int wa,
     if (a->obj_kind == 4 && b->obj_kind == 4 && a->base_v != b->base_v)
         return 0;
     return 1;
+}
+
+static int mem_alias_pta(const IRModule *ir, const PtaResult *pta,
+                         const MemKey *a, int wa, const MemKey *b, int wb) {
+    int r = mem_alias(ir, a, wa, b, wb);
+    if (r == 1 && pta && pta->valid) {
+        if (!pta_may_alias_mem(pta,
+                               a->obj_kind, a->base_v, a->gname, a->ptr_v,
+                               b->obj_kind, b->base_v, b->gname, b->ptr_v))
+            return 0;
+    }
+    return r;
 }
 
 static int licm_fn_is_pure(const IRFunction *callee);
@@ -4406,6 +4433,43 @@ static void ipa_compute_modref(const IRModule *ir) {
     }
 }
 
+static int opt_pta_callee_query(void *ctx, const char *name, PtaCalleeInfo *out) {
+    const IRModule *ir = (const IRModule *)ctx;
+    if (!name || !out) return 0;
+    memset(out, 0, sizeof(*out));
+    const IRFunction *callee = ir ? licm_find_fn(ir, name) : NULL;
+    IpaModrefSum *s = ipa_modref_find(name);
+    if (callee && licm_fn_is_pure(callee)) {
+        out->is_pure = 1;
+        out->no_escape = 1;
+        out->reads_unknown = (s && s->eligible) ? ((s->flags & (IPA_MR_READS_UNKNOWN | IPA_MR_UNKNOWN_CALL)) != 0) : 1;
+        out->read_param_bits = (s && s->eligible) ? s->read_param_bits : ~0u;
+        if (s && (s->pc_flags & IPA_PC_CONST)) out->is_const = 1;
+        return 1;
+    }
+    if (!s || !s->eligible) return 0;
+    if (s->pc_flags & IPA_PC_CONST) {
+        out->is_const = 1;
+        out->is_pure = 1;
+        out->no_escape = 1;
+        return 1;
+    }
+    if (s->pc_flags & IPA_PC_PURE) {
+        out->is_pure = 1;
+        out->no_escape = 1;
+        out->read_param_bits = s->read_param_bits;
+        out->reads_unknown = (s->flags & (IPA_MR_READS_UNKNOWN | IPA_MR_UNKNOWN_CALL)) != 0;
+        return 1;
+    }
+    out->write_param_bits = s->write_param_bits;
+    out->read_param_bits = s->read_param_bits;
+    out->writes_unknown = (s->flags & (IPA_MR_WRITES_UNKNOWN | IPA_MR_UNKNOWN_CALL)) != 0;
+    out->reads_unknown = (s->flags & (IPA_MR_READS_UNKNOWN | IPA_MR_UNKNOWN_CALL)) != 0;
+    if (!out->writes_unknown && s->n_wg == 0 && s->write_param_bits == 0)
+        out->no_escape = 1;
+    return 1;
+}
+
 static void ipa_free_modref(void) {
     if (g_ipa_modref) {
         for (size_t i = 0; i < g_ipa_n_modref; i++) {
@@ -4429,6 +4493,7 @@ static void ipa_free_modref(void) {
  * - Retain load-forward slots the callee does not clobber.
  * Returns 1 if the summary was precise enough to use. */
 static int ipa_modref_filter_slots(const IRModule *ir, const IRFunction *fn,
+                                  const PtaResult *pta,
                                   const int *udef, const char *is_const,
                                   const int64_t *cval, const IRInst *call,
                                   MemSlot *slots, int *nslots_io,
@@ -4461,6 +4526,7 @@ static int ipa_modref_filter_slots(const IRModule *ir, const IRFunction *fn,
             memset(&pk, 0, sizeof(pk));
             pk.obj_kind = 2;
             pk.base_v = n->a;
+            pk.ptr_v = -1;
             pk.idx_v = -1;
         } else {
             mem_decompose_ptr(fn, udef, is_const, cval, n->a, &pk);
@@ -4471,7 +4537,7 @@ static int ipa_modref_filter_slots(const IRModule *ir, const IRFunction *fn,
     int w2 = 0;
     for (int si = 0; si < nslots; si++) {
         MemSlot sl = slots[si];
-        if (ipa_modref_call_may_clobber(ir, fn, udef, is_const, cval, call,
+        if (ipa_modref_call_may_clobber(ir, fn, pta, udef, is_const, cval, call,
                                         &sl.key, sl.width))
             continue;
 
@@ -4480,10 +4546,7 @@ static int ipa_modref_filter_slots(const IRModule *ir, const IRFunction *fn,
              * so a later full overwrite can still DSE them.  Poison val
              * so load-forward/load-phi never consume a cross-call store
              * RHS (Bug A: opt_val_width(-1) -> bogus IR_COPY). */
-            if (ipa_modref_call_may_clobber(ir, fn, udef, is_const, cval,
-                                            call, &sl.key, sl.width))
-                continue;
-            if (ipa_modref_call_may_read(ir, fn, udef, is_const, cval, call,
+            if (ipa_modref_call_may_read(ir, fn, pta, udef, is_const, cval, call,
                                          &sl.key, sl.width))
                 sl.was_read = 1;
             sl.val = -1;
@@ -4504,7 +4567,7 @@ static int ipa_modref_filter_slots(const IRModule *ir, const IRFunction *fn,
         }
         if (!kill) {
             for (int p = 0; p < n_post; p++) {
-                if (mem_alias(ir, &post_stores[p], 8, &sl.key, sl.width) != 0) {
+                if (mem_alias_pta(ir, pta, &post_stores[p], 8, &sl.key, sl.width) != 0) {
                     kill = 1;
                     break;
                 }
@@ -4520,12 +4583,16 @@ static int ipa_modref_filter_slots(const IRModule *ir, const IRFunction *fn,
  * Unknown/external/indirect calls clobber; non-restrict pointers still
  * go through mem_alias; same-TU summaries only drop proven non-aliases. */
 static int ipa_modref_call_may_clobber(const IRModule *ir, const IRFunction *fn,
+                                      const PtaResult *pta,
                                       const int *udef, const char *is_const,
                                       const int64_t *cval, const IRInst *call,
                                       const MemKey *key, int width) {
     if (!call || !key) return 1;
     if (call->is_volatile) return 1;
     if (o1_is_pure_bit_builtin(call)) return 0;
+    if (pta && pta->valid && !pta_call_may_clobber(pta, ir, call,
+            key->obj_kind, key->base_v, key->gname, key->ptr_v))
+        return 0;
     if (mem_is_fresh_alloc_call(call) || mem_is_free_call(call)) return 0;
     if (call->call_callee >= 0 || !call->call_name) return 1;
 
@@ -4543,7 +4610,7 @@ static int ipa_modref_call_may_clobber(const IRModule *ir, const IRFunction *fn,
             if (!(s->write_param_bits & (1u << k))) continue;
             MemKey ak;
             mem_decompose_ptr(fn, udef, is_const, cval, call->call_args[k], &ak);
-            if (mem_alias(ir, &ak, 8, key, width) != 0) return 1;
+            if (mem_alias_pta(ir, pta, &ak, 8, key, width) != 0) return 1;
         }
     }
     if (key->obj_kind == 1 && key->gname) {
@@ -4560,8 +4627,9 @@ static int ipa_modref_call_may_clobber(const IRModule *ir, const IRFunction *fn,
             memset(&gk, 0, sizeof(gk));
             gk.obj_kind = 1;
             gk.gname = s->wgnames[g];
+            gk.ptr_v = -1;
             gk.idx_v = -1;
-            if (mem_alias(ir, &gk, 8, key, width) != 0) return 1;
+            if (mem_alias_pta(ir, pta, &gk, 8, key, width) != 0) return 1;
         }
         return 0;
     }
@@ -4572,12 +4640,16 @@ static int ipa_modref_call_may_clobber(const IRModule *ir, const IRFunction *fn,
  * Symmetric to ipa_modref_call_may_clobber.  Used by DSE so a pending
  * store is only marked observed when the callee may actually read it. */
 static int ipa_modref_call_may_read(const IRModule *ir, const IRFunction *fn,
+                                   const PtaResult *pta,
                                    const int *udef, const char *is_const,
                                    const int64_t *cval, const IRInst *call,
                                    const MemKey *key, int width) {
     if (!call || !key) return 1;
     if (call->is_volatile) return 1;
     if (o1_is_pure_bit_builtin(call)) return 0;
+    if (pta && pta->valid && !pta_call_may_read(pta, ir, call,
+            key->obj_kind, key->base_v, key->gname, key->ptr_v))
+        return 0;
     if (mem_is_fresh_alloc_call(call) || mem_is_free_call(call)) return 0;
     if (call->call_callee >= 0 || !call->call_name) return 1;
 
@@ -4594,7 +4666,7 @@ static int ipa_modref_call_may_read(const IRModule *ir, const IRFunction *fn,
             if (!(s->read_param_bits & (1u << k))) continue;
             MemKey ak;
             mem_decompose_ptr(fn, udef, is_const, cval, call->call_args[k], &ak);
-            if (mem_alias(ir, &ak, 8, key, width) != 0) return 1;
+            if (mem_alias_pta(ir, pta, &ak, 8, key, width) != 0) return 1;
         }
     }
     if (key->obj_kind == 1 && key->gname) {
@@ -4611,8 +4683,9 @@ static int ipa_modref_call_may_read(const IRModule *ir, const IRFunction *fn,
             memset(&gk, 0, sizeof(gk));
             gk.obj_kind = 1;
             gk.gname = s->rgnames[g];
+            gk.ptr_v = -1;
             gk.idx_v = -1;
-            if (mem_alias(ir, &gk, 8, key, width) != 0) return 1;
+            if (mem_alias_pta(ir, pta, &gk, 8, key, width) != 0) return 1;
         }
         return 0;
     }
@@ -4632,6 +4705,8 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
     char *is_const = xmalloc((size_t)nv);
     int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
     opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    PtaResult pta;
+    pta_build(&pta, ir, fn, opt_pta_callee_query, (void *)ir);
 
     char *dead_inst = xmalloc(fn->insts.len);
     memset(dead_inst, 0, fn->insts.len);
@@ -4737,13 +4812,13 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                         int fw = 8;
                         int w2 = 0;
                         for (int s2 = 0; s2 < nslots; s2++) {
-                            if (mem_alias(ir, &fk, fw, &slots[s2].key,
-                                          slots[s2].width) == 0)
+                            if (mem_alias_pta(ir, &pta, &fk, fw, &slots[s2].key,
+                                              slots[s2].width) == 0)
                                 slots[w2++] = slots[s2];
                         }
                         nslots = w2;
                         keep_slots = 1;
-                    } else if (ipa_modref_filter_slots(ir, fn, udef, is_const,
+                    } else if (ipa_modref_filter_slots(ir, fn, &pta, udef, is_const,
                                                        cval, in, slots,
                                                        &nslots, i)) {
                         /* gcc -fipa-modref: keep non-clobbered global/heap loads. */
@@ -4788,6 +4863,29 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                                         keep = 0;
                                 }
                             }
+                            if (!keep && pta.valid
+                                && !pta_call_may_clobber(&pta, ir, in,
+                                        sl->key.obj_kind, sl->key.base_v,
+                                        sl->key.gname, sl->key.ptr_v)) {
+                                if (sl->from_store) {
+                                    if (pta_call_may_read(&pta, ir, in,
+                                            sl->key.obj_kind, sl->key.base_v,
+                                            sl->key.gname, sl->key.ptr_v))
+                                        sl->was_read = 1;
+                                    sl->val = -1;
+                                    keep = 1;
+                                } else if (sl->key.obj_kind == 3) {
+                                    int arg_used = 0;
+                                    if (in->call_args) {
+                                        for (int k = 0; k < in->call_nargs; k++) {
+                                            if (in->call_args[k] == sl->val) {
+                                                arg_used = 1; break;
+                                            }
+                                        }
+                                    }
+                                    if (!arg_used) keep = 1;
+                                }
+                            }
                             if (keep) slots[w2++] = *sl;
                             else dropped = 1;
                         }
@@ -4821,6 +4919,7 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                 if (in->op == IR_LOAD) {
                     k.obj_kind = 2;
                     k.base_v = in->a;
+                    k.ptr_v = -1;
                     k.gname = NULL;
                     k.off = 0;
                     k.idx_v = -1;
@@ -4831,7 +4930,7 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
 
                 int hit = -1;
                 for (int s = 0; s < nslots; s++) {
-                    int al = mem_alias(ir, &k, w, &slots[s].key, slots[s].width);
+                    int al = mem_alias_pta(ir, &pta, &k, w, &slots[s].key, slots[s].width);
                     if (al == 2 && slots[s].is_float == (isf ? 1 : 0)) {
                         /* val < 0: DSE-only poisoned slot across a call —
                          * observe for dead-store, never load-forward. */
@@ -4876,8 +4975,8 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                     if (ready) {
                         for (int s = 0; s < end_nslots[p0]; s++) {
                             if (end_slots[p0][s].val < 0) continue;
-                            if (mem_alias(ir, &k, w, &end_slots[p0][s].key,
-                                          end_slots[p0][s].width) == 2
+                            if (mem_alias_pta(ir, &pta, &k, w, &end_slots[p0][s].key,
+                                              end_slots[p0][s].width) == 2
                                 && end_slots[p0][s].is_float == (isf ? 1 : 0)
                                 && opt_val_width(fn, end_slots[p0][s].val) == w
                                 && opt_val_float(fn, end_slots[p0][s].val) == isf)
@@ -4885,8 +4984,8 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                         }
                         for (int s = 0; s < end_nslots[p1]; s++) {
                             if (end_slots[p1][s].val < 0) continue;
-                            if (mem_alias(ir, &k, w, &end_slots[p1][s].key,
-                                          end_slots[p1][s].width) == 2
+                            if (mem_alias_pta(ir, &pta, &k, w, &end_slots[p1][s].key,
+                                              end_slots[p1][s].width) == 2
                                 && end_slots[p1][s].is_float == (isf ? 1 : 0)
                                 && opt_val_width(fn, end_slots[p1][s].val) == w
                                 && opt_val_float(fn, end_slots[p1][s].val) == isf)
@@ -4984,6 +5083,7 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                 if (in->op == IR_STORE) {
                     k.obj_kind = 2;
                     k.base_v = in->a;
+                    k.ptr_v = -1;
                     k.gname = NULL;
                     k.off = 0;
                     k.idx_v = -1;
@@ -4994,7 +5094,7 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
 
                 int nw = 0;
                 for (int s = 0; s < nslots; s++) {
-                    int al = mem_alias(ir, &k, w, &slots[s].key, slots[s].width);
+                    int al = mem_alias_pta(ir, &pta, &k, w, &slots[s].key, slots[s].width);
                     if (al == 0) {
                         slots[nw++] = slots[s];
                     } else if (al == 2 && slots[s].from_store
@@ -5105,6 +5205,7 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
         fn->insts.len = w;
     }
 
+    pta_free(&pta);
     free(dead_inst);
     free(def_cnt);
     free(udef);
@@ -5154,6 +5255,7 @@ static void agg_key_of_access(const IRFunction *fn, const int *udef,
         memset(out, 0, sizeof(*out));
         out->obj_kind = 2;
         out->base_v = in->a;
+        out->ptr_v = -1;
         out->idx_v = -1;
         out->idx_scale = 0;
         out->off = 0;
@@ -6934,6 +7036,12 @@ static int licm_callee_load_keys(const IRFunction *callee, const IRFunction *cal
             keys[(*nkeys)++] = ak;
         } else if (lk.obj_kind == 1) {
             if (*nkeys >= max_keys) { ok = 0; break; }
+            lk.base_v = -1;
+            lk.ptr_v = -1;
+            if (lk.idx_v >= 0) {
+                lk.idx_v = -1;
+                lk.off = 0;
+            }
             keys[(*nkeys)++] = lk;
         } else {
             ok = 0;
@@ -6944,6 +7052,7 @@ static int licm_callee_load_keys(const IRFunction *callee, const IRFunction *cal
 }
 
 static int licm_loop_writes_keys(const IRModule *ir, const IRFunction *fn,
+                                 const PtaResult *pta,
                                  const CFG *cfg, const char *in_loop,
                                  const int *udef, const char *is_const,
                                  const int64_t *cval,
@@ -6955,13 +7064,22 @@ static int licm_loop_writes_keys(const IRModule *ir, const IRFunction *fn,
         for (size_t ii = cfg->blocks[bi].start; ii < cfg->blocks[bi].end; ii++) {
             if (ii == skip_call_idx) continue;
             const IRInst *in = &fn->insts.data[ii];
-            if (in->op == IR_CALL || in->op == IR_ASM) return 1;
+            if (in->op == IR_ASM) return 1;
+            if (in->op == IR_CALL) {
+                for (int k = 0; k < nkeys; k++) {
+                    if (ipa_modref_call_may_clobber(ir, fn, pta, udef, is_const,
+                                                    cval, in, &keys[k], 8))
+                        return 1;
+                }
+                continue;
+            }
             if (in->op != IR_STORE_PTR && in->op != IR_STORE) continue;
             MemKey sk;
             if (in->op == IR_STORE) {
                 memset(&sk, 0, sizeof(sk));
                 sk.obj_kind = 2;
                 sk.base_v = in->a;
+                sk.ptr_v = -1;
                 sk.idx_v = -1;
             } else {
                 mem_decompose_ptr(fn, udef, is_const, cval, in->a, &sk);
@@ -6969,7 +7087,7 @@ static int licm_loop_writes_keys(const IRModule *ir, const IRFunction *fn,
             int sw = in->width > 0 ? in->width : 8;
             for (int k = 0; k < nkeys; k++) {
                 int kw = 8;
-                if (mem_alias(ir, &sk, sw, &keys[k], kw) != 0)
+                if (mem_alias_pta(ir, pta, &sk, sw, &keys[k], kw) != 0)
                     return 1;
             }
         }
@@ -7148,8 +7266,12 @@ static int opt_licm_pure_call(IRModule *ir, IRFunction *fn) {
                         free(need_hoist);
                         continue;
                     }
-                    if (licm_loop_writes_keys(ir, fn, &cfg, in_loop, udef,
-                                              is_const, cval, keys, nkeys, ii)) {
+                    PtaResult pta;
+                    pta_build(&pta, ir, fn, opt_pta_callee_query, (void *)ir);
+                    int lwk = licm_loop_writes_keys(ir, fn, &pta, &cfg, in_loop,
+                                                    udef, is_const, cval, keys, nkeys, ii);
+                    pta_free(&pta);
+                    if (lwk) {
                         free(need_hoist);
                         continue;
                     }
@@ -16435,6 +16557,8 @@ static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
     char *is_const = xmalloc((size_t)nv);
     int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
     opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    PtaResult pta;
+    pta_build(&pta, ir, fn, opt_pta_callee_query, (void *)ir);
 
     int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
     for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
@@ -16598,9 +16722,14 @@ static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
                         continue;
                     }
                     if (op == IR_CALL) {
-                        /* Inline bit builtins do not touch memory; a real
-                         * call may, so it still blocks sinking. */
-                        if (!o1_is_pure_bit_builtin(ot))
+                        /* Inline bit builtins do not touch memory; ask
+                         * IPA modref + PTA whether the call may read or
+                         * write the sunk store's location. */
+                        if (!o1_is_pure_bit_builtin(ot)
+                            && (ipa_modref_call_may_clobber(ir, fn, &pta, udef,
+                                    is_const, cval, ot, &sk, sw)
+                                || ipa_modref_call_may_read(ir, fn, &pta, udef,
+                                    is_const, cval, ot, &sk, sw)))
                             conflict = 1;
                         continue;
                     }
@@ -16611,16 +16740,22 @@ static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
                         ? ot->a : ((op == IR_LOAD || op == IR_LOAD_PTR)
                                    ? ot->a : -1);
                     if (op == IR_LOAD || op == IR_STORE) {
-                        /* Legacy LOAD/STORE use different operand shape;
-                         * treat conservatively as conflicting. */
-                        conflict = 1;
+                        MemKey ok;
+                        memset(&ok, 0, sizeof(ok));
+                        ok.obj_kind = 2;
+                        ok.base_v = ot->a;
+                        ok.ptr_v = -1;
+                        ok.idx_v = -1;
+                        int ow = ot->width > 0 ? ot->width : 8;
+                        if (mem_alias_pta(ir, &pta, &sk, sw, &ok, ow) != 0)
+                            conflict = 1;
                         continue;
                     }
                     if (oaddr < 0) { conflict = 1; continue; }
                     MemKey ok;
                     mem_decompose_ptr(fn, udef, is_const, cval, oaddr, &ok);
                     int ow = ot->width > 0 ? ot->width : 8;
-                    if (mem_alias(ir, &sk, sw, &ok, ow) != 0)
+                    if (mem_alias_pta(ir, &pta, &sk, sw, &ok, ow) != 0)
                         conflict = 1;
                 }
                 if (conflict) continue;
@@ -16827,6 +16962,7 @@ static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
         }
     }
 
+    pta_free(&pta);
     free(inst_blk);
     free(def_cnt); free(udef); free(is_const); free(cval);
     domtree_free(&dt);

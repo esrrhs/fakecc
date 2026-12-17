@@ -63,6 +63,7 @@ add_library(fakecc_core
     src/cfg.c
     src/domtree.c
     src/predict.c
+    src/pta.c
     src/mem2reg.c
     src/scalar_opt.c
     src/regalloc.c
