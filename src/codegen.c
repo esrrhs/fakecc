@@ -685,11 +685,40 @@ static size_t emit_add_rip(Buffer *b, int dst) {
     return patch;
 }
 
+/* ---- rel8 relaxation bookkeeping (filled during fn emit) ---------- */
+typedef struct {
+    size_t patch_off;
+    size_t target_off;
+} RelLocal;
+
+static RelLocal *g_rel_locals;
+static size_t g_n_rel_locals, g_cap_rel_locals;
+static int g_track_rel_locals;
+
+static void rel_locals_clear(void) {
+    free(g_rel_locals);
+    g_rel_locals = NULL;
+    g_n_rel_locals = g_cap_rel_locals = 0;
+}
+
+static void rel_local_note(size_t patch_off, size_t target_off) {
+    if (!g_track_rel_locals) return;
+    if (g_n_rel_locals >= g_cap_rel_locals) {
+        g_cap_rel_locals = g_cap_rel_locals ? g_cap_rel_locals * 2 : 16;
+        g_rel_locals = xrealloc(g_rel_locals,
+                                g_cap_rel_locals * sizeof(RelLocal));
+    }
+    g_rel_locals[g_n_rel_locals].patch_off = patch_off;
+    g_rel_locals[g_n_rel_locals].target_off = target_off;
+    g_n_rel_locals++;
+}
+
 /* Patch a rel32 at `patch_off` to jump to `target_off`.  The rel32 is relative
  * to the byte after the 4-byte field (i.e. patch_off+4). */
 static void patch_rel32(Buffer *b, size_t patch_off, size_t target_off) {
     int32_t rel = (int32_t)((int64_t)target_off - (int64_t)(patch_off + 4));
     memcpy(b->data + patch_off, &rel, 4);
+    rel_local_note(patch_off, target_off);
 }
 
 /* test %r, %r  →  REX 85 [ModRM: reg=r, rm=r, mod=11] — sets ZF if r == 0 */
@@ -1240,6 +1269,9 @@ static size_t emit_jcc_rel32(Buffer *b, uint8_t cc_opcode) {
 /* Backward short jumps when the target is already placed (gcc -O0).
  * cc_opcode is the near form (0x80|cc).  Returns 1 if a short insn was emitted. */
 static int emit_jmp_short_to(Buffer *b, size_t target) {
+    /* Under -O1, always emit long form so the end-of-function rel8
+     * relaxation owns every internal branch (layout may still change). */
+    if (g_codegen_o1_mode) return 0;
     size_t after = b->len + 2;
     int64_t rel = (int64_t)target - (int64_t)after;
     if (rel < -128 || rel > 127) return 0;
@@ -1249,6 +1281,7 @@ static int emit_jmp_short_to(Buffer *b, size_t target) {
 }
 
 static int emit_jcc_short_to(Buffer *b, uint8_t cc_opcode, size_t target) {
+    if (g_codegen_o1_mode) return 0;
     size_t after = b->len + 2;
     int64_t rel = (int64_t)target - (int64_t)after;
     if (rel < -128 || rel > 127) return 0;
@@ -5000,6 +5033,7 @@ typedef struct {
     char  *fn_name;       /* xstrdup'd function name */
 } FnAddrPatch;
 
+
 /* An IR_DBG_VALUE marker seen at code offset `pc`: from there on, source
  * variable `var` (index into fn->dbg_vars) lives wherever SSA value `value`
  * was allocated.  `value` is -1 once the definition has been optimized away. */
@@ -5012,6 +5046,467 @@ typedef struct {
     int64_t const_imm;
     int    rsp_delta; /* curr_rsp_delta at pc (omit-fp fbreg conversion) */
 } DbgObs;
+
+/* ---- Branch relaxation (gas/LLVM-MC style multi-pass rel8) -------- */
+/* Shrink internal jcc/jmp rel32 to rel8 when the final layout permits.
+ * Pads (16-byte loop-header NOPs) keep their emitted lengths during the
+ * branch fixed-point (avoids align/short oscillation); a final verify
+ * pass expands any short whose disp left the rel8 window.  Functions
+ * with IR_ASM are skipped (opaque machine bytes).
+ *
+ * Complexity: O(rounds * (nbranches + fn_size)) with rounds <= 64. */
+
+typedef struct {
+    size_t insn_off;
+    size_t old_len;
+    int is_jcc;
+    uint8_t cc;
+    size_t target;
+    int make_short;
+    int patch_idx;
+} RelBr;
+
+typedef struct {
+    size_t old_at;
+    int old_len;
+    int label;
+} RelPad;
+
+typedef struct {
+    size_t old_at;
+    size_t old_len;
+    size_t new_len;
+    int kind;
+    size_t idx;
+} RelSpan;
+
+static int rel_span_cmp(const void *a, const void *b) {
+    const RelSpan *x = (const RelSpan *)a, *y = (const RelSpan *)b;
+    if (x->old_at < y->old_at) return -1;
+    if (x->old_at > y->old_at) return 1;
+    if (x->kind != y->kind) return x->kind == 1 ? -1 : 1;
+    return 0;
+}
+
+static size_t rel_compute_remap(size_t fn_start, size_t fn_end,
+                                const RelBr *brs, size_t nbrs,
+                                const RelPad *pads, size_t npads,
+                                size_t *remap) {
+    size_t old_size = fn_end - fn_start;
+    size_t nsp = nbrs + npads;
+    RelSpan *sp = nsp ? xmalloc(nsp * sizeof(RelSpan)) : NULL;
+    size_t ns = 0;
+    for (size_t i = 0; i < nbrs; i++) {
+        sp[ns].old_at = brs[i].insn_off;
+        sp[ns].old_len = brs[i].old_len;
+        sp[ns].new_len = brs[i].make_short ? 2 : brs[i].old_len;
+        sp[ns].kind = 0;
+        sp[ns].idx = i;
+        ns++;
+    }
+    for (size_t i = 0; i < npads; i++) {
+        if (pads[i].old_len <= 0) continue;
+        sp[ns].old_at = pads[i].old_at;
+        sp[ns].old_len = (size_t)pads[i].old_len;
+        sp[ns].new_len = (size_t)pads[i].old_len;
+        sp[ns].kind = 1;
+        sp[ns].idx = i;
+        ns++;
+    }
+    if (ns > 1) qsort(sp, ns, sizeof(RelSpan), rel_span_cmp);
+
+    size_t new_at = fn_start;
+    size_t old_at = fn_start;
+    size_t si = 0;
+    while (old_at < fn_end) {
+        if (si < ns && sp[si].old_at == old_at) {
+            size_t ol = sp[si].old_len, nl = sp[si].new_len;
+            for (size_t k = 0; k < ol; k++) {
+                size_t slot = (nl == 0) ? new_at
+                            : (k < nl ? new_at + k : new_at + nl);
+                remap[old_at + k - fn_start] = slot;
+            }
+            new_at += nl;
+            old_at += ol;
+            si++;
+            continue;
+        }
+        size_t lim = (si < ns && sp[si].old_at > old_at) ? sp[si].old_at : fn_end;
+        while (old_at < lim) {
+            remap[old_at - fn_start] = new_at;
+            new_at++;
+            old_at++;
+        }
+    }
+    remap[old_size] = new_at;
+    free(sp);
+    return new_at - fn_start;
+}
+
+static size_t rel_map(const size_t *remap, size_t fn_start, size_t fn_end,
+                      size_t off) {
+    if (off < fn_start) return off;
+    if (off > fn_end) {
+        size_t old_size = fn_end - fn_start;
+        size_t new_size = remap[old_size] - fn_start;
+        return off - old_size + new_size;
+    }
+    return remap[off - fn_start];
+}
+
+static int rel_decode_br(const Buffer *text, size_t patch_off, size_t fn_start,
+                         size_t fn_end, RelBr *out_br, size_t target) {
+    if (patch_off < fn_start || patch_off + 4 > fn_end) return 0;
+    const unsigned char *d = (const unsigned char *)text->data;
+    if (patch_off >= 1 && d[patch_off - 1] == 0xE9) {
+        out_br->insn_off = patch_off - 1;
+        out_br->old_len = 5;
+        out_br->is_jcc = 0;
+        out_br->cc = 0;
+        out_br->target = target;
+        out_br->make_short = 0;
+        return 1;
+    }
+    if (patch_off >= 2 && d[patch_off - 2] == 0x0F
+        && (d[patch_off - 1] & 0xF0) == 0x80) {
+        out_br->insn_off = patch_off - 2;
+        out_br->old_len = 6;
+        out_br->is_jcc = 1;
+        out_br->cc = d[patch_off - 1];
+        out_br->target = target;
+        out_br->make_short = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int rel_resolve_lab(const int *label_alias, int nlabels, int lab) {
+    if (!label_alias || lab < 0 || lab >= nlabels) return lab;
+    int guard = 0;
+    while (label_alias[lab] >= 0 && guard++ < 8)
+        lab = label_alias[lab];
+    return lab;
+}
+
+static void relax_fn_branches(
+    EmitModule *out, size_t fn_start,
+    size_t *label_off, int *label_alias, int nlabels,
+    size_t *align_pad_at, int *align_pad_len,
+    Patch **patches_io, size_t *num_patches_io,
+    CallPatch *call_patches, size_t num_call_patches,
+    FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t *prologue_end_pc,
+    size_t *after_push_rbp_pc, size_t *after_mov_rbp_pc,
+    size_t *after_sub_rsp_pc,
+    size_t reloc_base, size_t line_base,
+    int dbg_func_idx) {
+    size_t fn_end = out->text.len;
+    if (fn_end <= fn_start) return;
+
+    Patch *patches = *patches_io;
+    size_t num_patches = *num_patches_io;
+
+    RelBr *brs = NULL;
+    size_t nbrs = 0, cbrs = 0;
+
+    for (size_t i = 0; i < num_patches; i++) {
+        int lab = rel_resolve_lab(label_alias, nlabels, patches[i].label);
+        if (lab < 0 || lab >= nlabels || !label_off
+            || label_off[lab] == (size_t)-1)
+            continue;
+        RelBr br;
+        if (!rel_decode_br(&out->text, patches[i].patch_off, fn_start, fn_end,
+                           &br, label_off[lab]))
+            continue;
+        if (nbrs >= cbrs) {
+            cbrs = cbrs ? cbrs * 2 : 16;
+            brs = xrealloc(brs, cbrs * sizeof(RelBr));
+        }
+        br.patch_idx = (int)i;
+        brs[nbrs++] = br;
+    }
+    for (size_t i = 0; i < g_n_rel_locals; i++) {
+        RelBr br;
+        if (!rel_decode_br(&out->text, g_rel_locals[i].patch_off, fn_start,
+                           fn_end, &br, g_rel_locals[i].target_off))
+            continue;
+        int dup = 0;
+        for (size_t k = 0; k < nbrs; k++) {
+            if (brs[k].insn_off == br.insn_off) { dup = 1; break; }
+        }
+        if (dup) continue;
+        if (nbrs >= cbrs) {
+            cbrs = cbrs ? cbrs * 2 : 16;
+            brs = xrealloc(brs, cbrs * sizeof(RelBr));
+        }
+        br.patch_idx = -1;
+        brs[nbrs++] = br;
+    }
+
+    RelPad *pads = NULL;
+    size_t npads = 0;
+    if (nlabels > 0 && align_pad_at && align_pad_len) {
+        pads = xmalloc((size_t)nlabels * sizeof(RelPad));
+        for (int L = 0; L < nlabels; L++) {
+            if (align_pad_at[L] == (size_t)-1) continue;
+            if (align_pad_len[L] <= 0) continue;
+            pads[npads].old_at = align_pad_at[L];
+            pads[npads].old_len = align_pad_len[L];
+            pads[npads].label = L;
+            npads++;
+        }
+    }
+
+    if (nbrs == 0) {
+        free(brs);
+        free(pads);
+        return;
+    }
+
+    size_t old_size = fn_end - fn_start;
+    size_t *remap = xmalloc((old_size + 1) * sizeof(size_t));
+
+    for (int round = 0; round < 64; round++) {
+        rel_compute_remap(fn_start, fn_end, brs, nbrs, pads, npads, remap);
+        int changed = 0;
+        for (size_t i = 0; i < nbrs; i++) {
+            if (brs[i].make_short) continue;
+            size_t ni = rel_map(remap, fn_start, fn_end, brs[i].insn_off);
+            size_t save = brs[i].old_len - 2;
+            size_t na = ni + 2;
+            size_t nt = rel_map(remap, fn_start, fn_end, brs[i].target);
+            if (brs[i].target >= brs[i].insn_off + brs[i].old_len)
+                nt -= save;
+            int64_t disp = (int64_t)nt - (int64_t)na;
+            if (disp >= -128 && disp <= 127) {
+                brs[i].make_short = 1;
+                changed = 1;
+            }
+        }
+        if (!changed) break;
+    }
+
+    for (int guard = 0; guard < 8; guard++) {
+        rel_compute_remap(fn_start, fn_end, brs, nbrs, pads, npads, remap);
+        int bad = 0;
+        for (size_t i = 0; i < nbrs; i++) {
+            if (!brs[i].make_short) continue;
+            size_t ni = rel_map(remap, fn_start, fn_end, brs[i].insn_off);
+            size_t na = ni + 2;
+            size_t nt = rel_map(remap, fn_start, fn_end, brs[i].target);
+            int64_t disp = (int64_t)nt - (int64_t)na;
+            if (disp < -128 || disp > 127) {
+                brs[i].make_short = 0;
+                bad = 1;
+            }
+        }
+        if (!bad) break;
+    }
+    rel_compute_remap(fn_start, fn_end, brs, nbrs, pads, npads, remap);
+    size_t new_size = remap[old_size] - fn_start;
+
+    int any_short = 0;
+    for (size_t i = 0; i < nbrs; i++) if (brs[i].make_short) any_short = 1;
+    if (!any_short) {
+        free(remap);
+        free(brs);
+        free(pads);
+        return;
+    }
+
+    unsigned char *nb = xmalloc(new_size ? new_size : 1);
+    size_t nsp = nbrs + npads;
+    RelSpan *sp = nsp ? xmalloc(nsp * sizeof(RelSpan)) : NULL;
+    size_t ns = 0;
+    for (size_t i = 0; i < nbrs; i++) {
+        sp[ns].old_at = brs[i].insn_off;
+        sp[ns].old_len = brs[i].old_len;
+        sp[ns].new_len = brs[i].make_short ? 2 : brs[i].old_len;
+        sp[ns].kind = 0;
+        sp[ns].idx = i;
+        ns++;
+    }
+    for (size_t i = 0; i < npads; i++) {
+        if (pads[i].old_len <= 0) continue;
+        sp[ns].old_at = pads[i].old_at;
+        sp[ns].old_len = (size_t)pads[i].old_len;
+        sp[ns].new_len = (size_t)pads[i].old_len;
+        sp[ns].kind = 1;
+        sp[ns].idx = i;
+        ns++;
+    }
+    if (ns > 1) qsort(sp, ns, sizeof(RelSpan), rel_span_cmp);
+
+    size_t out_at = 0;
+    size_t old_at = fn_start;
+    size_t si = 0;
+    const unsigned char *od = (const unsigned char *)out->text.data;
+    while (old_at < fn_end) {
+        if (si < ns && sp[si].old_at == old_at) {
+            if (sp[si].kind == 1) {
+                for (size_t k = 0; k < sp[si].new_len; k++)
+                    nb[out_at++] = 0x90;
+            } else {
+                RelBr *br = &brs[sp[si].idx];
+                size_t ni = fn_start + out_at;
+                if (br->make_short) {
+                    size_t na = ni + 2;
+                    size_t nt = rel_map(remap, fn_start, fn_end, br->target);
+                    int64_t disp = (int64_t)nt - (int64_t)na;
+                    if (disp < -128 || disp > 127) {
+                        fprintf(stderr, "fakecc: rel8 relaxation overflow\n");
+                        exit(1);
+                    }
+                    if (br->is_jcc)
+                        nb[out_at++] = (unsigned char)(0x70 | (br->cc & 0x0F));
+                    else
+                        nb[out_at++] = 0xEB;
+                    nb[out_at++] = (unsigned char)disp;
+                } else {
+                    size_t na = ni + br->old_len;
+                    size_t nt = rel_map(remap, fn_start, fn_end, br->target);
+                    int32_t rel32 = 0;
+                    if (br->patch_idx < 0) {
+                        int64_t disp = (int64_t)nt - (int64_t)na;
+                        if (disp < INT32_MIN || disp > INT32_MAX) {
+                            fprintf(stderr,
+                                    "fakecc: rel32 displacement out of range\n");
+                            exit(1);
+                        }
+                        rel32 = (int32_t)disp;
+                    }
+                    if (br->is_jcc) {
+                        nb[out_at++] = 0x0F;
+                        nb[out_at++] = br->cc;
+                    } else {
+                        nb[out_at++] = 0xE9;
+                    }
+                    memcpy(nb + out_at, &rel32, 4);
+                    out_at += 4;
+                }
+            }
+            old_at += sp[si].old_len;
+            si++;
+            continue;
+        }
+        size_t lim = (si < ns && sp[si].old_at > old_at) ? sp[si].old_at : fn_end;
+        while (old_at < lim) {
+            nb[out_at++] = od[old_at];
+            old_at++;
+        }
+    }
+    if (out_at != new_size) {
+        fprintf(stderr, "fakecc: rel8 rebuild size mismatch\n");
+        exit(1);
+    }
+
+    if (new_size > old_size) {
+        size_t need = fn_start + new_size;
+        if (need > out->text.cap) {
+            size_t nc = out->text.cap ? out->text.cap : 64;
+            while (nc < need) nc *= 2;
+            out->text.data = xrealloc(out->text.data, nc);
+            out->text.cap = nc;
+        }
+    }
+    memcpy(out->text.data + fn_start, nb, new_size);
+    out->text.len = fn_start + new_size;
+    free(nb);
+    free(sp);
+
+    if (label_off) {
+        for (int L = 0; L < nlabels; L++) {
+            if (label_off[L] != (size_t)-1)
+                label_off[L] = rel_map(remap, fn_start, fn_end, label_off[L]);
+        }
+    }
+    if (align_pad_at && align_pad_len) {
+        for (size_t i = 0; i < npads; i++) {
+            int L = pads[i].label;
+            align_pad_at[L] = rel_map(remap, fn_start, fn_end, pads[i].old_at);
+        }
+    }
+
+    {
+        size_t w = 0;
+        for (size_t i = 0; i < num_patches; i++) {
+            int shortened = 0;
+            for (size_t k = 0; k < nbrs; k++) {
+                if (brs[k].patch_idx == (int)i && brs[k].make_short) {
+                    shortened = 1;
+                    break;
+                }
+            }
+            if (shortened) continue;
+            patches[w] = patches[i];
+            patches[w].patch_off =
+                rel_map(remap, fn_start, fn_end, patches[w].patch_off);
+            patches[w].after_off =
+                rel_map(remap, fn_start, fn_end, patches[w].after_off);
+            w++;
+        }
+        *num_patches_io = w;
+        *patches_io = patches;
+    }
+
+    for (size_t i = 0; i < num_call_patches; i++) {
+        CallPatch *cp = &call_patches[i];
+        if (cp->patch_off >= fn_start && cp->patch_off < fn_end) {
+            cp->patch_off = rel_map(remap, fn_start, fn_end, cp->patch_off);
+            cp->after_off = rel_map(remap, fn_start, fn_end, cp->after_off);
+        }
+    }
+    for (size_t i = 0; i < num_fnaddr_patches; i++) {
+        FnAddrPatch *fp = &fnaddr_patches[i];
+        if (fp->patch_off >= fn_start && fp->patch_off < fn_end)
+            fp->patch_off = rel_map(remap, fn_start, fn_end, fp->patch_off);
+    }
+    for (size_t i = reloc_base; i < out->num_relocs; i++) {
+        if (out->relocs[i].offset >= fn_start && out->relocs[i].offset < fn_end)
+            out->relocs[i].offset =
+                rel_map(remap, fn_start, fn_end, out->relocs[i].offset);
+    }
+    for (size_t i = line_base; i < out->num_dbg_lines; i++) {
+        if (out->dbg_lines[i].pc_off >= fn_start
+            && out->dbg_lines[i].pc_off < fn_end)
+            out->dbg_lines[i].pc_off =
+                rel_map(remap, fn_start, fn_end, out->dbg_lines[i].pc_off);
+    }
+    for (size_t i = 0; i < num_dbg_obs; i++) {
+        if (dbg_obs[i].pc >= fn_start && dbg_obs[i].pc < fn_end)
+            dbg_obs[i].pc = rel_map(remap, fn_start, fn_end, dbg_obs[i].pc);
+    }
+    if (prologue_end_pc && *prologue_end_pc >= fn_start
+        && *prologue_end_pc <= fn_end)
+        *prologue_end_pc = rel_map(remap, fn_start, fn_end, *prologue_end_pc);
+    if (after_push_rbp_pc && *after_push_rbp_pc >= fn_start
+        && *after_push_rbp_pc <= fn_end)
+        *after_push_rbp_pc =
+            rel_map(remap, fn_start, fn_end, *after_push_rbp_pc);
+    if (after_mov_rbp_pc && *after_mov_rbp_pc >= fn_start
+        && *after_mov_rbp_pc <= fn_end)
+        *after_mov_rbp_pc =
+            rel_map(remap, fn_start, fn_end, *after_mov_rbp_pc);
+    if (after_sub_rsp_pc && *after_sub_rsp_pc >= fn_start
+        && *after_sub_rsp_pc <= fn_end)
+        *after_sub_rsp_pc =
+            rel_map(remap, fn_start, fn_end, *after_sub_rsp_pc);
+    if (dbg_func_idx >= 0 && (size_t)dbg_func_idx < out->num_dbg_funcs) {
+        DebugFunc *df = &out->dbg_funcs[dbg_func_idx];
+        if (df->after_push_rbp_pc >= fn_start && df->after_push_rbp_pc <= fn_end)
+            df->after_push_rbp_pc =
+                rel_map(remap, fn_start, fn_end, df->after_push_rbp_pc);
+        if (df->after_mov_rbp_pc >= fn_start && df->after_mov_rbp_pc <= fn_end)
+            df->after_mov_rbp_pc =
+                rel_map(remap, fn_start, fn_end, df->after_mov_rbp_pc);
+    }
+
+    free(remap);
+    free(brs);
+    free(pads);
+}
+
 
 /* Compute which callee-saved registers this function actually uses.
  * Sets used_bit for each of RBX / R12 / R13 / RSI / RDI / R14 / R15 (0 or 1). */
@@ -14186,17 +14681,29 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         int prologue_end_found = 0;
 
         /* ---- Per-function label + patch tables ---- */
+        size_t fn_reloc_base = out->num_relocs;
+        size_t fn_line_base = out->num_dbg_lines;
+        int fn_has_asm = 0;
+        rel_locals_clear();
+        g_track_rel_locals = 1;
+
         /* label_off[label_id] = absolute code offset where the label lands,
          * or (size_t)-1 if not yet seen. */
         int nlabels = fn->next_label_id;
         size_t *label_off = NULL;
         int *label_alias = NULL;
+        size_t *align_pad_at = NULL;
+        int *align_pad_len = NULL;
         if (nlabels > 0) {
             label_off = xmalloc(nlabels * sizeof(size_t));
             label_alias = xmalloc((size_t)nlabels * sizeof(int));
+            align_pad_at = xmalloc((size_t)nlabels * sizeof(size_t));
+            align_pad_len = xmalloc((size_t)nlabels * sizeof(int));
             for (int L = 0; L < nlabels; L++) {
                 label_off[L] = (size_t)-1;
                 label_alias[L] = -1;
+                align_pad_at[L] = (size_t)-1;
+                align_pad_len[L] = 0;
             }
         }
         Patch *patches = NULL;
@@ -18863,8 +19370,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * patched jumps land after the padding. */
                     if (g_codegen_o1_mode && x87_loop_hdr
                         && x87_loop_hdr[inst->imm]) {
+                        size_t pad_at = out->text.len;
                         while (out->text.len & 15)
                             emit_byte(&out->text, 0x90);
+                        if (align_pad_at) {
+                            align_pad_at[inst->imm] = pad_at;
+                            align_pad_len[inst->imm] =
+                                (int)(out->text.len - pad_at);
+                        }
                     }
                     label_off[inst->imm] = out->text.len;
                 }
@@ -21220,6 +21733,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_ASM: {
+                fn_has_asm = 1;
                 emit_ir_asm(&out->text, out, fn, inst, ra, ssa_def, alloca_off);
                 break;
             }
@@ -22275,6 +22789,25 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
         /* naked: never inject a trailing ret; asm owns the exit. */
 
+        /* gcc -O1: multi-pass rel8 branch relaxation (gas-style). */
+        g_track_rel_locals = 0;
+        if (g_codegen_o1_mode && !fn_has_asm && !fn->is_naked) {
+            relax_fn_branches(out, start_offset,
+                               label_off, label_alias, nlabels,
+                               align_pad_at, align_pad_len,
+                               &patches, &num_patches,
+                               call_patches, num_call_patches,
+                               fnaddr_patches, num_fnaddr_patches,
+                               dbg_obs, num_dbg_obs,
+                               &prologue_end_pc,
+                               &after_push_rbp_pc, &after_mov_rbp_pc,
+                               &after_sub_rsp_pc,
+                               fn_reloc_base, fn_line_base,
+                               dbg_func_idx);
+        }
+        rel_locals_clear();
+
+
         if (want_debug && dbg_func_idx >= 0) {
             size_t fn_end_pc = out->text.len;
             emit_module_dbg_func_end(out, dbg_func_idx, fn_end_pc,
@@ -22499,6 +23032,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         free(patches);
         free(x87_stubs);
         free(x87_loop_hdr);
+        free(align_pad_at);
+        free(align_pad_len);
         free(label_off);
         free(label_alias);
         free(alloca_off);
