@@ -4073,6 +4073,12 @@ static int mem_ptr_is_object_base(const IRFunction *fn, const int *udef, IRValue
         return 1;
     return 0;
 }
+static void mem_off_add(int64_t *off, int64_t delta) {
+    *off = (int64_t)((uint64_t)(int64_t)(*off) + (uint64_t)(int64_t)delta);
+}
+static void mem_off_sub(int64_t *off, int64_t delta) {
+    *off = (int64_t)((uint64_t)(int64_t)(*off) - (uint64_t)(int64_t)delta);
+}
 static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
                               const char *is_const, const int64_t *cval,
                               IRValue ptr, MemKey *out) {
@@ -4111,12 +4117,12 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
         }
         if (d->op == IR_ADD && !d->is_float) {
             if (d->b >= 0 && d->b < nv && is_const[d->b]) {
-                out->off += cval[d->b];
+                mem_off_add(&out->off, cval[d->b]);
                 cur = d->a;
                 continue;
             }
             if (d->a >= 0 && d->a < nv && is_const[d->a]) {
-                out->off += cval[d->a];
+                mem_off_add(&out->off, cval[d->a]);
                 cur = d->b;
                 continue;
             }
@@ -4127,7 +4133,7 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
                     int64_t disp = 0;
                     mem_peel_scaled_idx(fn, udef, is_const, cval, d->b,
                                         &out->idx_v, &out->idx_scale, &disp);
-                    out->off += disp;
+                    mem_off_add(&out->off, disp);
                     cur = d->a;
                     continue;
                 }
@@ -4135,7 +4141,7 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
                     int64_t disp = 0;
                     mem_peel_scaled_idx(fn, udef, is_const, cval, d->a,
                                         &out->idx_v, &out->idx_scale, &disp);
-                    out->off += disp;
+                    mem_off_add(&out->off, disp);
                     cur = d->b;
                     continue;
                 }
@@ -4147,7 +4153,7 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
                     int64_t disp = 0;
                     mem_peel_scaled_idx(fn, udef, is_const, cval, d->b,
                                         &out->idx_v, &out->idx_scale, &disp);
-                    out->off += disp;
+                    mem_off_add(&out->off, disp);
                     cur = d->a;
                     continue;
                 }
@@ -4155,7 +4161,7 @@ static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
             break;
         }
         if (d->op == IR_SUB && !d->is_float && d->b >= 0 && d->b < nv && is_const[d->b]) {
-            out->off -= cval[d->b];
+            mem_off_sub(&out->off, cval[d->b]);
             cur = d->a;
             continue;
         }
