@@ -9457,10 +9457,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             omit_fp = 1;
         }
         if (omit_fp) {
+            if (stack_size > 0)
+                stack_size += 8;
             if (has_calls && has_even_stack_call
                 && ((cs_count * 8 + stack_size) & 15) == 0)
-                stack_size += 8;
-            if (stack_size > 0)
                 stack_size += 8;
         } else {
             if ((cs_count & 1) != 0) stack_size += 8;

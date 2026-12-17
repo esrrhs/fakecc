@@ -9819,21 +9819,24 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             omit_fp = 1;
         }
         if (omit_fp) {
-            /* Fold the 8-byte call-align pad into the prologue when the
-             * frame would otherwise leave rsp≡0 and some call has an even
-             * stack-arg count (incl. 0).  Odd-only stack-arg calls (e.g.
-             * combine-stack's 3 pushes) self-align without a prologue sub. */
-            if (has_calls && has_even_stack_call
-                && ((cs_count * 8 + stack_size) & 15) == 0)
-                stack_size += 8;
-            /* No push %rbp either: reserve its 8B in the frame size so
-             * the lowest slot stays at/above rsp (it sat at rsp-8 in the
+            /* No push %rbp: reserve its 8B in the frame size so the
+             * lowest slot stays at/above rsp (it sat at rsp-8 in the
              * red zone otherwise, clobbered by call return addresses).
              * With no slots at all (stack_size == 0) there is nothing to
-             * protect and no call can be affected (the has_even_stack_call
-             * alignment pad above still applies), so skip it: a trivial
-             * leaf then emits no sub/add rsp pair, matching gcc. */
+             * protect, so skip it: a trivial leaf then emits no
+             * sub/add rsp pair, matching gcc.  Must run BEFORE the
+             * call-align pad below — adding this +8 after the pad
+             * undoes SysV 16-byte alignment and forces every call site
+             * to re-pad with sub/lea. */
             if (stack_size > 0)
+                stack_size += 8;
+            /* Fold the 8-byte call-align pad into the prologue when the
+             * frame would otherwise leave rsp≡8 and some call has an even
+             * stack-arg count (incl. 0).  Odd-only stack-arg calls (e.g.
+             * combine-stack's 3 pushes) self-align without a prologue sub.
+             * After pushes + prologue_stack, rsp must be ≡0 before CALL. */
+            if (has_calls && has_even_stack_call
+                && ((cs_count * 8 + stack_size) & 15) == 0)
                 stack_size += 8;
         } else {
             if ((cs_count & 1) != 0) stack_size += 8;
