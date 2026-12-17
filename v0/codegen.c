@@ -1370,6 +1370,8 @@ static int spill_fwd_hold = 0;
 static int last_mov_dst = -1, last_mov_src = -1, last_mov_hold = 0;
 static size_t last_mov_at = 0;
 static int trunc_fwd_v = -1, trunc_fwd_reg = -1;
+struct JtCgPend { size_t ro_off; int n; int *labs; };
+typedef struct JtCgPend JtCgPend;
 static void spill_fwd_clear(void) {
     if (!spill_fwd_hold) spill_fwd_n = 0;
     if (!last_mov_hold) last_mov_dst = -1;
@@ -13112,6 +13114,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
         Patch *patches = ((void*)0);
         size_t num_patches = 0, cap_patches = 0;
+        JtCgPend *jt_cg_pend = ((void*)0);
+        size_t n_jt_cg_pend = 0, cap_jt_cg_pend = 0;
+        static unsigned jt_cg_seq = 0;
         X87State x87;
         x87_clear(&x87);
         X87FlushStub *x87_stubs = ((void*)0);
@@ -15845,22 +15850,40 @@ int add_r;
                         emit_movzx_rr(&out->text, REG_RAX, REG_RAX, 4);
                     idx = REG_RAX;
                 }
+                while (out->rodata.len & 3) {
+                    char z = 0;
+                    buffer_append(&out->rodata, &z, 1);
+                }
+                if (out->rodata_align < 4) out->rodata_align = 4;
+                size_t ro_off = out->rodata.len;
+                char jtname[72];
+                runtime.snprintf(jtname, sizeof(jtname), ".LJTI.cg.%u", jt_cg_seq++);
+                int jt_sym = emit_module_add_symbol(out, jtname,
+                    0 , 1 ,
+                    2, ro_off, (size_t)n * 4);
+                for (int k = 0; k < n; k++) {
+                    int32_t z = 0;
+                    buffer_append(&out->rodata, (const char *)&z, 4);
+                }
                 size_t lea_patch = emit_lea_rip(&out->text, REG_RDX);
+                emit_module_add_reloc(out, lea_patch, 2, jt_sym, -4);
                 emit_rex_if(&out->text, 1, REG_RAX, idx, REG_RDX);
                 emit_byte(&out->text, 0x63);
                 emit_modrm_sib_disp(&out->text, REG_RAX, REG_RDX, idx, 2, 0);
                 emit_add_rr(&out->text, REG_RAX, REG_RDX);
                 emit_byte(&out->text, 0xFF);
                 emit_modrm(&out->text, 3, 4, REG_RAX);
-                while (out->text.len & 3)
-                    emit_byte(&out->text, 0x90);
-                size_t table_off = out->text.len;
-                patch_rel32(&out->text, lea_patch, table_off);
-                for (int k = 0; k < n; k++) {
-                    size_t e = out->text.len;
-                    emit_int32(&out->text, 0);
-                    do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (e); patches[num_patches].label = (inst->call_args[k]); patches[num_patches].after_off = (table_off); num_patches++; } while (0);
+                if (n_jt_cg_pend >= cap_jt_cg_pend) {
+                    cap_jt_cg_pend = cap_jt_cg_pend ? cap_jt_cg_pend * 2 : 4;
+                    jt_cg_pend = xrealloc(jt_cg_pend,
+                                          cap_jt_cg_pend * sizeof(*jt_cg_pend));
                 }
+                jt_cg_pend[n_jt_cg_pend].ro_off = ro_off;
+                jt_cg_pend[n_jt_cg_pend].n = n;
+                jt_cg_pend[n_jt_cg_pend].labs = xmalloc((size_t)n * sizeof(int));
+                for (int k = 0; k < n; k++)
+                    jt_cg_pend[n_jt_cg_pend].labs[k] = inst->call_args[k];
+                n_jt_cg_pend++;
                 break;
             }
             case IR_FRAME_ADDR: {
@@ -20327,6 +20350,45 @@ int dreg;
             }
         }
         runtime.free(dbg_obs);
+        {
+            int *lab_sym = ((void*)0);
+            if (n_jt_cg_pend > 0 && nlabels > 0)
+                lab_sym = xmalloc((size_t)nlabels * sizeof(int));
+            if (lab_sym)
+                for (int i = 0; i < nlabels; i++) lab_sym[i] = -1;
+            static unsigned jt_lab_seq = 0;
+            for (size_t ti = 0; ti < n_jt_cg_pend; ti++) {
+                JtCgPend *jp = &jt_cg_pend[ti];
+                for (int k = 0; k < jp->n; k++) {
+                    int lab = jp->labs[k];
+                    if (lab < 0 || lab >= nlabels
+                        || label_off[lab] == (size_t)-1) {
+                        runtime.fprintf(runtime.stderr,
+                                "fakecc: jump table unresolved label %d\n",
+                                lab);
+                        runtime.exit(1);
+                    }
+                    if (lab_sym[lab] < 0) {
+                        char lname[72];
+                        runtime.snprintf(lname, sizeof(lname), ".Ljt.cg.%u.%d",
+                                 jt_lab_seq++, lab);
+                        lab_sym[lab] = emit_module_add_symbol(out, lname,
+                            0 , 0 ,
+                            1, label_off[lab], 0);
+                    }
+                    emit_module_add_data_reloc(out,
+                        jp->ro_off + (size_t)k * 4,
+                        2, lab_sym[lab], (int32_t)(k * 4));
+                    out->data_relocs[out->num_data_relocs - 1].shndx =
+                        2;
+                }
+                runtime.free(jp->labs);
+            }
+            runtime.free(lab_sym);
+            runtime.free(jt_cg_pend);
+            jt_cg_pend = ((void*)0);
+            n_jt_cg_pend = 0;
+        }
         for (size_t pi = 0; pi < num_patches; pi++) {
             Patch *p = &patches[pi];
             int plab = p->label;

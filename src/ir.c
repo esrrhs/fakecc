@@ -3297,8 +3297,11 @@ static IRValue lower_lvalue_addr(IRFunction *fn, IRSymTable *st, const Expr *e);
 static IRValue lower_sizeof_type(IRFunction *fn, IRSymTable *st, Type t, SourceLoc loc);
 
 /* Dense switch → jump table when the value span is small and mostly filled.
- * call_args on IR_BR_TABLE hold label ids (not SSA).  Thresholds match the
- * kind of table gcc -O0 emits for a 0..15 masked dense switch. */
+ * call_args on IR_BR_TABLE hold label ids (not SSA) so CFG/RA see every
+ * case successor (required: expanding to JMP_PTR would hide those edges and
+ * let RA clobber live args).  Codegen places the table in .rodata with
+ * label-relative int32s, matching gcc -O1 -fjump-tables.  Thresholds match
+ * the kind of table gcc emits for a dense 0..N switch. */
 static int switch_emit_jump_table(IRFunction *fn, IRValue v, int vw,
                                   SwitchCase *cases, int n, int default_lbl,
                                   SourceLoc loc) {
@@ -3353,7 +3356,7 @@ static int switch_emit_jump_table(IRFunction *fn, IRValue v, int vw,
         emit_inst_w(fn, IR_CONST, cmin, -1, -1, min_v, vw, 1, loc);
         idx = emit_bin_w(fn, IR_SUB, v, cmin, vw, 1, loc);
     }
-    /* unsigned: idx > span-1 → default */
+    /* unsigned: idx > span-1 → default (same as gcc cmp/ja) */
     IRValue clim = new_value(fn);
     emit_inst_w(fn, IR_CONST, clim, -1, -1, (int64_t)span - 1, vw, 1, loc);
     IRValue too_big = emit_bin_w(fn, IR_GT, idx, clim, vw, 1, loc);
@@ -3380,7 +3383,6 @@ static int switch_emit_jump_table(IRFunction *fn, IRValue v, int vw,
     free(table);
     return 1;
 }
-
 
 static void lower_stmt(IRFunction *fn, IRSymTable *st, const Stmt *s,
                        const FunctionDecl *cur_fd);

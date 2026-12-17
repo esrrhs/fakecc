@@ -9464,6 +9464,7 @@ static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
 
 
 
+
 void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
     /* Backend dispatch point: everything below this function is the
      * x86-64 instruction selector; the arm64 selector is codegen64(). */
@@ -14053,6 +14054,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             num_patches++; \
         } while (0)
 
+        /* IR_BR_TABLE remnants: .rodata slots filled after label_off is known. */
+        typedef struct { size_t ro_off; int n; int *labs; } JtCgPend;
+        JtCgPend *jt_cg_pend = NULL;
+        size_t n_jt_cg_pend = 0, cap_jt_cg_pend = 0;
+        static unsigned jt_cg_seq = 0;
+
         /* Multi-slot x87 stack: SSA ids in st(0)..st(depth-1).  Kept across
          * loop backedges; mirrored to ld_off homes before exit edges. */
         X87State x87;
@@ -17122,12 +17129,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
 
                 x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
-                /* Dense switch: bounds already checked.  Emit
+                /* Dense switch: bounds already checked.  Match gcc -O1
+                 * -fjump-tables: table in .rodata, then
                  *   lea rdx, table(%rip)
-                 *   movsxd rax, [rdx+rax*4]
+                 *   movsxd rax, [rdx+idx*4]
                  *   add rax, rdx
                  *   jmp *rax
-                 * followed by rel32 offsets (label - table). */
+                 * Slot values (label - table) are PC32 data relocs filled
+                 * once label_off[] is known (see jt_cg_pend below). */
                 int n = inst->call_nargs;
                 if (n <= 0 || !inst->call_args) {
                     size_t patch = emit_jmp_rel32(&out->text);
@@ -17135,10 +17144,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     ADD_PATCH(patch, inst->imm, after);
                     break;
                 }
-                /* Index for [table+idx*4].  A 64-bit index that survived the
-                 * unsigned range check is already < span, so its high bits
-                 * are zero and it can be the SIB index directly.  A narrower
-                 * index is zero-extended with one movl. */
                 int idx_w = 4;
                 if (fn->value_width && inst->a >= 0 && inst->a < fn->value_meta_cap
                     && fn->value_width[inst->a] > 0)
@@ -17155,7 +17160,23 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         emit_movzx_rr(&out->text, REG_RAX, REG_RAX, 4);
                     idx = REG_RAX;
                 }
+                while (out->rodata.len & 3) {
+                    char z = 0;
+                    buffer_append(&out->rodata, &z, 1);
+                }
+                if (out->rodata_align < 4) out->rodata_align = 4;
+                size_t ro_off = out->rodata.len;
+                char jtname[72];
+                snprintf(jtname, sizeof(jtname), ".LJTI.cg.%u", jt_cg_seq++);
+                int jt_sym = emit_module_add_symbol(out, jtname,
+                    0 /* STB_LOCAL */, 1 /* STT_OBJECT */,
+                    SECT_RODATA, ro_off, (size_t)n * 4);
+                for (int k = 0; k < n; k++) {
+                    int32_t z = 0;
+                    buffer_append(&out->rodata, (const char *)&z, 4);
+                }
                 size_t lea_patch = emit_lea_rip(&out->text, REG_RDX);
+                emit_module_add_reloc(out, lea_patch, R_X86_64_PC32, jt_sym, -4);
                 /* movsxd rax, dword ptr [rdx+idx*4] */
                 emit_rex_if(&out->text, 1, REG_RAX, idx, REG_RDX);
                 emit_byte(&out->text, 0x63); /* movsxd */
@@ -17164,16 +17185,17 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 /* jmp *rax */
                 emit_byte(&out->text, 0xFF);
                 emit_modrm(&out->text, 3, 4, REG_RAX);
-                /* Align table to 4 bytes. */
-                while (out->text.len & 3)
-                    emit_byte(&out->text, 0x90);
-                size_t table_off = out->text.len;
-                patch_rel32(&out->text, lea_patch, table_off);
-                for (int k = 0; k < n; k++) {
-                    size_t e = out->text.len;
-                    emit_int32(&out->text, 0);
-                    ADD_PATCH(e, inst->call_args[k], table_off);
+                if (n_jt_cg_pend >= cap_jt_cg_pend) {
+                    cap_jt_cg_pend = cap_jt_cg_pend ? cap_jt_cg_pend * 2 : 4;
+                    jt_cg_pend = xrealloc(jt_cg_pend,
+                                          cap_jt_cg_pend * sizeof(*jt_cg_pend));
                 }
+                jt_cg_pend[n_jt_cg_pend].ro_off = ro_off;
+                jt_cg_pend[n_jt_cg_pend].n = n;
+                jt_cg_pend[n_jt_cg_pend].labs = xmalloc((size_t)n * sizeof(int));
+                for (int k = 0; k < n; k++)
+                    jt_cg_pend[n_jt_cg_pend].labs[k] = inst->call_args[k];
+                n_jt_cg_pend++;
                 break;
             }
 
@@ -22186,6 +22208,47 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
         }
         free(dbg_obs);
+
+        /* ---- .rodata jump tables (IR_BR_TABLE) ---- */
+        {
+            int *lab_sym = NULL;
+            if (n_jt_cg_pend > 0 && nlabels > 0)
+                lab_sym = xmalloc((size_t)nlabels * sizeof(int));
+            if (lab_sym)
+                for (int i = 0; i < nlabels; i++) lab_sym[i] = -1;
+            static unsigned jt_lab_seq = 0;
+            for (size_t ti = 0; ti < n_jt_cg_pend; ti++) {
+                JtCgPend *jp = &jt_cg_pend[ti];
+                for (int k = 0; k < jp->n; k++) {
+                    int lab = jp->labs[k];
+                    if (lab < 0 || lab >= nlabels
+                        || label_off[lab] == (size_t)-1) {
+                        fprintf(stderr,
+                                "fakecc: jump table unresolved label %d\n",
+                                lab);
+                        exit(1);
+                    }
+                    if (lab_sym[lab] < 0) {
+                        char lname[72];
+                        snprintf(lname, sizeof(lname), ".Ljt.cg.%u.%d",
+                                 jt_lab_seq++, lab);
+                        lab_sym[lab] = emit_module_add_symbol(out, lname,
+                            0 /* STB_LOCAL */, 0 /* STT_NOTYPE */,
+                            SECT_TEXT, label_off[lab], 0);
+                    }
+                    emit_module_add_data_reloc(out,
+                        jp->ro_off + (size_t)k * 4,
+                        R_X86_64_PC32, lab_sym[lab], (int32_t)(k * 4));
+                    out->data_relocs[out->num_data_relocs - 1].shndx =
+                        SECT_RODATA;
+                }
+                free(jp->labs);
+            }
+            free(lab_sym);
+            free(jt_cg_pend);
+            jt_cg_pend = NULL;
+            n_jt_cg_pend = 0;
+        }
 
         /* ---- Apply label patches ---- */
         for (size_t pi = 0; pi < num_patches; pi++) {
