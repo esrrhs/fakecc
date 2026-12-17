@@ -15245,7 +15245,15 @@ static int opt_sink(IRFunction *fn) {
 }
 
 /* PHI optimization (gcc -fssa-phiopt):
- * if (a == b) r = a; else r = b;  ->  r = b on both arms. */
+ *  1) EQ/NE identity on CFG diamonds and on SELECT (after if-conversion):
+ *       (a == b) ? a : b  →  b
+ *       (a != b) ? a : b  →  a
+ *  2) Factor a SELECT through a binary op that shares one operand
+ *     (same idea as GCC's factoring phiopt):
+ *       SELECT(c, x⊕y, x) → x ⊕ SELECT(c, y, 0)
+ *       SELECT(c, x, x⊕y) → x ⊕ SELECT(c, 0, y)
+ *     for ⊕ in {ADD, SUB, BOR, BXOR}.  Float and overflowing ops are
+ *     refused; non-restrict alias concerns do not apply (pure SSA). */
 static int opt_phiopt(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
@@ -15272,7 +15280,7 @@ static int opt_phiopt(IRFunction *fn) {
         int cmp_i = udef[cbr->a];
         if (cmp_i < 0) continue;
         const IRInst *cmp = &fn->insts.data[cmp_i];
-        if (cmp->op != IR_EQ || cmp->is_float) continue;
+        if ((cmp->op != IR_EQ && cmp->op != IR_NE) || cmp->is_float) continue;
         IRValue a = cmp->a, b = cmp->b;
         if (a < 0 || b < 0) continue;
 
@@ -15296,18 +15304,24 @@ static int opt_phiopt(IRFunction *fn) {
             }
         }
         if (t_copy == (size_t)-1 || f_copy == (size_t)-1) continue;
-        int ok = (t_val == a && f_val == b) || (t_val == b && f_val == a);
-        if (!ok) continue;
-        fn->insts.data[t_copy].a = b;
-        fn->insts.data[f_copy].a = b;
+        /* EQ(a,b): both arms collapse to b (cmp RHS).  NE(a,b):
+         * (a!=b)?a:b → a ; (a!=b)?b:a → b. */
+        IRValue keep = -1;
+        if (cmp->op == IR_EQ) {
+            if ((t_val == a && f_val == b) || (t_val == b && f_val == a))
+                keep = b;
+        } else { /* IR_NE */
+            if (t_val == a && f_val == b) keep = a;
+            else if (t_val == b && f_val == a) keep = b;
+        }
+        if (keep < 0) continue;
+        fn->insts.data[t_copy].a = keep;
+        fn->insts.data[f_copy].a = keep;
         changed = 1;
         break;
     }
 
-    /* SELECT form (after if-conversion):
-     *   (a==b) ? a : b  →  b
-     *   (a==b) ? b : a  →  a
-     */
+    /* SELECT form (after if-conversion): EQ/NE identity. */
     if (!changed) {
         char *is_const = xmalloc((size_t)nv);
         int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
@@ -15329,7 +15343,7 @@ static int opt_phiopt(IRFunction *fn) {
             }
             if (cv < 0 || cv >= nv || udef[cv] < 0) continue;
             IRInst *cmp = &fn->insts.data[udef[cv]];
-            if (cmp->op != IR_EQ || cmp->is_float) continue;
+            if ((cmp->op != IR_EQ && cmp->op != IR_NE) || cmp->is_float) continue;
             IRValue ca = cmp->a, cb = cmp->b;
             IRValue ta = sel->a, tb = sel->b;
             /* Peel COPY on arms and compare operands so SELECT(v8,v11,EQ(v8,v11))
@@ -15355,13 +15369,113 @@ static int opt_phiopt(IRFunction *fn) {
                 cb = d->a;
             }
             IRValue keep = -1;
-            if (ta == ca && tb == cb) keep = sel->b; /* false arm, unpeeled */
-            else if (ta == cb && tb == ca) keep = sel->a;
+            if (cmp->op == IR_EQ) {
+                if (ta == ca && tb == cb) keep = sel->b; /* false arm */
+                else if (ta == cb && tb == ca) keep = sel->a;
+            } else { /* NE */
+                if (ta == ca && tb == cb) keep = sel->a; /* true arm */
+                else if (ta == cb && tb == ca) keep = sel->b;
+            }
             if (keep < 0) continue;
             sel->op = IR_COPY;
             sel->a = keep;
             sel->b = -1;
             sel->c = -1;
+            changed = 1;
+            break;
+        }
+        free(is_const); free(cval);
+    }
+
+    /* Factor SELECT through ADD/SUB/BOR/BXOR sharing one operand. */
+    if (!changed) {
+        char *is_const = xmalloc((size_t)nv);
+        int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+        opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            IRInst *sel = &fn->insts.data[i];
+            if (sel->op != IR_SELECT || sel->is_float) continue;
+            if (sel->width != 4 && sel->width != 8) continue;
+            if (sel->a < 0 || sel->b < 0 || sel->c < 0) continue;
+            if (sel->a >= nv || sel->b >= nv || sel->c >= nv) continue;
+
+            /* true_is_bin: SELECT(c, bin, x) vs SELECT(c, x, bin) */
+            int true_is_bin = -1;
+            IRValue bin_v = -1, share_v = -1;
+            if (udef[sel->a] >= 0) {
+                IROpcode bop = fn->insts.data[udef[sel->a]].op;
+                if (bop == IR_ADD || bop == IR_SUB || bop == IR_BOR || bop == IR_BXOR)
+                { true_is_bin = 1; bin_v = sel->a; share_v = sel->b; }
+            }
+            if (true_is_bin < 0 && udef[sel->b] >= 0) {
+                IROpcode bop = fn->insts.data[udef[sel->b]].op;
+                if (bop == IR_ADD || bop == IR_SUB || bop == IR_BOR || bop == IR_BXOR)
+                { true_is_bin = 0; bin_v = sel->b; share_v = sel->a; }
+            }
+            if (true_is_bin < 0 || bin_v < 0 || share_v < 0) continue;
+            if (udef[bin_v] < 0 || def_cnt[bin_v] != 1) continue;
+            IRInst *bin = &fn->insts.data[udef[bin_v]];
+            if (bin->is_float || bin->width != sel->width) continue;
+            if (bin->a < 0 || bin->b < 0) continue;
+
+            IRValue ba = bin->a, bb = bin->b, sh = share_v;
+            for (int hop = 0; hop < 4 && ba >= 0 && ba < nv && udef[ba] >= 0; hop++) {
+                IRInst *d = &fn->insts.data[udef[ba]];
+                if (d->op != IR_COPY) break;
+                ba = d->a;
+            }
+            for (int hop = 0; hop < 4 && bb >= 0 && bb < nv && udef[bb] >= 0; hop++) {
+                IRInst *d = &fn->insts.data[udef[bb]];
+                if (d->op != IR_COPY) break;
+                bb = d->a;
+            }
+            for (int hop = 0; hop < 4 && sh >= 0 && sh < nv && udef[sh] >= 0; hop++) {
+                IRInst *d = &fn->insts.data[udef[sh]];
+                if (d->op != IR_COPY) break;
+                sh = d->a;
+            }
+            /* Shared operand must be the LHS for SUB (x - y, not y - x). */
+            IRValue other = -1;
+            if (ba == sh) other = bin->b;
+            else if (bb == sh && bin->op != IR_SUB) other = bin->a;
+            else continue;
+            if (other < 0) continue;
+
+            int uns = sel->is_unsigned;
+            SourceLoc loc = sel->loc;
+            IRValue z0 = fn->next_value_id++;
+            IRValue sy = fn->next_value_id++;
+            IRValue rd = sel->dst;
+            opt_set_value_meta(fn, z0, sel->width, uns, 0);
+            opt_set_value_meta(fn, sy, sel->width, uns, 0);
+
+            IRInstArray out;
+            out.cap = fn->insts.len + 8;
+            out.len = 0;
+            out.data = xmalloc(out.cap * sizeof(IRInst));
+            for (size_t j = 0; j < fn->insts.len; j++) {
+                if (j == i) {
+                    opt_push_inst(&out, opt_make_inst(IR_CONST, z0, -1, -1, 0,
+                                                      sel->width, uns, 0, loc));
+                    {
+                        IRInst syi;
+                        if (true_is_bin)
+                            syi = opt_make_inst(IR_SELECT, sy, other, z0, 0,
+                                                sel->width, uns, 0, loc);
+                        else
+                            syi = opt_make_inst(IR_SELECT, sy, z0, other, 0,
+                                                sel->width, uns, 0, loc);
+                        syi.c = sel->c;
+                        opt_push_inst(&out, syi);
+                    }
+                    opt_push_inst(&out, opt_make_inst(bin->op, rd, share_v, sy, 0,
+                                                      sel->width, uns, 0, loc));
+                } else {
+                    opt_push_inst(&out, fn->insts.data[j]);
+                }
+            }
+            free(fn->insts.data);
+            fn->insts = out;
             changed = 1;
             break;
         }
