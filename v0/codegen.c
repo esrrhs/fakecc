@@ -1709,11 +1709,14 @@ static void emit_test_r_w(Buffer *b, int r, int width) {
     emit_modrm(b, 3, r, r);
 }
 static void emit_test_imm_w(Buffer *b, int r, int32_t imm, int width) {
-    if (width >= 4 && imm == 1
-        && (r == REG_RAX || r == REG_RCX || r == REG_RDX || r == REG_RBX)) {
+    if (width >= 4 && imm >= 0 && imm <= 0xff) {
+        if (r >= 8)
+            emit_rex_if(b, 0, 0, 0, r);
+        else if (r >= 4)
+            emit_byte(b, 0x40);
         emit_byte(b, 0xF6);
         emit_modrm(b, 3, 0, r);
-        emit_byte(b, 1);
+        emit_byte(b, (uint8_t)imm);
         return;
     }
     emit_rex_if(b, alu_w64(width), 0, 0, r);
@@ -2851,10 +2854,7 @@ static int emit_lea_reg_reg(Buffer *b, int dst, int r1, int r2, int width) {
     if (r1 == REG_RSP || r2 == REG_RSP) return 0;
     if ((r1 & 7) == 5 && (r2 & 7) != 5) { int t = r1; r1 = r2; r2 = t; }
     int w64 = alu_w64(width);
-    int addr32 = (width == 4);
     int sf = spill_fwd_begin_dst(dst);
-    if (addr32)
-        emit_byte(b, 0x67);
     emit_rex_if(b, w64, dst, r2, r1);
     emit_byte(b, 0x8D);
     if ((r1 & 7) == 5) {
@@ -2873,10 +2873,7 @@ static int emit_lea_sib(Buffer *b, int dst, int base, int index, int scale2,
     if (index == REG_RSP || scale2 < 0 || scale2 > 3) return 0;
     if (base >= 0 && base == REG_RSP) return 0;
     int w64 = alu_w64(width);
-    int addr32 = (width == 4);
     int sf = spill_fwd_begin_dst(dst);
-    if (addr32)
-        emit_byte(b, 0x67);
     if (base < 0) {
         emit_rex_if(b, w64, dst, index, 0);
         emit_byte(b, 0x8D);

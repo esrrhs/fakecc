@@ -467,13 +467,17 @@ static void emit_test_r_w(Buffer *b, int r, int width) {
 }
 
 static void emit_test_imm_w(Buffer *b, int r, int32_t imm, int width) {
-    /* gcc compare-elim: `testb $1, %reg` for the common odd/even mask.
-     * Restrict to legacy low-byte regs (al/cl/dl/bl) — no REX.B/SIL/DIL. */
-    if (width >= 4 && imm == 1
-        && (r == REG_RAX || r == REG_RCX || r == REG_RDX || r == REG_RBX)) {
+    /* Byte TEST when the mask only touches bits 0..7: ZF(reg & imm) equals
+     * ZF(regl & imm8).  Matches gcc -O1 `testb $1, %reg` / `testb $mask,`
+     * including r8b..r15b and sil/dil/bpl/spl (REX forces those encodings). */
+    if (width >= 4 && imm >= 0 && imm <= 0xff) {
+        if (r >= 8)
+            emit_rex_if(b, 0, 0, 0, r);      /* REX.B for r8b.. */
+        else if (r >= 4)
+            emit_byte(b, 0x40);               /* REX for sil/dil/bpl/spl */
         emit_byte(b, 0xF6);
         emit_modrm(b, 3, 0, r);
-        emit_byte(b, 1);
+        emit_byte(b, (uint8_t)imm);
         return;
     }
     emit_rex_if(b, alu_w64(width), 0, 0, r);
@@ -1971,16 +1975,14 @@ static int emit_lea_reg_disp(Buffer *b, int dst, int base, int32_t disp, int wid
 }
 
 /* lea dst, (r1, r2, 1) — 3-operand register add when dst != r1 && dst != r2.
- * Width-4 matches 32-bit ADD: 0x67 so only the low halves participate
- * (same rationale as emit_lea_sib). */
+ * Width-4 uses a 32-bit destination write (no REX.W), so low32(base+index)
+ * matches a 32-bit ADD even without the 0x67 address-size override; gcc -O1
+ * likewise emits `lea disp(%rsi,%rax), %esi` rather than a 67-prefixed form. */
 static int emit_lea_reg_reg(Buffer *b, int dst, int r1, int r2, int width) {
     if (r1 == REG_RSP || r2 == REG_RSP) return 0;
     if ((r1 & 7) == 5 && (r2 & 7) != 5) { int t = r1; r1 = r2; r2 = t; }
     int w64 = alu_w64(width);
-    int addr32 = (width == 4);
     int sf = spill_fwd_begin_dst(dst);
-    if (addr32)
-        emit_byte(b, 0x67);
     emit_rex_if(b, w64, dst, r2, r1);
     emit_byte(b, 0x8D);
     if ((r1 & 7) == 5) {
@@ -2003,17 +2005,13 @@ static int emit_lea_sib(Buffer *b, int dst, int base, int index, int scale2,
                         int32_t disp, int width) {
     if (index == REG_RSP || scale2 < 0 || scale2 > 3) return 0;
     if (base >= 0 && base == REG_RSP) return 0; /* keep callers on the simple forms */
-    /* Width-4 arithmetic lea must match 32-bit ADD: only the low 32 bits of
-     * base/index participate.  A plain REX.W-cleared lea still forms the
-     * address with the full 64-bit regs, so leftover high bits (e.g. after a
-     * 64-bit reload of a 32-bit stack slot) corrupt the sum and break
-     * self-host fixed-point (GOT displacements in link.o).  Use the 0x67
-     * address-size override so the SIB sum is eax+ecx-style. */
+    /* Width-4: no REX.W, so the 32-bit dest write keeps low32(base+index*s+d).
+     * That equals the 32-bit address-size sum (high bits of base/index cannot
+     * affect bits 0..31 of an add/scale), matching gcc -O1 lea without 0x67.
+     * (Earlier 0x67 was a workaround for a broader ADD(ADD,imm) fuse bug that
+     * was separately restricted to the tls movzbl pattern.) */
     int w64 = alu_w64(width);
-    int addr32 = (width == 4);
     int sf = spill_fwd_begin_dst(dst);
-    if (addr32)
-        emit_byte(b, 0x67);
     if (base < 0) {
         /* mod=00 rm=4 SIB.base=5 → [scaled index] + disp32, no base reg.
          * REX.B unused; REX.X comes from index (same as mul strength-reduce). */
