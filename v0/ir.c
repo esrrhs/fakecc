@@ -3494,10 +3494,8 @@ static IRValue i128_nz(IRFunction *fn, IRValue a, SourceLoc loc) {
 IRValue lo;
 IRValue hi;
     i128_load2(fn, a, &lo, &hi, loc);
-    IRValue z = i64imm(fn, 0, loc);
-    IRValue nlo = emit_bin_w(fn, IR_NE, lo, z, 8, 1, loc);
-    IRValue nhi = emit_bin_w(fn, IR_NE, hi, z, 8, 1, loc);
-    return emit_bin_w(fn, IR_BOR, nlo, nhi, 4, 0, loc);
+    IRValue any = emit_bin_w(fn, IR_BOR, lo, hi, 8, 1, loc);
+    return emit_bin_w(fn, IR_NE, any, i64imm(fn, 0, loc), 8, 1, loc);
 }
 static void i128_shl(IRFunction *fn, IRValue dst, IRValue a, IRValue n8,
                     SourceLoc loc) {
@@ -3653,40 +3651,29 @@ IRValue blo;
 IRValue bhi;
     i128_load2(fn, a, &alo, &ahi, loc);
     i128_load2(fn, b, &blo, &bhi, loc);
-    if (op == BOP_EQ) {
-        IRValue el = emit_bin_w(fn, IR_EQ, alo, blo, 8, 1, loc);
-        IRValue eh = emit_bin_w(fn, IR_EQ, ahi, bhi, 8, 1, loc);
-        return emit_bin_w(fn, IR_BAND, el, eh, 4, 0, loc);
-    }
-    if (op == BOP_NE) {
-        IRValue el = emit_bin_w(fn, IR_NE, alo, blo, 8, 1, loc);
-        IRValue eh = emit_bin_w(fn, IR_NE, ahi, bhi, 8, 1, loc);
-        return emit_bin_w(fn, IR_BOR, el, eh, 4, 0, loc);
+    if (op == BOP_EQ || op == BOP_NE) {
+        IRValue xl = emit_bin_w(fn, IR_BXOR, alo, blo, 8, 1, loc);
+        IRValue xh = emit_bin_w(fn, IR_BXOR, ahi, bhi, 8, 1, loc);
+        IRValue diff = emit_bin_w(fn, IR_BOR, xl, xh, 8, 1, loc);
+        return emit_bin_w(fn, op == BOP_EQ ? IR_EQ : IR_NE,
+                          diff, i64imm(fn, 0, loc), 8, 1, loc);
     }
     int hu = is_unsigned ? 1 : 0;
-    IRValue hi_lt = emit_bin_w(fn, IR_LT, ahi, bhi, 8, hu, loc);
-    IRValue hi_gt = emit_bin_w(fn, IR_GT, ahi, bhi, 8, hu, loc);
     IRValue hi_eq = emit_bin_w(fn, IR_EQ, ahi, bhi, 8, 1, loc);
-    IRValue lo_lt = emit_bin_w(fn, IR_LT, alo, blo, 8, 1, loc);
-    IRValue lo_le = emit_bin_w(fn, IR_LE, alo, blo, 8, 1, loc);
-    IRValue lo_gt = emit_bin_w(fn, IR_GT, alo, blo, 8, 1, loc);
-    IRValue lo_ge = emit_bin_w(fn, IR_GE, alo, blo, 8, 1, loc);
-    IRValue lt = emit_bin_w(fn, IR_BOR, hi_lt,
-                            emit_bin_w(fn, IR_BAND, hi_eq, lo_lt, 4, 0, loc),
-                            4, 0, loc);
-    IRValue le = emit_bin_w(fn, IR_BOR, hi_lt,
-                            emit_bin_w(fn, IR_BAND, hi_eq, lo_le, 4, 0, loc),
-                            4, 0, loc);
-    IRValue gt = emit_bin_w(fn, IR_BOR, hi_gt,
-                            emit_bin_w(fn, IR_BAND, hi_eq, lo_gt, 4, 0, loc),
-                            4, 0, loc);
-    IRValue ge = emit_bin_w(fn, IR_BOR, hi_gt,
-                            emit_bin_w(fn, IR_BAND, hi_eq, lo_ge, 4, 0, loc),
-                            4, 0, loc);
-    if (op == BOP_LT) return lt;
-    if (op == BOP_LE) return le;
-    if (op == BOP_GT) return gt;
-    return ge;
+    if (op == BOP_LT || op == BOP_LE) {
+        IRValue hi_lt = emit_bin_w(fn, IR_LT, ahi, bhi, 8, hu, loc);
+        IRValue lo_c = emit_bin_w(fn, op == BOP_LT ? IR_LT : IR_LE,
+                                  alo, blo, 8, 1, loc);
+        return emit_bin_w(fn, IR_BOR, hi_lt,
+                          emit_bin_w(fn, IR_BAND, hi_eq, lo_c, 4, 0, loc),
+                          4, 0, loc);
+    }
+    IRValue hi_gt = emit_bin_w(fn, IR_GT, ahi, bhi, 8, hu, loc);
+    IRValue lo_c = emit_bin_w(fn, op == BOP_GT ? IR_GT : IR_GE,
+                              alo, blo, 8, 1, loc);
+    return emit_bin_w(fn, IR_BOR, hi_gt,
+                      emit_bin_w(fn, IR_BAND, hi_eq, lo_c, 4, 0, loc),
+                      4, 0, loc);
 }
 static IRValue lower_i128_binop(IRFunction *fn, IRValue la, IRValue ra,
                                Type lt, Type rt, BinOp bop, Type res_ty,

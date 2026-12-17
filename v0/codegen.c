@@ -5516,8 +5516,11 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
             && remat_sole_frame_load(b, fn, def, alloca_off, op_a, acc));
         else
             ensure_reg(b, op_a, acc, ra);
-        int br = bhome >= 0 ? bhome : REG_RCX;
-        if (bhome < 0) ensure_reg(b, op_b, br, ra);
+        int br = (bhome >= 0 && bhome != acc) ? bhome : REG_RCX;
+        if (bitwise
+            && remat_sole_frame_load(b, fn, def, alloca_off, op_b, br));
+        else if (bhome < 0 || br != bhome)
+            ensure_reg(b, op_b, br, ra);
         if (is_mul) emit_imul_rr_w(b, acc, br, width);
         else emit_arith_rr_w(b, rr_op, acc, br, width);
     }
@@ -9718,28 +9721,67 @@ static void codegen_mark_needed_and_uses(const IRModule *ir,
                                 fn, def, alloca_off, &fn->insts.data[i], i);
     }
 }
-static int match_i128_carry(const IRFunction *fn, const int *uses, size_t i,
+static int match_i128_carry(const IRFunction *fn, const int *ssa_def,
+                            const int *uses, size_t i,
                             int *is_sub, int *zero_hi) {
-    if (!fn || i + 3 >= fn->insts.len) return -1;
+    if (!fn || i + 2 >= fn->insts.len) return -1;
     const IRInst *lo = &fn->insts.data[i];
+    if (lo->width != 8 || lo->is_float || lo->dst < 0) return -1;
+    if (lo->op == IR_NEG) {
+        if (i + 4 >= fn->insts.len) return -1;
+        const IRInst *lt = &fn->insts.data[i + 1];
+        const IRInst *zx = &fn->insts.data[i + 2];
+        const IRInst *mid = &fn->insts.data[i + 3];
+        const IRInst *hi = &fn->insts.data[i + 4];
+        if (lt->dst < 0 || zx->dst < 0 || mid->dst < 0 || hi->dst < 0) return -1;
+        int borrow_ok = 0;
+        if (lt->op == IR_LT && lt->is_unsigned && lt->b == lo->a) {
+            int64_t zc = 1;
+            if (ssa_const_imm(fn, ssa_def, lt->a, &zc) && zc == 0)
+                borrow_ok = 1;
+        } else if (lt->op == IR_NE) {
+            int64_t zc = 1;
+            if (lt->a == lo->a && ssa_const_imm(fn, ssa_def, lt->b, &zc) && zc == 0)
+                borrow_ok = 1;
+            else if (lt->b == lo->a && ssa_const_imm(fn, ssa_def, lt->a, &zc) && zc == 0)
+                borrow_ok = 1;
+        }
+        if (!borrow_ok) return -1;
+        if ((zx->op != IR_ZEXT && zx->op != IR_SEXT) || zx->a != lt->dst)
+            return -1;
+        if (!uses || lt->dst >= fn->next_value_id || zx->dst >= fn->next_value_id
+            || mid->dst >= fn->next_value_id)
+            return -1;
+        if (uses[lt->dst] != 1 || uses[zx->dst] != 1 || uses[mid->dst] != 1)
+            return -1;
+        if (mid->op != IR_NEG || mid->width != 8 || mid->is_float
+            || mid->a < 0 || mid->a == lo->a)
+            return -1;
+        if (hi->op != IR_SUB || hi->width != 8 || hi->is_float
+            || hi->a != mid->dst || hi->b != zx->dst)
+            return -1;
+        *is_sub = 2;
+        *zero_hi = 0;
+        return (int)(i + 4);
+    }
     int sub = lo->op == IR_SUB;
-    if ((lo->op != IR_ADD && !sub) || lo->width != 8 || lo->is_float)
+    if (lo->op != IR_ADD && !sub)
         return -1;
     const IRInst *lt = &fn->insts.data[i + 1];
     const IRInst *zx = &fn->insts.data[i + 2];
     if (lt->op != IR_LT || !lt->is_unsigned || lt->dst < 0) return -1;
     if (sub) {
         if (lt->a != lo->a || lt->b != lo->b) return -1;
-    } else if (lt->a != lo->dst || lt->b != lo->a) {
+    } else if (lt->a != lo->dst || (lt->b != lo->a && lt->b != lo->b)) {
         return -1;
     }
     if ((zx->op != IR_ZEXT && zx->op != IR_SEXT) || zx->a != lt->dst || zx->dst < 0)
         return -1;
     if (!uses || lt->dst >= fn->next_value_id || zx->dst >= fn->next_value_id)
         return -1;
-    if (uses[lt->dst] != 1 || uses[zx->dst] != 1)
+    if (uses[lt->dst] != 1)
         return -1;
-    if (i + 4 < fn->insts.len) {
+    if (uses[zx->dst] == 1 && i + 4 < fn->insts.len) {
         const IRInst *mid = &fn->insts.data[i + 3];
         const IRInst *hi = &fn->insts.data[i + 4];
         if (mid->op == lo->op && mid->width == 8 && !mid->is_float && mid->dst >= 0
@@ -9755,16 +9797,24 @@ static int match_i128_carry(const IRFunction *fn, const int *uses, size_t i,
             }
         }
     }
-    const IRInst *hi = &fn->insts.data[i + 3];
-    if (hi->op != lo->op || hi->width != 8 || hi->is_float || hi->dst < 0)
-        return -1;
-    int zx_a = hi->a == zx->dst;
-    int zx_b = hi->b == zx->dst;
-    if (zx_a == zx_b) return -1;
-    if (sub && !zx_b) return -1;
-    *is_sub = sub;
-    *zero_hi = 1;
-    return (int)(i + 3);
+    if (uses[zx->dst] == 1 && i + 3 < fn->insts.len) {
+        const IRInst *hi = &fn->insts.data[i + 3];
+        if (hi->op == lo->op && hi->width == 8 && !hi->is_float && hi->dst >= 0) {
+            int zx_a = hi->a == zx->dst;
+            int zx_b = hi->b == zx->dst;
+            if (zx_a != zx_b && (!sub || zx_b)) {
+                *is_sub = sub;
+                *zero_hi = 1;
+                return (int)(i + 3);
+            }
+        }
+    }
+    if (!sub && zx->width == 8) {
+        *is_sub = 0;
+        *zero_hi = 2;
+        return (int)(i + 2);
+    }
+    return -1;
 }
 static int asm_constr_hardreg(const char *c) {
     if (!c) return -1;
@@ -12802,35 +12852,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 && raw_uses[ld->a] == 1 && ssa_def[ld->a] >= 0)
                 fused_skip[ssa_def[ld->a]] = 1;
         }
-        for (size_t uj = 0; uj < fn->insts.len && g_codegen_o1_mode; uj++) {
-            const IRInst *al = &fn->insts.data[uj];
-            if (skip_body[uj] || fused_skip[uj]) continue;
-            if (al->op != IR_BXOR && al->op != IR_BAND && al->op != IR_BOR)
-                continue;
-            if (al->is_float) continue;
-            for (int side = 0; side < 2; side++) {
-                IRValue sv = side ? al->b : al->a;
-                IRValue ov = side ? al->a : al->b;
-                if (sv < 0 || sv >= nvals_f || raw_uses[sv] != 1) continue;
-                if (!value_unique_def(fn, sv) || ssa_def[sv] < 0) continue;
-                int64_t imm = 0;
-                if (ssa_const_imm_chain(fn, ssa_def, ov, &imm)) continue;
-                if (ssa_const_imm_chain(fn, ssa_def, sv, &imm)) continue;
-                int li = ssa_def[sv];
-                if (skip_body[li] || fused_skip[li]) continue;
-                const IRInst *ld = &fn->insts.data[li];
-                if (ld->is_volatile) continue;
-                int off = 0;
-                if ((ld->op != IR_LOAD && ld->op != IR_LOAD_PTR)
-                    || !fold_ptr_off(fn, ssa_def, alloca_off, ld->a, &off, 0)
-                    || off == 0)
-                    continue;
-                fused_skip[li] = 1;
-                if (ld->op == IR_LOAD_PTR && ld->a >= 0 && ld->a < nvals_f
-                    && raw_uses[ld->a] == 1 && ssa_def[ld->a] >= 0)
-                    fused_skip[ssa_def[ld->a]] = 1;
-            }
-        }
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
             const IRInst *al = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj]) continue;
@@ -12888,6 +12909,35 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         && roff != 0)
                         fused_skip[la] = 1;
                 }
+            }
+        }
+        for (size_t uj = 0; uj < fn->insts.len && g_codegen_o1_mode; uj++) {
+            const IRInst *al = &fn->insts.data[uj];
+            if (skip_body[uj] || fused_skip[uj] || alu_mem_side[uj] != 0) continue;
+            if (al->op != IR_BXOR && al->op != IR_BAND && al->op != IR_BOR)
+                continue;
+            if (al->is_float) continue;
+            for (int side = 0; side < 2; side++) {
+                IRValue sv = side ? al->b : al->a;
+                IRValue ov = side ? al->a : al->b;
+                if (sv < 0 || sv >= nvals_f || raw_uses[sv] != 1) continue;
+                if (!value_unique_def(fn, sv) || ssa_def[sv] < 0) continue;
+                int64_t imm = 0;
+                if (ssa_const_imm_chain(fn, ssa_def, ov, &imm)) continue;
+                if (ssa_const_imm_chain(fn, ssa_def, sv, &imm)) continue;
+                int li = ssa_def[sv];
+                if (skip_body[li] || fused_skip[li]) continue;
+                const IRInst *ld = &fn->insts.data[li];
+                if (ld->is_volatile) continue;
+                int off = 0;
+                if ((ld->op != IR_LOAD && ld->op != IR_LOAD_PTR)
+                    || !fold_ptr_off(fn, ssa_def, alloca_off, ld->a, &off, 0)
+                    || off == 0)
+                    continue;
+                fused_skip[li] = 1;
+                if (ld->op == IR_LOAD_PTR && ld->a >= 0 && ld->a < nvals_f
+                    && raw_uses[ld->a] == 1 && ssa_def[ld->a] >= 0)
+                    fused_skip[ssa_def[ld->a]] = 1;
             }
         }
         char *call_cbr_rax = xmalloc(nvals_f ? nvals_f : 1);
@@ -13173,10 +13223,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
             }
         }
-        for (size_t uj = 0; uj + 3 < fn->insts.len; uj++) {
+        for (size_t uj = 0; uj + 2 < fn->insts.len; uj++) {
             if (skip_body[uj] || fused_skip[uj]) continue;
             int is_sub = 0, zero_hi = 0;
-            int hi = match_i128_carry(fn, raw_uses, uj, &is_sub, &zero_hi);
+            int hi = match_i128_carry(fn, ssa_def, raw_uses, uj, &is_sub, &zero_hi);
             if (hi < 0) continue;
             int span = hi - (int)uj;
             int blocked = 0;
@@ -15508,7 +15558,12 @@ int add_r;
                     && carry_hi_at[j] >= 0) {
                     const IRInst *hi = &fn->insts.data[carry_hi_at[j]];
                     int hdr = gp_home(ra, hi->dst);
-                    if (carry_zero_hi[j]) {
+                    if (carry_zero_hi[j] == 2) {
+                        int acc = pick_alu_acc(hdr, -1);
+                        emit_setcc_r(&out->text, 0x92, acc);
+                        emit_movzx_rr(&out->text, acc, acc, 1);
+                        finish_gp_dst(&out->text, acc, hdr, hi->dst, ra, 8, 1);
+                    } else if (carry_zero_hi[j]) {
                         const IRInst *zx = &fn->insts.data[(size_t)carry_hi_at[j] - 1];
                         IRValue hsrc = (hi->a == zx->dst) ? hi->b : hi->a;
                         int acc = pick_alu_acc(hdr, -1);
@@ -15727,10 +15782,22 @@ int add_r;
                 emit_unary_f7_w(&out->text, 3, acc, width);
                 finish_gp_dst(&out->text, acc, dr, inst->dst, ra, width,
                               inst->is_unsigned);
-                if (j < ninst_f && alu_need_flags[j] && inst->dst >= 0)
-                    cc_set_alu(&cc_st, inst->dst, width, 0);
-                else
+                if (j < ninst_f && carry_hi_at[j] >= 0) {
+                    const IRInst *mid = &fn->insts.data[(size_t)carry_hi_at[j] - 1];
+                    const IRInst *hi = &fn->insts.data[carry_hi_at[j]];
+                    int hdr = gp_home(ra, hi->dst);
+                    int msh = gp_home(ra, mid->a);
+                    int hacc = pick_alu_acc(hdr, msh);
+                    ensure_reg(&out->text, mid->a, hacc, ra);
+                    emit_arith_imm_w(&out->text, 2, hacc, 0, 8);
+                    emit_unary_f7_w(&out->text, 3, hacc, 8);
+                    finish_gp_dst(&out->text, hacc, hdr, hi->dst, ra, 8, 1);
                     cc_kill(&cc_st);
+                } else if (j < ninst_f && alu_need_flags[j] && inst->dst >= 0) {
+                    cc_set_alu(&cc_st, inst->dst, width, 0);
+                } else {
+                    cc_kill(&cc_st);
+                }
                 break;
             }
             case IR_BNOT: {
