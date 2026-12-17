@@ -13461,19 +13461,36 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 int delta = old_spill_bytes - mra->stack_size;
                 if (delta > 0 && prologue_stack >= delta) {
                     /* Spill area shrank after fused-slot reclaim, but pinned
-                     * alloca / ld offsets were laid out against the old
-                     * gp_spill_area.  Shift them by +delta so omit-fp
-                     * frame_addr_off still lands inside the smaller
-                     * prologue_stack; otherwise the deepest alloca becomes
-                     * lea -8(%rsp) and clobbers the caller's frame. */
+                     * alloca / ld / XMM / param-home offsets were laid out
+                     * against the old gp_spill_area.  Shift frame-below-rbp
+                     * offsets by +delta and refresh gp_spill_area so omit-fp
+                     * frame_addr_off and spill_offset_xmm stay inside the
+                     * smaller prologue_stack; otherwise the deepest alloca
+                     * becomes lea -8(%rsp) and clobbers the caller's frame.
+                     * Positive caller-stack homes (rbp+16+8*k) must not move. */
                     prologue_stack -= delta;
                     curr_prologue_stack = prologue_stack;
+                    gp_spill_area = mra->stack_size;
                     for (int vi = 0; vi < fn->next_value_id; vi++) {
-                        if (alloca_off[vi] != 0)
+                        if (alloca_off[vi] < 0)
                             alloca_off[vi] += delta;
-                        if (ld_off[vi] != 0)
+                        if (ld_off[vi] < 0)
                             ld_off[vi] += delta;
                     }
+                    if (param_home_off) {
+                        for (int p = 0; p < nparams; p++) {
+                            if (param_home_off[p] < 0)
+                                param_home_off[p] += delta;
+                        }
+                    }
+                    if (apply_args_rbp_off < 0)
+                        apply_args_rbp_off += delta;
+                    if (apply_result_rbp_off < 0)
+                        apply_result_rbp_off += delta;
+                    if (apply_saved_sp_rbp_off < 0)
+                        apply_saved_sp_rbp_off += delta;
+                    if (aligned_call_saved_sp_rbp_off < 0)
+                        aligned_call_saved_sp_rbp_off += delta;
                 }
             }
         }
