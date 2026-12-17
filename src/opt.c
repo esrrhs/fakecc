@@ -6,6 +6,7 @@
 #include "fakecc/domtree.h"
 #include "fakecc/predict.h"
 #include "fakecc/pta.h"
+#include "fakecc/scev.h"
 #include "fakecc/ir.h"
 #include "fakecc/mem2reg.h"
 #include "fakecc/scalar_opt.h"
@@ -19680,177 +19681,11 @@ static int opt_pure_call_cse(const IRModule *ir, IRFunction *fn) {
     return changed;
 }
 
-/* SCEV copy-prop lite (gcc -ftree-scev-cprop).
- * Textbook case only: IV init 0 in preheader, latch step +1, header
- * `iv < N` (N const > 0), unique exit — then exit-block uses of iv
- * become the constant N.  Mutates by collecting use indices first so
- * CFG block bounds are not trusted after CONST insertion. */
+/* Full Scalar Evolution & Final-Value Replacement (gcc -ftree-scev-cprop).
+ * Implementation lives in src/scev.c. */
 static int opt_scev_cprop(IRFunction *fn) {
-    int nv = fn->next_value_id;
-    if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
-
-    CFG cfg;
-    cfg_build(&cfg, &fn->insts);
-    DomTree dt;
-    domtree_build_idom(&dt, &cfg);
-    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
-    int *udef = xmalloc((size_t)nv * sizeof(int));
-    char *is_const = xmalloc((size_t)nv);
-    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
-    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
-
-    int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
-    for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
-    for (size_t b = 0; b < cfg.num; b++)
-        for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++)
-            inst_blk[i] = (int)b;
-
-    int changed = 0;
-    for (size_t latch = 0; latch < cfg.num && !changed; latch++) {
-        for (size_t s = 0; s < cfg.blocks[latch].num_succs; s++) {
-            int header = cfg.blocks[latch].succs[s];
-            if (!domtree_dominates(&dt, header, (int)latch)) continue;
-            if (cfg.blocks[header].num_preds != 2) continue;
-
-            /* Latch step: t = iv + 1, then optional COPY iv = t; or iv = iv + 1. */
-            IRValue iv = -1;
-            int found_step = 0;
-            for (size_t i = cfg.blocks[latch].start; i < cfg.blocks[latch].end; i++) {
-                IRInst *in = &fn->insts.data[i];
-                if (in->op != IR_ADD || in->is_float) continue;
-                if (in->b < 0 || in->b >= nv || !is_const[in->b] || cval[in->b] != 1)
-                    continue;
-                if (in->a < 0 || in->dst < 0) continue;
-                if (in->dst == in->a && def_cnt[in->a] >= 2) {
-                    iv = in->a;
-                    found_step = 1;
-                    break;
-                }
-                /* t = iv + 1; later COPY iv = t */
-                if (def_cnt[in->a] >= 2) {
-                    int ok = 0;
-                    for (size_t k = i + 1; k < cfg.blocks[latch].end; k++) {
-                        IRInst *c = &fn->insts.data[k];
-                        if (c->op == IR_COPY && c->dst == in->a && c->a == in->dst)
-                            ok = 1;
-                    }
-                    if (ok) {
-                        iv = in->a;
-                        found_step = 1;
-                        break;
-                    }
-                }
-            }
-            if (!found_step || iv < 0) continue;
-
-            int pre = -1;
-            for (size_t p = 0; p < cfg.blocks[header].num_preds; p++) {
-                int pb = cfg.blocks[header].preds[p];
-                if (pb != (int)latch) { pre = pb; break; }
-            }
-            if (pre < 0) continue;
-            int init0 = 0;
-            for (size_t i = cfg.blocks[pre].start; i < cfg.blocks[pre].end; i++) {
-                IRInst *in = &fn->insts.data[i];
-                if (in->op == IR_COPY && in->dst == iv && in->a >= 0 && in->a < nv
-                    && is_const[in->a] && cval[in->a] == 0)
-                    init0 = 1;
-                if (in->op == IR_CONST && in->dst == iv && in->imm == 0)
-                    init0 = 1;
-            }
-            if (!init0) continue;
-
-            IRInst *cbr = NULL;
-            for (size_t i = cfg.blocks[header].end; i-- > cfg.blocks[header].start; ) {
-                if (fn->insts.data[i].op == IR_CBR) {
-                    cbr = &fn->insts.data[i];
-                    break;
-                }
-            }
-            if (!cbr || cbr->a < 0 || cbr->a >= nv || udef[cbr->a] < 0) continue;
-            IRInst *cmp = &fn->insts.data[udef[cbr->a]];
-            if (cmp->op != IR_LT) continue; /* only iv < N */
-            if (cmp->is_float) continue;
-            if (cmp->a != iv) continue;
-            if (cmp->b < 0 || cmp->b >= nv || !is_const[cmp->b]) continue;
-            int64_t lim = cval[cmp->b];
-            if (lim <= 0 || lim > 100000000) continue;
-
-            char *in_loop = xmalloc(cfg.num ? cfg.num : 1);
-            memset(in_loop, 0, cfg.num ? cfg.num : 1);
-            in_loop[header] = 1;
-            in_loop[latch] = 1;
-            int grew = 1;
-            while (grew) {
-                grew = 0;
-                for (size_t x = 0; x < cfg.num; x++) {
-                    if (in_loop[x] || !domtree_dominates(&dt, header, (int)x))
-                        continue;
-                    for (size_t ps = 0; ps < cfg.blocks[x].num_succs; ps++)
-                        if (in_loop[cfg.blocks[x].succs[ps]]) {
-                            in_loop[x] = 1; grew = 1; break;
-                        }
-                }
-            }
-            int exit_b = -1, nexit = 0;
-            for (size_t b = 0; b < cfg.num; b++) {
-                if (!in_loop[b]) continue;
-                for (size_t su = 0; su < cfg.blocks[b].num_succs; su++) {
-                    int s2 = cfg.blocks[b].succs[su];
-                    if (!in_loop[s2]) { exit_b = s2; nexit++; }
-                }
-            }
-            if (nexit != 1 || exit_b < 0) { free(in_loop); continue; }
-
-            /* Collect exit-block use indices of iv BEFORE mutating IR. */
-            size_t *uses = NULL;
-            int nuses = 0, cap = 0;
-            for (size_t i = cfg.blocks[exit_b].start; i < cfg.blocks[exit_b].end; i++) {
-                IRInst *in = &fn->insts.data[i];
-                if (in->dst == iv) continue;
-                int hit = 0;
-                if (in->op != IR_LABEL && in->op != IR_BR && in->op != IR_ADDR && in->a == iv)
-                    hit = 1;
-                if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM && in->b == iv)
-                    hit = 1;
-                if ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c == iv) hit = 1;
-                if (in->op == IR_CALL || in->op == IR_ASM) {
-                    if (in->op == IR_CALL && in->call_callee == iv) hit = 1;
-                    for (int k = 0; k < in->call_nargs; k++)
-                        if (in->call_args[k] == iv) hit = 1;
-                }
-                if (!hit) continue;
-                if (nuses >= cap) {
-                    cap = cap ? cap * 2 : 4;
-                    uses = xrealloc(uses, (size_t)cap * sizeof(size_t));
-                }
-                uses[nuses++] = i;
-            }
-            if (nuses == 0) { free(in_loop); free(uses); continue; }
-
-            size_t ins = cfg.blocks[exit_b].start;
-            if (ins < fn->insts.len && fn->insts.data[ins].op == IR_LABEL) ins++;
-            int w = opt_val_width(fn, iv);
-            IRValue kc = o1_insert_const(fn, lim, w, opt_val_unsigned(fn, iv),
-                                         fn->loc, ins);
-            /* Indices >= ins shifted by +1. */
-            for (int u = 0; u < nuses; u++) {
-                size_t ui = uses[u] + (uses[u] >= ins ? 1 : 0);
-                if (o1_replace_use_val(&fn->insts.data[ui], iv, kc))
-                    changed = 1;
-            }
-            free(uses);
-            free(in_loop);
-            break;
-        }
-    }
-    free(inst_blk); free(def_cnt); free(udef); free(is_const); free(cval);
-    domtree_free(&dt); cfg_free(&cfg);
-    return changed;
+    return scev_cprop(fn);
 }
-
-
-
 
 /* SCEV exit-store: STORE of a loop value that is BXOR(sec, K) (or ADD)
  * of a secondary IV (init 0, const step) locked to primary iv < lim.
@@ -26305,7 +26140,19 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
             int subbed = 0;
             for (size_t j = i + 1; j < blk->end; j++) {
                 IRInst *u = &fn->insts.data[j];
-                if (u->dst == d || u->dst == s) break;
+                int is_vec = (u->op == IR_VADD || u->op == IR_VSUB
+                              || u->op == IR_VMUL || u->op == IR_VDIV
+                              || u->op == IR_VBAND || u->op == IR_VBOR
+                              || u->op == IR_VBXOR);
+                if (!is_vec && u->op != IR_DBG_VALUE
+                    && (u->dst == d || u->dst == s))
+                    break;
+                if (u->op == IR_CALL
+                    && (u->b == d || u->b == s || u->c == d || u->c == s
+                        || u->d == d || u->d == s))
+                    break;
+                if (ir_op_with_overflow(u->op) && (u->c == d || u->c == s))
+                    break;
                 if (u->op == IR_COPY || u->op == IR_CALL || u->op == IR_CBR
                     || u->op == IR_BR || u->op == IR_RETURN || u->op == IR_ASM)
                     continue;
@@ -26320,15 +26167,28 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
             changed = 1;
             /* Kill COPY when arm-local uses are gone AND every remaining use
              * of d sits in a block that defines d before that use (sibling
-             * phi arm).  Join uses without a local def keep the COPY. */
+             * phi arm).  Join uses and loop-carried uses earlier in the same
+             * block without a preceding local def keep the COPY. */
             int local_use = 0;
             for (size_t j = i + 1; j < blk->end; j++) {
                 IRInst *u = &fn->insts.data[j];
-                if (u->a == d || (u->op != IR_CBR && u->op != IR_CALL
-                                  && u->op != IR_ASM && u->b == d)) {
+                if (u->op == IR_LABEL || u->op == IR_BR || u->op == IR_DBG_VALUE)
+                    continue;
+                if ((u->op != IR_ADDR && u->a == d)
+                    || (u->op != IR_CBR && u->op != IR_CALL
+                        && u->op != IR_ASM && u->b == d)) {
                     local_use = 1; break;
                 }
                 if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == d) {
+                    local_use = 1; break;
+                }
+                if (u->op == IR_RETURN && u->d == d) {
+                    local_use = 1; break;
+                }
+                if ((u->op == IR_VADD || u->op == IR_VSUB || u->op == IR_VMUL
+                     || u->op == IR_VDIV || u->op == IR_VBAND
+                     || u->op == IR_VBOR || u->op == IR_VBXOR)
+                    && u->dst == d) {
                     local_use = 1; break;
                 }
                 if (u->op == IR_CALL || u->op == IR_ASM) {
@@ -26343,13 +26203,23 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
             if (!local_use) {
                 int unsafe = 0;
                 for (size_t j = 0; j < fn->insts.len && !unsafe; j++) {
-                    if (j == i) continue;
+                    if (j == i || kill_copy[j]) continue;
                     IRInst *u = &fn->insts.data[j];
+                    if (u->op == IR_LABEL || u->op == IR_BR
+                        || u->op == IR_DBG_VALUE)
+                        continue;
                     int hit = 0;
                     if (u->op != IR_ADDR && u->a == d) hit = 1;
                     if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
                         && u->b == d) hit = 1;
                     if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == d)
+                        hit = 1;
+                    if (u->op == IR_RETURN && u->d == d) hit = 1;
+                    if ((u->op == IR_VADD || u->op == IR_VSUB
+                         || u->op == IR_VMUL || u->op == IR_VDIV
+                         || u->op == IR_VBAND || u->op == IR_VBOR
+                         || u->op == IR_VBXOR)
+                        && u->dst == d)
                         hit = 1;
                     if (u->op == IR_CALL || u->op == IR_ASM) {
                         if (u->op == IR_CALL && u->call_callee == d) hit = 1;
@@ -26357,8 +26227,11 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
                             if (u->call_args[k] == d) hit = 1;
                     }
                     if (!hit) continue;
-                    if (j >= blk->start && j < blk->end) continue;
-                    /* Find block of use; require a def of d earlier in it. */
+                    /* Uses after i in blk were already checked by local_use.
+                     * Uses BEFORE i in blk MUST be checked too: if blk is a
+                     * loop backedge target, this def reaches them next iter! */
+                    if (j > i && j < blk->end) continue;
+                    /* Find block of use; require a non-killed def of d earlier in it. */
                     size_t ub_start = 0, ub_end = 0;
                     int found = 0;
                     for (size_t b = 0; b < cfg.num; b++) {
@@ -26372,7 +26245,16 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
                     if (!found) { unsafe = 1; break; }
                     int has_def = 0;
                     for (size_t k = ub_start; k < j && k < ub_end; k++) {
-                        if (fn->insts.data[k].dst == d) { has_def = 1; break; }
+                        if (kill_copy[k]) continue;
+                        const IRInst *dk = &fn->insts.data[k];
+                        if (dk->op == IR_DBG_VALUE || dk->op == IR_VADD
+                            || dk->op == IR_VSUB || dk->op == IR_VMUL
+                            || dk->op == IR_VDIV || dk->op == IR_VBAND
+                            || dk->op == IR_VBOR || dk->op == IR_VBXOR)
+                            continue;
+                        if (dk->op == IR_COPY && dk->dst == d && dk->a == d)
+                            continue;
+                        if (dk->dst == d) { has_def = 1; break; }
                     }
                     if (!has_def) unsafe = 1;
                 }
@@ -26392,13 +26274,20 @@ static int opt_fold_arm_header_copies(IRFunction *fn) {
         const IRInst *in = &fn->insts.data[i];
         if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
             continue;
-        if (in->a >= 0 && in->a < nv) use_cnt[in->a]++;
+        if (in->op != IR_ADDR && in->a >= 0 && in->a < nv) use_cnt[in->a]++;
         if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
             && in->b >= 0 && in->b < nv)
             use_cnt[in->b]++;
         if ((in->op == IR_SELECT || in->op == IR_RETURN) && in->c >= 0
             && in->c < nv)
             use_cnt[in->c]++;
+        if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
+            use_cnt[in->d]++;
+        if ((in->op == IR_VADD || in->op == IR_VSUB || in->op == IR_VMUL
+             || in->op == IR_VDIV || in->op == IR_VBAND || in->op == IR_VBOR
+             || in->op == IR_VBXOR)
+            && in->dst >= 0 && in->dst < nv)
+            use_cnt[in->dst]++;
         if (in->op == IR_CALL || in->op == IR_ASM) {
             if (in->op == IR_CALL && in->call_callee >= 0
                 && in->call_callee < nv)
@@ -27357,8 +27246,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         }
         /* SCEV before unroll while the IV step is still +1. */
-        if (has_loop && opt_scev_cprop(fn))
-            scalar_opt_o1(fn);
+        if (has_loop) {
+            for (int sc = 0; sc < 4 && opt_scev_cprop(fn); sc++)
+                scalar_opt_o1(fn);
+        }
         if (has_loop && opt_scev_exit_store(fn))
             scalar_opt_o1(fn);
         if (g_opt_o2_mode && has_loop && opt_loop_vectorize_narrow(fn)) {
@@ -27581,8 +27472,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
         if (has_loop && opt_empty_loop_countdown(fn))
             scalar_opt_o1(fn);
-        if (has_loop && opt_scev_cprop(fn))
-            scalar_opt_o1(fn);
+        if (has_loop) {
+            for (int sc = 0; sc < 4 && opt_scev_cprop(fn); sc++)
+                scalar_opt_o1(fn);
+        }
         if (has_loop && opt_scev_exit_store(fn))
             scalar_opt_o1(fn);
         if (opt_lifetime_dse(fn))

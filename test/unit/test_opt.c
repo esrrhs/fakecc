@@ -1,4 +1,6 @@
 #include "fakecc/opt.h"
+#include "fakecc/cfg.h"
+#include "fakecc/domtree.h"
 #include "fakecc/common.h"
 #include "test_framework.h"
 
@@ -603,6 +605,337 @@ static void test_opt_o1_if_convert_diamond_same_val(void) {
     ir_module_free(&mod);
 }
 
+
+/* ================================================================ */
+/* Tests: -ftree-scev-cprop (Scalar Evolution & Final-Value Repl)   */
+/* ================================================================ */
+
+static void scev_init_meta(IRFunction *fn, int cap, int w, int uns) {
+    fn->sret_value = -1;
+    fn->value_meta_cap = cap;
+    fn->value_width = xmalloc((size_t)cap * sizeof(int));
+    fn->value_is_unsigned = xmalloc((size_t)cap * sizeof(int));
+    fn->value_is_float = xmalloc((size_t)cap * sizeof(int));
+    for (int i = 0; i < cap; i++) {
+        fn->value_width[i] = w;
+        fn->value_is_unsigned[i] = uns;
+        fn->value_is_float[i] = 0;
+    }
+}
+
+static void scev_push(IRFunction *fn, IROpcode op, IRValue dst,
+                      IRValue a1, IRValue a2, int64_t imm, int w, int uns) {
+    push_inst(&fn->insts, op, dst, a1, a2, 0);
+    IRInst *in = &fn->insts.data[fn->insts.len - 1];
+    in->imm = imm;
+    in->width = w;
+    in->is_unsigned = uns;
+}
+
+#define SPUSH(op, dst, a1, a2, imm, w, uns) \
+    scev_push(fn, (op), (dst), (a1), (a2), (imm), (w), (uns))
+
+/* Positive 1: constant-bound accumulator loop folds completely to CONST.
+ *   s = 5; i = 0; while (i < 10) { s += 3; i += 1; } return s;  -> 35 */
+static void test_opt_o1_scev_const_acc(void) {
+    IRModule mod;
+    ir_module_init(&mod);
+    IRFunction *fn = module_add_fn(&mod, 14);
+    fn->name = xstrdup("scev_const_acc");
+    fn->next_label_id = 5;
+    scev_init_meta(fn, 18, 4, 0);
+
+    SPUSH(IR_CONST,  8, -1, -1, 0,  4, 0); /* c0 = 0 */
+    SPUSH(IR_CONST,  9, -1, -1, 5,  4, 0); /* c5 = 5 */
+    SPUSH(IR_COPY,   0,  8, -1, 0,  4, 0); /* i = 0 */
+    SPUSH(IR_COPY,   1,  9, -1, 0,  4, 0); /* s = 5 */
+    SPUSH(IR_CONST,  2, -1, -1, 10, 4, 0); /* lim = 10 */
+    SPUSH(IR_CONST,  3, -1, -1, 1,  4, 0); /* step_i = 1 */
+    SPUSH(IR_CONST,  4, -1, -1, 3,  4, 0); /* step_s = 3 */
+    SPUSH(IR_BR,    -1, -1, -1, 1,  0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 1,  0, 0); /* header */
+    SPUSH(IR_LT,     5,  0,  2, 0,  4, 0); /* i < 10 */
+    SPUSH(IR_CBR,   -1,  5,  3, 2,  0, 0); /* T->body(2), F->exit(3) */
+    SPUSH(IR_LABEL, -1, -1, -1, 2,  0, 0); /* body/latch */
+    SPUSH(IR_ADD,    6,  1,  4, 0,  4, 0); /* s_next = s + 3 */
+    SPUSH(IR_ADD,    7,  0,  3, 0,  4, 0); /* i_next = i + 1 */
+    SPUSH(IR_COPY,   1,  6, -1, 0,  4, 0); /* s = s_next */
+    SPUSH(IR_COPY,   0,  7, -1, 0,  4, 0); /* i = i_next */
+    SPUSH(IR_BR,    -1, -1, -1, 1,  0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 3,  0, 0); /* exit */
+    SPUSH(IR_RETURN,-1,  1, -1, 0,  0, 0);
+
+    opt(&mod, 1, 0);
+
+    T_ASSERT_EQ_INT(count_op(&fn->insts, IR_CBR), 0);
+    int found35 = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        if (fn->insts.data[i].op == IR_RETURN) {
+            IRValue rv = fn->insts.data[i].a;
+            for (size_t j = 0; j < fn->insts.len; j++) {
+                if (fn->insts.data[j].op == IR_CONST
+                    && fn->insts.data[j].dst == rv
+                    && fn->insts.data[j].imm == 35)
+                    found35 = 1;
+            }
+        }
+    }
+    T_ASSERT(found35);
+    ir_module_free(&mod);
+}
+
+/* Positive 2: variable-bound 2nd-order chrec (sum += i) eliminates loop. */
+static void test_opt_o1_scev_var_tri(void) {
+    IRModule mod;
+    ir_module_init(&mod);
+    IRFunction *fn = module_add_fn(&mod, 14);
+    fn->name = xstrdup("scev_var_tri");
+    fn->next_label_id = 5;
+    scev_init_meta(fn, 18, 4, 0);
+
+    SPUSH(IR_PARAM,  2, -1, -1, 0, 4, 0); /* n = p0 */
+    SPUSH(IR_CONST,  8, -1, -1, 0, 4, 0); /* c0 = 0 */
+    SPUSH(IR_COPY,   0,  8, -1, 0, 4, 0); /* i = 0 */
+    SPUSH(IR_COPY,   1,  8, -1, 0, 4, 0); /* s = 0 */
+    SPUSH(IR_CONST,  3, -1, -1, 1, 4, 0); /* step = 1 */
+    SPUSH(IR_BR,    -1, -1, -1, 1, 0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 1, 0, 0); /* header */
+    SPUSH(IR_LT,     5,  0,  2, 0, 4, 0); /* i < n */
+    SPUSH(IR_CBR,   -1,  5,  3, 2, 0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 2, 0, 0); /* body */
+    SPUSH(IR_ADD,    6,  1,  0, 0, 4, 0); /* s_next = s + i */
+    SPUSH(IR_ADD,    7,  0,  3, 0, 4, 0); /* i_next = i + 1 */
+    SPUSH(IR_COPY,   1,  6, -1, 0, 4, 0);
+    SPUSH(IR_COPY,   0,  7, -1, 0, 4, 0);
+    SPUSH(IR_BR,    -1, -1, -1, 1, 0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 3, 0, 0); /* exit */
+    SPUSH(IR_RETURN,-1,  1, -1, 0, 0, 0);
+
+    opt(&mod, 1, 0);
+
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int has_back_edge = 0;
+    for (size_t b = 0; b < cfg.num; b++) {
+        for (size_t s = 0; s < cfg.blocks[b].num_succs; s++) {
+            int h = cfg.blocks[b].succs[s];
+            if (h >= 0 && domtree_dominates(&dt, h, (int)b))
+                has_back_edge = 1;
+        }
+    }
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    T_ASSERT_EQ_INT(has_back_edge, 0);
+    ir_module_free(&mod);
+}
+
+/* Negative 1: unsigned LE with UINT_MAX (infinite wrap) must NOT be folded. */
+static void test_opt_o1_scev_unsafe_le_umax(void) {
+    IRModule mod;
+    ir_module_init(&mod);
+    IRFunction *fn = module_add_fn(&mod, 14);
+    fn->name = xstrdup("scev_unsafe_le_umax");
+    fn->next_label_id = 5;
+    scev_init_meta(fn, 18, 4, 1);
+
+    SPUSH(IR_PARAM,  8, -1, -1, 0, 4, 1); /* start = p0 */
+    SPUSH(IR_CONST,  9, -1, -1, 0, 4, 1);
+    SPUSH(IR_COPY,   0,  8, -1, 0, 4, 1); /* i = start */
+    SPUSH(IR_COPY,   1,  9, -1, 0, 4, 1); /* s = 0 */
+    SPUSH(IR_CONST,  2, -1, -1, (int64_t)0xFFFFFFFFULL, 4, 1);
+    SPUSH(IR_CONST,  3, -1, -1, 1, 4, 1);
+    SPUSH(IR_BR,    -1, -1, -1, 1, 0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 1, 0, 0);
+    SPUSH(IR_LE,     5,  0,  2, 0, 4, 1);
+    SPUSH(IR_CBR,   -1,  5,  3, 2, 0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 2, 0, 0);
+    SPUSH(IR_ADD,    6,  1,  3, 0, 4, 1);
+    SPUSH(IR_ADD,    7,  0,  3, 0, 4, 1);
+    SPUSH(IR_COPY,   1,  6, -1, 0, 4, 1);
+    SPUSH(IR_COPY,   0,  7, -1, 0, 4, 1);
+    SPUSH(IR_BR,    -1, -1, -1, 1, 0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 3, 0, 0);
+    SPUSH(IR_RETURN,-1,  1, -1, 0, 0, 0);
+
+    opt(&mod, 1, 0);
+
+    T_ASSERT(count_op(&fn->insts, IR_CBR) >= 1);
+    ir_module_free(&mod);
+}
+
+/* Negative 2: loop with volatile STORE_PTR side effect must NOT be deleted. */
+static void test_opt_o1_scev_preserve_side_effect(void) {
+    IRModule mod;
+    ir_module_init(&mod);
+    IRFunction *fn = module_add_fn(&mod, 14);
+    fn->name = xstrdup("scev_side_eff");
+    fn->next_label_id = 5;
+    scev_init_meta(fn, 18, 4, 0);
+    fn->value_width[8] = 8;
+
+    SPUSH(IR_PARAM,  8, -1, -1, 0, 8, 1); /* ptr = p0 */
+    SPUSH(IR_PARAM,  2, -1, -1, 1, 4, 0); /* n = p1 */
+    SPUSH(IR_CONST,  9, -1, -1, 0, 4, 0);
+    SPUSH(IR_COPY,   0,  9, -1, 0, 4, 0); /* i = 0 */
+    SPUSH(IR_CONST,  3, -1, -1, 1, 4, 0);
+    SPUSH(IR_BR,    -1, -1, -1, 1, 0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 1, 0, 0);
+    SPUSH(IR_LT,     5,  0,  2, 0, 4, 0);
+    SPUSH(IR_CBR,   -1,  5,  3, 2, 0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 2, 0, 0);
+    SPUSH(IR_STORE_PTR, -1, 8, 0, 0, 4, 0);
+    fn->insts.data[fn->insts.len - 1].is_volatile = 1;
+    SPUSH(IR_ADD,    7,  0,  3, 0, 4, 0);
+    SPUSH(IR_COPY,   0,  7, -1, 0, 4, 0);
+    SPUSH(IR_BR,    -1, -1, -1, 1, 0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 3, 0, 0);
+    SPUSH(IR_RETURN,-1,  0, -1, 0, 0, 0);
+
+    opt(&mod, 1, 0);
+
+    T_ASSERT_EQ_INT(count_op(&fn->insts, IR_STORE_PTR), 1);
+    T_ASSERT(count_op(&fn->insts, IR_CBR) >= 1);
+    ir_module_free(&mod);
+}
+
+/* Negative 3: multi-exit loop (early break) must NOT be folded. */
+static void test_opt_o1_scev_multi_exit(void) {
+    IRModule mod;
+    ir_module_init(&mod);
+    IRFunction *fn = module_add_fn(&mod, 14);
+    fn->name = xstrdup("scev_multi_exit");
+    fn->next_label_id = 6;
+    scev_init_meta(fn, 18, 4, 0);
+
+    SPUSH(IR_PARAM,  9, -1, -1, 0,  4, 0); /* k = p0 */
+    SPUSH(IR_CONST, 11, -1, -1, 0,  4, 0);
+    SPUSH(IR_COPY,   0, 11, -1, 0,  4, 0);
+    SPUSH(IR_COPY,   1, 11, -1, 0,  4, 0);
+    SPUSH(IR_CONST,  2, -1, -1, 10, 4, 0);
+    SPUSH(IR_CONST,  3, -1, -1, 1,  4, 0);
+    SPUSH(IR_BR,    -1, -1, -1, 1,  0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 1,  0, 0);
+    SPUSH(IR_LT,     5,  0,  2, 0,  4, 0);
+    SPUSH(IR_CBR,   -1,  5,  4, 2,  0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 2,  0, 0);
+    SPUSH(IR_EQ,    10,  0,  9, 0,  4, 0);
+    SPUSH(IR_CBR,   -1, 10,  3, 4,  0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 3,  0, 0);
+    SPUSH(IR_ADD,    6,  1,  3, 0,  4, 0);
+    SPUSH(IR_ADD,    7,  0,  3, 0,  4, 0);
+    SPUSH(IR_COPY,   1,  6, -1, 0,  4, 0);
+    SPUSH(IR_COPY,   0,  7, -1, 0,  4, 0);
+    SPUSH(IR_BR,    -1, -1, -1, 1,  0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 4,  0, 0);
+    SPUSH(IR_RETURN,-1,  1, -1, 0,  0, 0);
+
+    opt(&mod, 1, 0);
+
+    T_ASSERT(count_op(&fn->insts, IR_CBR) >= 2);
+    ir_module_free(&mod);
+}
+
+/* Negative 4: non-dominating exit_src (while (i != 1024 || j <= 0)). */
+static void test_opt_o1_scev_nondom_exit(void) {
+    IRModule mod;
+    ir_module_init(&mod);
+    IRFunction *fn = module_add_fn(&mod, 16);
+    fn->name = xstrdup("scev_nondom_exit");
+    fn->next_label_id = 6;
+    scev_init_meta(fn, 18, 4, 0);
+
+    SPUSH(IR_PARAM, 10, -1, -1, 0,    4, 0); /* init_i = p0 */
+    SPUSH(IR_CONST, 11, -1, -1, 0,    4, 0);
+    SPUSH(IR_COPY,   0, 10, -1, 0,    4, 0); /* i = init_i */
+    SPUSH(IR_COPY,   1, 11, -1, 0,    4, 0); /* j = 0 */
+    SPUSH(IR_CONST,  2, -1, -1, 1024, 4, 0);
+    SPUSH(IR_CONST,  3, -1, -1, 0,    4, 0);
+    SPUSH(IR_CONST,  4, -1, -1, 2,    4, 0);
+    SPUSH(IR_CONST,  5, -1, -1, 1,    4, 0);
+    SPUSH(IR_BR,    -1, -1, -1, 1,    0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 1,    0, 0); /* header */
+    SPUSH(IR_NE,     6,  0,  2, 0,    4, 0); /* i != 1024 */
+    SPUSH(IR_CBR,   -1,  6,  2, 3,    0, 0); /* T->body(3), F->chk2(2) */
+    SPUSH(IR_LABEL, -1, -1, -1, 2,    0, 0); /* chk2 (does NOT dom latch!) */
+    SPUSH(IR_LE,     7,  1,  3, 0,    4, 0); /* j <= 0 */
+    SPUSH(IR_CBR,   -1,  7,  4, 3,    0, 0); /* T->body(3), F->exit(4) */
+    SPUSH(IR_LABEL, -1, -1, -1, 3,    0, 0); /* body/latch */
+    SPUSH(IR_MUL,    8,  0,  4, 0,    4, 0); /* i *= 2 */
+    SPUSH(IR_ADD,    9,  1,  5, 0,    4, 0); /* j += 1 */
+    SPUSH(IR_COPY,   0,  8, -1, 0,    4, 0);
+    SPUSH(IR_COPY,   1,  9, -1, 0,    4, 0);
+    SPUSH(IR_BR,    -1, -1, -1, 1,    0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 4,    0, 0); /* exit */
+    SPUSH(IR_RETURN,-1,  1, -1, 0,    0, 0);
+
+    opt(&mod, 1, 0);
+
+    T_ASSERT(count_op(&fn->insts, IR_CBR) >= 1);
+    ir_module_free(&mod);
+}
+
+
+/* Regression: opt_fold_arm_header_copies must NOT delete a loop-carried
+ * backedge COPY (x = COPY (x >> 1)) in a self-loop block when x is only
+ * used before the COPY in the same block and in the loop condition (not after
+ * the loop), e.g. while ((x & 1ULL) == 0) { x >>= 1; c++; } return c;. */
+static void test_opt_o1_preserve_loop_backedge_copy(void) {
+    IRModule mod;
+    ir_module_init(&mod);
+    IRFunction *fn = module_add_fn(&mod, 16);
+    fn->name = xstrdup("preserve_backedge_copy");
+    fn->next_label_id = 5;
+    scev_init_meta(fn, 18, 8, 1);
+
+    SPUSH(IR_PARAM,  0, -1, -1, 0, 8, 1); /* p0 = x */
+    SPUSH(IR_CONST,  1, -1, -1, 0, 4, 0); /* c_init = 0 */
+    SPUSH(IR_COPY,   2,  0, -1, 0, 8, 1); /* x_phi = p0 */
+    SPUSH(IR_COPY,   3,  1, -1, 0, 4, 0); /* c_phi = 0 */
+    SPUSH(IR_CONST,  4, -1, -1, 1, 8, 1);
+    SPUSH(IR_CONST,  5, -1, -1, 0, 8, 1);
+    SPUSH(IR_CONST,  6, -1, -1, 1, 4, 0);
+    SPUSH(IR_BR,    -1, -1, -1, 1, 0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 1, 0, 0); /* header */
+    SPUSH(IR_BAND,   7,  2,  4, 0, 8, 1); /* x_phi & 1 */
+    SPUSH(IR_EQ,     8,  7,  5, 0, 8, 1); /* (x_phi & 1) == 0 */
+    SPUSH(IR_CBR,   -1,  8,  3, 2, 0, 0); /* T->body(2), F->exit(3) */
+    SPUSH(IR_LABEL, -1, -1, -1, 2, 0, 0); /* body */
+    SPUSH(IR_SHR,    9,  2,  4, 0, 8, 1); /* x_next = x_phi >> 1 */
+    SPUSH(IR_ADD,   10,  3,  6, 0, 4, 0); /* c_next = c_phi + 1 */
+    SPUSH(IR_COPY,   2,  9, -1, 0, 8, 1); /* x_phi = x_next */
+    SPUSH(IR_COPY,   3, 10, -1, 0, 4, 0); /* c_phi = c_next */
+    SPUSH(IR_BR,    -1, -1, -1, 1, 0, 0);
+    SPUSH(IR_LABEL, -1, -1, -1, 3, 0, 0); /* exit */
+    SPUSH(IR_RETURN,-1,  3, -1, 0, 4, 0); /* return c_phi (x_phi dead!) */
+
+    opt(&mod, 1, 0);
+
+    /* Find the IR_SHR in the rotated loop body and verify its input x_phi
+     * still has a backedge IR_COPY from the IR_SHR result. */
+    int found_shr = 0;
+    int found_backedge_copy = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_SHR) {
+            found_shr = 1;
+            IRValue x_phi = in->a;
+            IRValue x_next = in->dst;
+            for (size_t j = 0; j < fn->insts.len; j++) {
+                const IRInst *cp = &fn->insts.data[j];
+                if (cp->op == IR_COPY && cp->dst == x_phi && cp->a == x_next) {
+                    found_backedge_copy = 1;
+                    break;
+                }
+            }
+        }
+    }
+    T_ASSERT(found_shr);
+    T_ASSERT(found_backedge_copy);
+    ir_module_free(&mod);
+}
+
 /* ---- main ---- */
 
 int main(void) {
@@ -619,5 +952,12 @@ int main(void) {
     test_opt_o1_inline_static();
     test_opt_o1_select_fold();
     test_opt_o1_if_convert_diamond_same_val();
+    test_opt_o1_scev_const_acc();
+    test_opt_o1_scev_var_tri();
+    test_opt_o1_scev_unsafe_le_umax();
+    test_opt_o1_scev_preserve_side_effect();
+    test_opt_o1_scev_multi_exit();
+    test_opt_o1_scev_nondom_exit();
+    test_opt_o1_preserve_loop_backedge_copy();
     return t_finalize();
 }
