@@ -848,6 +848,211 @@ static void test_cprop_registers(void) {
     a64_free(&a);
 }
 
+static void test_combine_stack_adjustments(void) {
+    A64Asm a;
+
+    /* 1. Adjacent sub sp, #16; sub sp, #32 -> sub sp, #48 */
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 32, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_combine_stack_adjustments(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* sub sp, sp, #48 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xD100C3FFu);
+    a64_free(&a);
+
+    /* 2. Cancelling add sp, #16; sub sp, #16 -> both eliminated (delta == 0) */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_combine_stack_adjustments(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 4);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xD65F03C0u);
+    a64_free(&a);
+
+    /* 3. Net non-zero add sp, #32; sub sp, #16 -> add sp, #16 */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_SP, A64_SP, 32, 0, 1, 0);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_combine_stack_adjustments(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0x910043FFu);
+    a64_free(&a);
+
+    /* 4. Delaying add sp, #16 across ldr x0, [sp, #0] shifts offset to #16 */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_SP, 0);
+    a64_add_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_combine_stack_adjustments(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    /* ldr x0, [sp, #16] (imm12 = 16/8 = 2) followed by add sp, sp, #32 */
+    T_ASSERT_EQ_INT((word_at(&a, 0) >> 10) & 0xFFFu, 2u);
+    T_ASSERT_EQ_INT(word_at(&a, 1), 0x910083FFu);
+    a64_free(&a);
+
+    /* 5. SAFETY: must NOT combine across BL (call) */
+    a64_init(&a);
+    int Lcal = a64_new_label(&a);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_bl(&a, Lcal);
+    a64_add_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    a64_bind(&a, Lcal);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_combine_stack_adjustments(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 6. SAFETY: must NOT move sub sp past ldr [sp, #0] */
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_SP, 0);
+    a64_add_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_combine_stack_adjustments(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+}
+
+static void test_dse(void) {
+    A64Asm a;
+    A64PrivSlot slots[1] = { { A64_FP, -16, 8 } };
+
+    /* 1. Overwritten-before-read dead store to private spill slot */
+    a64_init(&a);
+    a64_stur64(&a, A64_X0, A64_FP, -16);
+    a64_stur64(&a, A64_X1, A64_FP, -16);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_dse(&a, 0, (uint32_t)a.code.len, NULL, 0, slots, 1, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* Remaining store is x1 */
+    T_ASSERT_EQ_INT(word_at(&a, 0) & 31u, (uint32_t)A64_X1);
+    a64_free(&a);
+
+    /* 2. Redundant load-then-store writeback of unmodified reg */
+    a64_init(&a);
+    a64_ldur64(&a, A64_X0, A64_FP, -16);
+    a64_add_imm12(&a, A64_X2, A64_X0, 5, 0, 1, 0);
+    a64_stur64(&a, A64_X0, A64_FP, -16);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_dse(&a, 0, (uint32_t)a.code.len, NULL, 0, slots, 1, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    a64_free(&a);
+
+    /* 3. SAFETY: store read by intervening load must NOT be deleted */
+    a64_init(&a);
+    a64_stur64(&a, A64_X0, A64_FP, -16);
+    a64_ldur64(&a, A64_X2, A64_FP, -16);
+    a64_stur64(&a, A64_X1, A64_FP, -16);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_dse(&a, 0, (uint32_t)a.code.len, NULL, 0, slots, 1, NULL), 0);
+    a64_free(&a);
+
+    /* 4. SAFETY: store to non-private slot (e.g. address-taken / outgoing arg) must NOT be deleted */
+    a64_init(&a);
+    a64_stur64(&a, A64_X0, A64_FP, -32);
+    a64_stur64(&a, A64_X1, A64_FP, -32);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_dse(&a, 0, (uint32_t)a.code.len, NULL, 0, slots, 1, NULL), 0);
+    a64_free(&a);
+
+    /* 5. SAFETY: load-modify-store must NOT delete modified writeback */
+    a64_init(&a);
+    a64_ldur64(&a, A64_X0, A64_FP, -16);
+    a64_add_imm12(&a, A64_X0, A64_X0, 1, 0, 1, 0);
+    a64_stur64(&a, A64_X0, A64_FP, -16);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_dse(&a, 0, (uint32_t)a.code.len, NULL, 0, slots, 1, NULL), 0);
+    a64_free(&a);
+}
+
+static void test_if_conversion2(void) {
+    A64Asm a;
+
+    /* 1. Short triangle: b.eq L; mov w0, w1; L: -> csel w0, w1, w0, ne */
+    a64_init(&a);
+    int L1 = a64_new_label(&a);
+    a64_bcond(&a, A64_EQ, L1);
+    a64_mov_reg(&a, A64_W0, A64_W1, 0);
+    a64_bind(&a, L1);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_if_conversion2(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* CSEL w0, w1, w0, NE: 0x1A801020 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0x1A801020u);
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    a64_free(&a);
+
+    /* 2. Short triangle increment: b.ne L; add w0, w0, #1; L: -> csinc w0, w0, w0, ne */
+    a64_init(&a);
+    int L2 = a64_new_label(&a);
+    a64_bcond(&a, A64_NE, L2);
+    a64_add_imm12(&a, A64_W0, A64_W0, 1, 0, 0, 0);
+    a64_bind(&a, L2);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_if_conversion2(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* CSINC w0, w0, w0, NE: 0x1A801400 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0x1A801400u);
+    a64_free(&a);
+
+    /* 3. Short diamond: b.eq Le; mov x0, x1; b Lj; Le: mov x0, x2; Lj: -> csel x0, x1, x2, ne */
+    a64_init(&a);
+    int Le = a64_new_label(&a);
+    int Lj = a64_new_label(&a);
+    a64_bcond(&a, A64_EQ, Le);
+    a64_mov_reg(&a, A64_X0, A64_X1, 1);
+    a64_b(&a, Lj);
+    a64_bind(&a, Le);
+    a64_mov_reg(&a, A64_X0, A64_X2, 1);
+    a64_bind(&a, Lj);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_if_conversion2(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* CSEL x0, x1, x2, NE: 0x9A821020 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0x9A821020u);
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    a64_free(&a);
+
+    /* 4. SAFETY: reject memory load inside branch body */
+    a64_init(&a);
+    int L4 = a64_new_label(&a);
+    a64_bcond(&a, A64_EQ, L4);
+    a64_ldr64(&a, A64_X0, A64_X1, 0);
+    a64_bind(&a, L4);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_if_conversion2(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 5. SAFETY: reject division inside branch body */
+    a64_init(&a);
+    int L5 = a64_new_label(&a);
+    a64_bcond(&a, A64_EQ, L5);
+    a64_sdiv(&a, A64_W0, A64_W1, A64_W2, 0);
+    a64_bind(&a, L5);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_if_conversion2(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 6. SAFETY: reject diamond whose else-label has multiple incoming branches */
+    a64_init(&a);
+    int Le2 = a64_new_label(&a);
+    int Lj2 = a64_new_label(&a);
+    a64_bcond(&a, A64_LT, Le2);
+    a64_bcond(&a, A64_EQ, Le2);
+    a64_mov_reg(&a, A64_X0, A64_X1, 1);
+    a64_b(&a, Lj2);
+    a64_bind(&a, Le2);
+    a64_mov_reg(&a, A64_X0, A64_X2, 1);
+    a64_bind(&a, Lj2);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_if_conversion2(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+}
+
 int main(void) {
     test_golden_match();
     test_mov_imm64();
@@ -861,5 +1066,8 @@ int main(void) {
     test_auto_inc_dec_safety();
     test_compare_elim();
     test_cprop_registers();
+    test_combine_stack_adjustments();
+    test_dse();
+    test_if_conversion2();
     return t_finalize();
 }

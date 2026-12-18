@@ -7280,6 +7280,152 @@ static void emit_function(C64 *c, int fi) {
         A64_RUN_POST_PASS(a64_cprop_registers);
     if (opt_compare_elim_enabled())
         A64_RUN_POST_PASS(a64_compare_elim);
+    if (opt_if_conversion2_enabled())
+        A64_RUN_POST_PASS(a64_if_conversion2);
+    if (opt_dse_enabled() && a->code.len > fn_code_start && !fn->is_naked) {
+        int has_asm = 0;
+        for (size_t ji = 0; ji < fn->insts.len; ji++) {
+            if (fn->insts.data[ji].op == IR_ASM) { has_asm = 1; break; }
+        }
+        if (!has_asm) {
+            int base_reg = omit_fp ? A64_SP : A64_FP;
+            size_t cap_ps = (ra ? (size_t)ra->num_spill_slots : 0) +
+                            (c->ra_fp ? (size_t)c->ra_fp->num_spill_slots : 0) + 16;
+            A64PrivSlot *ps = xmalloc(cap_ps * sizeof(A64PrivSlot));
+            size_t nps = 0;
+            if (ra && c->spill_off) {
+                for (int s2 = 0; s2 < ra->num_spill_slots; s2++) {
+                    int off = c->spill_off[s2];
+                    ps[nps].base_reg = base_reg;
+                    ps[nps].off = omit_fp ? (locals + off) : off;
+                    ps[nps].size = 8;
+                    nps++;
+                }
+            }
+            if (c->ra_fp && c->fp_spill_off) {
+                for (int s2 = 0; s2 < c->ra_fp->num_spill_slots; s2++) {
+                    int off = c->fp_spill_off[s2];
+                    ps[nps].base_reg = base_reg;
+                    ps[nps].off = omit_fp ? (locals + off) : off;
+                    ps[nps].size = 16;
+                    nps++;
+                }
+            }
+            /* Non-address-taken scalar allocas (never passed to ADDR/GEP/CALL/etc.) */
+            uint8_t *esc = fn->next_value_id > 0
+                ? xmalloc((size_t)fn->next_value_id) : NULL;
+            if (esc) {
+                memset(esc, 0, (size_t)fn->next_value_id);
+                for (size_t ji = 0; ji < fn->insts.len; ji++) {
+                    const IRInst *ins = &fn->insts.data[ji];
+                    if (ins->op == IR_LOAD) {
+                        if (ins->is_volatile && ins->a >= 0 && ins->a < fn->next_value_id)
+                            esc[ins->a] = 1;
+                    } else if (ins->op == IR_STORE) {
+                        if (ins->is_volatile && ins->a >= 0 && ins->a < fn->next_value_id)
+                            esc[ins->a] = 1;
+                        if (ins->b >= 0 && ins->b < fn->next_value_id)
+                            esc[ins->b] = 1;
+                    } else {
+                        if (ins->a >= 0 && ins->a < fn->next_value_id) esc[ins->a] = 1;
+                        if (ins->b >= 0 && ins->b < fn->next_value_id) esc[ins->b] = 1;
+                        if (ins->c >= 0 && ins->c < fn->next_value_id) esc[ins->c] = 1;
+                        if (ins->d >= 0 && ins->d < fn->next_value_id) esc[ins->d] = 1;
+                        if (ins->call_callee >= 0 && ins->call_callee < fn->next_value_id)
+                            esc[ins->call_callee] = 1;
+                        for (int ai = 0; ai < ins->call_nargs; ai++) {
+                            int av = ins->call_args[ai];
+                            if (av >= 0 && av < fn->next_value_id) esc[av] = 1;
+                        }
+                    }
+                }
+                for (size_t ji = 0; ji < fn->insts.len; ji++) {
+                    const IRInst *ins = &fn->insts.data[ji];
+                    if (ins->op == IR_ALLOCA && ins->dst >= 0 &&
+                        ins->dst < fn->next_value_id &&
+                        !esc[ins->dst] &&
+                        ins->dst != fn->sret_value &&
+                        ins->alloca_bytes > 0 && ins->alloca_bytes <= 64 &&
+                        c->alloca_off[ins->dst] != 0 &&
+                        c->alloca_aln[ins->dst] <= 16) {
+                        if (nps >= cap_ps) {
+                            cap_ps *= 2;
+                            ps = xrealloc(ps, cap_ps * sizeof(A64PrivSlot));
+                        }
+                        int off = c->alloca_off[ins->dst];
+                        ps[nps].base_reg = base_reg;
+                        ps[nps].off = omit_fp ? (locals + off) : off;
+                        ps[nps].size = ins->alloca_bytes;
+                        nps++;
+                    }
+                }
+                free(esc);
+            }
+            if (nps > 0) {
+                uint32_t fn_code_end = (uint32_t)a->code.len;
+                size_t nwords = (fn_code_end - fn_code_start) / 4u;
+                size_t ngf = c->ngfix - c->fn_gfix_start;
+                size_t nxc = c->nxcall - fn_xcall_start;
+                size_t npinned = ngf * 2u + nxc;
+                uint32_t *pinned_p = npinned ? xmalloc(npinned * sizeof(uint32_t)) : NULL;
+                size_t pi = 0;
+                for (size_t k = c->fn_gfix_start; k < c->ngfix; k++) {
+                    pinned_p[pi++] = c->gfix[k].at;
+                    pinned_p[pi++] = c->gfix[k].at + 4u;
+                }
+                for (size_t k = fn_xcall_start; k < c->nxcall; k++)
+                    pinned_p[pi++] = c->xcall[k].at;
+                uint32_t *remap = xmalloc((nwords + 1) * sizeof(uint32_t));
+                int nchg = a64_dse(a, fn_code_start, fn_code_end,
+                                   pinned_p, pi, ps, nps, remap);
+                if (nchg > 0 && a->code.len != fn_code_end) {
+                    for (size_t k = c->fn_gfix_start; k < c->ngfix; k++) {
+                        if (c->gfix[k].at >= fn_code_start && c->gfix[k].at < fn_code_end)
+                            c->gfix[k].at = remap[(c->gfix[k].at - fn_code_start) / 4u];
+                    }
+                    for (size_t k = fn_xcall_start; k < c->nxcall; k++) {
+                        if (c->xcall[k].at >= fn_code_start && c->xcall[k].at < fn_code_end)
+                            c->xcall[k].at = remap[(c->xcall[k].at - fn_code_start) / 4u];
+                    }
+                    if (dbg_prologue_end >= fn_code_start && dbg_prologue_end <= fn_code_end)
+                        dbg_prologue_end = remap[(dbg_prologue_end - fn_code_start) / 4u];
+                    for (size_t k = 0; k < num_dbg_obs; k++) {
+                        if (dbg_obs[k].pc >= fn_code_start && dbg_obs[k].pc <= fn_code_end)
+                            dbg_obs[k].pc = remap[(dbg_obs[k].pc - fn_code_start) / 4u];
+                    }
+                    if (c->out) {
+                        for (size_t k = fn_dbg_lines_start; k < c->out->num_dbg_lines; k++) {
+                            size_t pc = c->out->dbg_lines[k].pc_off;
+                            if (pc >= fn_code_start && pc <= fn_code_end)
+                                c->out->dbg_lines[k].pc_off = remap[(pc - fn_code_start) / 4u];
+                        }
+                        if (dbg_func_idx >= 0 && (size_t)dbg_func_idx < c->out->num_dbg_funcs) {
+                            DebugFunc *df = &c->out->dbg_funcs[dbg_func_idx];
+                            if (df->after_push_rbp_pc >= fn_code_start &&
+                                df->after_push_rbp_pc <= fn_code_end)
+                                df->after_push_rbp_pc = remap[(df->after_push_rbp_pc - fn_code_start) / 4u];
+                            if (df->after_mov_rbp_pc >= fn_code_start &&
+                                df->after_mov_rbp_pc <= fn_code_end)
+                                df->after_mov_rbp_pc = remap[(df->after_mov_rbp_pc - fn_code_start) / 4u];
+                            for (size_t k = 0; k < df->num_call_sites; k++) {
+                                size_t cpc = df->call_sites[k].call_pc;
+                                size_t rpc = df->call_sites[k].return_pc;
+                                if (cpc >= fn_code_start && cpc <= fn_code_end)
+                                    df->call_sites[k].call_pc = remap[(cpc - fn_code_start) / 4u];
+                                if (rpc >= fn_code_start && rpc <= fn_code_end)
+                                    df->call_sites[k].return_pc = remap[(rpc - fn_code_start) / 4u];
+                            }
+                        }
+                    }
+                }
+                free(remap);
+                free(pinned_p);
+            }
+            free(ps);
+        }
+    }
+    if (opt_combine_stack_adjustments_enabled())
+        A64_RUN_POST_PASS(a64_combine_stack_adjustments);
     if (codegen_auto_inc_dec_enabled())
         A64_RUN_POST_PASS(a64_auto_inc_dec);
     #undef A64_RUN_POST_PASS

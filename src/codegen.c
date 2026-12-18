@@ -357,13 +357,171 @@ static void spill_fwd_end_keep(int saved) {
     if (g_rcp.hold > 0) g_rcp.hold--;
 }
 
+/* ================================================================== */
+/* x86-64 post-RA event log (-fcombine-stack-adjustments, -fdse)      */
+/* ================================================================== */
+enum {
+    X64_EV_BARRIER = 0,
+    X64_EV_SP_ADJ,
+    X64_EV_PRIV_STORE,
+    X64_EV_PRIV_LOAD,
+    X64_EV_REG_DEF,
+};
+
+typedef struct {
+    int32_t off;
+    int32_t size;
+} X64PrivSlot;
+
+typedef struct {
+    int     kind;
+    size_t  start;
+    size_t  end;
+    int32_t delta_or_off;   /* SP_ADJ: signed delta; PRIV_*: logical rbp off */
+    int32_t size;           /* PRIV_*: access byte width */
+    int     reg;            /* PRIV_* / REG_DEF: GP or XMM reg */
+    int     is_xmm;         /* PRIV_* / REG_DEF: 1 if XMM, 0 if GP */
+    int     flags;          /* SP_ADJ: preserves_flags; PRIV_*: uses_rsp */
+    int     slot;           /* PRIV_*: index into priv_slots[] */
+    int     deleted;        /* 1 if eliminated by an earlier post-RA pass */
+} X64PostEv;
+
+typedef struct {
+    int          active;
+    int          hold;
+    const Buffer *buf;
+    X64PostEv   *evs;
+    size_t       nevs, cap_evs;
+    X64PrivSlot *slots;
+    size_t       nslots;
+} X64PostState;
+
+static X64PostState g_x64_post;
+
+static void x64_post_clear(void) {
+    g_x64_post.active = 0;
+    g_x64_post.hold = 0;
+    g_x64_post.buf = NULL;
+    free(g_x64_post.evs);
+    g_x64_post.evs = NULL;
+    g_x64_post.nevs = g_x64_post.cap_evs = 0;
+    free(g_x64_post.slots);
+    g_x64_post.slots = NULL;
+    g_x64_post.nslots = 0;
+}
+
+static void x64_post_begin(const Buffer *buf, X64PrivSlot *slots, size_t nslots) {
+    x64_post_clear();
+    g_x64_post.active = 1;
+    g_x64_post.hold = 0;
+    g_x64_post.buf = buf;
+    g_x64_post.slots = slots;
+    g_x64_post.nslots = nslots;
+}
+
+static void x64_post_push(const X64PostEv *ev) {
+    if (g_x64_post.nevs >= g_x64_post.cap_evs) {
+        g_x64_post.cap_evs = g_x64_post.cap_evs ? g_x64_post.cap_evs * 2 : 64;
+        g_x64_post.evs = xrealloc(g_x64_post.evs,
+                                  g_x64_post.cap_evs * sizeof(X64PostEv));
+    }
+    g_x64_post.evs[g_x64_post.nevs++] = *ev;
+}
+
+static void x64_post_note_barrier(size_t at) {
+    if (!g_x64_post.active) return;
+    if (g_x64_post.nevs > 0 &&
+        g_x64_post.evs[g_x64_post.nevs - 1].kind == X64_EV_BARRIER) {
+        g_x64_post.evs[g_x64_post.nevs - 1].end = at;
+        return;
+    }
+    X64PostEv ev;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = X64_EV_BARRIER;
+    ev.start = at;
+    ev.end = at;
+    x64_post_push(&ev);
+}
+
+static void x64_post_rewind(size_t new_len) {
+    if (!g_x64_post.active) return;
+    while (g_x64_post.nevs > 0 &&
+           g_x64_post.evs[g_x64_post.nevs - 1].start >= new_len) {
+        g_x64_post.nevs--;
+    }
+    x64_post_note_barrier(new_len);
+}
+
+static int x64_post_find_priv_slot(int32_t off, int32_t size) {
+    if (!g_x64_post.active || size <= 0) return -1;
+    for (size_t i = 0; i < g_x64_post.nslots; i++) {
+        if (off >= g_x64_post.slots[i].off &&
+            off + size <= g_x64_post.slots[i].off + g_x64_post.slots[i].size)
+            return (int)i;
+    }
+    return -1;
+}
+
+static void x64_post_note_sp_adj(const Buffer *b, size_t start, size_t end,
+                                 int32_t delta, int preserves_flags) {
+    if (!g_x64_post.active || b != g_x64_post.buf || end <= start) return;
+    X64PostEv ev;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = X64_EV_SP_ADJ;
+    ev.start = start;
+    ev.end = end;
+    ev.delta_or_off = delta;
+    ev.flags = preserves_flags;
+    x64_post_push(&ev);
+}
+
+static void x64_post_note_priv_mem(const Buffer *b, size_t start, size_t end,
+                                   int is_store, int slot, int32_t off,
+                                   int32_t size, int reg, int is_xmm,
+                                   int uses_rsp) {
+    if (!g_x64_post.active || b != g_x64_post.buf || end <= start) return;
+    if (slot < 0) {
+        x64_post_note_barrier(end);
+        return;
+    }
+    X64PostEv ev;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = is_store ? X64_EV_PRIV_STORE : X64_EV_PRIV_LOAD;
+    ev.start = start;
+    ev.end = end;
+    ev.delta_or_off = off;
+    ev.size = size;
+    ev.reg = reg;
+    ev.is_xmm = is_xmm;
+    ev.flags = uses_rsp;
+    ev.slot = slot;
+    x64_post_push(&ev);
+}
+
+static void x64_post_note_reg_def(const Buffer *b, size_t start, size_t end,
+                                  int reg, int is_xmm) {
+    if (!g_x64_post.active || b != g_x64_post.buf) return;
+    X64PostEv ev;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = X64_EV_REG_DEF;
+    ev.start = start;
+    ev.end = end;
+    ev.reg = reg;
+    ev.is_xmm = is_xmm;
+    x64_post_push(&ev);
+}
+
 static void emit_byte(Buffer *b, uint8_t val) {
     spill_fwd_clear();
+    if (g_x64_post.active && !g_x64_post.hold && b == g_x64_post.buf)
+        x64_post_note_barrier(b->len);
     buffer_putc(b, val);
 }
 
 static void emit_int32(Buffer *b, int32_t val) {
     spill_fwd_clear();
+    if (g_x64_post.active && !g_x64_post.hold && b == g_x64_post.buf)
+        x64_post_note_barrier(b->len);
     buffer_put_u32(b, (uint32_t)val);
 }
 
@@ -450,6 +608,38 @@ int opt_omit_frame_pointer_enabled(void) {
     return g_codegen_o1_mode;
 }
 
+static int g_opt_combine_stack_adjustments_override = -1;
+static int g_opt_dse_override = -1;
+static int g_opt_if_conversion2_override = -1;
+
+void opt_set_combine_stack_adjustments(int mode) {
+    g_opt_combine_stack_adjustments_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_combine_stack_adjustments_enabled(void) {
+    if (g_opt_combine_stack_adjustments_override >= 0)
+        return g_opt_combine_stack_adjustments_override;
+    return g_codegen_o1_mode;
+}
+
+void opt_set_dse(int mode) {
+    g_opt_dse_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_dse_enabled(void) {
+    if (g_opt_dse_override >= 0) return g_opt_dse_override;
+    return g_codegen_o1_mode;
+}
+
+void opt_set_if_conversion2(int mode) {
+    g_opt_if_conversion2_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_if_conversion2_enabled(void) {
+    if (g_opt_if_conversion2_override >= 0) return g_opt_if_conversion2_override;
+    return g_codegen_o1_mode;
+}
+
 
 static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra);
 
@@ -487,9 +677,15 @@ static void emit_mov_rr(Buffer *b, int dst, int src) {
     last_mov_at = b->len;
     last_mov_hold = 1;
     int sf = spill_fwd_begin_dst(dst);
+    int xp_ok = (dst != REG_RSP && src != REG_RSP);
+    if (xp_ok) g_x64_post.hold++;
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x89);
     emit_modrm(b, 3, src, dst);
+    if (xp_ok) {
+        g_x64_post.hold--;
+        x64_post_note_reg_def(b, last_mov_at, b->len, dst, 0);
+    }
     spill_fwd_end_dst(sf, dst);
     /* Pure copy: retarget spill forwards from src to dst so a later
      * clobber of src (common after store+copy) keeps the forward. */
@@ -512,8 +708,10 @@ static int peep_narrow_store_src(Buffer *b, int src, int width) {
     if ((width != 1 && width != 2) || last_mov_dst < 0 || src != last_mov_dst
         || last_mov_src < 0 || last_mov_src == src)
         return src;
-    if (last_mov_at <= b->len)
+    if (last_mov_at <= b->len) {
         b->len = last_mov_at;
+        x64_post_rewind(b->len);
+    }
     /* Rewinding the mov undoes its clobber/retarget; drop forwards rather
      * than try to reconstruct the pre-mov table. */
     spill_fwd_hold = 0;
@@ -528,20 +726,34 @@ static int peep_narrow_store_src(Buffer *b, int src, int width) {
 /* add %src, %dst  →  REX 01 [ModRM: reg=src, rm=dst, mod=11] */
 static void emit_add_rr(Buffer *b, int dst, int src) {
     src = rcp_oldest_gp(b, src, 8, 0, 0);
+    size_t st = b->len;
     int sf = spill_fwd_begin_dst(dst);
+    int xp_ok = (dst != REG_RSP && src != REG_RSP);
+    if (xp_ok) g_x64_post.hold++;
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x01);
     emit_modrm(b, 3, src, dst);
+    if (xp_ok) {
+        g_x64_post.hold--;
+        x64_post_note_reg_def(b, st, b->len, dst, 0);
+    }
     spill_fwd_end_dst(sf, dst);
 }
 
 /* sub %src, %dst  →  REX 29 [ModRM: reg=src, rm=dst, mod=11] */
 static void emit_sub_rr(Buffer *b, int dst, int src) {
     src = rcp_oldest_gp(b, src, 8, 0, 0);
+    size_t st = b->len;
     int sf = spill_fwd_begin_dst(dst);
+    int xp_ok = (dst != REG_RSP && src != REG_RSP);
+    if (xp_ok) g_x64_post.hold++;
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x29);
     emit_modrm(b, 3, src, dst);
+    if (xp_ok) {
+        g_x64_post.hold--;
+        x64_post_note_reg_def(b, st, b->len, dst, 0);
+    }
     spill_fwd_end_dst(sf, dst);
 }
 
@@ -1757,6 +1969,8 @@ static void emit_pop_r(Buffer *b, int r) {
 static void emit_sub_rsp_imm32(Buffer *b, int32_t imm) {
     if (imm == 0) return;
     curr_rsp_delta += imm;
+    size_t st = b->len;
+    g_x64_post.hold++;
     emit_rex_w(b);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -1767,12 +1981,16 @@ static void emit_sub_rsp_imm32(Buffer *b, int32_t imm) {
         emit_byte(b, 0xEC);
         emit_int32(b, imm);
     }
+    g_x64_post.hold--;
+    x64_post_note_sp_adj(b, st, b->len, -imm, 0);
 }
 
 /* add $imm, %rsp via lea — preserves flags (defer-pop flush before CBR). */
 static void emit_lea_add_rsp_imm32(Buffer *b, int32_t imm) {
     if (imm == 0) return;
     curr_rsp_delta -= imm;
+    size_t st = b->len;
+    g_x64_post.hold++;
     emit_rex_w(b);
     emit_byte(b, 0x8D); /* lea */
     if (imm >= -128 && imm <= 127) {
@@ -1784,12 +2002,16 @@ static void emit_lea_add_rsp_imm32(Buffer *b, int32_t imm) {
         emit_byte(b, 0x24);
         emit_int32(b, imm);
     }
+    g_x64_post.hold--;
+    x64_post_note_sp_adj(b, st, b->len, imm, 1);
 }
 
 /* add $imm, %rsp */
 static void emit_add_rsp_imm32(Buffer *b, int32_t imm) {
     if (imm == 0) return;
     curr_rsp_delta -= imm;
+    size_t st = b->len;
+    g_x64_post.hold++;
     emit_rex_w(b);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -1800,6 +2022,8 @@ static void emit_add_rsp_imm32(Buffer *b, int32_t imm) {
         emit_byte(b, 0xC4);
         emit_int32(b, imm);
     }
+    g_x64_post.hold--;
+    x64_post_note_sp_adj(b, st, b->len, imm, 0);
 }
 
 /* Push/pop an XMM/YMM arg in the SysV dance.  32-byte vectors use
@@ -2456,10 +2680,18 @@ static void emit_store_spill(Buffer *b, int reg, int off) {
     reg = rcp_oldest_gp(b, reg, 8, 0, 0);
     int base = REG_RBP, aoff = off;
     frame_base_off(&base, &aoff);
+    size_t st = b->len;
+    int pslot = (reg != REG_RSP) ? x64_post_find_priv_slot(off, 8) : -1;
     int sf = spill_fwd_begin_keep();
+    if (pslot >= 0) g_x64_post.hold++;
     emit_rex_wrb(b, 1, reg, base);
     emit_byte(b, 0x89);
     emit_modrm_disp(b, reg, base, aoff);
+    if (pslot >= 0) {
+        g_x64_post.hold--;
+        x64_post_note_priv_mem(b, st, b->len, 1, pslot, off, 8, reg, 0,
+                               base == REG_RSP);
+    }
     spill_fwd_end_keep(sf);
     spill_fwd_note_store(reg, off);
 }
@@ -2478,10 +2710,18 @@ static void emit_load_spill(Buffer *b, int reg, int off) {
     }
     int base = REG_RBP, aoff = off;
     frame_base_off(&base, &aoff);
+    size_t st = b->len;
+    int pslot = (reg != REG_RSP) ? x64_post_find_priv_slot(off, 8) : -1;
     int sf = spill_fwd_begin_dst(reg);
+    if (pslot >= 0) g_x64_post.hold++;
     emit_rex_wrb(b, 1, reg, base);
     emit_byte(b, 0x8B);
     emit_modrm_disp(b, reg, base, aoff);
+    if (pslot >= 0) {
+        g_x64_post.hold--;
+        x64_post_note_priv_mem(b, st, b->len, 0, pslot, off, 8, reg, 0,
+                               base == REG_RSP);
+    }
     spill_fwd_end_dst(sf, reg);
     spill_fwd_note_store(reg, off);
 }
@@ -2863,10 +3103,16 @@ static void emit_modrm_disp(Buffer *b, int reg_field, int base, int off) {
  * addressed as [base+off] instead of [ptr].  Folds alloca ADDR+load/store
  * into a gcc-O0-style `mov eax, [rbp-4]`. */
 static void emit_load_disp(Buffer *b, int dst, int base, int off, int width, int is_unsigned) {
+    int orig_base = base, orig_off = off;
+    int eff_w = (width == 1 || width == 2 || width == 4) ? width : 8;
     if (base != REG_RBP && base != REG_RSP)
         base = rcp_oldest_gp(b, base, 8, 1, 0);
     frame_base_off(&base, &off);
+    size_t st = b->len;
+    int pslot = (orig_base == REG_RBP && dst != REG_RSP)
+        ? x64_post_find_priv_slot(orig_off, eff_w) : -1;
     int sf = spill_fwd_begin_dst(dst);
+    if (pslot >= 0) g_x64_post.hold++;
     switch (width) {
     case 1:
         emit_rex_wrb(b, 1, dst, base);
@@ -2894,6 +3140,11 @@ static void emit_load_disp(Buffer *b, int dst, int base, int off, int width, int
         emit_modrm_disp(b, dst, base, off);
         break;
     }
+    if (pslot >= 0) {
+        g_x64_post.hold--;
+        x64_post_note_priv_mem(b, st, b->len, 0, pslot, orig_off, eff_w, dst, 0,
+                               base == REG_RSP);
+    }
     spill_fwd_end_dst(sf, dst);
     if (width == 4 || ((width == 1 || width == 2) && is_unsigned))
         rcp_mark_zext32(b, dst);
@@ -2901,11 +3152,17 @@ static void emit_load_disp(Buffer *b, int dst, int base, int off, int width, int
 
 static void emit_store_disp(Buffer *b, int base, int src, int off, int width) {
     src = peep_narrow_store_src(b, src, width);
+    int orig_base = base, orig_off = off;
+    int eff_w = (width == 1 || width == 2 || width == 4) ? width : 8;
     if (base != REG_RBP && base != REG_RSP)
         base = rcp_oldest_gp(b, base, 8, 1, 0);
     src = rcp_oldest_gp(b, src, width, 0, 0);
     frame_base_off(&base, &off);
+    size_t st = b->len;
+    int pslot = (orig_base == REG_RBP && src != REG_RSP)
+        ? x64_post_find_priv_slot(orig_off, eff_w) : -1;
     int sfk = spill_fwd_begin_keep();
+    if (pslot >= 0) g_x64_post.hold++;
     switch (width) {
     case 1: {
         uint8_t rex = 0x40 | ((src & 8) >> 1) | ((base & 8) >> 3);
@@ -2931,6 +3188,11 @@ static void emit_store_disp(Buffer *b, int base, int src, int off, int width) {
         emit_byte(b, 0x89);
         emit_modrm_disp(b, src, base, off);
         break;
+    }
+    if (pslot >= 0) {
+        g_x64_post.hold--;
+        x64_post_note_priv_mem(b, st, b->len, 1, pslot, orig_off, eff_w, src, 0,
+                               base == REG_RSP);
     }
     spill_fwd_end_keep(sfk);
 }
@@ -5348,17 +5610,35 @@ static void emit_xmm_copy(Buffer *b, int dst, int src, int nbytes) {
 static void emit_xmm_load_spill(Buffer *b, int dst, int off, int nbytes) {
     int base = REG_RBP, aoff = off;
     frame_base_off(&base, &aoff);
+    int sz = nbytes >= 64 ? 64 : nbytes >= 32 ? 32 : 16;
+    size_t st = b->len;
+    int pslot = x64_post_find_priv_slot(off, sz);
+    if (pslot >= 0) g_x64_post.hold++;
     if (nbytes >= 64) emit_evex_vmovups_mem(b, dst, base, aoff, 0);
     else if (nbytes >= 32) emit_vmovups_mem(b, dst, base, aoff, 0);
     else emit_sse_load_spill(b, dst, off);
+    if (pslot >= 0) {
+        g_x64_post.hold--;
+        x64_post_note_priv_mem(b, st, b->len, 0, pslot, off, sz, dst, 1,
+                               base == REG_RSP);
+    }
 }
 
 static void emit_xmm_store_spill(Buffer *b, int src, int off, int nbytes) {
     int base = REG_RBP, aoff = off;
     frame_base_off(&base, &aoff);
+    int sz = nbytes >= 64 ? 64 : nbytes >= 32 ? 32 : 16;
+    size_t st = b->len;
+    int pslot = x64_post_find_priv_slot(off, sz);
+    if (pslot >= 0) g_x64_post.hold++;
     if (nbytes >= 64) emit_evex_vmovups_mem(b, src, base, aoff, 1);
     else if (nbytes >= 32) emit_vmovups_mem(b, src, base, aoff, 1);
     else emit_sse_store_spill(b, src, off);
+    if (pslot >= 0) {
+        g_x64_post.hold--;
+        x64_post_note_priv_mem(b, st, b->len, 1, pslot, off, sz, src, 1,
+                               base == REG_RSP);
+    }
 }
 
 /* Ensure float value `v` is in `dst_xmm`.  Emits movsd or load as needed. */
@@ -6011,6 +6291,979 @@ static void relax_fn_branches(
     free(remap);
     free(brs);
     free(pads);
+}
+
+/* ================================================================== */
+/* x86-64 post-RA optimization passes:                                */
+/*   -fcombine-stack-adjustments, -fdse, -fif-conversion2             */
+/* ================================================================== */
+
+typedef struct {
+    size_t  old_off;
+    size_t  old_len;
+    uint8_t new_bytes[24];
+    size_t  new_len;
+} X64CodeEdit;
+
+static int x64_edit_cmp(const void *a, const void *b) {
+    const X64CodeEdit *x = (const X64CodeEdit *)a;
+    const X64CodeEdit *y = (const X64CodeEdit *)b;
+    if (x->old_off < y->old_off) return -1;
+    if (x->old_off > y->old_off) return 1;
+    return 0;
+}
+
+/* Check if [off, off+len) overlaps any pinned relocation / call / local branch /
+ * align pad / debug prologue marker. */
+static int x64_span_is_pinned(
+    size_t off, size_t len,
+    const EmitModule *out, size_t reloc_base,
+    const CallPatch *call_patches, size_t num_call_patches,
+    const FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    const size_t *align_pad_at, const int *align_pad_len, int nlabels,
+    size_t after_sub_rsp_pc, size_t prologue_end_pc, int want_debug) {
+    size_t end = off + len;
+    if (want_debug) {
+        if (after_sub_rsp_pc > off && after_sub_rsp_pc <= end) return 1;
+        if (prologue_end_pc > off && prologue_end_pc <= end) return 1;
+    }
+    for (size_t i = reloc_base; i < out->num_relocs; i++) {
+        size_t ro = out->relocs[i].offset;
+        if (ro < end && ro + 4 > off) return 1;
+    }
+    for (size_t i = 0; i < num_call_patches; i++) {
+        size_t po = call_patches[i].patch_off;
+        if (po < end && po + 4 > off) return 1;
+    }
+    for (size_t i = 0; i < num_fnaddr_patches; i++) {
+        size_t po = fnaddr_patches[i].patch_off;
+        if (po < end && po + 4 > off) return 1;
+    }
+    for (size_t i = 0; i < g_n_rel_locals; i++) {
+        size_t po = g_rel_locals[i].patch_off;
+        size_t st = (po >= 2) ? po - 2 : 0;
+        if (st < end && po + 4 > off) return 1;
+    }
+    if (align_pad_at && align_pad_len) {
+        for (int L = 0; L < nlabels; L++) {
+            if (align_pad_len[L] > 0 && align_pad_at[L] != (size_t)-1) {
+                size_t ps = align_pad_at[L];
+                size_t pe = ps + (size_t)align_pad_len[L];
+                if (ps < end && pe > off) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Apply a sorted, non-overlapping set of byte edits inside [fn_start, fn_end)
+ * and remap all labels, patches, local branches, relocs, debug tables, and
+ * remaining X64PostLog event offsets. */
+static void x64_apply_code_edits(
+    EmitModule *out, size_t fn_start,
+    X64CodeEdit *edits, size_t nedits,
+    const uint8_t *drop_patch,
+    size_t *label_off, int nlabels,
+    size_t *align_pad_at, int *align_pad_len,
+    Patch **patches_io, size_t *num_patches_io,
+    CallPatch *call_patches, size_t num_call_patches,
+    FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t *prologue_end_pc,
+    size_t *after_push_rbp_pc, size_t *after_mov_rbp_pc,
+    size_t *after_sub_rsp_pc,
+    size_t reloc_base, size_t line_base,
+    int dbg_func_idx) {
+    if (nedits == 0) return;
+    size_t fn_end = out->text.len;
+    if (fn_end <= fn_start) return;
+    size_t old_size = fn_end - fn_start;
+
+    qsort(edits, nedits, sizeof(X64CodeEdit), x64_edit_cmp);
+
+    size_t *remap = xmalloc((old_size + 1) * sizeof(size_t));
+    size_t cur = fn_start;
+    size_t new_at = fn_start;
+    for (size_t i = 0; i < nedits; i++) {
+        size_t eo = edits[i].old_off;
+        size_t el = edits[i].old_len;
+        while (cur < eo) {
+            remap[cur - fn_start] = new_at++;
+            cur++;
+        }
+        for (size_t k = 0; k < el; k++) {
+            remap[cur - fn_start] = new_at;
+            cur++;
+        }
+        new_at += edits[i].new_len;
+    }
+    while (cur < fn_end) {
+        remap[cur - fn_start] = new_at++;
+        cur++;
+    }
+    remap[old_size] = new_at;
+    size_t new_size = new_at - fn_start;
+
+    unsigned char *nb = xmalloc(new_size ? new_size : 1);
+    size_t wpos = 0;
+    cur = fn_start;
+    for (size_t i = 0; i < nedits; i++) {
+        size_t eo = edits[i].old_off;
+        if (eo > cur) {
+            memcpy(nb + wpos, out->text.data + cur, eo - cur);
+            wpos += eo - cur;
+        }
+        if (edits[i].new_len > 0) {
+            memcpy(nb + wpos, edits[i].new_bytes, edits[i].new_len);
+            wpos += edits[i].new_len;
+        }
+        cur = eo + edits[i].old_len;
+    }
+    if (cur < fn_end) {
+        memcpy(nb + wpos, out->text.data + cur, fn_end - cur);
+        wpos += fn_end - cur;
+    }
+
+    if (fn_start + new_size > out->text.cap) {
+        size_t nc = out->text.cap ? out->text.cap : 64;
+        while (nc < fn_start + new_size) nc *= 2;
+        out->text.data = xrealloc(out->text.data, nc);
+        out->text.cap = nc;
+    }
+    memcpy(out->text.data + fn_start, nb, new_size);
+    out->text.len = fn_start + new_size;
+    free(nb);
+
+    /* Remap and re-patch g_rel_locals. */
+    for (size_t i = 0; i < g_n_rel_locals; i++) {
+        size_t np = rel_map(remap, fn_start, fn_end, g_rel_locals[i].patch_off);
+        size_t nt = rel_map(remap, fn_start, fn_end, g_rel_locals[i].target_off);
+        g_rel_locals[i].patch_off = np;
+        g_rel_locals[i].target_off = nt;
+        if (np >= fn_start && np + 4 <= out->text.len) {
+            int32_t rel32 = (int32_t)((int64_t)nt - (int64_t)(np + 4));
+            memcpy(out->text.data + np, &rel32, 4);
+        }
+    }
+
+    if (label_off) {
+        for (int L = 0; L < nlabels; L++) {
+            if (label_off[L] != (size_t)-1)
+                label_off[L] = rel_map(remap, fn_start, fn_end, label_off[L]);
+        }
+    }
+    if (align_pad_at && align_pad_len) {
+        for (int L = 0; L < nlabels; L++) {
+            if (align_pad_len[L] > 0 && align_pad_at[L] != (size_t)-1)
+                align_pad_at[L] = rel_map(remap, fn_start, fn_end, align_pad_at[L]);
+        }
+    }
+
+    {
+        Patch *patches = *patches_io;
+        size_t num_patches = *num_patches_io;
+        size_t w = 0;
+        for (size_t i = 0; i < num_patches; i++) {
+            if (drop_patch && drop_patch[i]) continue;
+            patches[w] = patches[i];
+            patches[w].patch_off =
+                rel_map(remap, fn_start, fn_end, patches[w].patch_off);
+            patches[w].after_off =
+                rel_map(remap, fn_start, fn_end, patches[w].after_off);
+            w++;
+        }
+        *num_patches_io = w;
+    }
+
+    for (size_t i = 0; i < num_call_patches; i++) {
+        CallPatch *cp = &call_patches[i];
+        if (cp->patch_off >= fn_start && cp->patch_off < fn_end) {
+            cp->patch_off = rel_map(remap, fn_start, fn_end, cp->patch_off);
+            cp->after_off = rel_map(remap, fn_start, fn_end, cp->after_off);
+        }
+    }
+    for (size_t i = 0; i < num_fnaddr_patches; i++) {
+        FnAddrPatch *fp = &fnaddr_patches[i];
+        if (fp->patch_off >= fn_start && fp->patch_off < fn_end)
+            fp->patch_off = rel_map(remap, fn_start, fn_end, fp->patch_off);
+    }
+    for (size_t i = reloc_base; i < out->num_relocs; i++) {
+        if (out->relocs[i].offset >= fn_start && out->relocs[i].offset < fn_end)
+            out->relocs[i].offset =
+                rel_map(remap, fn_start, fn_end, out->relocs[i].offset);
+    }
+    for (size_t i = line_base; i < out->num_dbg_lines; i++) {
+        if (out->dbg_lines[i].pc_off >= fn_start &&
+            out->dbg_lines[i].pc_off < fn_end)
+            out->dbg_lines[i].pc_off =
+                rel_map(remap, fn_start, fn_end, out->dbg_lines[i].pc_off);
+    }
+    for (size_t i = 0; i < num_dbg_obs; i++) {
+        if (dbg_obs[i].pc >= fn_start && dbg_obs[i].pc < fn_end)
+            dbg_obs[i].pc = rel_map(remap, fn_start, fn_end, dbg_obs[i].pc);
+    }
+    if (prologue_end_pc && *prologue_end_pc >= fn_start &&
+        *prologue_end_pc <= fn_end)
+        *prologue_end_pc = rel_map(remap, fn_start, fn_end, *prologue_end_pc);
+    if (after_push_rbp_pc && *after_push_rbp_pc >= fn_start &&
+        *after_push_rbp_pc <= fn_end)
+        *after_push_rbp_pc = rel_map(remap, fn_start, fn_end, *after_push_rbp_pc);
+    if (after_mov_rbp_pc && *after_mov_rbp_pc >= fn_start &&
+        *after_mov_rbp_pc <= fn_end)
+        *after_mov_rbp_pc = rel_map(remap, fn_start, fn_end, *after_mov_rbp_pc);
+    if (after_sub_rsp_pc && *after_sub_rsp_pc >= fn_start &&
+        *after_sub_rsp_pc <= fn_end)
+        *after_sub_rsp_pc = rel_map(remap, fn_start, fn_end, *after_sub_rsp_pc);
+    if (dbg_func_idx >= 0 && (size_t)dbg_func_idx < out->num_dbg_funcs) {
+        DebugFunc *df = &out->dbg_funcs[dbg_func_idx];
+        if (df->after_push_rbp_pc >= fn_start && df->after_push_rbp_pc <= fn_end)
+            df->after_push_rbp_pc =
+                rel_map(remap, fn_start, fn_end, df->after_push_rbp_pc);
+        if (df->after_mov_rbp_pc >= fn_start && df->after_mov_rbp_pc <= fn_end)
+            df->after_mov_rbp_pc =
+                rel_map(remap, fn_start, fn_end, df->after_mov_rbp_pc);
+    }
+
+    /* Remap X64PostLog event offsets for subsequent post-RA passes. */
+    for (size_t i = 0; i < g_x64_post.nevs; i++) {
+        if (g_x64_post.evs[i].start >= fn_start && g_x64_post.evs[i].start <= fn_end)
+            g_x64_post.evs[i].start =
+                rel_map(remap, fn_start, fn_end, g_x64_post.evs[i].start);
+        if (g_x64_post.evs[i].end >= fn_start && g_x64_post.evs[i].end <= fn_end)
+            g_x64_post.evs[i].end =
+                rel_map(remap, fn_start, fn_end, g_x64_post.evs[i].end);
+    }
+
+    free(remap);
+}
+
+static size_t x64_encode_sp_adj(int32_t delta, int preserves_flags,
+                                uint8_t *out_bytes) {
+    if (delta == 0) return 0;
+    if (preserves_flags) {
+        /* lea disp(%rsp), %rsp */
+        out_bytes[0] = 0x48;
+        out_bytes[1] = 0x8D;
+        if (delta >= -128 && delta <= 127) {
+            out_bytes[2] = 0x64;
+            out_bytes[3] = 0x24;
+            out_bytes[4] = (uint8_t)delta;
+            return 5;
+        } else {
+            out_bytes[2] = 0xA4;
+            out_bytes[3] = 0x24;
+            memcpy(out_bytes + 4, &delta, 4);
+            return 8;
+        }
+    }
+    int is_sub = delta < 0;
+    int32_t mag = is_sub ? -delta : delta;
+    uint8_t modrm = is_sub ? 0xEC : 0xC4;
+    out_bytes[0] = 0x48;
+    if (mag >= -128 && mag <= 127) {
+        out_bytes[1] = 0x83;
+        out_bytes[2] = modrm;
+        out_bytes[3] = (uint8_t)mag;
+        return 4;
+    } else {
+        out_bytes[1] = 0x81;
+        out_bytes[2] = modrm;
+        memcpy(out_bytes + 3, &mag, 4);
+        return 7;
+    }
+}
+
+/* x86-64 -fcombine-stack-adjustments */
+static void x64_post_combine_stack_adjustments(
+    EmitModule *out, size_t fn_start,
+    size_t *label_off, int nlabels,
+    size_t *align_pad_at, int *align_pad_len,
+    Patch **patches_io, size_t *num_patches_io,
+    CallPatch *call_patches, size_t num_call_patches,
+    FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t *prologue_end_pc,
+    size_t *after_push_rbp_pc, size_t *after_mov_rbp_pc,
+    size_t *after_sub_rsp_pc,
+    size_t reloc_base, size_t line_base,
+    int dbg_func_idx, int want_debug) {
+    if (g_x64_post.nevs == 0) return;
+
+    X64CodeEdit *edits = NULL;
+    size_t nedits = 0, cap_edits = 0;
+
+    #define X64_ADD_DEL(OFF, LEN) do { \
+        if (nedits >= cap_edits) { \
+            cap_edits = cap_edits ? cap_edits * 2 : 16; \
+            edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit)); \
+        } \
+        edits[nedits].old_off = (OFF); \
+        edits[nedits].old_len = (LEN); \
+        edits[nedits].new_len = 0; \
+        nedits++; \
+    } while (0)
+    #define X64_ADD_REP(OFF, LEN, BYTES, NLEN) do { \
+        if (nedits >= cap_edits) { \
+            cap_edits = cap_edits ? cap_edits * 2 : 16; \
+            edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit)); \
+        } \
+        edits[nedits].old_off = (OFF); \
+        edits[nedits].old_len = (LEN); \
+        edits[nedits].new_len = (NLEN); \
+        if ((NLEN) > 0) \
+            memcpy(edits[nedits].new_bytes, (BYTES), (NLEN)); \
+        nedits++; \
+    } while (0)
+
+    size_t i = 0;
+    while (i < g_x64_post.nevs) {
+        X64PostEv *e1 = &g_x64_post.evs[i];
+        if (e1->deleted || e1->kind != X64_EV_SP_ADJ) { i++; continue; }
+        if (x64_span_is_pinned(e1->start, e1->end - e1->start, out, reloc_base,
+                               call_patches, num_call_patches,
+                               fnaddr_patches, num_fnaddr_patches,
+                               align_pad_at, align_pad_len, nlabels,
+                               after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                               prologue_end_pc ? *prologue_end_pc : 0,
+                               want_debug)) {
+            i++;
+            continue;
+        }
+
+        /* Collect a chain of combinable SP_ADJ events with no interfering
+         * barrier, label, debug obs, or RSP-relative access between them. */
+        size_t chain_idx[16];
+        int nchain = 0;
+        chain_idx[nchain++] = i;
+        int64_t total_delta = e1->delta_or_off;
+        int need_flags = e1->flags;
+
+        size_t j = i + 1;
+        while (j < g_x64_post.nevs && nchain < 16) {
+            X64PostEv *ej = &g_x64_post.evs[j];
+            if (ej->deleted) { j++; continue; }
+            if (ej->kind == X64_EV_BARRIER) break;
+            if ((ej->kind == X64_EV_PRIV_STORE || ej->kind == X64_EV_PRIV_LOAD) &&
+                ej->flags /* uses_rsp */)
+                break;
+            if (ej->kind == X64_EV_SP_ADJ) {
+                if (x64_span_is_pinned(ej->start, ej->end - ej->start, out,
+                                       reloc_base, call_patches, num_call_patches,
+                                       fnaddr_patches, num_fnaddr_patches,
+                                       align_pad_at, align_pad_len, nlabels,
+                                       after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                                       prologue_end_pc ? *prologue_end_pc : 0,
+                                       want_debug))
+                    break;
+                /* Do not cross a label or dbg_obs between previous adj and ej. */
+                size_t prev_end = g_x64_post.evs[chain_idx[nchain - 1]].end;
+                int blocked = 0;
+                if (label_off) {
+                    for (int L = 0; L < nlabels; L++) {
+                        if (label_off[L] >= prev_end && label_off[L] <= ej->start) {
+                            blocked = 1;
+                            break;
+                        }
+                    }
+                }
+                for (size_t r = 0; !blocked && r < g_n_rel_locals; r++) {
+                    size_t to = g_rel_locals[r].target_off;
+                    if (to >= prev_end && to <= ej->start) blocked = 1;
+                }
+                for (size_t d = 0; !blocked && d < num_dbg_obs; d++) {
+                    if (dbg_obs[d].pc > prev_end && dbg_obs[d].pc < ej->start)
+                        blocked = 1;
+                }
+                if (blocked) break;
+
+                total_delta += ej->delta_or_off;
+                need_flags |= ej->flags;
+                chain_idx[nchain++] = j;
+            }
+            j++;
+        }
+
+        if (nchain == 1 && total_delta == 0) {
+            X64_ADD_DEL(e1->start, e1->end - e1->start);
+            e1->deleted = 1;
+            i++;
+            continue;
+        }
+        if (nchain >= 2 && total_delta >= INT32_MIN + 1 && total_delta <= INT32_MAX) {
+            uint8_t enc[16];
+            size_t enc_len = x64_encode_sp_adj((int32_t)total_delta, need_flags, enc);
+            int keep_pos = (total_delta < 0) ? 0 : (nchain - 1);
+            for (int c = 0; c < nchain; c++) {
+                X64PostEv *ec = &g_x64_post.evs[chain_idx[c]];
+                if (total_delta == 0 || c != keep_pos) {
+                    X64_ADD_DEL(ec->start, ec->end - ec->start);
+                    ec->deleted = 1;
+                } else {
+                    X64_ADD_REP(ec->start, ec->end - ec->start, enc, enc_len);
+                    ec->delta_or_off = (int32_t)total_delta;
+                    ec->flags = need_flags;
+                }
+            }
+            i = chain_idx[nchain - 1] + 1;
+            continue;
+        }
+        i++;
+    }
+
+    #undef X64_ADD_DEL
+    #undef X64_ADD_REP
+
+    if (nedits > 0) {
+        x64_apply_code_edits(out, fn_start, edits, nedits, NULL,
+                             label_off, nlabels, align_pad_at, align_pad_len,
+                             patches_io, num_patches_io,
+                             call_patches, num_call_patches,
+                             fnaddr_patches, num_fnaddr_patches,
+                             dbg_obs, num_dbg_obs,
+                             prologue_end_pc, after_push_rbp_pc,
+                             after_mov_rbp_pc, after_sub_rsp_pc,
+                             reloc_base, line_base, dbg_func_idx);
+    }
+    free(edits);
+}
+
+static uint64_t x64_slot_byte_mask(int32_t rel_off, int32_t size) {
+    if (rel_off < 0 || size <= 0 || rel_off + size > 64) return 0;
+    if (size == 64) return ~0ULL;
+    return (((1ULL << (unsigned)size) - 1ULL) << (unsigned)rel_off);
+}
+
+typedef struct {
+    int     slot;
+    int32_t off;
+    int32_t size;
+    int     is_xmm;
+    int     reg;
+} X64DseFact;
+
+/* x86-64 -fdse (post-RA intra-BB dead stack/spill store elimination) */
+static void x64_post_dse(
+    EmitModule *out, size_t fn_start,
+    size_t *label_off, int nlabels,
+    size_t *align_pad_at, int *align_pad_len,
+    Patch **patches_io, size_t *num_patches_io,
+    CallPatch *call_patches, size_t num_call_patches,
+    FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t *prologue_end_pc,
+    size_t *after_push_rbp_pc, size_t *after_mov_rbp_pc,
+    size_t *after_sub_rsp_pc,
+    size_t reloc_base, size_t line_base,
+    int dbg_func_idx, int want_debug) {
+    if (g_x64_post.nevs == 0 || g_x64_post.nslots == 0) return;
+
+    X64CodeEdit *edits = NULL;
+    size_t nedits = 0, cap_edits = 0;
+    uint64_t *killed = xmalloc(g_x64_post.nslots * sizeof(uint64_t));
+
+    #define X64_DEL_EV(EV) do { \
+        if (nedits >= cap_edits) { \
+            cap_edits = cap_edits ? cap_edits * 2 : 16; \
+            edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit)); \
+        } \
+        edits[nedits].old_off = (EV)->start; \
+        edits[nedits].old_len = (EV)->end - (EV)->start; \
+        edits[nedits].new_len = 0; \
+        nedits++; \
+        (EV)->deleted = 1; \
+    } while (0)
+
+    /* Pass A: Forward redundant load-then-store / duplicate store elimination */
+    {
+        X64DseFact facts[32];
+        int nfacts = 0;
+        size_t prev_end = fn_start;
+        for (size_t i = 0; i < g_x64_post.nevs; i++) {
+            X64PostEv *ev = &g_x64_post.evs[i];
+            if (ev->deleted) continue;
+            for (size_t r = 0; nfacts > 0 && r < g_n_rel_locals; r++) {
+                size_t to = g_rel_locals[r].target_off;
+                if (to >= prev_end && to <= ev->start) { nfacts = 0; break; }
+            }
+            prev_end = ev->end;
+            if (ev->kind == X64_EV_BARRIER) {
+                nfacts = 0;
+                continue;
+            }
+            if (ev->kind == X64_EV_REG_DEF) {
+                int nw = 0;
+                for (int f = 0; f < nfacts; f++) {
+                    if (facts[f].is_xmm == ev->is_xmm && facts[f].reg == ev->reg)
+                        continue;
+                    facts[nw++] = facts[f];
+                }
+                nfacts = nw;
+                continue;
+            }
+            if (ev->kind == X64_EV_PRIV_LOAD) {
+                int nw = 0;
+                for (int f = 0; f < nfacts; f++) {
+                    if (facts[f].is_xmm == ev->is_xmm && facts[f].reg == ev->reg)
+                        continue;
+                    facts[nw++] = facts[f];
+                }
+                nfacts = nw;
+                if (ev->slot >= 0 && nfacts < 32) {
+                    facts[nfacts].slot = ev->slot;
+                    facts[nfacts].off = ev->delta_or_off;
+                    facts[nfacts].size = ev->size;
+                    facts[nfacts].is_xmm = ev->is_xmm;
+                    facts[nfacts].reg = ev->reg;
+                    nfacts++;
+                }
+                continue;
+            }
+            if (ev->kind == X64_EV_PRIV_STORE && ev->slot >= 0) {
+                int redundant = 0;
+                for (int f = 0; f < nfacts; f++) {
+                    if (facts[f].slot == ev->slot &&
+                        facts[f].off == ev->delta_or_off &&
+                        facts[f].size == ev->size &&
+                        facts[f].is_xmm == ev->is_xmm &&
+                        facts[f].reg == ev->reg) {
+                        redundant = 1;
+                        break;
+                    }
+                }
+                if (redundant &&
+                    !x64_span_is_pinned(ev->start, ev->end - ev->start, out,
+                                        reloc_base, call_patches, num_call_patches,
+                                        fnaddr_patches, num_fnaddr_patches,
+                                        align_pad_at, align_pad_len, nlabels,
+                                        after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                                        prologue_end_pc ? *prologue_end_pc : 0,
+                                        want_debug)) {
+                    X64_DEL_EV(ev);
+                    continue;
+                }
+                /* Invalidate overlapping facts in this slot, then record. */
+                int nw = 0;
+                for (int f = 0; f < nfacts; f++) {
+                    if (facts[f].slot == ev->slot &&
+                        !(ev->delta_or_off + ev->size <= facts[f].off ||
+                          facts[f].off + facts[f].size <= ev->delta_or_off))
+                        continue;
+                    facts[nw++] = facts[f];
+                }
+                nfacts = nw;
+                if (nfacts < 32) {
+                    facts[nfacts].slot = ev->slot;
+                    facts[nfacts].off = ev->delta_or_off;
+                    facts[nfacts].size = ev->size;
+                    facts[nfacts].is_xmm = ev->is_xmm;
+                    facts[nfacts].reg = ev->reg;
+                    nfacts++;
+                }
+            }
+        }
+    }
+
+    /* Pass B: Backward interval-based dead store elimination */
+    memset(killed, 0, g_x64_post.nslots * sizeof(uint64_t));
+    size_t next_start = out->text.len;
+    for (size_t idx = g_x64_post.nevs; idx > 0; idx--) {
+        X64PostEv *ev = &g_x64_post.evs[idx - 1];
+        if (ev->deleted) continue;
+        for (size_t r = 0; r < g_n_rel_locals; r++) {
+            size_t to = g_rel_locals[r].target_off;
+            if (to >= ev->end && to <= next_start) {
+                memset(killed, 0, g_x64_post.nslots * sizeof(uint64_t));
+                break;
+            }
+        }
+        next_start = ev->start;
+        if (ev->kind == X64_EV_BARRIER) {
+            memset(killed, 0, g_x64_post.nslots * sizeof(uint64_t));
+            continue;
+        }
+        if (ev->kind == X64_EV_PRIV_LOAD && ev->slot >= 0 &&
+            (size_t)ev->slot < g_x64_post.nslots) {
+            const X64PrivSlot *ps = &g_x64_post.slots[ev->slot];
+            if (ps->size <= 64) {
+                uint64_t m = x64_slot_byte_mask(ev->delta_or_off - ps->off, ev->size);
+                killed[ev->slot] &= ~m;
+            }
+        } else if (ev->kind == X64_EV_PRIV_STORE && ev->slot >= 0 &&
+                   (size_t)ev->slot < g_x64_post.nslots) {
+            const X64PrivSlot *ps = &g_x64_post.slots[ev->slot];
+            if (ps->size <= 64) {
+                uint64_t m = x64_slot_byte_mask(ev->delta_or_off - ps->off, ev->size);
+                if (m != 0 && (killed[ev->slot] & m) == m &&
+                    !x64_span_is_pinned(ev->start, ev->end - ev->start, out,
+                                        reloc_base, call_patches, num_call_patches,
+                                        fnaddr_patches, num_fnaddr_patches,
+                                        align_pad_at, align_pad_len, nlabels,
+                                        after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                                        prologue_end_pc ? *prologue_end_pc : 0,
+                                        want_debug)) {
+                    X64_DEL_EV(ev);
+                } else {
+                    killed[ev->slot] |= m;
+                }
+            }
+        }
+    }
+
+    #undef X64_DEL_EV
+    free(killed);
+
+    if (nedits > 0) {
+        x64_apply_code_edits(out, fn_start, edits, nedits, NULL,
+                             label_off, nlabels, align_pad_at, align_pad_len,
+                             patches_io, num_patches_io,
+                             call_patches, num_call_patches,
+                             fnaddr_patches, num_fnaddr_patches,
+                             dbg_obs, num_dbg_obs,
+                             prologue_end_pc, after_push_rbp_pc,
+                             after_mov_rbp_pc, after_sub_rsp_pc,
+                             reloc_base, line_base, dbg_func_idx);
+    }
+    free(edits);
+}
+
+/* Decode one exact side-effect-free, non-memory, non-EFLAGS-clobbering x86-64
+ * instruction covering ALL of [p, p + len).
+ *   kind 1: mov r32/r64, r32/r64 (dst, src, is64)
+ *   kind 2: mov r32/r64, imm32   (dst, is64)
+ *   kind 3: lea r32/r64, [base+disp] (dst, is64, reads_dst) */
+typedef struct {
+    int kind;
+    int dst;
+    int src;
+    int is64;
+    int reads_dst;
+} X64SimpleInsn;
+
+static int x64_decode_simple_insn(const uint8_t *p, size_t len,
+                                  X64SimpleInsn *out) {
+    if (len < 2 || len > 10) return 0;
+    memset(out, 0, sizeof *out);
+    size_t idx = 0;
+    uint8_t rex = 0;
+    if ((p[idx] & 0xF0) == 0x40) {
+        rex = p[idx++];
+        if (idx >= len) return 0;
+    }
+    int w = (rex >> 3) & 1;
+    int r = (rex >> 2) & 1;
+    int x = (rex >> 1) & 1;
+    int b = rex & 1;
+    uint8_t op = p[idx++];
+
+    /* mov r/m, r (0x89) or mov r, r/m (0x8B) with mod == 3 */
+    if ((op == 0x89 || op == 0x8B) && idx + 1 == len && !x) {
+        uint8_t modrm = p[idx];
+        if ((modrm >> 6) != 3) return 0;
+        int reg = ((modrm >> 3) & 7) | (r << 3);
+        int rm  = (modrm & 7) | (b << 3);
+        int dst = (op == 0x89) ? rm : reg;
+        int src = (op == 0x89) ? reg : rm;
+        if (dst == REG_RSP || src == REG_RSP) return 0;
+        out->kind = 1;
+        out->dst = dst;
+        out->src = src;
+        out->is64 = w;
+        out->reads_dst = (dst == src);
+        return 1;
+    }
+
+    /* mov r32, imm32 (0xB8 + rd) */
+    if ((op & 0xF8) == 0xB8 && !w && !r && !x && idx + 4 == len) {
+        int dst = (op & 7) | (b << 3);
+        if (dst == REG_RSP) return 0;
+        out->kind = 2;
+        out->dst = dst;
+        out->is64 = 0;
+        return 1;
+    }
+
+    /* mov r64, imm32 sign-extended (REX.W 0xC7 /0 mod=3 imm32) */
+    if (op == 0xC7 && w && !r && !x && idx + 5 == len) {
+        uint8_t modrm = p[idx];
+        if ((modrm & 0xF8) != 0xC0) return 0;
+        int dst = (modrm & 7) | (b << 3);
+        if (dst == REG_RSP) return 0;
+        out->kind = 2;
+        out->dst = dst;
+        out->is64 = 1;
+        return 1;
+    }
+
+    /* lea r32/r64, [base + disp8/disp32] (0x8D, no SIB) */
+    if (op == 0x8D && !x && idx < len) {
+        uint8_t modrm = p[idx++];
+        int mod = modrm >> 6;
+        int reg = ((modrm >> 3) & 7) | (r << 3);
+        int rm  = (modrm & 7) | (b << 3);
+        if (reg == REG_RSP || rm == REG_RSP || (rm & 7) == 4) return 0;
+        if (mod == 1 && idx + 1 == len) {
+            out->kind = 3;
+            out->dst = reg;
+            out->is64 = w;
+            out->reads_dst = (reg == rm);
+            return 1;
+        }
+        if (mod == 2 && idx + 4 == len) {
+            out->kind = 3;
+            out->dst = reg;
+            out->is64 = w;
+            out->reads_dst = (reg == rm);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static size_t x64_encode_cmov(uint8_t cc, int dst, int src, int is64,
+                              uint8_t *out_bytes) {
+    size_t n = 0;
+    uint8_t rex = (uint8_t)((is64 ? 0x48 : 0x40) |
+                            ((dst & 8) ? 0x04 : 0) |
+                            ((src & 8) ? 0x01 : 0));
+    if (is64 || dst >= 8 || src >= 8)
+        out_bytes[n++] = rex;
+    out_bytes[n++] = 0x0F;
+    out_bytes[n++] = (uint8_t)(0x40 | (cc & 0x0F));
+    out_bytes[n++] = (uint8_t)(0xC0 | ((dst & 7) << 3) | (src & 7));
+    return n;
+}
+
+static size_t x64_encode_mov_rr(int dst, int src, int is64,
+                                uint8_t *out_bytes) {
+    size_t n = 0;
+    uint8_t rex = (uint8_t)((is64 ? 0x48 : 0x40) |
+                            ((src & 8) ? 0x04 : 0) |
+                            ((dst & 8) ? 0x01 : 0));
+    if (is64 || dst >= 8 || src >= 8)
+        out_bytes[n++] = rex;
+    out_bytes[n++] = 0x89;
+    out_bytes[n++] = (uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7));
+    return n;
+}
+
+/* x86-64 -fif-conversion2 (post-RA short conditional branch -> cmovcc) */
+static void x64_post_if_conversion2(
+    EmitModule *out, size_t fn_start,
+    const IRFunction *fn,
+    size_t *label_off, int *label_alias, int nlabels,
+    size_t *align_pad_at, int *align_pad_len,
+    Patch **patches_io, size_t *num_patches_io,
+    CallPatch *call_patches, size_t num_call_patches,
+    FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t *prologue_end_pc,
+    size_t *after_push_rbp_pc, size_t *after_mov_rbp_pc,
+    size_t *after_sub_rsp_pc,
+    size_t reloc_base, size_t line_base,
+    int dbg_func_idx, int want_debug) {
+    Patch *patches = *patches_io;
+    size_t num_patches = *num_patches_io;
+    if (num_patches == 0 || nlabels <= 0 || !label_off) return;
+    size_t fn_end = out->text.len;
+    const uint8_t *d = (const uint8_t *)out->text.data;
+
+    /* Count incoming references to each resolved label (including jump tables
+     * and IR_LABEL_ADDR so we never eliminate a multi-predecessor block). */
+    int *lbl_refs = xmalloc((size_t)nlabels * sizeof(int));
+    memset(lbl_refs, 0, (size_t)nlabels * sizeof(int));
+    for (size_t i = 0; i < num_patches; i++) {
+        int L = rel_resolve_lab(label_alias, nlabels, patches[i].label);
+        if (L >= 0 && L < nlabels) lbl_refs[L]++;
+    }
+    for (size_t ji = 0; ji < fn->insts.len; ji++) {
+        const IRInst *ins = &fn->insts.data[ji];
+        if (ins->op == IR_BR_TABLE) {
+            for (int k = 0; k < ins->call_nargs; k++) {
+                int L = rel_resolve_lab(label_alias, nlabels, ins->call_args[k]);
+                if (L >= 0 && L < nlabels) lbl_refs[L] += 2;
+            }
+        }
+    }
+
+    uint8_t *drop_patch = xmalloc(num_patches);
+    memset(drop_patch, 0, num_patches);
+    X64CodeEdit *edits = NULL;
+    size_t nedits = 0, cap_edits = 0;
+    size_t last_edit_end = fn_start;
+
+    for (size_t pi = 0; pi < num_patches; pi++) {
+        if (drop_patch[pi]) continue;
+        size_t po = patches[pi].patch_off;
+        size_t jcc_end = patches[pi].after_off;
+        if (po < fn_start + 2 || jcc_end > fn_end || po + 4 != jcc_end)
+            continue;
+        size_t jcc_off = po - 2;
+        if (jcc_off < last_edit_end) continue;
+        if (d[jcc_off] != 0x0F || (d[jcc_off + 1] & 0xF0) != 0x80) continue;
+
+        int L0 = rel_resolve_lab(label_alias, nlabels, patches[pi].label);
+        if (L0 < 0 || L0 >= nlabels || label_off[L0] == (size_t)-1) continue;
+        size_t t0 = label_off[L0];
+        if (t0 <= jcc_end || t0 > fn_end) continue;
+
+        uint8_t inv_cc = (uint8_t)(d[jcc_off + 1] & 0x0F);
+        uint8_t cc = (uint8_t)(inv_cc ^ 1);
+
+        /* ---- Pattern A: Short Triangle: jcc L_join; <1 mov r,r>; L_join: ---- */
+        if (t0 - jcc_end <= 10) {
+            int blocked = x64_span_is_pinned(jcc_off, t0 - jcc_off, out, reloc_base,
+                                             call_patches, num_call_patches,
+                                             fnaddr_patches, num_fnaddr_patches,
+                                             align_pad_at, align_pad_len, nlabels,
+                                             after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                                             prologue_end_pc ? *prologue_end_pc : 0,
+                                             want_debug);
+            for (int L = 0; !blocked && L < nlabels; L++) {
+                if (label_off[L] > jcc_off && label_off[L] < t0) blocked = 1;
+            }
+            for (size_t r = 0; !blocked && r < g_n_rel_locals; r++) {
+                size_t to = g_rel_locals[r].target_off;
+                if (to > jcc_off && to < t0) blocked = 1;
+            }
+            for (size_t k = 0; !blocked && k < num_patches; k++) {
+                if (k == pi) continue;
+                if (patches[k].patch_off >= jcc_off && patches[k].patch_off < t0)
+                    blocked = 1;
+            }
+            if (!blocked) {
+                X64SimpleInsn si;
+                if (x64_decode_simple_insn(d + jcc_end, t0 - jcc_end, &si) &&
+                    si.kind == 1 && si.dst != si.src) {
+                    uint8_t rep[16];
+                    size_t rlen = x64_encode_cmov(cc, si.dst, si.src, si.is64, rep);
+                    if (nedits >= cap_edits) {
+                        cap_edits = cap_edits ? cap_edits * 2 : 16;
+                        edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit));
+                    }
+                    edits[nedits].old_off = jcc_off;
+                    edits[nedits].old_len = t0 - jcc_off;
+                    edits[nedits].new_len = rlen;
+                    memcpy(edits[nedits].new_bytes, rep, rlen);
+                    nedits++;
+                    drop_patch[pi] = 1;
+                    last_edit_end = t0;
+                    continue;
+                }
+            }
+        }
+
+        /* ---- Pattern B: Short Diamond ----
+         *   jcc L_else (lbl_refs[L_else] == 1)
+         *   <then_insn>
+         *   jmp L_join (5-byte E9 rel32 ending right at t0)
+         * L_else:
+         *   <else_insn>
+         * L_join:
+         */
+        if (lbl_refs[L0] == 1 && t0 >= jcc_end + 7 && t0 - jcc_end <= 20 &&
+            d[t0 - 5] == 0xE9) {
+            size_t jmp_off = t0 - 5;
+            size_t jmp_patch_off = jmp_off + 1;
+            int pj = -1;
+            for (size_t k = 0; k < num_patches; k++) {
+                if (patches[k].patch_off == jmp_patch_off &&
+                    patches[k].after_off == t0) {
+                    pj = (int)k;
+                    break;
+                }
+            }
+            if (pj < 0 || drop_patch[pj]) continue;
+            int Ljoin = rel_resolve_lab(label_alias, nlabels, patches[pj].label);
+            if (Ljoin < 0 || Ljoin >= nlabels || label_off[Ljoin] == (size_t)-1)
+                continue;
+            size_t tjoin = label_off[Ljoin];
+            if (tjoin <= t0 || tjoin > fn_end || tjoin - t0 > 10) continue;
+
+            int blocked = x64_span_is_pinned(jcc_off, tjoin - jcc_off, out, reloc_base,
+                                             call_patches, num_call_patches,
+                                             fnaddr_patches, num_fnaddr_patches,
+                                             align_pad_at, align_pad_len, nlabels,
+                                             after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                                             prologue_end_pc ? *prologue_end_pc : 0,
+                                             want_debug);
+            for (int L = 0; !blocked && L < nlabels; L++) {
+                if (label_off[L] == (size_t)-1) continue;
+                if (label_off[L] > jcc_off && label_off[L] < tjoin &&
+                    label_off[L] != t0)
+                    blocked = 1;
+            }
+            for (size_t r = 0; !blocked && r < g_n_rel_locals; r++) {
+                size_t to = g_rel_locals[r].target_off;
+                if (to > jcc_off && to < tjoin) blocked = 1;
+            }
+            for (size_t k = 0; !blocked && k < num_patches; k++) {
+                if (k == pi || k == (size_t)pj) continue;
+                if (patches[k].patch_off >= jcc_off && patches[k].patch_off < tjoin)
+                    blocked = 1;
+            }
+            if (blocked) continue;
+
+            X64SimpleInsn top, eop;
+            size_t tlen = jmp_off - jcc_end;
+            size_t elen = tjoin - t0;
+            if (!x64_decode_simple_insn(d + jcc_end, tlen, &top) ||
+                !x64_decode_simple_insn(d + t0, elen, &eop))
+                continue;
+            if (top.dst != eop.dst || top.is64 != eop.is64) continue;
+
+            uint8_t rep[24];
+            size_t rlen = 0;
+            if (top.kind == 1 && eop.kind == 1) {
+                if (top.src == top.dst) {
+                    rlen = x64_encode_cmov(inv_cc, top.dst, eop.src, top.is64, rep);
+                } else if (eop.src == eop.dst) {
+                    rlen = x64_encode_cmov(cc, top.dst, top.src, top.is64, rep);
+                } else {
+                    rlen = x64_encode_mov_rr(top.dst, eop.src, top.is64, rep);
+                    rlen += x64_encode_cmov(cc, top.dst, top.src, top.is64, rep + rlen);
+                }
+            } else if (eop.kind == 1 && eop.src != top.dst && !top.reads_dst) {
+                memcpy(rep, d + jcc_end, tlen);
+                rlen = tlen;
+                rlen += x64_encode_cmov(inv_cc, top.dst, eop.src, top.is64, rep + rlen);
+            } else if (top.kind == 1 && top.src != eop.dst && !eop.reads_dst) {
+                memcpy(rep, d + t0, elen);
+                rlen = elen;
+                rlen += x64_encode_cmov(cc, top.dst, top.src, top.is64, rep + rlen);
+            } else {
+                continue;
+            }
+
+            if (nedits >= cap_edits) {
+                cap_edits = cap_edits ? cap_edits * 2 : 16;
+                edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit));
+            }
+            edits[nedits].old_off = jcc_off;
+            edits[nedits].old_len = tjoin - jcc_off;
+            edits[nedits].new_len = rlen;
+            memcpy(edits[nedits].new_bytes, rep, rlen);
+            nedits++;
+            drop_patch[pi] = 1;
+            drop_patch[pj] = 1;
+            last_edit_end = tjoin;
+        }
+    }
+
+    if (nedits > 0) {
+        x64_apply_code_edits(out, fn_start, edits, nedits, drop_patch,
+                             label_off, nlabels, align_pad_at, align_pad_len,
+                             patches_io, num_patches_io,
+                             call_patches, num_call_patches,
+                             fnaddr_patches, num_fnaddr_patches,
+                             dbg_obs, num_dbg_obs,
+                             prologue_end_pc, after_push_rbp_pc,
+                             after_mov_rbp_pc, after_sub_rsp_pc,
+                             reloc_base, line_base, dbg_func_idx);
+    }
+
+    free(edits);
+    free(drop_patch);
+    free(lbl_refs);
 }
 
 
@@ -15679,9 +16932,81 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         /* ---- Per-function label + patch tables ---- */
         size_t fn_reloc_base = out->num_relocs;
         size_t fn_line_base = out->num_dbg_lines;
+        size_t fn_call_base = num_call_patches;
+        size_t fn_fnaddr_base = num_fnaddr_patches;
         int fn_has_asm = 0;
         rel_locals_clear();
         g_track_rel_locals = 1;
+        if (!fn->is_naked &&
+            (opt_combine_stack_adjustments_enabled() || opt_dse_enabled())) {
+            size_t cap_ps = (ra ? (size_t)ra->num_spill_slots : 0) +
+                            (ra_xmm ? (size_t)ra_xmm->num_spill_slots : 0) + 16;
+            X64PrivSlot *ps = xmalloc(cap_ps * sizeof(X64PrivSlot));
+            size_t nps = 0;
+            if (ra) {
+                for (int s2 = 0; s2 < ra->num_spill_slots; s2++) {
+                    ps[nps].off = spill_offset(s2);
+                    ps[nps].size = 8;
+                    nps++;
+                }
+            }
+            if (ra_xmm) {
+                for (int s2 = 0; s2 < ra_xmm->num_spill_slots; s2++) {
+                    ps[nps].off = spill_offset_xmm(s2, gp_spill_area);
+                    ps[nps].size = 16;
+                    nps++;
+                }
+            }
+            uint8_t *esc = fn->next_value_id > 0
+                ? xmalloc((size_t)fn->next_value_id) : NULL;
+            if (esc) {
+                memset(esc, 0, (size_t)fn->next_value_id);
+                for (size_t ji = 0; ji < fn->insts.len; ji++) {
+                    const IRInst *ins = &fn->insts.data[ji];
+                    if (ins->op == IR_LOAD) {
+                        if (ins->is_volatile && ins->a >= 0 && ins->a < fn->next_value_id)
+                            esc[ins->a] = 1;
+                    } else if (ins->op == IR_STORE) {
+                        if (ins->is_volatile && ins->a >= 0 && ins->a < fn->next_value_id)
+                            esc[ins->a] = 1;
+                        if (ins->b >= 0 && ins->b < fn->next_value_id)
+                            esc[ins->b] = 1;
+                    } else {
+                        if (ins->a >= 0 && ins->a < fn->next_value_id) esc[ins->a] = 1;
+                        if (ins->b >= 0 && ins->b < fn->next_value_id) esc[ins->b] = 1;
+                        if (ins->c >= 0 && ins->c < fn->next_value_id) esc[ins->c] = 1;
+                        if (ins->d >= 0 && ins->d < fn->next_value_id) esc[ins->d] = 1;
+                        if (ins->call_callee >= 0 && ins->call_callee < fn->next_value_id)
+                            esc[ins->call_callee] = 1;
+                        for (int ai = 0; ai < ins->call_nargs; ai++) {
+                            int av = ins->call_args[ai];
+                            if (av >= 0 && av < fn->next_value_id) esc[av] = 1;
+                        }
+                    }
+                }
+                for (size_t ji = 0; ji < fn->insts.len; ji++) {
+                    const IRInst *ins = &fn->insts.data[ji];
+                    if (ins->op == IR_ALLOCA && ins->dst >= 0 &&
+                        ins->dst < fn->next_value_id &&
+                        !esc[ins->dst] &&
+                        ins->dst != fn->sret_value &&
+                        ins->alloca_bytes > 0 && ins->alloca_bytes <= 64 &&
+                        alloca_off[ins->dst] != 0) {
+                        if (nps >= cap_ps) {
+                            cap_ps *= 2;
+                            ps = xrealloc(ps, cap_ps * sizeof(X64PrivSlot));
+                        }
+                        ps[nps].off = alloca_off[ins->dst];
+                        ps[nps].size = ins->alloca_bytes;
+                        nps++;
+                    }
+                }
+                free(esc);
+            }
+            x64_post_begin(&out->text, ps, nps);
+        } else {
+            x64_post_clear();
+        }
 
         /* label_off[label_id] = absolute code offset where the label lands,
          * or (size_t)-1 if not yet seen. */
@@ -20455,6 +21780,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         }
                     }
                     label_off[inst->imm] = out->text.len;
+                    x64_post_note_barrier(out->text.len);
                 }
                 if (sw_plan.active && !sw_prolog_emitted && (int)j == sw_plan.prolog_inst) {
                     X64_EMIT_PROLOGUE_FRAME();
@@ -23866,6 +25192,48 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         g_sw_prolog_lbl = -1;
         x64_sw_plan_free(&sw_plan);
         /* naked: never inject a trailing ret; asm owns the exit. */
+
+        /* gcc -O1 post-RA passes: -fcombine-stack-adjustments, -fdse, -fif-conversion2 */
+        g_x64_post.active = 0;
+        if (!fn_has_asm && !fn->is_naked) {
+            if (opt_combine_stack_adjustments_enabled()) {
+                x64_post_combine_stack_adjustments(
+                    out, start_offset, label_off, nlabels,
+                    align_pad_at, align_pad_len,
+                    &patches, &num_patches,
+                    call_patches + fn_call_base, num_call_patches - fn_call_base,
+                    fnaddr_patches + fn_fnaddr_base, num_fnaddr_patches - fn_fnaddr_base,
+                    dbg_obs, num_dbg_obs,
+                    &prologue_end_pc, &after_push_rbp_pc,
+                    &after_mov_rbp_pc, &after_sub_rsp_pc,
+                    fn_reloc_base, fn_line_base, dbg_func_idx, want_debug);
+            }
+            if (opt_dse_enabled()) {
+                x64_post_dse(
+                    out, start_offset, label_off, nlabels,
+                    align_pad_at, align_pad_len,
+                    &patches, &num_patches,
+                    call_patches + fn_call_base, num_call_patches - fn_call_base,
+                    fnaddr_patches + fn_fnaddr_base, num_fnaddr_patches - fn_fnaddr_base,
+                    dbg_obs, num_dbg_obs,
+                    &prologue_end_pc, &after_push_rbp_pc,
+                    &after_mov_rbp_pc, &after_sub_rsp_pc,
+                    fn_reloc_base, fn_line_base, dbg_func_idx, want_debug);
+            }
+            if (opt_if_conversion2_enabled()) {
+                x64_post_if_conversion2(
+                    out, start_offset, fn, label_off, label_alias, nlabels,
+                    align_pad_at, align_pad_len,
+                    &patches, &num_patches,
+                    call_patches + fn_call_base, num_call_patches - fn_call_base,
+                    fnaddr_patches + fn_fnaddr_base, num_fnaddr_patches - fn_fnaddr_base,
+                    dbg_obs, num_dbg_obs,
+                    &prologue_end_pc, &after_push_rbp_pc,
+                    &after_mov_rbp_pc, &after_sub_rsp_pc,
+                    fn_reloc_base, fn_line_base, dbg_func_idx, want_debug);
+            }
+        }
+        x64_post_clear();
 
         /* gcc -O1: multi-pass rel8 branch relaxation (gas-style). */
         g_track_rel_locals = 0;

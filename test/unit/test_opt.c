@@ -4067,6 +4067,180 @@ static void test_opt_o1_omit_frame_pointer_arm64(void) {
     T_ASSERT(on.n_mov_fp_sp >= 1);
 }
 
+typedef struct {
+    size_t n_bytes;
+    int n_sp_adj;
+    int n_cmov;
+    int n_jcc;
+} X64FnStats;
+
+static void inspect_x64_fn_stats(const char *src, const char *fn_name,
+                                 int opt_level,
+                                 int combine_sp_mode, int dse_mode,
+                                 int ifconv2_mode,
+                                 X64FnStats *st) {
+    memset(st, 0, sizeof(*st));
+    const TargetDesc *saved = target_current();
+    target_set_current(target_x86_64_linux());
+    emit_set_object_mode(1);
+    codegen_set_o1_mode(opt_level >= 1 ? 1 : 0);
+    opt_set_combine_stack_adjustments(combine_sp_mode);
+    opt_set_dse(dse_mode);
+    opt_set_if_conversion2(ifconv2_mode);
+
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<x64_post_test>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+
+    EmitModule em;
+    emit_module_init(&em);
+    codegen(&ir, &em, 0);
+
+    int sym_idx = emit_module_find_symbol(&em, fn_name);
+    T_ASSERT(sym_idx >= 0);
+    size_t start = em.syms[sym_idx].value;
+    size_t n = em.syms[sym_idx].size;
+    T_ASSERT(n > 0 && start + n <= em.text.len);
+    st->n_bytes = n;
+    const uint8_t *p = (const uint8_t *)em.text.data + start;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == 0x48 && i + 2 < n &&
+            ((p[i + 1] == 0x83 && (p[i + 2] == 0xEC || p[i + 2] == 0xC4)) ||
+             (p[i + 1] == 0x81 && (p[i + 2] == 0xEC || p[i + 2] == 0xC4)) ||
+             (p[i + 1] == 0x8D && (p[i + 2] == 0x64 || p[i + 2] == 0xA4) &&
+              i + 3 < n && p[i + 3] == 0x24))) {
+            st->n_sp_adj++;
+        }
+        if (p[i] == 0x0F && i + 1 < n && (p[i + 1] & 0xF0) == 0x40)
+            st->n_cmov++;
+        if (p[i] == 0x0F && i + 1 < n && (p[i + 1] & 0xF0) == 0x80)
+            st->n_jcc++;
+    }
+
+    emit_module_free(&em);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    opt_set_combine_stack_adjustments(-1);
+    opt_set_dse(-1);
+    opt_set_if_conversion2(-1);
+    codegen_set_o1_mode(0);
+    emit_set_object_mode(0);
+    target_set_current(saved);
+}
+
+static void test_opt_o1_combine_stack_adjustments(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) int sink8(int a, int b, int c, int d,\n"
+        "                                    int e, int f, int g, int h) {\n"
+        "    return a + b + c + d + e + f + g + h;\n"
+        "}\n"
+        "int two_calls(int x) {\n"
+        "    int r1 = sink8(x, 1, 2, 3, 4, 5, 6, 7);\n"
+        "    int r2 = sink8(r1, 1, 2, 3, 4, 5, 6, 8);\n"
+        "    return r2;\n"
+        "}\n";
+
+    X64FnStats on, off;
+    inspect_x64_fn_stats(src, "two_calls", 1, 1, -1, -1, &on);
+    inspect_x64_fn_stats(src, "two_calls", 1, 0, -1, -1, &off);
+    T_ASSERT(on.n_sp_adj < off.n_sp_adj);
+    T_ASSERT(on.n_bytes < off.n_bytes);
+
+    opt_set_combine_stack_adjustments(1);
+    A64FnStats aon, aoff;
+    inspect_arm64_fn_stats(src, "two_calls", 1, -1, -1, -1, &aon);
+    opt_set_combine_stack_adjustments(0);
+    inspect_arm64_fn_stats(src, "two_calls", 1, -1, -1, -1, &aoff);
+    opt_set_combine_stack_adjustments(-1);
+    T_ASSERT(aon.n_words <= aoff.n_words);
+}
+
+static void test_opt_o1_post_ra_dse(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) int use_ptr(int *p) { return *p; }\n"
+        "int addr_taken_safe(int a, int b) {\n"
+        "    int x = a;\n"
+        "    int r = use_ptr(&x);\n"
+        "    x = b;\n"
+        "    return r + use_ptr(&x);\n"
+        "}\n"
+        "int high_pressure(int a, int b, int c, int d, int e, int f) {\n"
+        "    int v0 = a + b, v1 = b + c, v2 = c + d, v3 = d + e;\n"
+        "    int v4 = e + f, v5 = f + a, v6 = v0 ^ v1, v7 = v2 ^ v3;\n"
+        "    int v8 = v4 ^ v5, v9 = v6 + v7, v10 = v7 + v8, v11 = v8 + v9;\n"
+        "    int v12 = v9 ^ v10, v13 = v10 ^ v11, v14 = v11 + v12;\n"
+        "    return v0+v1+v2+v3+v4+v5+v6+v7+v8+v9+v10+v11+v12+v13+v14;\n"
+        "}\n";
+
+    X64FnStats on, off;
+    inspect_x64_fn_stats(src, "addr_taken_safe", 1, -1, 1, -1, &on);
+    inspect_x64_fn_stats(src, "addr_taken_safe", 1, -1, 0, -1, &off);
+    T_ASSERT_EQ_INT(on.n_bytes, off.n_bytes);
+
+    inspect_x64_fn_stats(src, "high_pressure", 1, -1, 1, -1, &on);
+    inspect_x64_fn_stats(src, "high_pressure", 1, -1, 0, -1, &off);
+    T_ASSERT(on.n_bytes <= off.n_bytes);
+
+    opt_set_dse(1);
+    A64FnStats aon, aoff;
+    inspect_arm64_fn_stats(src, "high_pressure", 1, -1, -1, -1, &aon);
+    opt_set_dse(0);
+    inspect_arm64_fn_stats(src, "high_pressure", 1, -1, -1, -1, &aoff);
+    opt_set_dse(-1);
+    T_ASSERT(aon.n_words <= aoff.n_words);
+}
+
+static void test_opt_o1_if_conversion2(void) {
+    const char *src =
+        "package main;\n"
+        "int safe_sel(int cond, int a, int b) {\n"
+        "    int r = b;\n"
+        "    if (cond > 0) r = a;\n"
+        "    return r;\n"
+        "}\n"
+        "int unsafe_deref(int *p, int fallback) {\n"
+        "    int r = fallback;\n"
+        "    if (p) r = *p;\n"
+        "    return r;\n"
+        "}\n"
+        "int unsafe_div(int a, int b) {\n"
+        "    int r = 0;\n"
+        "    if (b != 0) r = a / b;\n"
+        "    return r;\n"
+        "}\n";
+
+    X64FnStats on, off;
+    inspect_x64_fn_stats(src, "safe_sel", 1, -1, -1, 1, &on);
+    T_ASSERT(on.n_cmov >= 1);
+
+    inspect_x64_fn_stats(src, "unsafe_deref", 1, -1, -1, 1, &on);
+    inspect_x64_fn_stats(src, "unsafe_deref", 1, -1, -1, 0, &off);
+    T_ASSERT_EQ_INT(on.n_bytes, off.n_bytes);
+
+    inspect_x64_fn_stats(src, "unsafe_div", 1, -1, -1, 1, &on);
+    inspect_x64_fn_stats(src, "unsafe_div", 1, -1, -1, 0, &off);
+    T_ASSERT_EQ_INT(on.n_bytes, off.n_bytes);
+
+    opt_set_if_conversion2(1);
+    A64FnStats aon, aoff;
+    inspect_arm64_fn_stats(src, "unsafe_deref", 1, -1, -1, -1, &aon);
+    opt_set_if_conversion2(0);
+    inspect_arm64_fn_stats(src, "unsafe_deref", 1, -1, -1, -1, &aoff);
+    opt_set_if_conversion2(-1);
+    T_ASSERT_EQ_INT(aon.n_words, aoff.n_words);
+}
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -4131,5 +4305,8 @@ int main(void) {
     test_opt_o1_compare_elim_arm64();
     test_opt_o1_cprop_registers_arm64();
     test_opt_o1_omit_frame_pointer_arm64();
+    test_opt_o1_combine_stack_adjustments();
+    test_opt_o1_post_ra_dse();
+    test_opt_o1_if_conversion2();
     return t_finalize();
 }

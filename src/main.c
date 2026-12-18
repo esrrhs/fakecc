@@ -942,6 +942,18 @@ int main(int argc, char **argv) {
             opt_set_omit_frame_pointer(1);
         } else if (strcmp(argv[i], "-fno-omit-frame-pointer") == 0) {
             opt_set_omit_frame_pointer(0);
+        } else if (strcmp(argv[i], "-fcombine-stack-adjustments") == 0) {
+            opt_set_combine_stack_adjustments(1);
+        } else if (strcmp(argv[i], "-fno-combine-stack-adjustments") == 0) {
+            opt_set_combine_stack_adjustments(0);
+        } else if (strcmp(argv[i], "-fdse") == 0) {
+            opt_set_dse(1);
+        } else if (strcmp(argv[i], "-fno-dse") == 0) {
+            opt_set_dse(0);
+        } else if (strcmp(argv[i], "-fif-conversion2") == 0) {
+            opt_set_if_conversion2(1);
+        } else if (strcmp(argv[i], "-fno-if-conversion2") == 0) {
+            opt_set_if_conversion2(0);
         } else if (strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (strcmp(argv[i], "-fno-math-errno") == 0) {

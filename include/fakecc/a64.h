@@ -274,4 +274,35 @@ int a64_cprop_registers(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                         const uint32_t *pinned_offs, size_t npinned,
                         uint32_t *out_remap);
 
+/* Post-emission GCC -fcombine-stack-adjustments pass on one function's A64
+ * word range.  Combines adjacent/non-interfering ADD/SUB SP, SP, #imm inside
+ * a basic block, eliminates zero-net adjustments, and safely shifts unsigned
+ * [SP, #off] memory offsets when delaying an ADD SP deallocation. */
+int a64_combine_stack_adjustments(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                                  const uint32_t *pinned_offs, size_t npinned,
+                                  uint32_t *out_remap);
+
+/* Non-escaping private stack slot descriptor for post-RA -fdse. */
+typedef struct {
+    int     base_reg; /* A64_FP (29) or A64_SP (31) */
+    int32_t off;      /* byte offset from base_reg */
+    int32_t size;     /* slot size in bytes */
+} A64PrivSlot;
+
+/* Post-emission GCC -fdse pass on one function's A64 word range.
+ * Eliminates intra-BB dead stores to non-escaping private stack slots
+ * (overwritten before read) and redundant load-then-store writebacks. */
+int a64_dse(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+            const uint32_t *pinned_offs, size_t npinned,
+            const A64PrivSlot *priv_slots, size_t npriv_slots,
+            uint32_t *out_remap);
+
+/* Post-emission GCC -fif-conversion2 pass on one function's A64 word range.
+ * Converts short post-RA conditional triangle/diamond branches with 1-2 simple
+ * side-effect-free register/immediate instructions into CSEL/CSINC/CSINV/CSNEG
+ * (or FCSEL). */
+int a64_if_conversion2(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                       const uint32_t *pinned_offs, size_t npinned,
+                       uint32_t *out_remap);
+
 #endif /* FAKECC_A64_H */

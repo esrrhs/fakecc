@@ -263,6 +263,21 @@ int a64_compare_elim(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
 int a64_cprop_registers(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                         const uint32_t *pinned_offs, size_t npinned,
                         uint32_t *out_remap);
+int a64_combine_stack_adjustments(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                                  const uint32_t *pinned_offs, size_t npinned,
+                                  uint32_t *out_remap);
+struct A64PrivSlot {
+    int base_reg;
+    int32_t off;
+    int32_t size;
+};typedef struct A64PrivSlot A64PrivSlot;
+int a64_dse(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+            const uint32_t *pinned_offs, size_t npinned,
+            const A64PrivSlot *priv_slots, size_t npriv_slots,
+            uint32_t *out_remap);
+int a64_if_conversion2(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                       const uint32_t *pinned_offs, size_t npinned,
+                       uint32_t *out_remap);
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;

@@ -84,6 +84,21 @@ int opt_cprop_registers_enabled(void);
 void opt_set_omit_frame_pointer(int mode);
 int opt_omit_frame_pointer_enabled(void);
 
+/* -fcombine-stack-adjustments / -fno-combine-stack-adjustments override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_combine_stack_adjustments(int mode);
+int opt_combine_stack_adjustments_enabled(void);
+
+/* -fdse / -fno-dse override (post-RA dead stack/spill store elimination):
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_dse(int mode);
+int opt_dse_enabled(void);
+
+/* -fif-conversion2 / -fno-if-conversion2 override (post-RA conditional exec):
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_if_conversion2(int mode);
+int opt_if_conversion2_enabled(void);
+
 /* -fipa-profile queries (valid after opt() ran on the module).
  * Return 1 if NAME is a cold / hot function: explicit attribute, or
  * inferred by interprocedural frequency propagation. */

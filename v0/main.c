@@ -1411,6 +1411,12 @@ void opt_set_cprop_registers(int mode);
 int opt_cprop_registers_enabled(void);
 void opt_set_omit_frame_pointer(int mode);
 int opt_omit_frame_pointer_enabled(void);
+void opt_set_combine_stack_adjustments(int mode);
+int opt_combine_stack_adjustments_enabled(void);
+void opt_set_dse(int mode);
+int opt_dse_enabled(void);
+void opt_set_if_conversion2(int mode);
+int opt_if_conversion2_enabled(void);
 int ipa_profile_is_cold(const char *name);
 int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
@@ -2337,6 +2343,18 @@ int main(int argc, char **argv) {
             opt_set_omit_frame_pointer(1);
         } else if (runtime.strcmp(argv[i], "-fno-omit-frame-pointer") == 0) {
             opt_set_omit_frame_pointer(0);
+        } else if (runtime.strcmp(argv[i], "-fcombine-stack-adjustments") == 0) {
+            opt_set_combine_stack_adjustments(1);
+        } else if (runtime.strcmp(argv[i], "-fno-combine-stack-adjustments") == 0) {
+            opt_set_combine_stack_adjustments(0);
+        } else if (runtime.strcmp(argv[i], "-fdse") == 0) {
+            opt_set_dse(1);
+        } else if (runtime.strcmp(argv[i], "-fno-dse") == 0) {
+            opt_set_dse(0);
+        } else if (runtime.strcmp(argv[i], "-fif-conversion2") == 0) {
+            opt_set_if_conversion2(1);
+        } else if (runtime.strcmp(argv[i], "-fno-if-conversion2") == 0) {
+            opt_set_if_conversion2(0);
         } else if (runtime.strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (runtime.strcmp(argv[i], "-fno-math-errno") == 0) {

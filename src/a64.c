@@ -2684,3 +2684,1015 @@ int a64_cprop_registers(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
     free(words);
     return changes;
 }
+
+/* ================================================================== */
+/* Post-emission GCC -fcombine-stack-adjustments pass (ARM64)         */
+/* ================================================================== */
+
+static int a64_parse_sp_adj(uint32_t w, int64_t *out_delta) {
+    /* ADD SP, SP, #imm (64-bit, non-flag-setting): [31:23]=100100010, Rn=31, Rd=31 */
+    if ((w & 0xFF8003FFu) == 0x910003FFu) {
+        uint32_t imm12 = (w >> 10) & 0xFFFu;
+        uint32_t sh = (w >> 22) & 1u;
+        *out_delta = (int64_t)(imm12 << (sh ? 12u : 0u));
+        return 1;
+    }
+    /* SUB SP, SP, #imm (64-bit, non-flag-setting): [31:23]=110100010, Rn=31, Rd=31 */
+    if ((w & 0xFF8003FFu) == 0xD10003FFu) {
+        uint32_t imm12 = (w >> 10) & 0xFFFu;
+        uint32_t sh = (w >> 22) & 1u;
+        *out_delta = -(int64_t)(imm12 << (sh ? 12u : 0u));
+        return 1;
+    }
+    return 0;
+}
+
+static int a64_encode_sp_adj(int64_t delta, uint32_t *out_w) {
+    if (delta == 0) return 0;
+    uint32_t base = (delta > 0) ? 0x910003FFu : 0xD10003FFu;
+    uint64_t mag = (uint64_t)(delta > 0 ? delta : -delta);
+    if (mag <= 4095u) {
+        *out_w = base | ((uint32_t)mag << 10);
+        return 1;
+    }
+    if ((mag & 0xFFFu) == 0 && (mag >> 12) <= 4095u) {
+        *out_w = base | (1u << 22) | ((uint32_t)(mag >> 12) << 10);
+        return 1;
+    }
+    return 0;
+}
+
+static int a64_mem_size_bytes(uint32_t w) {
+    /* Single-register unsigned-immediate or unscaled load/store */
+    if ((w & 0x3B000000u) == 0x39000000u ||
+        (w & 0x3B200C00u) == 0x38000000u) {
+        int size = (int)((w >> 30) & 3u);
+        int v    = (int)((w >> 26) & 1u);
+        int opc  = (int)((w >> 22) & 3u);
+        if (v && size == 0 && (opc & 2)) return 16;
+        return 1 << size;
+    }
+    /* Pair signed-offset load/store */
+    if ((w & 0x3B800000u) == 0x29000000u) {
+        int opc = (int)((w >> 30) & 3u);
+        int v   = (int)((w >> 26) & 1u);
+        if (!v) return (opc == 2) ? 8 : 4;
+        return (opc == 0) ? 4 : (opc == 1) ? 8 : 16;
+    }
+    return 0;
+}
+
+/* Try to shift a non-writeback [SP, #off] memory instruction by +shift_bytes.
+ * Returns 1 and writes *out_w if the new offset is encodable and >= 0. */
+static int a64_shift_sp_mem(uint32_t w, int64_t shift_bytes, uint32_t *out_w) {
+    A64MemCand mc;
+    if (!a64_parse_mem_cand(w, &mc) || mc.rn != 31) return 0;
+    int64_t new_disp = (int64_t)mc.disp + shift_bytes;
+    if (new_disp < 0) return 0;
+    /* Single-reg unsigned immediate */
+    if ((w & 0x3B000000u) == 0x39000000u) {
+        int sz = a64_mem_size_bytes(w);
+        if (sz <= 0 || (new_disp % sz) != 0) return 0;
+        int64_t scaled = new_disp / sz;
+        if (scaled < 0 || scaled > 4095) return 0;
+        *out_w = (w & ~(0xFFFu << 10)) | ((uint32_t)scaled << 10);
+        return 1;
+    }
+    /* Single-reg unscaled (LDUR/STUR) */
+    if ((w & 0x3B200C00u) == 0x38000000u) {
+        if (new_disp < -256 || new_disp > 255) return 0;
+        *out_w = (w & ~(0x1FFu << 12)) | (((uint32_t)new_disp & 0x1FFu) << 12);
+        return 1;
+    }
+    /* Pair signed-offset (LDP/STP) */
+    if ((w & 0x3B800000u) == 0x29000000u) {
+        if (mc.scale <= 0 || (new_disp % mc.scale) != 0) return 0;
+        int64_t scaled = new_disp / mc.scale;
+        if (scaled < -64 || scaled > 63) return 0;
+        *out_w = (w & ~(0x7Fu << 15)) | (((uint32_t)scaled & 0x7Fu) << 15);
+        return 1;
+    }
+    return 0;
+}
+
+int a64_combine_stack_adjustments(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                                  const uint32_t *pinned_offs, size_t npinned,
+                                  uint32_t *out_remap) {
+    if (!a || fn_end <= fn_start || ((fn_end - fn_start) & 3u) != 0) {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+        return 0;
+    }
+    size_t nwords = (fn_end - fn_start) / 4u;
+    if (nwords == 0) {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+        return 0;
+    }
+
+    uint32_t *words = xmalloc(nwords * sizeof(uint32_t));
+    for (size_t i = 0; i < nwords; i++)
+        words[i] = read_word_at(a, fn_start + (uint32_t)(i * 4u));
+
+    uint8_t *pinned = xmalloc(nwords);
+    uint8_t *leader = xmalloc(nwords);
+    uint8_t *deleted = xmalloc(nwords);
+    memset(deleted, 0, nwords);
+    a64_mark_pinned_and_leaders(a, fn_start, fn_end, words, nwords,
+                                pinned_offs, npinned, pinned, leader);
+
+    int changes = 0;
+    size_t ndel = 0;
+
+    /* 1. Eliminate standalone zero-net SP adjustments. */
+    for (size_t i = 0; i < nwords; i++) {
+        if (pinned[i]) continue;
+        int64_t d = 0;
+        if (a64_parse_sp_adj(words[i], &d) && d == 0) {
+            deleted[i] = 1;
+            ndel++;
+            changes++;
+        }
+    }
+
+    /* 2. Combine SP adjustments within each basic block until fixed point. */
+    size_t bs = 0;
+    while (bs < nwords) {
+        size_t be = bs + 1;
+        while (be < nwords && !leader[be]) be++;
+
+        int progress = 1;
+        while (progress) {
+            progress = 0;
+            for (size_t i = bs; i < be; i++) {
+                if (deleted[i] || pinned[i]) continue;
+                int64_t d1 = 0;
+                if (!a64_parse_sp_adj(words[i], &d1)) continue;
+
+                int has_sp_mem = 0;
+                int ok = 1;
+                size_t match_j = be;
+                int64_t d2 = 0;
+
+                for (size_t j = i + 1; j < be; j++) {
+                    if (deleted[j]) continue;
+                    if (pinned[j]) { ok = 0; break; }
+
+                    int64_t dj = 0;
+                    if (a64_parse_sp_adj(words[j], &dj)) {
+                        match_j = j;
+                        d2 = dj;
+                        break;
+                    }
+
+                    A64InsnInfo inf = a64_decode_info(words[j]);
+                    int is_call = ((words[j] & 0xFC000000u) == 0x94000000u ||
+                                   (words[j] & 0xFFFFFC1Fu) == 0xD63F0000u);
+                    if (inf.is_branch || is_call || inf.is_ret ||
+                        inf.is_ind_br || inf.is_barrier) {
+                        ok = 0;
+                        break;
+                    }
+
+                    int touches_sp = ((inf.use_gp | inf.def_gp) & (1u << 31)) != 0;
+                    if (!touches_sp) continue;
+
+                    /* Only cross non-writeback [SP, #off] memory ops when
+                     * delaying a deallocation (d1 > 0), shifting their offsets
+                     * by +d1 so SP stays lower (more allocated) across them. */
+                    if (d1 > 0) {
+                        uint32_t shifted = 0;
+                        if (a64_shift_sp_mem(words[j], d1, &shifted)) {
+                            has_sp_mem = 1;
+                            continue;
+                        }
+                    }
+                    ok = 0;
+                    break;
+                }
+
+                if (!ok || match_j >= be) continue;
+
+                int64_t combined = d1 + d2;
+                uint32_t new_w = 0;
+                if (combined != 0 && !a64_encode_sp_adj(combined, &new_w))
+                    continue;
+
+                /* Shift any intervening [SP, #off] ops when delaying d1 > 0. */
+                if (has_sp_mem) {
+                    for (size_t k = i + 1; k < match_j; k++) {
+                        if (deleted[k]) continue;
+                        A64InsnInfo inf = a64_decode_info(words[k]);
+                        if (((inf.use_gp | inf.def_gp) & (1u << 31)) != 0) {
+                            uint32_t shifted = 0;
+                            a64_shift_sp_mem(words[k], d1, &shifted);
+                            words[k] = shifted;
+                        }
+                    }
+                }
+
+                if (combined == 0) {
+                    deleted[i] = 1;
+                    deleted[match_j] = 1;
+                    ndel += 2;
+                } else if (!has_sp_mem && combined < 0) {
+                    /* Allocate earlier, delete second adjustment. */
+                    words[i] = new_w;
+                    deleted[match_j] = 1;
+                    ndel++;
+                } else {
+                    /* Delay deallocation (or combined after shifted mem ops). */
+                    deleted[i] = 1;
+                    words[match_j] = new_w;
+                    ndel++;
+                }
+                changes++;
+                progress = 1;
+                break;
+            }
+        }
+        bs = be;
+    }
+
+    if (ndel > 0) {
+        a64_compact_words(a, fn_start, fn_end, words, deleted, nwords,
+                          out_remap);
+    } else if (changes > 0) {
+        for (size_t i = 0; i < nwords; i++)
+            write_word_at(a, fn_start + (uint32_t)(i * 4u), words[i]);
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+    } else {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+    }
+
+    free(deleted);
+    free(leader);
+    free(pinned);
+    free(words);
+    return changes;
+}
+
+/* ================================================================== */
+/* Post-emission GCC -fdse pass (ARM64)                               */
+/* ================================================================== */
+
+static int a64_find_priv_slot(const A64PrivSlot *slots, size_t nslots,
+                              int base_reg, int32_t off, int32_t size) {
+    if (size <= 0) return -1;
+    for (size_t i = 0; i < nslots; i++) {
+        if (slots[i].base_reg == base_reg &&
+            off >= slots[i].off &&
+            off + size <= slots[i].off + slots[i].size) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static uint64_t a64_slot_byte_mask(int32_t rel_off, int32_t size) {
+    if (rel_off < 0 || size <= 0 || rel_off + size > 64) return 0;
+    if (size == 64) return ~0ULL;
+    return (((1ULL << (unsigned)size) - 1ULL) << (unsigned)rel_off);
+}
+
+/* Return FP register bitmask (v0..v31) written by w, or ~0u if conservative. */
+static uint32_t a64_insn_def_fp_mask(uint32_t w) {
+    if ((w & 0xFC000000u) == 0x94000000u ||
+        (w & 0xFFFFFC1Fu) == 0xD63F0000u)
+        return 0xFFFFFFFFu;
+    if ((w & 0x3B000000u) == 0x39000000u ||
+        (w & 0x3B200000u) == 0x38000000u ||
+        (w & 0x3B200C00u) == 0x38200800u) {
+        int v = (int)((w >> 26) & 1u);
+        int opc = (int)((w >> 22) & 3u);
+        if (v && (opc == 1 || opc == 3))
+            return 1u << (unsigned)(w & 31u);
+        return 0;
+    }
+    if ((w & 0x3A000000u) == 0x28000000u) {
+        int v = (int)((w >> 26) & 1u);
+        int lbit = (int)((w >> 22) & 1u);
+        if (v && lbit)
+            return (1u << (unsigned)(w & 31u)) |
+                   (1u << (unsigned)((w >> 10) & 31u));
+        return 0;
+    }
+    if ((w & 0x5F200C00u) == 0x1E200800u ||
+        (w & 0x5F207C00u) == 0x1E204000u) {
+        return 1u << (unsigned)(w & 31u);
+    }
+    if ((w & 0x5F20FC00u) == 0x1E200000u) {
+        int opcode = (int)((w >> 16) & 7u);
+        if (opcode == 2 || opcode == 3 || opcode == 7)
+            return 1u << (unsigned)(w & 31u);
+        return 0;
+    }
+    if ((w & 0x5F203C00u) == 0x1E202000u) return 0; /* FCMP */
+    if (((w >> 25) & 0xFu) == 0x7u || ((w >> 25) & 0xFu) == 0xFu)
+        return 0xFFFFFFFFu;
+    return 0;
+}
+
+typedef struct {
+    int     slot;
+    int32_t off;
+    int32_t size;
+    int     is_gp;
+    int     reg;
+} A64DseFact;
+
+int a64_dse(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+            const uint32_t *pinned_offs, size_t npinned,
+            const A64PrivSlot *priv_slots, size_t npriv_slots,
+            uint32_t *out_remap) {
+    if (!a || !priv_slots || npriv_slots == 0 ||
+        fn_end <= fn_start || ((fn_end - fn_start) & 3u) != 0) {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+        return 0;
+    }
+    size_t nwords = (fn_end - fn_start) / 4u;
+    if (nwords == 0) {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+        return 0;
+    }
+
+    uint32_t *words = xmalloc(nwords * sizeof(uint32_t));
+    for (size_t i = 0; i < nwords; i++)
+        words[i] = read_word_at(a, fn_start + (uint32_t)(i * 4u));
+
+    uint8_t *pinned = xmalloc(nwords);
+    uint8_t *leader = xmalloc(nwords);
+    uint8_t *deleted = xmalloc(nwords);
+    memset(deleted, 0, nwords);
+    a64_mark_pinned_and_leaders(a, fn_start, fn_end, words, nwords,
+                                pinned_offs, npinned, pinned, leader);
+
+    uint64_t *killed = xmalloc(npriv_slots * sizeof(uint64_t));
+    int changes = 0;
+    size_t ndel = 0;
+
+    size_t bs = 0;
+    while (bs < nwords) {
+        size_t be = bs + 1;
+        while (be < nwords && !leader[be]) be++;
+
+        /* ---- Pass A: Forward redundant load-then-store / dup-store ---- */
+        A64DseFact facts[32];
+        int nfacts = 0;
+
+        for (size_t i = bs; i < be; i++) {
+            uint32_t w = words[i];
+            A64InsnInfo inf = a64_decode_info(w);
+            int is_call = ((w & 0xFC000000u) == 0x94000000u ||
+                           (w & 0xFFFFFC1Fu) == 0xD63F0000u);
+            if (is_call || inf.is_barrier || inf.is_branch ||
+                inf.is_ret || inf.is_ind_br) {
+                nfacts = 0;
+                continue;
+            }
+
+            A64MemCand mc;
+            if (a64_parse_mem_cand(w, &mc)) {
+                int sz = a64_mem_size_bytes(w);
+                if (!mc.is_pair && sz > 0) {
+                    int s = a64_find_priv_slot(priv_slots, npriv_slots,
+                                               mc.rn, mc.disp, sz);
+                    if (mc.is_load) {
+                        /* Kill facts using dst reg. */
+                        int nw = 0;
+                        for (int f = 0; f < nfacts; f++) {
+                            if (facts[f].is_gp == mc.is_gp && facts[f].reg == mc.rt)
+                                continue;
+                            facts[nw++] = facts[f];
+                        }
+                        nfacts = nw;
+                        if (s >= 0 && (!mc.is_gp || mc.rt < 31) && nfacts < 32) {
+                            facts[nfacts].slot = s;
+                            facts[nfacts].off = mc.disp;
+                            facts[nfacts].size = sz;
+                            facts[nfacts].is_gp = mc.is_gp;
+                            facts[nfacts].reg = mc.rt;
+                            nfacts++;
+                        }
+                        continue;
+                    } else {
+                        /* Store to private slot: check if redundant writeback. */
+                        if (s >= 0 && !pinned[i] && (!mc.is_gp || mc.rt < 31)) {
+                            int redundant = 0;
+                            for (int f = 0; f < nfacts; f++) {
+                                if (facts[f].slot == s &&
+                                    facts[f].off == mc.disp &&
+                                    facts[f].size == sz &&
+                                    facts[f].is_gp == mc.is_gp &&
+                                    facts[f].reg == mc.rt) {
+                                    redundant = 1;
+                                    break;
+                                }
+                            }
+                            if (redundant) {
+                                deleted[i] = 1;
+                                ndel++;
+                                changes++;
+                                continue;
+                            }
+                        }
+                        /* Invalidate facts overlapping this store. */
+                        if (s >= 0) {
+                            int nw = 0;
+                            for (int f = 0; f < nfacts; f++) {
+                                if (facts[f].slot == s &&
+                                    !(mc.disp + sz <= facts[f].off ||
+                                      facts[f].off + facts[f].size <= mc.disp))
+                                    continue;
+                                facts[nw++] = facts[f];
+                            }
+                            nfacts = nw;
+                            if ((!mc.is_gp || mc.rt < 31) && nfacts < 32) {
+                                facts[nfacts].slot = s;
+                                facts[nfacts].off = mc.disp;
+                                facts[nfacts].size = sz;
+                                facts[nfacts].is_gp = mc.is_gp;
+                                facts[nfacts].reg = mc.rt;
+                                nfacts++;
+                            }
+                        }
+                        continue;
+                    }
+                } else if (mc.is_pair && sz > 0) {
+                    /* Pair load/store: invalidate dst regs or overlapping slots. */
+                    if (mc.is_load) {
+                        int nw = 0;
+                        for (int f = 0; f < nfacts; f++) {
+                            if (facts[f].is_gp == mc.is_gp &&
+                                (facts[f].reg == mc.rt || facts[f].reg == mc.rt2))
+                                continue;
+                            facts[nw++] = facts[f];
+                        }
+                        nfacts = nw;
+                    } else {
+                        int nw = 0;
+                        for (int f = 0; f < nfacts; f++) {
+                            const A64PrivSlot *ps = &priv_slots[facts[f].slot];
+                            if (ps->base_reg == mc.rn &&
+                                !(mc.disp + 2 * sz <= facts[f].off ||
+                                  facts[f].off + facts[f].size <= mc.disp))
+                                continue;
+                            facts[nw++] = facts[f];
+                        }
+                        nfacts = nw;
+                    }
+                    continue;
+                }
+            }
+
+            /* Non-tracked instruction: invalidate written GP/FP regs and bases. */
+            uint32_t def_fp = a64_insn_def_fp_mask(w);
+            int nw = 0;
+            for (int f = 0; f < nfacts; f++) {
+                int base = priv_slots[facts[f].slot].base_reg;
+                if ((inf.def_gp & (1u << (unsigned)base)) != 0) continue;
+                if (facts[f].is_gp) {
+                    if ((inf.def_gp & (1u << (unsigned)facts[f].reg)) != 0)
+                        continue;
+                } else {
+                    if ((def_fp & (1u << (unsigned)facts[f].reg)) != 0)
+                        continue;
+                }
+                facts[nw++] = facts[f];
+            }
+            nfacts = nw;
+        }
+
+        /* ---- Pass B: Backward interval dead-store elimination ---- */
+        memset(killed, 0, npriv_slots * sizeof(uint64_t));
+        for (size_t idx = be; idx > bs; idx--) {
+            size_t i = idx - 1;
+            if (deleted[i]) continue;
+            uint32_t w = words[i];
+            A64InsnInfo inf = a64_decode_info(w);
+
+            int is_call = ((w & 0xFC000000u) == 0x94000000u ||
+                           (w & 0xFFFFFC1Fu) == 0xD63F0000u);
+            if (is_call || inf.is_barrier || inf.is_branch ||
+                inf.is_ret || inf.is_ind_br) {
+                memset(killed, 0, npriv_slots * sizeof(uint64_t));
+                continue;
+            }
+
+            A64MemCand mc;
+            if (a64_parse_mem_cand(w, &mc)) {
+                int sz = a64_mem_size_bytes(w);
+                if (!mc.is_pair && sz > 0) {
+                    int s = a64_find_priv_slot(priv_slots, npriv_slots,
+                                               mc.rn, mc.disp, sz);
+                    if (s >= 0 && priv_slots[s].size <= 64) {
+                        uint64_t m = a64_slot_byte_mask(
+                            mc.disp - priv_slots[s].off, sz);
+                        if (mc.is_load) {
+                            killed[s] &= ~m;
+                        } else {
+                            if (!pinned[i] && m != 0 && (killed[s] & m) == m) {
+                                deleted[i] = 1;
+                                ndel++;
+                                changes++;
+                            } else {
+                                killed[s] |= m;
+                            }
+                        }
+                    }
+                    continue;
+                } else if (mc.is_pair && sz > 0) {
+                    int s0 = a64_find_priv_slot(priv_slots, npriv_slots,
+                                                mc.rn, mc.disp, sz);
+                    int s1 = a64_find_priv_slot(priv_slots, npriv_slots,
+                                                mc.rn, mc.disp + sz, sz);
+                    uint64_t m0 = (s0 >= 0 && priv_slots[s0].size <= 64)
+                        ? a64_slot_byte_mask(mc.disp - priv_slots[s0].off, sz) : 0;
+                    uint64_t m1 = (s1 >= 0 && priv_slots[s1].size <= 64)
+                        ? a64_slot_byte_mask(mc.disp + sz - priv_slots[s1].off, sz) : 0;
+                    if (mc.is_load) {
+                        if (s0 >= 0) killed[s0] &= ~m0;
+                        if (s1 >= 0) killed[s1] &= ~m1;
+                    } else {
+                        if (!pinned[i] && s0 >= 0 && s1 >= 0 && m0 != 0 && m1 != 0 &&
+                            (killed[s0] & m0) == m0 && (killed[s1] & m1) == m1) {
+                            deleted[i] = 1;
+                            ndel++;
+                            changes++;
+                        } else {
+                            if (s0 >= 0) killed[s0] |= m0;
+                            if (s1 >= 0) killed[s1] |= m1;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            /* If FP or SP is modified, clear killed masks for that base. */
+            if (inf.def_gp & ((1u << 29) | (1u << 31))) {
+                for (size_t s = 0; s < npriv_slots; s++) {
+                    if (inf.def_gp & (1u << (unsigned)priv_slots[s].base_reg))
+                        killed[s] = 0;
+                }
+            }
+            /* Conservative: if an unrecognized address-taking ADD/SUB reads FP/SP
+             * into another reg, clear masks for that base. */
+            if (inf.use_gp & ((1u << 29) | (1u << 31))) {
+                for (size_t s = 0; s < npriv_slots; s++) {
+                    if (inf.use_gp & (1u << (unsigned)priv_slots[s].base_reg))
+                        killed[s] = 0;
+                }
+            }
+        }
+
+        bs = be;
+    }
+
+    if (ndel > 0) {
+        a64_compact_words(a, fn_start, fn_end, words, deleted, nwords,
+                          out_remap);
+    } else {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+    }
+
+    free(killed);
+    free(deleted);
+    free(leader);
+    free(pinned);
+    free(words);
+    return changes;
+}
+
+/* ================================================================== */
+/* Post-emission GCC -fif-conversion2 pass (ARM64)                    */
+/* ================================================================== */
+
+enum {
+    A64_SIMP_NONE = 0,
+    A64_SIMP_MOV_REG,   /* ORR rd, ZR, rm */
+    A64_SIMP_MOV_ZERO,  /* MOVZ rd, #0 */
+    A64_SIMP_MOV_ONE,   /* MOVZ rd, #1 */
+    A64_SIMP_MOV_NEG1,  /* MOVN rd, #0 */
+    A64_SIMP_INC_SELF,  /* ADD rd, rd, #1 */
+    A64_SIMP_NEG_SELF,  /* SUB rd, ZR, rd */
+    A64_SIMP_MVN_SELF,  /* ORN rd, ZR, rd */
+    A64_SIMP_OTHER_GP,  /* Any other safe non-mem non-NZCV GP op writing rd */
+    A64_SIMP_FMOV,      /* FMOV sd/dd, sm/dm */
+};
+
+typedef struct {
+    int kind;
+    int rd;
+    int rm;
+    int is64;
+    uint32_t use_gp;
+} A64SimpleOp;
+
+static int a64_parse_simple_op(uint32_t w, A64SimpleOp *op) {
+    memset(op, 0, sizeof *op);
+    if (a64_insn_writes_nzcv(w)) return 0;
+
+    /* FMOV Sd, Sn / Dd, Dn: [31]=0, [29:24]=011110, [21:10]=100000010000 */
+    if ((w & 0xFF3FFC00u) == 0x1E204000u) {
+        int type = (int)((w >> 22) & 3u);
+        if (type == 0 || type == 1) {
+            op->kind = A64_SIMP_FMOV;
+            op->rd = (int)(w & 31u);
+            op->rm = (int)((w >> 5) & 31u);
+            op->is64 = type;
+            return 1;
+        }
+        return 0;
+    }
+
+    int sf = (int)((w >> 31) & 1u);
+    int rd = (int)(w & 31u);
+    if (rd >= 31) return 0;
+
+    /* MOV rd, rm (ORR rd, ZR, rm, LSL #0) */
+    if ((w & 0x7FE0FFE0u) == 0x2A0003E0u) {
+        int rm = (int)((w >> 16) & 31u);
+        if (rm < 31) {
+            op->kind = A64_SIMP_MOV_REG;
+            op->rd = rd;
+            op->rm = rm;
+            op->is64 = sf;
+            op->use_gp = 1u << (unsigned)rm;
+            return 1;
+        }
+    }
+    /* MOVZ rd, #imm16, LSL #hw */
+    if ((w & 0x7F800000u) == 0x52800000u) {
+        uint32_t hw = (w >> 21) & 3u;
+        uint32_t imm16 = (w >> 5) & 0xFFFFu;
+        op->rd = rd;
+        op->is64 = sf;
+        if (hw == 0 && imm16 == 0) op->kind = A64_SIMP_MOV_ZERO;
+        else if (hw == 0 && imm16 == 1) op->kind = A64_SIMP_MOV_ONE;
+        else op->kind = A64_SIMP_OTHER_GP;
+        return 1;
+    }
+    /* MOVN rd, #imm16, LSL #hw */
+    if ((w & 0x7F800000u) == 0x12800000u) {
+        uint32_t hw = (w >> 21) & 3u;
+        uint32_t imm16 = (w >> 5) & 0xFFFFu;
+        op->rd = rd;
+        op->is64 = sf;
+        op->kind = (hw == 0 && imm16 == 0) ? A64_SIMP_MOV_NEG1 : A64_SIMP_OTHER_GP;
+        return 1;
+    }
+    /* ADD/SUB immediate (non-flag-setting): [30:23] = 00100010 / 10100010 */
+    if ((w & 0x3F800000u) == 0x11000000u) {
+        int rn = (int)((w >> 5) & 31u);
+        if (rn >= 31) return 0; /* don't touch SP */
+        int is_sub = (int)((w >> 30) & 1u);
+        uint32_t imm12 = (w >> 10) & 0xFFFu;
+        uint32_t sh = (w >> 22) & 1u;
+        op->rd = rd;
+        op->is64 = sf;
+        op->use_gp = 1u << (unsigned)rn;
+        if (!is_sub && rn == rd && sh == 0 && imm12 == 1)
+            op->kind = A64_SIMP_INC_SELF;
+        else
+            op->kind = A64_SIMP_OTHER_GP;
+        return 1;
+    }
+    /* ADD/SUB shifted register (non-flag-setting): [28:24]=01011, bit29=0 */
+    if ((w & 0x3F200000u) == 0x0B000000u) {
+        int is_sub = (int)((w >> 30) & 1u);
+        int rn = (int)((w >> 5) & 31u);
+        int rm = (int)((w >> 16) & 31u);
+        uint32_t imm6 = (w >> 10) & 0x3Fu;
+        uint32_t shift = (w >> 22) & 3u;
+        op->rd = rd;
+        op->is64 = sf;
+        op->use_gp = (rn < 31 ? (1u << (unsigned)rn) : 0u) |
+                     (rm < 31 ? (1u << (unsigned)rm) : 0u);
+        if (is_sub && rn == 31 && rm == rd && shift == 0 && imm6 == 0)
+            op->kind = A64_SIMP_NEG_SELF;
+        else
+            op->kind = A64_SIMP_OTHER_GP;
+        return 1;
+    }
+    /* Logical shifted register (non-flag-setting): AND/ORR/ORN/EOR/BIC */
+    if ((w & 0x7F000000u) == 0x0A000000u ||
+        (w & 0x7F000000u) == 0x2A000000u ||
+        (w & 0x7F000000u) == 0x4A000000u) {
+        int opc = (int)((w >> 29) & 3u);
+        int nbit = (int)((w >> 21) & 1u);
+        int rn = (int)((w >> 5) & 31u);
+        int rm = (int)((w >> 16) & 31u);
+        uint32_t imm6 = (w >> 10) & 0x3Fu;
+        uint32_t shift = (w >> 22) & 3u;
+        op->rd = rd;
+        op->is64 = sf;
+        op->use_gp = (rn < 31 ? (1u << (unsigned)rn) : 0u) |
+                     (rm < 31 ? (1u << (unsigned)rm) : 0u);
+        if (opc == 1 && nbit == 1 && rn == 31 && rm == rd &&
+            shift == 0 && imm6 == 0)
+            op->kind = A64_SIMP_MVN_SELF;
+        else
+            op->kind = A64_SIMP_OTHER_GP;
+        return 1;
+    }
+    /* Bitfield / shift immediate (UBFM/SBFM) */
+    if ((w & 0x7F800000u) == 0x13000000u ||
+        (w & 0x7F800000u) == 0x53000000u) {
+        int rn = (int)((w >> 5) & 31u);
+        op->rd = rd;
+        op->is64 = sf;
+        op->use_gp = (rn < 31 ? (1u << (unsigned)rn) : 0u);
+        op->kind = A64_SIMP_OTHER_GP;
+        return 1;
+    }
+    return 0;
+}
+
+static uint32_t a64_enc_csel_op(int is64, uint32_t op_bits,
+                                int rd, int rn, int rm, int cond) {
+    /* CSEL:  op_bits = 0x1A800000u (op=0, o2=0)
+     * CSINC: op_bits = 0x1A800400u (op=0, o2=1)
+     * CSINV: op_bits = 0x5A800000u (op=1, o2=0)
+     * CSNEG: op_bits = 0x5A800400u (op=1, o2=1) */
+    return (is64 ? 0x80000000u : 0u) | op_bits
+         | ((uint32_t)(rm & 31) << 16)
+         | ((uint32_t)(cond & 15) << 12)
+         | ((uint32_t)(rn & 31) << 5)
+         | (uint32_t)(rd & 31);
+}
+
+static uint32_t a64_enc_fcsel(int is64, int rd, int rn, int rm, int cond) {
+    /* FCSEL Sd/Dd, Sn/Dn, Sm/Dm, cond:
+     * 0001 1110 <type:2> 1 <Rm:5> <cond:4> 11 <Rn:5> <Rd:5> */
+    return 0x1E200C00u
+         | (is64 ? (1u << 22) : 0u)
+         | ((uint32_t)(rm & 31) << 16)
+         | ((uint32_t)(cond & 15) << 12)
+         | ((uint32_t)(rn & 31) << 5)
+         | (uint32_t)(rd & 31);
+}
+
+int a64_if_conversion2(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                       const uint32_t *pinned_offs, size_t npinned,
+                       uint32_t *out_remap) {
+    if (!a || fn_end <= fn_start || ((fn_end - fn_start) & 3u) != 0) {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+        return 0;
+    }
+    size_t nwords = (fn_end - fn_start) / 4u;
+    if (nwords < 2) {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+        return 0;
+    }
+
+    uint32_t *words = xmalloc(nwords * sizeof(uint32_t));
+    for (size_t i = 0; i < nwords; i++)
+        words[i] = read_word_at(a, fn_start + (uint32_t)(i * 4u));
+
+    uint8_t *ext_pinned = xmalloc(nwords);
+    uint8_t *deleted = xmalloc(nwords);
+    int *fix_at = xmalloc(nwords * sizeof(int));
+    uint32_t *in_br = xmalloc((nwords + 1) * sizeof(uint32_t));
+    uint8_t *has_lbl = xmalloc(nwords + 1);
+    uint8_t *drop_fix = a->nfixups ? xmalloc(a->nfixups) : NULL;
+
+    memset(ext_pinned, 0, nwords);
+    memset(deleted, 0, nwords);
+    memset(in_br, 0, (nwords + 1) * sizeof(uint32_t));
+    memset(has_lbl, 0, nwords + 1);
+    if (drop_fix) memset(drop_fix, 0, a->nfixups);
+    for (size_t i = 0; i < nwords; i++) fix_at[i] = -1;
+
+    for (size_t i = 0; i < npinned; i++) {
+        uint32_t at = pinned_offs[i];
+        if (at >= fn_start && at < fn_end)
+            ext_pinned[(at - fn_start) / 4u] = 1;
+    }
+    for (size_t i = 0; i < a->nlabels; i++) {
+        if (!a->labels[i].bound) continue;
+        uint32_t pos = a->labels[i].pos;
+        if (pos >= fn_start && pos <= fn_end)
+            has_lbl[(pos - fn_start) / 4u] = 1;
+    }
+    for (size_t i = 0; i < a->nfixups; i++) {
+        uint32_t at = a->fixups[i].at;
+        int kind = a->fixups[i].kind;
+        if (at >= fn_start && at < fn_end) {
+            size_t wi = (at - fn_start) / 4u;
+            if (kind == A64_FIX_B19 || kind == A64_FIX_B26) {
+                fix_at[wi] = (int)i;
+            } else {
+                ext_pinned[wi] = 1;
+                if (kind == A64_FIX_ADRP_ADD && wi + 1 < nwords)
+                    ext_pinned[wi + 1] = 1;
+            }
+        }
+        int lab = a->fixups[i].label;
+        if (lab >= 0 && (size_t)lab < a->nlabels && a->labels[lab].bound) {
+            uint32_t pos = a->labels[lab].pos;
+            if (pos >= fn_start && pos <= fn_end)
+                in_br[(pos - fn_start) / 4u]++;
+        }
+    }
+
+    int changes = 0;
+    size_t ndel = 0;
+
+    for (size_t i = 0; i < nwords; i++) {
+        if (deleted[i] || ext_pinned[i]) continue;
+        uint32_t w0 = words[i];
+        /* Match B.<inv_cond> L_target: [31:24]=01010100, bit4=0 */
+        if ((w0 & 0xFF000010u) != 0x54000000u) continue;
+        int fi0 = fix_at[i];
+        if (fi0 < 0 || a->fixups[fi0].kind != A64_FIX_B19) continue;
+        int lab0 = a->fixups[fi0].label;
+        if (lab0 < 0 || (size_t)lab0 >= a->nlabels || !a->labels[lab0].bound)
+            continue;
+        uint32_t tpos0 = a->labels[lab0].pos;
+        if (tpos0 < fn_start || tpos0 > fn_end) continue;
+        size_t ti0 = (tpos0 - fn_start) / 4u;
+        int inv_cond = (int)(w0 & 15u);
+        if (inv_cond >= 14) continue; /* AL/NV */
+        int cond = inv_cond ^ 1;
+
+        /* ---- Pattern A1: 1-insn triangle: B.<inv> +2; op; L_join: ---- */
+        if (ti0 == i + 2 && i + 1 < nwords &&
+            !has_lbl[i + 1] && !ext_pinned[i + 1] && fix_at[i + 1] < 0) {
+            A64SimpleOp op;
+            if (a64_parse_simple_op(words[i + 1], &op)) {
+                uint32_t csel_w = 0;
+                int matched = 1;
+                if (op.kind == A64_SIMP_MOV_REG)
+                    csel_w = a64_enc_csel_op(op.is64, 0x1A800000u, op.rd, op.rm, op.rd, cond);
+                else if (op.kind == A64_SIMP_MOV_ZERO)
+                    csel_w = a64_enc_csel_op(op.is64, 0x1A800000u, op.rd, 31, op.rd, cond);
+                else if (op.kind == A64_SIMP_MOV_ONE)
+                    csel_w = a64_enc_csel_op(op.is64, 0x1A800400u, op.rd, op.rd, 31, inv_cond);
+                else if (op.kind == A64_SIMP_MOV_NEG1)
+                    csel_w = a64_enc_csel_op(op.is64, 0x5A800000u, op.rd, op.rd, 31, inv_cond);
+                else if (op.kind == A64_SIMP_INC_SELF)
+                    csel_w = a64_enc_csel_op(op.is64, 0x1A800400u, op.rd, op.rd, op.rd, inv_cond);
+                else if (op.kind == A64_SIMP_NEG_SELF)
+                    csel_w = a64_enc_csel_op(op.is64, 0x5A800400u, op.rd, op.rd, op.rd, inv_cond);
+                else if (op.kind == A64_SIMP_MVN_SELF)
+                    csel_w = a64_enc_csel_op(op.is64, 0x5A800000u, op.rd, op.rd, op.rd, inv_cond);
+                else if (op.kind == A64_SIMP_FMOV)
+                    csel_w = a64_enc_fcsel(op.is64, op.rd, op.rm, op.rd, cond);
+                else
+                    matched = 0;
+
+                if (matched) {
+                    words[i] = csel_w;
+                    deleted[i + 1] = 1;
+                    drop_fix[fi0] = 1;
+                    ndel++;
+                    changes++;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        /* ---- Pattern A2: 2-insn triangle using scratch reg (X16/X17) ---- */
+        if (ti0 == i + 3 && i + 2 < nwords &&
+            !has_lbl[i + 1] && !has_lbl[i + 2] &&
+            !ext_pinned[i + 1] && !ext_pinned[i + 2] &&
+            fix_at[i + 1] < 0 && fix_at[i + 2] < 0) {
+            A64SimpleOp op1, op2;
+            if (a64_parse_simple_op(words[i + 1], &op1) &&
+                a64_parse_simple_op(words[i + 2], &op2) &&
+                op1.kind != A64_SIMP_FMOV && op2.kind == A64_SIMP_MOV_REG &&
+                (op1.rd == 16 || op1.rd == 17) &&
+                op2.rm == op1.rd && op2.rd != op1.rd) {
+                uint32_t csel_w = a64_enc_csel_op(op2.is64, 0x1A800000u,
+                                                  op2.rd, op1.rd, op2.rd, cond);
+                words[i] = words[i + 1];
+                words[i + 1] = csel_w;
+                deleted[i + 2] = 1;
+                drop_fix[fi0] = 1;
+                ndel++;
+                changes++;
+                i += 2;
+                continue;
+            }
+        }
+
+        /* ---- Pattern B: Short diamond ----
+         *   i:   B.<inv_cond> L_else (ti0 == i+3, in_br[i+3] == 1)
+         *   i+1: then_op
+         *   i+2: B L_join            (ti2 == i+4)
+         *   i+3: L_else: else_op
+         *   i+4: L_join:
+         */
+        if (ti0 == i + 3 && i + 3 < nwords && in_br[i + 3] == 1 &&
+            !has_lbl[i + 1] && !has_lbl[i + 2] &&
+            !ext_pinned[i + 1] && !ext_pinned[i + 2] && !ext_pinned[i + 3] &&
+            fix_at[i + 1] < 0 && fix_at[i + 3] < 0) {
+            uint32_t w2 = words[i + 2];
+            int fi2 = fix_at[i + 2];
+            if ((w2 & 0xFC000000u) == 0x14000000u &&
+                fi2 >= 0 && a->fixups[fi2].kind == A64_FIX_B26) {
+                int lab2 = a->fixups[fi2].label;
+                if (lab2 >= 0 && (size_t)lab2 < a->nlabels &&
+                    a->labels[lab2].bound &&
+                    a->labels[lab2].pos == fn_start + (uint32_t)((i + 4) * 4u)) {
+                    A64SimpleOp top, eop;
+                    if (a64_parse_simple_op(words[i + 1], &top) &&
+                        a64_parse_simple_op(words[i + 3], &eop) &&
+                        top.rd == eop.rd && top.is64 == eop.is64) {
+                        uint32_t out0 = 0, out1 = 0;
+                        int nout = 0;
+
+                        if (top.kind == A64_SIMP_FMOV && eop.kind == A64_SIMP_FMOV) {
+                            out0 = a64_enc_fcsel(top.is64, top.rd, top.rm, eop.rm, cond);
+                            nout = 1;
+                        } else if (top.kind != A64_SIMP_FMOV && eop.kind != A64_SIMP_FMOV) {
+                            int t_reg = (top.kind == A64_SIMP_MOV_REG) ? top.rm :
+                                        (top.kind == A64_SIMP_MOV_ZERO) ? 31 : -1;
+                            int e_reg = (eop.kind == A64_SIMP_MOV_REG) ? eop.rm :
+                                        (eop.kind == A64_SIMP_MOV_ZERO) ? 31 : -1;
+                            if (t_reg >= 0 && e_reg >= 0) {
+                                out0 = a64_enc_csel_op(top.is64, 0x1A800000u,
+                                                       top.rd, t_reg, e_reg, cond);
+                                nout = 1;
+                            } else if (t_reg >= 0 && eop.kind == A64_SIMP_MOV_ONE) {
+                                out0 = a64_enc_csel_op(top.is64, 0x1A800400u,
+                                                       top.rd, t_reg, 31, cond);
+                                nout = 1;
+                            } else if (top.kind == A64_SIMP_MOV_ONE && e_reg >= 0) {
+                                out0 = a64_enc_csel_op(top.is64, 0x1A800400u,
+                                                       top.rd, e_reg, 31, inv_cond);
+                                nout = 1;
+                            } else if (t_reg >= 0 && eop.kind == A64_SIMP_MOV_NEG1) {
+                                out0 = a64_enc_csel_op(top.is64, 0x5A800000u,
+                                                       top.rd, t_reg, 31, cond);
+                                nout = 1;
+                            } else if (top.kind == A64_SIMP_MOV_NEG1 && e_reg >= 0) {
+                                out0 = a64_enc_csel_op(top.is64, 0x5A800000u,
+                                                       top.rd, e_reg, 31, inv_cond);
+                                nout = 1;
+                            } else if (e_reg >= 0 && e_reg != top.rd) {
+                                /* Execute then_op into rd, then CSEL rd, rd, e_reg, cond */
+                                out0 = words[i + 1];
+                                out1 = a64_enc_csel_op(top.is64, 0x1A800000u,
+                                                       top.rd, top.rd, e_reg, cond);
+                                nout = 2;
+                            } else if (t_reg >= 0 && t_reg != eop.rd) {
+                                /* Execute else_op into rd, then CSEL rd, t_reg, rd, cond */
+                                out0 = words[i + 3];
+                                out1 = a64_enc_csel_op(top.is64, 0x1A800000u,
+                                                       top.rd, t_reg, top.rd, cond);
+                                nout = 2;
+                            }
+                        }
+
+                        if (nout == 1) {
+                            words[i] = out0;
+                            deleted[i + 1] = 1;
+                            deleted[i + 2] = 1;
+                            deleted[i + 3] = 1;
+                            drop_fix[fi0] = 1;
+                            drop_fix[fi2] = 1;
+                            ndel += 3;
+                            changes++;
+                            i += 3;
+                            continue;
+                        } else if (nout == 2) {
+                            words[i] = out0;
+                            words[i + 1] = out1;
+                            deleted[i + 2] = 1;
+                            deleted[i + 3] = 1;
+                            drop_fix[fi0] = 1;
+                            drop_fix[fi2] = 1;
+                            ndel += 2;
+                            changes++;
+                            i += 3;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (ndel > 0) {
+        if (drop_fix) {
+            size_t wf = 0;
+            for (size_t k = 0; k < a->nfixups; k++) {
+                if (!drop_fix[k]) a->fixups[wf++] = a->fixups[k];
+            }
+            a->nfixups = wf;
+        }
+        a64_compact_words(a, fn_start, fn_end, words, deleted, nwords,
+                          out_remap);
+    } else {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+    }
+
+    free(drop_fix);
+    free(has_lbl);
+    free(in_br);
+    free(fix_at);
+    free(deleted);
+    free(ext_pinned);
+    free(words);
+    return changes;
+}
