@@ -980,6 +980,8 @@ void opt_set_inline(int mode);
 int opt_inline_enabled(void);
 void opt_set_tree_builtin_call_dce(int mode);
 int opt_tree_builtin_call_dce_enabled(void);
+void opt_set_ipa_modref(int mode);
+int opt_ipa_modref_enabled(void);
 void opt_set_math_errno(int on);
 int opt_math_errno(void);
 void opt_set_freestanding(int on);

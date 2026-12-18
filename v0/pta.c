@@ -982,6 +982,8 @@ struct PtaCalleeInfo {
     int is_pure;
     int is_const;
     int no_escape;
+    int has_escape_bits;
+    uint32_t escape_param_bits;
     uint32_t write_param_bits;
     uint32_t read_param_bits;
     int writes_unknown;
@@ -1473,13 +1475,23 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
                 runtime.memset(&ci, 0, sizeof(ci));
                 has_ci = callee_fn(callee_ctx, in->call_name, &ci);
             }
-            if (has_ci && ci.no_escape) {
+            if (has_ci && (ci.no_escape || ci.has_escape_bits)) {
+                if (in->call_args && !ci.no_escape) {
+                    for (int k = 0; k < in->call_nargs; k++) {
+                        if (k >= 32 || (ci.escape_param_bits & (1u << k)))
+                            do { if ((in->call_args[k]) >= 0 && (in->call_args[k]) < nv) { if (n_esc >= cap_esc) { cap_esc *= 2; escs = xrealloc(escs, cap_esc * sizeof(IRValue)); } escs[n_esc++] = (in->call_args[k]); } } while (0);
+                    }
+                }
                 if (in->dst >= 0 && in->dst < nv && !in->is_float && in->width == 8) {
                     ps_set_bit(&pta->pt[in->dst], PTA_LOC_NONLOCAL);
                     ps_set_bit(&pta->pt[in->dst], PTA_LOC_ESCAPED);
                     if (in->call_args) {
-                        for (int k = 0; k < in->call_nargs; k++)
-                            do { if ((in->call_args[k]) >= 0 && (in->call_args[k]) < nv && (in->dst) >= 0 && (in->dst) < nv && (in->call_args[k]) != (in->dst)) { if (n_copy >= cap_copy) { cap_copy *= 2; copies = xrealloc(copies, cap_copy * sizeof(PtaCopyEdge)); } copies[n_copy].src = (in->call_args[k]); copies[n_copy].dst = (in->dst); n_copy++; } } while (0);
+                        for (int k = 0; k < in->call_nargs; k++) {
+                            if (ci.no_escape
+                                || k >= 32
+                                || (ci.escape_param_bits & (1u << k)))
+                                do { if ((in->call_args[k]) >= 0 && (in->call_args[k]) < nv && (in->dst) >= 0 && (in->dst) < nv && (in->call_args[k]) != (in->dst)) { if (n_copy >= cap_copy) { cap_copy *= 2; copies = xrealloc(copies, cap_copy * sizeof(PtaCopyEdge)); } copies[n_copy].src = (in->call_args[k]); copies[n_copy].dst = (in->dst); n_copy++; } } while (0);
+                        }
                     }
                 }
                 if (in->b >= 0 && in->b < nv) {
@@ -1932,6 +1944,24 @@ int pta_call_may_clobber(const PtaResult *pta, const IRModule *ir,
         return pta_sets_may_alias(pta, &pta->pt[call->call_args[0]], &target);
     }
     if (pta_readonly_libcall_kind(call) != 0) return 0;
+    if (call->call_callee < 0 && call->call_name && pta->callee_fn) {
+        PtaCalleeInfo ci;
+        runtime.memset(&ci, 0, sizeof(ci));
+        if (pta->callee_fn(pta->callee_ctx, call->call_name, &ci)) {
+            if (ci.is_const || ci.is_pure) return 0;
+            if ((ci.no_escape || ci.has_escape_bits) && call->call_args) {
+                for (int k = 0; k < call->call_nargs; k++) {
+                    if (!ci.writes_unknown && k < 32
+                        && !(ci.write_param_bits & (1u << k)))
+                        continue;
+                    IRValue av = call->call_args[k];
+                    if (av >= 0 && av < pta->nv
+                        && pta_sets_may_alias(pta, &pta->pt[av], &target))
+                        return 1;
+                }
+            }
+        }
+    }
     if (!ps_intersects(&target, &pta->external_mask, pta->nwords))
         return 0;
     return 1;
@@ -1982,8 +2012,11 @@ int pta_call_may_read(const PtaResult *pta, const IRModule *ir,
         runtime.memset(&ci, 0, sizeof(ci));
         if (pta->callee_fn(pta->callee_ctx, call->call_name, &ci)) {
             if (ci.is_const) return 0;
-            if (ci.no_escape && call->call_args) {
+            if ((ci.no_escape || ci.has_escape_bits) && call->call_args) {
                 for (int k = 0; k < call->call_nargs; k++) {
+                    if (!ci.reads_unknown && k < 32
+                        && !(ci.read_param_bits & (1u << k)))
+                        continue;
                     IRValue av = call->call_args[k];
                     if (av >= 0 && av < pta->nv
                         && pta_sets_may_alias(pta, &pta->pt[av], &target))

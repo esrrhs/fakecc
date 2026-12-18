@@ -1342,6 +1342,8 @@ void opt_set_inline(int mode);
 int opt_inline_enabled(void);
 void opt_set_tree_builtin_call_dce(int mode);
 int opt_tree_builtin_call_dce_enabled(void);
+void opt_set_ipa_modref(int mode);
+int opt_ipa_modref_enabled(void);
 void opt_set_math_errno(int on);
 int opt_math_errno(void);
 void opt_set_freestanding(int on);
@@ -2242,6 +2244,10 @@ int main(int argc, char **argv) {
             opt_set_tree_builtin_call_dce(1);
         } else if (runtime.strcmp(argv[i], "-fno-tree-builtin-call-dce") == 0) {
             opt_set_tree_builtin_call_dce(0);
+        } else if (runtime.strcmp(argv[i], "-fipa-modref") == 0) {
+            opt_set_ipa_modref(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ipa-modref") == 0) {
+            opt_set_ipa_modref(0);
         } else if (runtime.strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (runtime.strcmp(argv[i], "-fno-math-errno") == 0) {

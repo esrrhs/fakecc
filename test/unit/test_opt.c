@@ -3149,6 +3149,189 @@ static void test_opt_o1_builtin_call_dce_same_tu(void) {
 #endif
 }
 
+
+static int count_modref_ops(const char *src, int opt_level, int modref_mode,
+                            const char *fn_name, IROpcode op1, IROpcode op2) {
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<modref>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt_set_ipa_modref(modref_mode);
+    opt(&ir, opt_level, 0);
+    opt_set_ipa_modref(-1);
+
+    int cnt = 0;
+    for (size_t i = 0; i < ir.functions.len; i++) {
+        const IRFunction *fn = &ir.functions.data[i];
+        if (!fn->name || strcmp(fn->name, fn_name) != 0) continue;
+        for (size_t k = 0; k < fn->insts.len; k++) {
+            IROpcode op = fn->insts.data[k].op;
+            if (op == op1 || op == op2) cnt++;
+        }
+    }
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    return cnt;
+}
+
+static void test_opt_o1_ipa_modref_param_noalias_fre_licm(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) void write_p(int *p, int v) { *p = v; }\n"
+        "int caller_locals(int n) {\n"
+        "    int x = 1;\n"
+        "    int y = 42;\n"
+        "    int *py = &y;\n"
+        "    int sum = 0;\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        write_p(&x, i);\n"
+        "        sum += *py;\n"
+        "    }\n"
+        "    return sum + x;\n"
+        "}\n"
+        "int caller_restrict(int * restrict p, int * restrict q) {\n"
+        "    int a = *q;\n"
+        "    write_p(p, 9);\n"
+        "    int b = *q;\n"
+        "    return a + b;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    int p = 0, q = 11;\n"
+        "    if (caller_locals(4) != 4 * 42 + 3) return 1;\n"
+        "    if (caller_restrict(&p, &q) != 22 || p != 9) return 2;\n"
+        "    return 0;\n"
+        "}\n";
+    /* With -fipa-modref, *q is forwarded across write_p(p, 9) -> 1 load.
+     * With -fno-ipa-modref, *q must be reloaded after the call -> 2 loads. */
+    T_ASSERT_EQ_INT(count_modref_ops(src, 1, -1, "caller_restrict",
+                                     IR_LOAD_PTR, IR_LOAD_PTR), 1);
+    T_ASSERT_EQ_INT(count_modref_ops(src, 1, 0, "caller_restrict",
+                                     IR_LOAD_PTR, IR_LOAD_PTR), 2);
+    T_ASSERT(count_modref_ops(src, 0, -1, "caller_restrict",
+                              IR_LOAD_PTR, IR_LOAD_PTR) >= 2);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 0), 0);
+#endif
+}
+
+static void test_opt_o1_ipa_modref_struct_field_offsets(void) {
+    const char *src =
+        "package main;\n"
+        "struct Pair { int a; int b; };\n"
+        "__attribute__((noinline)) void write_b(struct Pair *s, int v) { s->b = v; }\n"
+        "__attribute__((noinline)) void wrap_write_b(struct Pair *s, int v) { write_b(s, v); }\n"
+        "int read_a_across(struct Pair *s) {\n"
+        "    int x = s->a;\n"
+        "    write_b(s, 7);\n"
+        "    int y = s->a;\n"
+        "    return x + y;\n"
+        "}\n"
+        "int read_a_across_transitive(struct Pair *s) {\n"
+        "    int x = s->a;\n"
+        "    wrap_write_b(s, 9);\n"
+        "    int y = s->a;\n"
+        "    return x + y;\n"
+        "}\n"
+        "int read_b_across(struct Pair *s) {\n"
+        "    int x = s->b;\n"
+        "    write_b(s, 7);\n"
+        "    int y = s->b;\n"
+        "    return x + y;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    struct Pair p = { 10, 3 };\n"
+        "    if (read_a_across(&p) != 20 || p.b != 7) return 1;\n"
+        "    if (read_a_across_transitive(&p) != 20 || p.b != 9) return 2;\n"
+        "    p.b = 3;\n"
+        "    if (read_b_across(&p) != 10 || p.b != 7) return 3;\n"
+        "    return 0;\n"
+        "}\n";
+    /* s->a (offset 0, size 4) is disjoint from s->b (offset 4, size 4):
+     * forwarded across both direct and transitive calls under -fipa-modref. */
+    T_ASSERT_EQ_INT(count_modref_ops(src, 1, -1, "read_a_across",
+                                     IR_LOAD_PTR, IR_LOAD_PTR), 1);
+    T_ASSERT_EQ_INT(count_modref_ops(src, 1, -1, "read_a_across_transitive",
+                                     IR_LOAD_PTR, IR_LOAD_PTR), 1);
+    /* Disabled under -fno-ipa-modref and -O0. */
+    T_ASSERT_EQ_INT(count_modref_ops(src, 1, 0, "read_a_across",
+                                     IR_LOAD_PTR, IR_LOAD_PTR), 2);
+    T_ASSERT(count_modref_ops(src, 0, -1, "read_a_across",
+                              IR_LOAD_PTR, IR_LOAD_PTR) >= 2);
+    /* s->b IS written by write_b: must NOT be forwarded! */
+    T_ASSERT_EQ_INT(count_modref_ops(src, 1, -1, "read_b_across",
+                                     IR_LOAD_PTR, IR_LOAD_PTR), 2);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 0), 0);
+#endif
+}
+
+static void test_opt_o1_ipa_modref_global_dse(void) {
+    const char *src =
+        "package main;\n"
+        "int g1, g2;\n"
+        "__attribute__((noinline)) void touch_g1(int v) { g1 = v; }\n"
+        "void overwrite_g2(int x, int y) {\n"
+        "    g2 = x;\n"
+        "    touch_g1(5);\n"
+        "    g2 = y;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    overwrite_g2(11, 22);\n"
+        "    return (g1 == 5 && g2 == 22) ? 0 : 1;\n"
+        "}\n";
+    /* touch_g1 neither reads nor writes g2: pre-call g2 = x is dead. */
+    T_ASSERT_EQ_INT(count_modref_ops(src, 1, -1, "overwrite_g2",
+                                     IR_STORE_PTR, IR_STORE_PTR), 1);
+    T_ASSERT_EQ_INT(count_modref_ops(src, 1, 0, "overwrite_g2",
+                                     IR_STORE_PTR, IR_STORE_PTR), 2);
+    T_ASSERT(count_modref_ops(src, 0, -1, "overwrite_g2",
+                              IR_STORE_PTR, IR_STORE_PTR) >= 2);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 0), 0);
+#endif
+}
+
+static void test_opt_o1_ipa_modref_alias_negative(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) void write_first(int *p, int *q) { *p = *q + 10; }\n"
+        "int same_ptr(int *p) {\n"
+        "    int a = *p;\n"
+        "    write_first(p, p);\n"
+        "    int b = *p;\n"
+        "    return a + b;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    int x = 5;\n"
+        "    if (same_ptr(&x) != 20 || x != 15) return 1;\n"
+        "    int y = 5;\n"
+        "    int before = y;\n"
+        "    write_first(&y, &y);\n"
+        "    int after = y;\n"
+        "    if (before + after != 20) return 2;\n"
+        "    return 0;\n"
+        "}\n";
+    /* p and q alias the same object: second *p MUST reload. */
+    T_ASSERT_EQ_INT(count_modref_ops(src, 1, -1, "same_ptr",
+                                     IR_LOAD_PTR, IR_LOAD_PTR), 2);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 0), 0);
+#endif
+}
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -3200,5 +3383,9 @@ int main(void) {
     test_opt_o1_builtin_call_dce_library();
     test_opt_o1_builtin_call_dce_errno_and_attrs();
     test_opt_o1_builtin_call_dce_same_tu();
+    test_opt_o1_ipa_modref_param_noalias_fre_licm();
+    test_opt_o1_ipa_modref_struct_field_offsets();
+    test_opt_o1_ipa_modref_global_dse();
+    test_opt_o1_ipa_modref_alias_negative();
     return t_finalize();
 }

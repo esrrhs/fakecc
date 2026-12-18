@@ -538,15 +538,26 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
                 has_ci = callee_fn(callee_ctx, in->call_name, &ci);
             }
 
-            if (has_ci && ci.no_escape) {
-                /* Callee cannot escape any pointer argument into memory,
-                 * though it may return one of its arguments or a nonlocal ptr. */
+            if (has_ci && (ci.no_escape || ci.has_escape_bits)) {
+                /* Per-parameter EAF/nocapture escape summary from -fipa-modref:
+                 * only arguments whose formal parameter may escape or be returned
+                 * are marked escaped (or copied to the return value). */
+                if (in->call_args && !ci.no_escape) {
+                    for (int k = 0; k < in->call_nargs; k++) {
+                        if (k >= 32 || (ci.escape_param_bits & (1u << k)))
+                            PUSH_ESC(in->call_args[k]);
+                    }
+                }
                 if (in->dst >= 0 && in->dst < nv && !in->is_float && in->width == 8) {
                     ps_set_bit(&pta->pt[in->dst], PTA_LOC_NONLOCAL);
                     ps_set_bit(&pta->pt[in->dst], PTA_LOC_ESCAPED);
                     if (in->call_args) {
-                        for (int k = 0; k < in->call_nargs; k++)
-                            PUSH_COPY(in->call_args[k], in->dst);
+                        for (int k = 0; k < in->call_nargs; k++) {
+                            if (ci.no_escape
+                                || k >= 32
+                                || (ci.escape_param_bits & (1u << k)))
+                                PUSH_COPY(in->call_args[k], in->dst);
+                        }
                     }
                 }
                 if (in->b >= 0 && in->b < nv) {
@@ -1060,6 +1071,29 @@ int pta_call_may_clobber(const PtaResult *pta, const IRModule *ir,
     }
     if (pta_readonly_libcall_kind(call) != 0) return 0;
 
+    /* A direct callee with per-parameter nocapture may still write through
+     * a non-escaping pointer argument (e.g. helper(&local_x) where local_x
+     * is not in external_mask).  Check any written argument before using
+     * external_mask to return 0. */
+    if (call->call_callee < 0 && call->call_name && pta->callee_fn) {
+        PtaCalleeInfo ci;
+        memset(&ci, 0, sizeof(ci));
+        if (pta->callee_fn(pta->callee_ctx, call->call_name, &ci)) {
+            if (ci.is_const || ci.is_pure) return 0;
+            if ((ci.no_escape || ci.has_escape_bits) && call->call_args) {
+                for (int k = 0; k < call->call_nargs; k++) {
+                    if (!ci.writes_unknown && k < 32
+                        && !(ci.write_param_bits & (1u << k)))
+                        continue;
+                    IRValue av = call->call_args[k];
+                    if (av >= 0 && av < pta->nv
+                        && pta_sets_may_alias(pta, &pta->pt[av], &target))
+                        return 1;
+                }
+            }
+        }
+    }
+
     if (!ps_intersects(&target, &pta->external_mask, pta->nwords))
         return 0;
 
@@ -1116,8 +1150,11 @@ int pta_call_may_read(const PtaResult *pta, const IRModule *ir,
         memset(&ci, 0, sizeof(ci));
         if (pta->callee_fn(pta->callee_ctx, call->call_name, &ci)) {
             if (ci.is_const) return 0;
-            if (ci.no_escape && call->call_args) {
+            if ((ci.no_escape || ci.has_escape_bits) && call->call_args) {
                 for (int k = 0; k < call->call_nargs; k++) {
+                    if (!ci.reads_unknown && k < 32
+                        && !(ci.read_param_bits & (1u << k)))
+                        continue;
                     IRValue av = call->call_args[k];
                     if (av >= 0 && av < pta->nv
                         && pta_sets_may_alias(pta, &pta->pt[av], &target))

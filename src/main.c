@@ -918,6 +918,10 @@ int main(int argc, char **argv) {
             opt_set_tree_builtin_call_dce(1);
         } else if (strcmp(argv[i], "-fno-tree-builtin-call-dce") == 0) {
             opt_set_tree_builtin_call_dce(0);
+        } else if (strcmp(argv[i], "-fipa-modref") == 0) {
+            opt_set_ipa_modref(1);
+        } else if (strcmp(argv[i], "-fno-ipa-modref") == 0) {
+            opt_set_ipa_modref(0);
         } else if (strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (strcmp(argv[i], "-fno-math-errno") == 0) {

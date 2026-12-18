@@ -54,6 +54,11 @@ int opt_inline_enabled(void);
 void opt_set_tree_builtin_call_dce(int mode);
 int opt_tree_builtin_call_dce_enabled(void);
 
+/* -fipa-modref / -fno-ipa-modref override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_ipa_modref(int mode);
+int opt_ipa_modref_enabled(void);
+
 /* -fmath-errno (default) / -fno-math-errno: may errno-setting math
  * builtins be assumed not to set errno? */
 void opt_set_math_errno(int on);

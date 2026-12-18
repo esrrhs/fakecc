@@ -27,6 +27,8 @@ typedef struct PtaCalleeInfo {
     int is_pure;              /* no stores / write side effects */
     int is_const;             /* no memory reads or writes */
     int no_escape;            /* 1 if callee cannot escape any pointer arg */
+    int has_escape_bits;      /* 1 if escape_param_bits is valid per-param */
+    uint32_t escape_param_bits;/* params 0..31 whose pointer value may escape/return */
     uint32_t write_param_bits;/* params 0..31 whose pointees may be written */
     uint32_t read_param_bits; /* params 0..31 whose pointees may be read */
     int writes_unknown;       /* 1 if callee may write unknown memory */
