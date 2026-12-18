@@ -17166,6 +17166,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             const IRInst *al = &fn->insts.data[aj];
             if (al->dst < 0 || al->dst >= nvals_f || !needed[al->dst]) continue;
             if (al->width != ld->width) continue;
+            if (alu_ld_at[aj] >= 0) continue;
             int is_fp_ld = value_is_float_class(fn, ld->dst);
             if (is_fp_ld) {
                 if (mid >= 0) continue;

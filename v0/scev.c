@@ -983,6 +983,60 @@ static inline int ir_op_with_overflow(IROpcode op) {
     return op == IR_ADDO || op == IR_SUBO || op == IR_MULO;
 }
 int scev_cprop(IRFunction *fn);
+void opt(IRModule *ir, int opt_level, int want_debug);
+void opt_set_printf_return_value(int mode);
+int opt_printf_return_value_enabled(void);
+void opt_set_stdarg_opt(int mode);
+int opt_stdarg_opt_enabled(void);
+void opt_set_branch_count_reg(int mode);
+int opt_branch_count_reg_enabled(void);
+void opt_set_bit_tests(int mode);
+int opt_bit_tests_enabled(void);
+void opt_set_ira_share_spill_slots(int mode);
+int opt_ira_share_spill_slots_enabled(void);
+void opt_set_ira_share_save_slots(int mode);
+int opt_ira_share_save_slots_enabled(void);
+void opt_set_ira_hoist_pressure(int mode);
+int opt_ira_hoist_pressure_enabled(void);
+void opt_set_inline(int mode);
+int opt_inline_enabled(void);
+void opt_set_tree_builtin_call_dce(int mode);
+int opt_tree_builtin_call_dce_enabled(void);
+void opt_set_ipa_modref(int mode);
+int opt_ipa_modref_enabled(void);
+void opt_set_ipa_profile(int mode);
+int opt_ipa_profile_enabled(void);
+void opt_set_shrink_wrap(int mode);
+int opt_shrink_wrap_enabled(void);
+void opt_set_shrink_wrap_separate(int mode);
+int opt_shrink_wrap_separate_enabled(void);
+void opt_set_compare_elim(int mode);
+int opt_compare_elim_enabled(void);
+void opt_set_cprop_registers(int mode);
+int opt_cprop_registers_enabled(void);
+void opt_set_omit_frame_pointer(int mode);
+int opt_omit_frame_pointer_enabled(void);
+void opt_set_combine_stack_adjustments(int mode);
+int opt_combine_stack_adjustments_enabled(void);
+void opt_set_dse(int mode);
+int opt_dse_enabled(void);
+void opt_set_if_conversion2(int mode);
+int opt_if_conversion2_enabled(void);
+void opt_set_fold_mem_offsets(int mode);
+int opt_fold_mem_offsets_enabled(void);
+void opt_set_wrapv(int on);
+int opt_wrapv_enabled(void);
+void opt_set_aggressive_loop_optimizations(int mode);
+int opt_aggressive_loop_optimizations_enabled(void);
+void opt_set_ivopts(int mode);
+int opt_ivopts_enabled(void);
+void opt_set_split_wide_types(int mode);
+int opt_split_wide_types_enabled(void);
+int ipa_profile_is_cold(const char *name);
+int ipa_profile_is_hot(const char *name);
+void opt_set_math_errno(int on);
+int opt_math_errno(void);
+void opt_set_freestanding(int on);
 struct CFGBlock {
     int id;
     int label;
@@ -2051,10 +2105,13 @@ static int scev_compute_niter(ScevCtx *ctx, ScevNiter *out) {
         }
         return 0;
     }
+    int agg_nsw = (!cmp_uns && !lhs->is_unsigned && (cmp_w == 4 || cmp_w == 8)
+                   && rhs->kind != SCEV_CONST
+                   && opt_aggressive_loop_optimizations_enabled());
     if (cont_op == IR_LT) {
         if (s <= 0) return 0;
         uint64_t abs_s = (uint64_t)s;
-        if (abs_s > 1
+        if (abs_s > 1 && !agg_nsw
             && !scev_bound_has_headroom(ctx, rhs, cmp_w, cmp_uns,
                                         abs_s - 1, 1))
             return 0;
@@ -2090,7 +2147,7 @@ static int scev_compute_niter(ScevCtx *ctx, ScevNiter *out) {
     if (cont_op == IR_LE) {
         if (s <= 0) return 0;
         uint64_t abs_s = (uint64_t)s;
-        if (!scev_bound_has_headroom(ctx, rhs, cmp_w, cmp_uns, abs_s, 1))
+        if (!agg_nsw && !scev_bound_has_headroom(ctx, rhs, cmp_w, cmp_uns, abs_s, 1))
             return 0;
         if (both_const) {
             int cond = cmp_uns ? (bu <= ru) : (bs <= rs);
@@ -2117,7 +2174,7 @@ static int scev_compute_niter(ScevCtx *ctx, ScevNiter *out) {
     if (cont_op == IR_GT) {
         if (s >= 0) return 0;
         uint64_t abs_s = (uint64_t)(-s);
-        if (abs_s > 1
+        if (abs_s > 1 && !agg_nsw
             && !scev_bound_has_headroom(ctx, rhs, cmp_w, cmp_uns,
                                         abs_s - 1, 0))
             return 0;
@@ -2153,7 +2210,7 @@ static int scev_compute_niter(ScevCtx *ctx, ScevNiter *out) {
     if (cont_op == IR_GE) {
         if (s >= 0) return 0;
         uint64_t abs_s = (uint64_t)(-s);
-        if (!scev_bound_has_headroom(ctx, rhs, cmp_w, cmp_uns, abs_s, 0))
+        if (!agg_nsw && !scev_bound_has_headroom(ctx, rhs, cmp_w, cmp_uns, abs_s, 0))
             return 0;
         if (both_const) {
             int cond = cmp_uns ? (bu >= ru) : (bs >= rs);

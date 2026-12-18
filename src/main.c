@@ -970,6 +970,18 @@ int main(int argc, char **argv) {
             opt_set_fold_mem_offsets(1);
         } else if (strcmp(argv[i], "-fno-fold-mem-offsets") == 0) {
             opt_set_fold_mem_offsets(0);
+        } else if (strcmp(argv[i], "-fwrapv") == 0) {
+            opt_set_wrapv(1);
+        } else if (strcmp(argv[i], "-fno-wrapv") == 0) {
+            opt_set_wrapv(0);
+        } else if (strcmp(argv[i], "-faggressive-loop-optimizations") == 0) {
+            opt_set_aggressive_loop_optimizations(1);
+        } else if (strcmp(argv[i], "-fno-aggressive-loop-optimizations") == 0) {
+            opt_set_aggressive_loop_optimizations(0);
+        } else if (strcmp(argv[i], "-fivopts") == 0) {
+            opt_set_ivopts(1);
+        } else if (strcmp(argv[i], "-fno-ivopts") == 0) {
+            opt_set_ivopts(0);
         } else if (strcmp(argv[i], "-fsplit-wide-types") == 0) {
             opt_set_split_wide_types(1);
         } else if (strcmp(argv[i], "-fno-split-wide-types") == 0) {

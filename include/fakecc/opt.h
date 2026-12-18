@@ -120,6 +120,22 @@ int opt_if_conversion2_enabled(void);
 void opt_set_fold_mem_offsets(int mode);
 int opt_fold_mem_offsets_enabled(void);
 
+/* -fwrapv / -fno-wrapv: signed integer arithmetic wraps on overflow.
+ * When enabled, disables signed-overflow UB assumptions in loop opts. */
+void opt_set_wrapv(int on);
+int opt_wrapv_enabled(void);
+
+/* -faggressive-loop-optimizations / -fno-aggressive-loop-optimizations:
+ * -1 = default (enabled at -O1+ when -fwrapv is off, disabled at -O0),
+ * 0 = off, 1 = on (still disabled when -fwrapv is active). */
+void opt_set_aggressive_loop_optimizations(int mode);
+int opt_aggressive_loop_optimizations_enabled(void);
+
+/* -fivopts / -fno-ivopts override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_ivopts(int mode);
+int opt_ivopts_enabled(void);
+
 /* -fsplit-wide-types / -fno-split-wide-types override:
  * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
 void opt_set_split_wide_types(int mode);

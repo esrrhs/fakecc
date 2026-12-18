@@ -1425,6 +1425,12 @@ void opt_set_if_conversion2(int mode);
 int opt_if_conversion2_enabled(void);
 void opt_set_fold_mem_offsets(int mode);
 int opt_fold_mem_offsets_enabled(void);
+void opt_set_wrapv(int on);
+int opt_wrapv_enabled(void);
+void opt_set_aggressive_loop_optimizations(int mode);
+int opt_aggressive_loop_optimizations_enabled(void);
+void opt_set_ivopts(int mode);
+int opt_ivopts_enabled(void);
 void opt_set_split_wide_types(int mode);
 int opt_split_wide_types_enabled(void);
 int ipa_profile_is_cold(const char *name);
@@ -2381,6 +2387,18 @@ int main(int argc, char **argv) {
             opt_set_fold_mem_offsets(1);
         } else if (runtime.strcmp(argv[i], "-fno-fold-mem-offsets") == 0) {
             opt_set_fold_mem_offsets(0);
+        } else if (runtime.strcmp(argv[i], "-fwrapv") == 0) {
+            opt_set_wrapv(1);
+        } else if (runtime.strcmp(argv[i], "-fno-wrapv") == 0) {
+            opt_set_wrapv(0);
+        } else if (runtime.strcmp(argv[i], "-faggressive-loop-optimizations") == 0) {
+            opt_set_aggressive_loop_optimizations(1);
+        } else if (runtime.strcmp(argv[i], "-fno-aggressive-loop-optimizations") == 0) {
+            opt_set_aggressive_loop_optimizations(0);
+        } else if (runtime.strcmp(argv[i], "-fivopts") == 0) {
+            opt_set_ivopts(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ivopts") == 0) {
+            opt_set_ivopts(0);
         } else if (runtime.strcmp(argv[i], "-fsplit-wide-types") == 0) {
             opt_set_split_wide_types(1);
         } else if (runtime.strcmp(argv[i], "-fno-split-wide-types") == 0) {

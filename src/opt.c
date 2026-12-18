@@ -106,6 +106,42 @@ int opt_split_wide_types_enabled(void) {
     return g_opt_level_cur > 0;
 }
 
+static int g_opt_wrapv = 0;
+
+void opt_set_wrapv(int on) {
+    g_opt_wrapv = on ? 1 : 0;
+}
+
+int opt_wrapv_enabled(void) {
+    return g_opt_wrapv;
+}
+
+static int g_opt_aggressive_loop_optimizations_override = -1;
+
+void opt_set_aggressive_loop_optimizations(int mode) {
+    g_opt_aggressive_loop_optimizations_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_aggressive_loop_optimizations_enabled(void) {
+    if (g_opt_wrapv)
+        return 0;
+    if (g_opt_aggressive_loop_optimizations_override >= 0)
+        return g_opt_aggressive_loop_optimizations_override;
+    return g_opt_level_cur > 0 ? 1 : 0;
+}
+
+static int g_opt_ivopts_override = -1;
+
+void opt_set_ivopts(int mode) {
+    g_opt_ivopts_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_ivopts_enabled(void) {
+    if (g_opt_ivopts_override >= 0)
+        return g_opt_ivopts_override;
+    return g_opt_level_cur > 0 ? 1 : 0;
+}
+
 /* Optimization pipeline (per function):                                */
 /*   [opt_mem2reg]  →  scalar_cleanup  →  reg_alloc                     */
 /*                                                                      */
@@ -27105,6 +27141,7 @@ static int opt_iv_absorb_offset(IRFunction *fn) {
         for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
             int header = cfg.blocks[latch].succs[s];
             if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
             if (!domtree_dominates(&dt, header, (int)latch)) continue;
             if (cfg.blocks[header].num_preds < 2) continue;
 
@@ -27231,6 +27268,1603 @@ static int iv_ptr_uses(const IRInst *in, IRValue v) {
     return 0;
 }
 
+/* ================================================================== */
+/* General -fivopts & -faggressive-loop-optimizations passes:         */
+/*   1. opt_iv_hoist_row_base: hoist loop-invariant row offsets out   */
+/*      of base + ext(inv_off + iv) * scale (2D/ND array indexing).   */
+/*   2. opt_affine_ivopts: general affine address IV candidate        */
+/*      generation, multi-offset sharing, target cost model, and      */
+/*      symbolic/constant exit-compare rewriting (LFTR).              */
+/*   3. opt_iv_widen_64: widen no-wrap 32-bit basic IVs to 64-bit     */
+/*      to eliminate loop-inner IR_SEXT / IR_ZEXT.                    */
+/* ================================================================== */
+
+static int iv_is_pow2_u64(uint64_t x, int *out_sh) {
+    if (x == 0 || (x & (x - 1)) != 0) return 0;
+    int s = 0;
+    while ((x & 1ULL) == 0) { x >>= 1; s++; }
+    if (out_sh) *out_sh = s;
+    return 1;
+}
+
+static int iv_val_dominates_pre(IRValue v, int nv, const int *udef,
+                                const int *def_cnt, const int *inst_blk,
+                                const char *in_loop, const DomTree *dt,
+                                int pre) {
+    if (v < 0 || v >= nv) return 0;
+    if (def_cnt[v] != 1 || udef[v] < 0) return 0;
+    int db = inst_blk[udef[v]];
+    if (db < 0 || in_loop[db]) return 0;
+    return domtree_dominates(dt, db, pre);
+}
+
+static size_t iv_block_term_pos(const IRFunction *fn, const CFGBlock *bb) {
+    size_t ti = bb->end;
+    while (ti > bb->start && fn->insts.data[ti - 1].op == IR_DBG_VALUE)
+        ti--;
+    if (ti > bb->start) {
+        IROpcode op = fn->insts.data[ti - 1].op;
+        if (op == IR_BR || op == IR_CBR || op == IR_RETURN || op == IR_JMP_PTR)
+            return ti - 1;
+    }
+    return bb->end;
+}
+
+/* Check if a natural loop has any calls/asm/non-local ops that raise
+ * register pressure or prohibit speculative IVs. */
+static int iv_loop_has_call(const IRFunction *fn, const CFG *cfg,
+                            const char *in_loop) {
+    for (size_t bi = 0; bi < cfg->num; bi++) {
+        if (!in_loop[bi]) continue;
+        for (size_t ii = cfg->blocks[bi].start; ii < cfg->blocks[bi].end; ii++) {
+            IROpcode op = fn->insts.data[ii].op;
+            if (op == IR_CALL || op == IR_ASM) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Build inst_blk[0..fn->insts.len-1] mapping each instruction to its block. */
+static int *iv_build_inst_blk(const IRFunction *fn, const CFG *cfg) {
+    int *ib = xmalloc((fn->insts.len ? fn->insts.len : 1) * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) ib[i] = -1;
+    for (size_t bi = 0; bi < cfg->num; bi++) {
+        for (size_t ii = cfg->blocks[bi].start; ii < cfg->blocks[bi].end; ii++)
+            ib[ii] = (int)bi;
+    }
+    return ib;
+}
+
+/* Compute natural loop block set for backedge latch -> header.
+ * Returns unique preheader block index >= 0, or -1 if loop is not canonical. */
+static int iv_find_natloop(const CFG *cfg, const DomTree *dt,
+                           int header, int latch, char *in_loop) {
+    size_t nb = cfg->num;
+    memset(in_loop, 0, nb);
+    in_loop[header] = 1;
+    in_loop[latch] = 1;
+    int *stk = xmalloc(nb * sizeof(int));
+    size_t sp = 0;
+    stk[sp++] = latch;
+    while (sp > 0) {
+        int cur = stk[--sp];
+        for (size_t pi = 0; pi < cfg->blocks[cur].num_preds; pi++) {
+            int pr = cfg->blocks[cur].preds[pi];
+            if (pr < 0 || (size_t)pr >= nb || in_loop[pr]) continue;
+            if (!domtree_dominates(dt, header, pr)) continue;
+            in_loop[pr] = 1;
+            stk[sp++] = pr;
+        }
+    }
+    free(stk);
+
+    int pre = -1, n_pre = 0, n_back = 0;
+    for (size_t pi = 0; pi < cfg->blocks[header].num_preds; pi++) {
+        int p = cfg->blocks[header].preds[pi];
+        if (p < 0 || (size_t)p >= nb) continue;
+        if (in_loop[p]) n_back++;
+        else { pre = p; n_pre++; }
+    }
+    if (n_pre != 1 || n_back != 1 || pre < 0) return -1;
+    if (!domtree_dominates(dt, pre, header)) return -1;
+    return pre;
+}
+
+/* Emit a constant-scaled 64-bit value: out_v = val * scale (scale > 0).
+ * Uses SHL for powers of 2, COPY for scale == 1, MUL otherwise. */
+static IRValue iv_emit_scale64(IRFunction *fn, IRInstArray *out,
+                               IRValue val, int64_t scale, SourceLoc loc) {
+    if (scale == 1) return val;
+    int sh = 0;
+    if (scale > 0 && iv_is_pow2_u64((uint64_t)scale, &sh)) {
+        IRValue csh = fn->next_value_id++;
+        IRValue dst = fn->next_value_id++;
+        opt_set_value_meta(fn, csh, 8, 1, 0);
+        opt_set_value_meta(fn, dst, 8, 1, 0);
+        opt_push_inst(out, opt_make_inst(IR_CONST, csh, -1, -1, sh, 8, 1, 0, loc));
+        opt_push_inst(out, opt_make_inst(IR_SHL, dst, val, csh, 0, 8, 1, 0, loc));
+        return dst;
+    }
+    IRValue csc = fn->next_value_id++;
+    IRValue dst = fn->next_value_id++;
+    opt_set_value_meta(fn, csc, 8, 0, 0);
+    opt_set_value_meta(fn, dst, 8, 0, 0);
+    opt_push_inst(out, opt_make_inst(IR_CONST, csc, -1, -1, scale, 8, 0, 0, loc));
+    opt_push_inst(out, opt_make_inst(IR_MUL, dst, val, csc, 0, 8, 0, 0, loc));
+    return dst;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pass A: opt_iv_hoist_row_base                                      */
+/* Rewrites base + ext(inv_off + var_part) * scale inside a loop to   */
+/* (base + ext(inv_off) * scale) + ext(var_part) * scale, hoisting    */
+/* the invariant row base into the preheader.                         */
+/* ------------------------------------------------------------------ */
+static int opt_iv_hoist_row_base(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
+
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    if (cfg.num < 2) { cfg_free(&cfg); return 0; }
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int *inst_blk = iv_build_inst_blk(fn, &cfg);
+    char *in_loop = xmalloc(cfg.num);
+    int agg_nsw = opt_aggressive_loop_optimizations_enabled();
+
+    int changed = 0;
+    for (size_t latch = 0; latch < cfg.num && !changed; latch++) {
+        for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
+            int header = cfg.blocks[latch].succs[s];
+            if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
+            if (!domtree_dominates(&dt, header, (int)latch)) continue;
+            int pre = iv_find_natloop(&cfg, &dt, header, (int)latch, in_loop);
+            if (pre < 0) continue;
+
+            for (size_t bi = 0; bi < cfg.num && !changed; bi++) {
+                if (!in_loop[bi]) continue;
+                for (size_t ai = cfg.blocks[bi].start; ai < cfg.blocks[bi].end && !changed; ai++) {
+                    const IRInst *ad = &fn->insts.data[ai];
+                    if (ad->op != IR_ADD || ad->is_float || ad->width != 8) continue;
+                    if (ad->dst < 0 || ad->dst >= nv || def_cnt[ad->dst] != 1) continue;
+
+                    for (int side = 0; side < 2 && !changed; side++) {
+                        IRValue base = (side == 0) ? ad->a : ad->b;
+                        IRValue off = (side == 0) ? ad->b : ad->a;
+                        if (!iv_val_dominates_pre(base, nv, udef, def_cnt, inst_blk, in_loop, &dt, pre))
+                            continue;
+                        if (off < 0 || off >= nv || def_cnt[off] != 1 || udef[off] < 0)
+                            continue;
+                        if (!in_loop[inst_blk[udef[off]]]) continue;
+
+                        /* Peel optional SHL / MUL scale. */
+                        int64_t scale = 1;
+                        IRValue ext_v = off;
+                        const IRInst *oi = &fn->insts.data[udef[off]];
+                        if (oi->op == IR_SHL && !oi->is_float && oi->width == 8
+                            && oi->b >= 0 && oi->b < nv && is_const[oi->b]
+                            && cval[oi->b] >= 0 && cval[oi->b] <= 10) {
+                            scale = (int64_t)(1ULL << (unsigned)cval[oi->b]);
+                            ext_v = oi->a;
+                        } else if (oi->op == IR_MUL && !oi->is_float && oi->width == 8) {
+                            if (oi->b >= 0 && oi->b < nv && is_const[oi->b]
+                                && cval[oi->b] > 0 && cval[oi->b] <= 1024) {
+                                scale = cval[oi->b];
+                                ext_v = oi->a;
+                            } else if (oi->a >= 0 && oi->a < nv && is_const[oi->a]
+                                       && cval[oi->a] > 0 && cval[oi->a] <= 1024) {
+                                scale = cval[oi->a];
+                                ext_v = oi->b;
+                            }
+                        }
+                        if (ext_v < 0 || ext_v >= nv || def_cnt[ext_v] != 1 || udef[ext_v] < 0)
+                            continue;
+
+                        /* Peel optional IR_SEXT (4->8) under -faggressive-loop-optimizations. */
+                        int was_sext32 = 0;
+                        IRValue idx_v = ext_v;
+                        const IRInst *ei = &fn->insts.data[udef[ext_v]];
+                        if (ei->op == IR_SEXT && ei->width == 8 && ei->imm == 4) {
+                            if (!agg_nsw) continue;
+                            was_sext32 = 1;
+                            idx_v = ei->a;
+                        } else if (opt_val_width(fn, idx_v) != 8) {
+                            continue;
+                        }
+                        if (idx_v < 0 || idx_v >= nv || def_cnt[idx_v] != 1 || udef[idx_v] < 0)
+                            continue;
+                        if (!in_loop[inst_blk[udef[idx_v]]]) continue;
+
+                        const IRInst *add_idx = &fn->insts.data[udef[idx_v]];
+                        if (add_idx->op != IR_ADD || add_idx->is_float) continue;
+                        if (was_sext32 && (add_idx->width != 4 || add_idx->is_unsigned))
+                            continue;
+                        if (!was_sext32 && add_idx->width != 8) continue;
+
+                        /* One operand loop-invariant (non-zero, dominates pre), other variant. */
+                        IRValue inv_off = -1, var_part = -1;
+                        int a_inv = iv_val_dominates_pre(add_idx->a, nv, udef, def_cnt,
+                                                         inst_blk, in_loop, &dt, pre);
+                        int b_inv = iv_val_dominates_pre(add_idx->b, nv, udef, def_cnt,
+                                                         inst_blk, in_loop, &dt, pre);
+                        if (a_inv && !b_inv) {
+                            inv_off = add_idx->a;
+                            var_part = add_idx->b;
+                        } else if (b_inv && !a_inv) {
+                            inv_off = add_idx->b;
+                            var_part = add_idx->a;
+                        } else {
+                            continue;
+                        }
+                        if (inv_off < 0 || var_part < 0) continue;
+                        if (is_const[inv_off] && cval[inv_off] == 0) continue;
+
+                        /* Emit row_base in preheader before terminator, and rewrite ad. */
+                        size_t pre_ins = iv_block_term_pos(fn, &cfg.blocks[pre]);
+                        SourceLoc loc = ad->loc;
+                        IRInstArray out;
+                        out.cap = fn->insts.len + 16;
+                        out.len = 0;
+                        out.data = xmalloc(out.cap * sizeof(IRInst));
+                        IRValue row_base = -1;
+
+                        for (size_t j = 0; j < fn->insts.len; j++) {
+                            if (j == pre_ins) {
+                                IRValue inv64 = inv_off;
+                                if (was_sext32) {
+                                    inv64 = fn->next_value_id++;
+                                    opt_set_value_meta(fn, inv64, 8, 0, 0);
+                                    opt_push_inst(&out, opt_make_inst(IR_SEXT, inv64, inv_off,
+                                                                      -1, 4, 8, 0, 0, loc));
+                                }
+                                IRValue inv_sc = iv_emit_scale64(fn, &out, inv64, scale, loc);
+                                row_base = fn->next_value_id++;
+                                opt_set_value_meta(fn, row_base, 8, 1, 0);
+                                opt_push_inst(&out, opt_make_inst(IR_ADD, row_base, base,
+                                                                  inv_sc, 0, 8, 1, 0, loc));
+                            }
+                            if (j == ai) {
+                                IRValue var64 = var_part;
+                                if (was_sext32) {
+                                    var64 = fn->next_value_id++;
+                                    opt_set_value_meta(fn, var64, 8, 0, 0);
+                                    opt_push_inst(&out, opt_make_inst(IR_SEXT, var64, var_part,
+                                                                      -1, 4, 8, 0, 0, loc));
+                                }
+                                IRValue var_sc = iv_emit_scale64(fn, &out, var64, scale, loc);
+                                opt_push_inst(&out, opt_make_inst(IR_ADD, ad->dst, row_base,
+                                                                  var_sc, 0, 8, 1, 0, loc));
+                                continue;
+                            }
+                            opt_push_inst(&out, fn->insts.data[j]);
+                        }
+                        if (pre_ins == fn->insts.len && row_base < 0) {
+                            /* Shouldn't happen since pre precedes loop, but keep safe. */
+                            free(out.data);
+                            continue;
+                        }
+                        free(fn->insts.data);
+                        fn->insts = out;
+                        changed = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    free(in_loop);
+    free(inst_blk);
+    free(def_cnt);
+    free(udef);
+    free(is_const);
+    free(cval);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return changed;
+}
+
+/* ------------------------------------------------------------------ */
+/* Helper: verify basic IV and its controlling loop exit comparison   */
+/* ------------------------------------------------------------------ */
+typedef struct IvLoopInfo {
+    IRValue iv;
+    IRValue next;
+    IRValue init_v;      /* SSA value of init in pre, or -1 if IR_CONST */
+    int64_t init_imm;
+    int init_is_const;
+    size_t init_i;
+    size_t step_i;
+    size_t latch_copy_i;
+    int64_t step;
+    int w;
+    int uns;
+    /* Controlling exit compare */
+    int has_exit_cmp;
+    size_t cmp_i;
+    int cmp_in_latch;    /* 1 if cmp is in latch testing next, 0 if in header testing iv */
+    int cmp_uses_next;   /* 1 if cmp tests next (or iv after latch_copy), 0 if iv */
+    IROpcode cont_op;    /* normalized continue condition: iv/next <cont_op> bound */
+    int continue_on_true;/* 1 if CBR takes loop on cmp==true */
+    IRValue bound;
+    int bound_is_const;
+    int64_t bound_imm;
+    int cmp_uns;
+    int no_wrap;         /* 1 if proven no wrap in width w */
+    int entry_guarded;   /* 1 if init <cont_op> bound is proven on loop entry */
+} IvLoopInfo;
+
+static IROpcode iv_invert_cmp(IROpcode op) {
+    switch (op) {
+    case IR_LT: return IR_GE;
+    case IR_LE: return IR_GT;
+    case IR_GT: return IR_LE;
+    case IR_GE: return IR_LT;
+    case IR_EQ: return IR_NE;
+    case IR_NE: return IR_EQ;
+    default:    return op;
+    }
+}
+
+static IROpcode iv_swap_cmp(IROpcode op) {
+    switch (op) {
+    case IR_LT: return IR_GT;
+    case IR_LE: return IR_GE;
+    case IR_GT: return IR_LT;
+    case IR_GE: return IR_LE;
+    case IR_EQ: return IR_EQ;
+    case IR_NE: return IR_NE;
+    default:    return op;
+    }
+}
+
+static int iv_analyze_biv(const IRFunction *fn, const CFG *cfg, const DomTree *dt,
+                          int header, int latch, int pre, const char *in_loop,
+                          const int *def_cnt, const int *udef,
+                          const char *is_const, const int64_t *cval,
+                          const int *inst_blk, size_t latch_copy_i,
+                          IvLoopInfo *out) {
+    int nv = fn->next_value_id;
+    memset(out, 0, sizeof(*out));
+    const IRInst *cp = &fn->insts.data[latch_copy_i];
+    if (cp->op != IR_COPY || cp->dst < 0 || cp->dst >= nv) return 0;
+    IRValue iv = cp->dst;
+    if (def_cnt[iv] != 2 || opt_val_float(fn, iv)) return 0;
+    int w = opt_val_width(fn, iv);
+    if (w != 4 && w != 8) return 0;
+    int uns = opt_val_unsigned(fn, iv);
+
+    IRValue next = cp->a;
+    if (next < 0 || next >= nv || def_cnt[next] != 1 || udef[next] < 0) return 0;
+    size_t step_i = (size_t)udef[next];
+    if (!in_loop[inst_blk[step_i]]) return 0;
+    const IRInst *st_in = &fn->insts.data[step_i];
+    if (st_in->is_float || st_in->width != w) return 0;
+    int64_t step = 0;
+    if (st_in->op == IR_ADD) {
+        if (st_in->a == iv && st_in->b >= 0 && st_in->b < nv && is_const[st_in->b])
+            step = cval[st_in->b];
+        else if (st_in->b == iv && st_in->a >= 0 && st_in->a < nv && is_const[st_in->a])
+            step = cval[st_in->a];
+        else return 0;
+    } else if (st_in->op == IR_SUB && st_in->a == iv && st_in->b >= 0
+               && st_in->b < nv && is_const[st_in->b]) {
+        step = -cval[st_in->b];
+    } else {
+        return 0;
+    }
+    if (step == 0) return 0;
+
+    /* Find the unique non-latch init def of iv in pre or its immediate dominator chain. */
+    size_t init_i = (size_t)-1;
+    IRValue init_v = -1;
+    int init_is_const = 0;
+    int64_t init_imm = 0;
+    {
+        int cur_b = pre;
+        for (int hops = 0; hops < 4 && cur_b >= 0 && (size_t)cur_b < cfg->num && init_i == (size_t)-1; hops++) {
+            if (!in_loop[cur_b]) {
+                for (size_t j = cfg->blocks[cur_b].start; j < cfg->blocks[cur_b].end; j++) {
+                    const IRInst *in = &fn->insts.data[j];
+                    if (in->dst != iv) continue;
+                    if (in->op == IR_COPY && in->a >= 0 && in->a < nv) {
+                        init_i = j;
+                        init_v = in->a;
+                        if (is_const[init_v]) {
+                            init_is_const = 1;
+                            init_imm = cval[init_v];
+                        }
+                        break;
+                    }
+                    if (in->op == IR_CONST) {
+                        init_i = j;
+                        init_v = -1;
+                        init_is_const = 1;
+                        init_imm = in->imm;
+                        break;
+                    }
+                    return 0;
+                }
+            }
+            int next_b = dt->idom[cur_b];
+            if (next_b == cur_b) break;
+            cur_b = next_b;
+        }
+    }
+    if (init_i == (size_t)-1) return 0;
+
+    out->iv = iv;
+    out->next = next;
+    out->init_v = init_v;
+    out->init_imm = init_imm;
+    out->init_is_const = init_is_const;
+    out->init_i = init_i;
+    out->step_i = step_i;
+    out->latch_copy_i = latch_copy_i;
+    out->step = step;
+    out->w = w;
+    out->uns = uns;
+
+    /* Find controlling exit compare in latch (preferred) or header. */
+    int cands[2] = { latch, header };
+    for (int ci = 0; ci < 2 && !out->has_exit_cmp; ci++) {
+        int bi = cands[ci];
+        if (ci == 1 && header == latch) continue;
+        const CFGBlock *bb = &cfg->blocks[bi];
+        size_t ti = iv_block_term_pos(fn, bb);
+        if (ti >= bb->end) continue;
+        const IRInst *term = &fn->insts.data[ti];
+        if (term->op != IR_CBR || term->a < 0 || term->a >= nv) continue;
+
+        int t_blk = cfg_find_label(cfg, (int)term->imm);
+        int f_blk = cfg_find_label(cfg, term->b);
+        int cont_true = -1;
+        if (t_blk >= 0 && in_loop[t_blk] && f_blk >= 0 && !in_loop[f_blk])
+            cont_true = 1;
+        else if (f_blk >= 0 && in_loop[f_blk] && t_blk >= 0 && !in_loop[t_blk])
+            cont_true = 0;
+        else
+            continue;
+
+        IRValue cond = o1_peel_copy(fn, term->a, udef, def_cnt, nv, 4);
+        if (cond < 0 || cond >= nv || def_cnt[cond] != 1 || udef[cond] < 0) continue;
+        size_t cmp_i = (size_t)udef[cond];
+        if (inst_blk[cmp_i] != bi) continue;
+        const IRInst *cmp = &fn->insts.data[cmp_i];
+        if (cmp->is_float || cmp->width != w) continue;
+        if (cmp->op != IR_LT && cmp->op != IR_LE && cmp->op != IR_GT
+            && cmp->op != IR_GE && cmp->op != IR_NE && cmp->op != IR_EQ)
+            continue;
+
+        IRValue ca = o1_peel_copy(fn, cmp->a, udef, def_cnt, nv, 4);
+        IRValue cb = o1_peel_copy(fn, cmp->b, udef, def_cnt, nv, 4);
+        IROpcode norm_op = cont_true ? cmp->op : iv_invert_cmp(cmp->op);
+        IRValue bound = -1;
+        int uses_next = 0;
+
+        if (ca == next || (ca == iv && bi == latch && cmp_i > latch_copy_i)) {
+            bound = cb;
+            uses_next = 1;
+        } else if (cb == next || (cb == iv && bi == latch && cmp_i > latch_copy_i)) {
+            bound = ca;
+            norm_op = iv_swap_cmp(norm_op);
+            uses_next = 1;
+        } else if (ca == iv && bi == header && cmp_i < step_i) {
+            bound = cb;
+            uses_next = 0;
+        } else if (cb == iv && bi == header && cmp_i < step_i) {
+            bound = ca;
+            norm_op = iv_swap_cmp(norm_op);
+            uses_next = 0;
+        } else {
+            continue;
+        }
+
+        if (!iv_val_dominates_pre(bound, nv, udef, def_cnt, inst_blk, in_loop, dt, pre))
+            continue;
+
+        out->has_exit_cmp = 1;
+        out->cmp_i = cmp_i;
+        out->cmp_in_latch = (bi == latch);
+        out->cmp_uses_next = uses_next;
+        out->cont_op = norm_op;
+        out->continue_on_true = cont_true;
+        out->bound = bound;
+        out->bound_is_const = is_const[bound] ? 1 : 0;
+        out->bound_imm = is_const[bound] ? cval[bound] : 0;
+        out->cmp_uns = cmp->is_unsigned ? 1 : 0;
+    }
+
+    /* Check if preheader (or its predecessor) guards init <cont_op> bound. */
+    if (out->has_exit_cmp) {
+        if (out->init_is_const && out->bound_is_const) {
+            if (out->cmp_uns) {
+                uint64_t a = (w == 4) ? (uint32_t)out->init_imm : (uint64_t)out->init_imm;
+                uint64_t b = (w == 4) ? (uint32_t)out->bound_imm : (uint64_t)out->bound_imm;
+                if ((out->cont_op == IR_LT && a < b)
+                    || (out->cont_op == IR_LE && a <= b)
+                    || (out->cont_op == IR_GT && a > b)
+                    || (out->cont_op == IR_GE && a >= b)
+                    || (out->cont_op == IR_NE && a != b))
+                    out->entry_guarded = 1;
+            } else {
+                int64_t a = (w == 4) ? (int64_t)(int32_t)out->init_imm : out->init_imm;
+                int64_t b = (w == 4) ? (int64_t)(int32_t)out->bound_imm : out->bound_imm;
+                if ((out->cont_op == IR_LT && a < b)
+                    || (out->cont_op == IR_LE && a <= b)
+                    || (out->cont_op == IR_GT && a > b)
+                    || (out->cont_op == IR_GE && a >= b)
+                    || (out->cont_op == IR_NE && a != b))
+                    out->entry_guarded = 1;
+            }
+        }
+        if (!out->entry_guarded) {
+            /* Check CBR at end of pre (or pre's unique predecessor if pre is empty/straight-line). */
+            int gblks[2] = { pre, (cfg->blocks[pre].num_preds == 1) ? cfg->blocks[pre].preds[0] : -1 };
+            for (int gi = 0; gi < 2 && !out->entry_guarded; gi++) {
+                int gb = gblks[gi];
+                if (gb < 0 || (size_t)gb >= cfg->num) continue;
+                size_t ti = iv_block_term_pos(fn, &cfg->blocks[gb]);
+                if (ti >= cfg->blocks[gb].end) continue;
+                const IRInst *term = &fn->insts.data[ti];
+                if (term->op != IR_CBR || term->a < 0 || term->a >= nv) continue;
+                int t_blk = cfg_find_label(cfg, (int)term->imm);
+                int f_blk = cfg_find_label(cfg, term->b);
+                int want_tgt = (gb == pre) ? header : pre;
+                int guard_true = -1;
+                if (t_blk == want_tgt && f_blk != want_tgt) guard_true = 1;
+                else if (f_blk == want_tgt && t_blk != want_tgt) guard_true = 0;
+                else continue;
+
+                IRValue gcond = o1_peel_copy(fn, term->a, udef, def_cnt, nv, 4);
+                if (gcond < 0 || gcond >= nv || def_cnt[gcond] != 1 || udef[gcond] < 0) continue;
+                const IRInst *gcmp = &fn->insts.data[udef[gcond]];
+                if (gcmp->is_float || gcmp->width != w) continue;
+                if ((gcmp->is_unsigned ? 1 : 0) != out->cmp_uns) continue;
+                IROpcode gop = guard_true ? gcmp->op : iv_invert_cmp(gcmp->op);
+                IRValue ga = o1_peel_copy(fn, gcmp->a, udef, def_cnt, nv, 4);
+                IRValue gb_v = o1_peel_copy(fn, gcmp->b, udef, def_cnt, nv, 4);
+
+                int a_is_init = (ga == iv || (init_v >= 0 && ga == init_v)
+                                 || (init_is_const && ga >= 0 && ga < nv && is_const[ga] && cval[ga] == init_imm));
+                int b_is_init = (gb_v == iv || (init_v >= 0 && gb_v == init_v)
+                                 || (init_is_const && gb_v >= 0 && gb_v < nv && is_const[gb_v] && cval[gb_v] == init_imm));
+                int a_is_bound = (ga == out->bound
+                                  || (out->bound_is_const && ga >= 0 && ga < nv && is_const[ga] && cval[ga] == out->bound_imm));
+                int b_is_bound = (gb_v == out->bound
+                                  || (out->bound_is_const && gb_v >= 0 && gb_v < nv && is_const[gb_v] && cval[gb_v] == out->bound_imm));
+                if (a_is_init && b_is_bound && gop == out->cont_op)
+                    out->entry_guarded = 1;
+                else if (b_is_init && a_is_bound && iv_swap_cmp(gop) == out->cont_op)
+                    out->entry_guarded = 1;
+            }
+        }
+    }
+
+    /* Prove no-wrap for 32-bit IVs (64-bit IVs are already pointer width). */
+    if (w == 8) {
+        out->no_wrap = 1;
+    } else if (out->has_exit_cmp) {
+        if (!uns && !st_in->is_unsigned && !out->cmp_uns
+            && opt_aggressive_loop_optimizations_enabled()) {
+            if ((step > 0 && (out->cont_op == IR_LT || out->cont_op == IR_LE))
+                || (step < 0 && (out->cont_op == IR_GT || out->cont_op == IR_GE))
+                || ((step == 1 || step == -1) && out->cont_op == IR_NE)) {
+                out->no_wrap = 1;
+            }
+        } else if (uns && out->cmp_uns && step == 1 && out->cont_op == IR_LT) {
+            /* Unsigned step +1 with iv < B (B <= UINT32_MAX): never wraps if
+             * top-tested or entry-guarded or init < UINT32_MAX. */
+            if (!out->cmp_in_latch || out->entry_guarded
+                || (out->init_is_const && (uint32_t)out->init_imm < 0xFFFFFFFFU)) {
+                out->no_wrap = 1;
+            }
+        }
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pass B: opt_affine_ivopts                                          */
+/* General affine address IV strength reduction, candidate sharing,   */
+/* target cost model, and symbolic/constant LFTR.                     */
+/* ------------------------------------------------------------------ */
+typedef struct AffineExpr {
+    int valid;
+    IRValue base;            /* loop-invariant 64-bit base dominating pre */
+    int64_t const_stride;    /* byte stride per unit of iv (when var_stride < 0) */
+    IRValue var_stride;      /* loop-invariant stride SSA (or -1 if constant) */
+    int var_stride_w;        /* 4 or 8 */
+    int var_stride_uns;
+    int64_t var_stride_scale;/* byte multiplier on var_stride */
+    int64_t disp;            /* constant byte offset */
+    int has_mul;             /* 1 if address uses IR_MUL in loop */
+} AffineExpr;
+
+/* Match an affine index term in units of iv (before scaling by elem_size):
+ *   expr = iv * coef + inv_disp
+ * where coef is either constant or loop-invariant var_stride (when allow_var). */
+static int iv_match_index(const IRFunction *fn, IRValue v, const IvLoopInfo *biv,
+                          int agg_nsw, const char *in_loop,
+                          const int *udef, const int *def_cnt,
+                          const char *is_const, const int64_t *cval,
+                          const int *inst_blk, const DomTree *dt, int pre,
+                          int64_t *out_coef, IRValue *out_vcoef, int *out_vcoef_w,
+                          int *out_vcoef_uns, int64_t *out_disp, int *out_has_mul,
+                          int depth) {
+    int nv = fn->next_value_id;
+    if (depth > 8 || v < 0 || v >= nv) return 0;
+    v = o1_peel_copy(fn, v, udef, def_cnt, nv, 4);
+    if (v == biv->iv) {
+        *out_coef = 1; *out_vcoef = -1; *out_vcoef_w = 0; *out_vcoef_uns = 0;
+        *out_disp = 0; *out_has_mul = 0;
+        return 1;
+    }
+    if (v == biv->next) {
+        *out_coef = 1; *out_vcoef = -1; *out_vcoef_w = 0; *out_vcoef_uns = 0;
+        *out_disp = biv->step; *out_has_mul = 0;
+        return 1;
+    }
+    if (def_cnt[v] != 1 || udef[v] < 0) return 0;
+    const IRInst *in = &fn->insts.data[udef[v]];
+    if (in->is_float) return 0;
+
+    if ((in->op == IR_SEXT || in->op == IR_ZEXT) && in->width == 8 && in->imm == 4) {
+        if (biv->w != 4 || !biv->no_wrap) return 0;
+        if (in->op == IR_SEXT && biv->uns) return 0;
+        if (in->op == IR_ZEXT && !biv->uns) return 0;
+        /* Check inner 32-bit expression. */
+        int64_t c = 0, d = 0;
+        IRValue vc = -1; int vcw = 0, vcu = 0, hm = 0;
+        if (!iv_match_index(fn, in->a, biv, agg_nsw, in_loop, udef, def_cnt,
+                            is_const, cval, inst_blk, dt, pre,
+                            &c, &vc, &vcw, &vcu, &d, &hm, depth + 1))
+            return 0;
+        /* If non-trivial inner arithmetic (coef!=1 or disp!=0 or var coef),
+         * require signed + agg_nsw so 32-bit wrap cannot change extended value. */
+        if ((c != 1 || d != 0 || vc >= 0) && !(in->op == IR_SEXT && !biv->uns && agg_nsw))
+            return 0;
+        *out_coef = c; *out_vcoef = vc; *out_vcoef_w = vcw; *out_vcoef_uns = vcu;
+        *out_disp = d; *out_has_mul = hm;
+        return 1;
+    }
+
+    if (in->op == IR_ADD || in->op == IR_SUB) {
+        if (in->width == 4 && (in->is_unsigned || !agg_nsw)) return 0;
+        /* Try lhs = affine, rhs = const */
+        if (in->b >= 0 && in->b < nv && is_const[in->b]) {
+            int64_t k = cval[in->b];
+            if (in->op == IR_SUB) k = -k;
+            int64_t c = 0, d = 0;
+            IRValue vc = -1; int vcw = 0, vcu = 0, hm = 0;
+            if (iv_match_index(fn, in->a, biv, agg_nsw, in_loop, udef, def_cnt,
+                               is_const, cval, inst_blk, dt, pre,
+                               &c, &vc, &vcw, &vcu, &d, &hm, depth + 1)) {
+                *out_coef = c; *out_vcoef = vc; *out_vcoef_w = vcw; *out_vcoef_uns = vcu;
+                *out_disp = d + k; *out_has_mul = hm;
+                return 1;
+            }
+        }
+        if (in->op == IR_ADD && in->a >= 0 && in->a < nv && is_const[in->a]) {
+            int64_t k = cval[in->a];
+            int64_t c = 0, d = 0;
+            IRValue vc = -1; int vcw = 0, vcu = 0, hm = 0;
+            if (iv_match_index(fn, in->b, biv, agg_nsw, in_loop, udef, def_cnt,
+                               is_const, cval, inst_blk, dt, pre,
+                               &c, &vc, &vcw, &vcu, &d, &hm, depth + 1)) {
+                *out_coef = c; *out_vcoef = vc; *out_vcoef_w = vcw; *out_vcoef_uns = vcu;
+                *out_disp = d + k; *out_has_mul = hm;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (in->op == IR_SHL && in->b >= 0 && in->b < nv && is_const[in->b]
+        && cval[in->b] >= 0 && cval[in->b] <= 10) {
+        int64_t sc = (int64_t)(1ULL << (unsigned)cval[in->b]);
+        int64_t c = 0, d = 0;
+        IRValue vc = -1; int vcw = 0, vcu = 0, hm = 0;
+        if (!iv_match_index(fn, in->a, biv, agg_nsw, in_loop, udef, def_cnt,
+                            is_const, cval, inst_blk, dt, pre,
+                            &c, &vc, &vcw, &vcu, &d, &hm, depth + 1))
+            return 0;
+        if (vc >= 0) {
+            if (d != 0) return 0;
+            *out_coef = c * sc; *out_vcoef = vc; *out_vcoef_w = vcw; *out_vcoef_uns = vcu;
+            *out_disp = 0; *out_has_mul = hm;
+            return 1;
+        }
+        *out_coef = c * sc; *out_vcoef = -1; *out_vcoef_w = 0; *out_vcoef_uns = 0;
+        *out_disp = d * sc; *out_has_mul = hm;
+        return 1;
+    }
+
+    if (in->op == IR_MUL) {
+        if (in->width == 4 && (in->is_unsigned || !agg_nsw)) return 0;
+        for (int side = 0; side < 2; side++) {
+            IRValue cand = (side == 0) ? in->a : in->b;
+            IRValue oth = (side == 0) ? in->b : in->a;
+            if (oth < 0 || oth >= nv) continue;
+            if (is_const[oth] && cval[oth] != 0 && cval[oth] >= -4096 && cval[oth] <= 4096) {
+                int64_t sc = cval[oth];
+                int64_t c = 0, d = 0;
+                IRValue vc = -1; int vcw = 0, vcu = 0, hm = 0;
+                if (iv_match_index(fn, cand, biv, agg_nsw, in_loop, udef, def_cnt,
+                                   is_const, cval, inst_blk, dt, pre,
+                                   &c, &vc, &vcw, &vcu, &d, &hm, depth + 1)) {
+                    if (vc >= 0) {
+                        if (d != 0) return 0;
+                        *out_coef = c * sc; *out_vcoef = vc; *out_vcoef_w = vcw; *out_vcoef_uns = vcu;
+                        *out_disp = 0; *out_has_mul = 1;
+                        return 1;
+                    }
+                    *out_coef = c * sc; *out_vcoef = -1; *out_vcoef_w = 0; *out_vcoef_uns = 0;
+                    *out_disp = d * sc; *out_has_mul = 1;
+                    return 1;
+                }
+            } else if (iv_val_dominates_pre(oth, nv, udef, def_cnt, inst_blk, in_loop, dt, pre)) {
+                /* Variable loop-invariant stride: iv * stride_val */
+                int ow = opt_val_width(fn, oth);
+                if (ow != 4 && ow != 8) continue;
+                int64_t c = 0, d = 0;
+                IRValue vc = -1; int vcw = 0, vcu = 0, hm = 0;
+                if (iv_match_index(fn, cand, biv, agg_nsw, in_loop, udef, def_cnt,
+                                   is_const, cval, inst_blk, dt, pre,
+                                   &c, &vc, &vcw, &vcu, &d, &hm, depth + 1)) {
+                    if (vc >= 0 || d != 0 || c != 1) continue;
+                    *out_coef = 1;
+                    *out_vcoef = oth;
+                    *out_vcoef_w = ow;
+                    *out_vcoef_uns = opt_val_unsigned(fn, oth);
+                    *out_disp = 0;
+                    *out_has_mul = 1;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int iv_match_affine_addr(const IRFunction *fn, IRValue addr, const IvLoopInfo *biv,
+                                int agg_nsw, const char *in_loop,
+                                const int *udef, const int *def_cnt,
+                                const char *is_const, const int64_t *cval,
+                                const int *inst_blk, const DomTree *dt, int pre,
+                                AffineExpr *out, int depth) {
+    int nv = fn->next_value_id;
+    memset(out, 0, sizeof(*out));
+    out->base = -1;
+    out->var_stride = -1;
+    if (depth > 8 || addr < 0 || addr >= nv) return 0;
+    addr = o1_peel_copy(fn, addr, udef, def_cnt, nv, 4);
+    if (def_cnt[addr] != 1 || udef[addr] < 0) return 0;
+    if (!in_loop[inst_blk[udef[addr]]]) return 0;
+
+    const IRInst *ad = &fn->insts.data[udef[addr]];
+    if ((ad->op != IR_ADD && ad->op != IR_SUB) || ad->is_float || ad->width != 8)
+        return 0;
+
+    /* Case 1: addr = sub_addr +/- const_disp */
+    if (ad->b >= 0 && ad->b < nv && is_const[ad->b]
+        && cval[ad->b] >= -4096 && cval[ad->b] <= 4096) {
+        AffineExpr sub;
+        if (iv_match_affine_addr(fn, ad->a, biv, agg_nsw, in_loop, udef, def_cnt,
+                                 is_const, cval, inst_blk, dt, pre, &sub, depth + 1)) {
+            *out = sub;
+            out->disp += (ad->op == IR_SUB) ? -cval[ad->b] : cval[ad->b];
+            return 1;
+        }
+    }
+    if (ad->op == IR_ADD && ad->a >= 0 && ad->a < nv && is_const[ad->a]
+        && cval[ad->a] >= -4096 && cval[ad->a] <= 4096) {
+        AffineExpr sub;
+        if (iv_match_affine_addr(fn, ad->b, biv, agg_nsw, in_loop, udef, def_cnt,
+                                 is_const, cval, inst_blk, dt, pre, &sub, depth + 1)) {
+            *out = sub;
+            out->disp += cval[ad->a];
+            return 1;
+        }
+    }
+
+    if (ad->op != IR_ADD) return 0;
+
+    /* Case 2: addr = base (loop-invariant) + index_expr */
+    for (int side = 0; side < 2; side++) {
+        IRValue base = (side == 0) ? ad->a : ad->b;
+        IRValue idx = (side == 0) ? ad->b : ad->a;
+        if (!iv_val_dominates_pre(base, nv, udef, def_cnt, inst_blk, in_loop, dt, pre))
+            continue;
+        int64_t coef = 0, disp = 0;
+        IRValue vcoef = -1; int vcw = 0, vcu = 0, hm = 0;
+        if (!iv_match_index(fn, idx, biv, agg_nsw, in_loop, udef, def_cnt,
+                            is_const, cval, inst_blk, dt, pre,
+                            &coef, &vcoef, &vcw, &vcu, &disp, &hm, 0))
+            continue;
+        if (vcoef < 0 && coef == 0) continue;
+        if (vcoef >= 0 && coef == 0) continue;
+        out->valid = 1;
+        out->base = base;
+        if (vcoef >= 0) {
+            out->var_stride = vcoef;
+            out->var_stride_w = vcw;
+            out->var_stride_uns = vcu;
+            out->var_stride_scale = coef;
+            out->const_stride = 0;
+        } else {
+            out->const_stride = coef;
+            out->var_stride = -1;
+        }
+        out->disp = disp;
+        out->has_mul = hm;
+        return 1;
+    }
+    return 0;
+}
+
+/* Non-address operand use check for a promoted IR_LOAD_PTR / IR_STORE_PTR
+ * whose address operand (in->a) will be rewritten to a pointer IV. */
+static int iv_mem_non_addr_uses(const IRInst *in, IRValue v) {
+    if (in->op == IR_STORE_PTR) return in->b == v;
+    return 0;
+}
+
+/* Check if value v has any uses outside the marked set of "dead-if-promoted"
+ * instruction indices (for deciding whether LFTR eliminates biv completely).
+ * dead_inst[i] == 1 means instruction i is dead; dead_inst[i] == 2 means
+ * instruction i is a promoted load/store whose address operand (in->a) is
+ * replaced, while its non-address operands (e.g. STORE_PTR in->b) stay live. */
+static void iv_mark_addr_tree(const IRFunction *fn, IRValue v,
+                              const int *udef, const int *def_cnt,
+                              const char *in_loop, const int *inst_blk,
+                              char *dead_inst, int depth) {
+    int nv = fn->next_value_id;
+    if (depth > 10 || v < 0 || v >= nv) return;
+    if (def_cnt[v] != 1 || udef[v] < 0) return;
+    size_t di = (size_t)udef[v];
+    if (!in_loop[inst_blk[di]] || dead_inst[di]) return;
+    const IRInst *in = &fn->insts.data[di];
+    /* Only pure address arithmetic instructions can become dead. */
+    if (in->op != IR_ADD && in->op != IR_SUB && in->op != IR_MUL
+        && in->op != IR_SHL && in->op != IR_SEXT && in->op != IR_ZEXT
+        && in->op != IR_COPY)
+        return;
+    /* Check if ALL uses of v are already in dead_inst (or rewritten in->a). */
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        if (dead_inst[i] == 1) continue;
+        if (dead_inst[i] == 2) {
+            if (iv_mem_non_addr_uses(&fn->insts.data[i], v)) return;
+            continue;
+        }
+        if (iv_ptr_uses(&fn->insts.data[i], v)) return;
+    }
+    dead_inst[di] = 1;
+    if (in->a >= 0) iv_mark_addr_tree(fn, in->a, udef, def_cnt, in_loop, inst_blk, dead_inst, depth + 1);
+    if (in->b >= 0) iv_mark_addr_tree(fn, in->b, udef, def_cnt, in_loop, inst_blk, dead_inst, depth + 1);
+}
+
+static int opt_affine_ivopts(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
+
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    if (cfg.num < 2) { cfg_free(&cfg); return 0; }
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int *inst_blk = iv_build_inst_blk(fn, &cfg);
+    char *in_loop = xmalloc(cfg.num);
+    int agg_nsw = opt_aggressive_loop_optimizations_enabled();
+
+    int changed = 0;
+    for (size_t latch = 0; latch < cfg.num && !changed; latch++) {
+        for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
+            int header = cfg.blocks[latch].succs[s];
+            if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
+            if (!domtree_dominates(&dt, header, (int)latch)) continue;
+            int pre = iv_find_natloop(&cfg, &dt, header, (int)latch, in_loop);
+            if (pre < 0) continue;
+            if (iv_loop_has_call(fn, &cfg, in_loop)) continue;
+
+            for (size_t lci = cfg.blocks[latch].start;
+                 lci < cfg.blocks[latch].end && !changed; lci++) {
+                IvLoopInfo biv;
+                if (!iv_analyze_biv(fn, &cfg, &dt, header, (int)latch, pre, in_loop,
+                                    def_cnt, udef, is_const, cval, inst_blk, lci, &biv))
+                    continue;
+                if (!biv.no_wrap) continue;
+
+                /* Collect all affine memory uses of this BIV in the loop. */
+                typedef struct {
+                    size_t mem_i;
+                    AffineExpr expr;
+                    int group;
+                } AffUse;
+                AffUse uses[32];
+                int nuses = 0;
+
+                for (size_t bi = 0; bi < cfg.num && nuses < 32; bi++) {
+                    if (!in_loop[bi]) continue;
+                    for (size_t mi = cfg.blocks[bi].start;
+                         mi < cfg.blocks[bi].end && nuses < 32; mi++) {
+                        const IRInst *m = &fn->insts.data[mi];
+                        if (m->op != IR_LOAD_PTR && m->op != IR_STORE_PTR) continue;
+                        AffineExpr ex;
+                        if (!iv_match_affine_addr(fn, m->a, &biv, agg_nsw, in_loop,
+                                                  udef, def_cnt, is_const, cval,
+                                                  inst_blk, &dt, pre, &ex, 0))
+                            continue;
+                        uses[nuses].mem_i = mi;
+                        uses[nuses].expr = ex;
+                        uses[nuses].group = -1;
+                        nuses++;
+                    }
+                }
+                if (nuses == 0) continue;
+
+                /* Group uses by (base, stride) with displacements within 2048 bytes. */
+                typedef struct {
+                    IRValue base;
+                    int64_t const_stride;
+                    IRValue var_stride;
+                    int var_stride_w;
+                    int var_stride_uns;
+                    int64_t var_stride_scale;
+                    int64_t base_disp;
+                    int has_mul;
+                    int has_multi_disp;
+                    int count;
+                    int promote;
+                    IRValue phi_p;
+                    IRValue p_next;
+                } AffGroup;
+                AffGroup groups[16];
+                int ngroups = 0;
+
+                for (int ui = 0; ui < nuses; ui++) {
+                    const AffineExpr *e = &uses[ui].expr;
+                    int found = -1;
+                    for (int gi = 0; gi < ngroups; gi++) {
+                        if (groups[gi].base == e->base
+                            && groups[gi].var_stride == e->var_stride
+                            && groups[gi].const_stride == e->const_stride
+                            && groups[gi].var_stride_scale == e->var_stride_scale) {
+                            int64_t diff = e->disp - groups[gi].base_disp;
+                            if (diff >= -2048 && diff <= 2048) {
+                                found = gi;
+                                break;
+                            }
+                        }
+                    }
+                    if (found < 0) {
+                        if (ngroups >= 16) continue;
+                        found = ngroups++;
+                        memset(&groups[found], 0, sizeof(groups[found]));
+                        groups[found].base = e->base;
+                        groups[found].const_stride = e->const_stride;
+                        groups[found].var_stride = e->var_stride;
+                        groups[found].var_stride_w = e->var_stride_w;
+                        groups[found].var_stride_uns = e->var_stride_uns;
+                        groups[found].var_stride_scale = e->var_stride_scale;
+                        groups[found].base_disp = e->disp;
+                    }
+                    uses[ui].group = found;
+                    groups[found].count++;
+                    if (e->has_mul) groups[found].has_mul = 1;
+                    if (e->disp != groups[found].base_disp)
+                        groups[found].has_multi_disp = 1;
+                    /* Prefer 0 as base_disp if present so p starts directly at base+init*stride. */
+                    if (e->disp == 0 && groups[found].base_disp != 0) {
+                        int ok0 = 1;
+                        for (int uj = 0; uj <= ui; uj++) {
+                            if (uses[uj].group == found
+                                && (uses[uj].expr.disp < -2048 || uses[uj].expr.disp > 2048))
+                                ok0 = 0;
+                        }
+                        if (ok0) groups[found].base_disp = 0;
+                    }
+                }
+
+                /* Determine which groups are unconditionally profitable (eliminate MUL
+                 * or variable stride or multi-offset sharing). */
+                int n_prom = 0;
+                int n_sib_only = 0;
+                for (int gi = 0; gi < ngroups; gi++) {
+                    int is_sib = (groups[gi].var_stride < 0
+                                  && (groups[gi].const_stride == 1 || groups[gi].const_stride == 2
+                                      || groups[gi].const_stride == 4 || groups[gi].const_stride == 8)
+                                  && !groups[gi].has_mul
+                                  && !groups[gi].has_multi_disp
+                                  && groups[gi].base_disp == 0);
+                    if (!is_sib) {
+                        if (n_prom < 3) {
+                            groups[gi].promote = 1;
+                            n_prom++;
+                        }
+                    } else {
+                        n_sib_only++;
+                    }
+                }
+
+                /* Check if LFTR can eliminate the original BIV when we also promote
+                 * a single remaining SIB group (matching GCC sum1d / dot_strided). */
+                int can_lftr_biv = 0;
+                if (biv.has_exit_cmp && biv.cmp_in_latch && biv.cmp_uses_next
+                    && (biv.step == 1 || biv.step == -1)) {
+                    int op_ok = 0;
+                    if (biv.cont_op == IR_NE) op_ok = 1;
+                    else if (biv.step == 1 && biv.cont_op == IR_LT && biv.entry_guarded) op_ok = 1;
+                    else if (biv.step == -1 && biv.cont_op == IR_GT && biv.entry_guarded) op_ok = 1;
+                    if (op_ok) can_lftr_biv = 1;
+                }
+
+                if (can_lftr_biv && n_sib_only == 1 && n_prom < 3) {
+                    for (int gi = 0; gi < ngroups; gi++) {
+                        if (!groups[gi].promote) {
+                            groups[gi].promote = 1;
+                            n_prom++;
+                            break;
+                        }
+                    }
+                }
+
+                if (n_prom == 0) continue;
+
+                /* Check if promoting the selected groups leaves biv with ONLY
+                 * step_i, latch_copy_i, and cmp_i (making LFTR eliminate biv). */
+                int lftr_group = -1;
+                if (can_lftr_biv) {
+                    char *dead_inst = xmalloc(fn->insts.len);
+                    memset(dead_inst, 0, fn->insts.len);
+                    dead_inst[biv.step_i] = 1;
+                    dead_inst[biv.latch_copy_i] = 1;
+                    dead_inst[biv.cmp_i] = 1;
+                    for (int ui = 0; ui < nuses; ui++) {
+                        if (uses[ui].group >= 0 && groups[uses[ui].group].promote)
+                            dead_inst[uses[ui].mem_i] = 2;
+                    }
+                    for (int ui = 0; ui < nuses; ui++) {
+                        if (uses[ui].group >= 0 && groups[uses[ui].group].promote) {
+                            iv_mark_addr_tree(fn, fn->insts.data[uses[ui].mem_i].a,
+                                              udef, def_cnt, in_loop, inst_blk, dead_inst, 0);
+                        }
+                    }
+                    int has_other_use = 0;
+                    for (size_t i = 0; i < fn->insts.len && !has_other_use; i++) {
+                        if (dead_inst[i] == 1) continue;
+                        const IRInst *in = &fn->insts.data[i];
+                        if (in->op == IR_DBG_VALUE) continue;
+                        if (dead_inst[i] == 2) {
+                            if (iv_mem_non_addr_uses(in, biv.iv)
+                                || iv_mem_non_addr_uses(in, biv.next))
+                                has_other_use = 1;
+                            continue;
+                        }
+                        /* Entry guard dominating pre may use biv.iv (before loop); ignore it. */
+                        if (!in_loop[inst_blk[i]] && domtree_dominates(&dt, inst_blk[i], pre))
+                            continue;
+                        if (iv_ptr_uses(in, biv.iv) || iv_ptr_uses(in, biv.next))
+                            has_other_use = 1;
+                    }
+                    free(dead_inst);
+
+                    if (!has_other_use) {
+                        for (int gi = 0; gi < ngroups; gi++) {
+                            if (groups[gi].promote && groups[gi].var_stride < 0
+                                && groups[gi].const_stride != 0) {
+                                lftr_group = gi;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                /* If we promoted a SIB-only group ONLY hoping for LFTR, but LFTR
+                 * didn't pan out, cancel that SIB-only promotion. */
+                if (lftr_group < 0) {
+                    n_prom = 0;
+                    for (int gi = 0; gi < ngroups; gi++) {
+                        int is_sib = (groups[gi].var_stride < 0
+                                      && (groups[gi].const_stride == 1 || groups[gi].const_stride == 2
+                                          || groups[gi].const_stride == 4 || groups[gi].const_stride == 8)
+                                      && !groups[gi].has_mul
+                                      && !groups[gi].has_multi_disp
+                                      && groups[gi].base_disp == 0);
+                        if (is_sib) groups[gi].promote = 0;
+                        if (groups[gi].promote) n_prom++;
+                    }
+                    if (n_prom == 0) continue;
+                }
+
+                /* Allocate pointer IV SSA ids for each promoted group. */
+                IRValue p_step_v[16];
+                IRValue lftr_end_v = -1;
+                for (int gi = 0; gi < ngroups; gi++) {
+                    p_step_v[gi] = -1;
+                    if (!groups[gi].promote) continue;
+                    groups[gi].phi_p = fn->next_value_id++;
+                    groups[gi].p_next = fn->next_value_id++;
+                    opt_set_value_meta(fn, groups[gi].phi_p, 8, 1, 0);
+                    opt_set_value_meta(fn, groups[gi].p_next, 8, 1, 0);
+                }
+
+                size_t pre_ins = iv_block_term_pos(fn, &cfg.blocks[pre]);
+                /* If LFTR is active, verify no promoted memory op appears at/after
+                 * biv.cmp_i so we can update phi_p right before biv.cmp_i, compare
+                 * phi_p directly (coalescing add+copy into one reg), and delete
+                 * the now-dead BIV step_i + latch_copy_i cycle. */
+                int lftr_coalesce = 0;
+                if (lftr_group >= 0) {
+                    lftr_coalesce = 1;
+                    for (int ui = 0; ui < nuses; ui++) {
+                        if (uses[ui].group >= 0 && groups[uses[ui].group].promote
+                            && inst_blk[uses[ui].mem_i] == (int)latch
+                            && uses[ui].mem_i >= biv.cmp_i) {
+                            lftr_coalesce = 0;
+                            break;
+                        }
+                    }
+                }
+                size_t pnext_ins = lftr_coalesce ? biv.cmp_i
+                                   : ((lftr_group >= 0 && biv.cmp_i < biv.latch_copy_i)
+                                      ? biv.cmp_i : biv.latch_copy_i);
+
+                IRInstArray out;
+                out.cap = fn->insts.len + 64;
+                out.len = 0;
+                out.data = xmalloc(out.cap * sizeof(IRInst));
+                SourceLoc loc = fn->insts.data[biv.step_i].loc;
+
+                /* Map mem_i -> use index for O(1) lookup during rewrite. */
+                int *mem_to_use = xmalloc(fn->insts.len * sizeof(int));
+                for (size_t i = 0; i < fn->insts.len; i++) mem_to_use[i] = -1;
+                for (int ui = 0; ui < nuses; ui++) {
+                    if (uses[ui].group >= 0 && groups[uses[ui].group].promote)
+                        mem_to_use[uses[ui].mem_i] = ui;
+                }
+
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    if (j == pre_ins) {
+                        /* Materialize extended init64 once if needed. */
+                        IRValue init64 = -1;
+                        int need_init_mul = !(biv.init_is_const && biv.init_imm == 0);
+                        if (need_init_mul) {
+                            if (biv.init_is_const) {
+                                int64_t iv64 = (biv.w == 4)
+                                    ? (biv.uns ? (int64_t)(uint64_t)(uint32_t)biv.init_imm
+                                               : (int64_t)(int32_t)biv.init_imm)
+                                    : biv.init_imm;
+                                init64 = fn->next_value_id++;
+                                opt_set_value_meta(fn, init64, 8, biv.uns, 0);
+                                opt_push_inst(&out, opt_make_inst(IR_CONST, init64, -1, -1,
+                                                                  iv64, 8, biv.uns, 0, loc));
+                            } else if (biv.w == 4) {
+                                init64 = fn->next_value_id++;
+                                opt_set_value_meta(fn, init64, 8, biv.uns, 0);
+                                opt_push_inst(&out, opt_make_inst(biv.uns ? IR_ZEXT : IR_SEXT,
+                                                                  init64, biv.init_v, -1,
+                                                                  4, 8, biv.uns, 0, loc));
+                            } else {
+                                init64 = biv.init_v;
+                            }
+                        }
+
+                        for (int gi = 0; gi < ngroups; gi++) {
+                            if (!groups[gi].promote) continue;
+                            AffGroup *g = &groups[gi];
+                            IRValue stride_bytes_v = -1;
+                            if (g->var_stride >= 0) {
+                                IRValue vs64 = g->var_stride;
+                                if (g->var_stride_w == 4) {
+                                    vs64 = fn->next_value_id++;
+                                    opt_set_value_meta(fn, vs64, 8, g->var_stride_uns, 0);
+                                    opt_push_inst(&out, opt_make_inst(
+                                        g->var_stride_uns ? IR_ZEXT : IR_SEXT,
+                                        vs64, g->var_stride, -1, 4, 8,
+                                        g->var_stride_uns, 0, loc));
+                                }
+                                stride_bytes_v = iv_emit_scale64(fn, &out, vs64,
+                                                                 g->var_stride_scale, loc);
+                                p_step_v[gi] = iv_emit_scale64(fn, &out, stride_bytes_v,
+                                                               biv.step, loc);
+                            } else {
+                                int64_t step_b = biv.step * g->const_stride;
+                                p_step_v[gi] = fn->next_value_id++;
+                                opt_set_value_meta(fn, p_step_v[gi], 8, 0, 0);
+                                opt_push_inst(&out, opt_make_inst(IR_CONST, p_step_v[gi], -1, -1,
+                                                                  step_b, 8, 0, 0, loc));
+                            }
+
+                            /* p0 = base + init64 * stride + base_disp */
+                            IRValue p0 = g->base;
+                            if (need_init_mul) {
+                                IRValue off0 = -1;
+                                if (g->var_stride >= 0) {
+                                    off0 = fn->next_value_id++;
+                                    opt_set_value_meta(fn, off0, 8, 0, 0);
+                                    opt_push_inst(&out, opt_make_inst(IR_MUL, off0, init64,
+                                                                      stride_bytes_v, 0, 8, 0, 0, loc));
+                                } else {
+                                    off0 = iv_emit_scale64(fn, &out, init64, g->const_stride, loc);
+                                }
+                                IRValue p1 = fn->next_value_id++;
+                                opt_set_value_meta(fn, p1, 8, 1, 0);
+                                opt_push_inst(&out, opt_make_inst(IR_ADD, p1, p0, off0, 0, 8, 1, 0, loc));
+                                p0 = p1;
+                            }
+                            if (g->base_disp != 0) {
+                                IRValue cd = fn->next_value_id++;
+                                IRValue p2 = fn->next_value_id++;
+                                opt_set_value_meta(fn, cd, 8, 0, 0);
+                                opt_set_value_meta(fn, p2, 8, 1, 0);
+                                opt_push_inst(&out, opt_make_inst(IR_CONST, cd, -1, -1,
+                                                                  g->base_disp, 8, 0, 0, loc));
+                                opt_push_inst(&out, opt_make_inst(IR_ADD, p2, p0, cd, 0, 8, 1, 0, loc));
+                                p0 = p2;
+                            }
+                            opt_push_inst(&out, opt_make_inst(IR_COPY, g->phi_p, p0, -1,
+                                                              0, 8, 1, 0, loc));
+
+                            /* If LFTR uses this group, compute p_end = base + bound64*stride + base_disp. */
+                            if (gi == lftr_group) {
+                                IRValue b64 = -1;
+                                if (biv.bound_is_const) {
+                                    int64_t bv = (biv.w == 4)
+                                        ? (biv.uns ? (int64_t)(uint64_t)(uint32_t)biv.bound_imm
+                                                   : (int64_t)(int32_t)biv.bound_imm)
+                                        : biv.bound_imm;
+                                    b64 = fn->next_value_id++;
+                                    opt_set_value_meta(fn, b64, 8, biv.uns, 0);
+                                    opt_push_inst(&out, opt_make_inst(IR_CONST, b64, -1, -1,
+                                                                      bv, 8, biv.uns, 0, loc));
+                                } else if (biv.w == 4) {
+                                    b64 = fn->next_value_id++;
+                                    opt_set_value_meta(fn, b64, 8, biv.uns, 0);
+                                    opt_push_inst(&out, opt_make_inst(biv.uns ? IR_ZEXT : IR_SEXT,
+                                                                      b64, biv.bound, -1,
+                                                                      4, 8, biv.uns, 0, loc));
+                                } else {
+                                    b64 = biv.bound;
+                                }
+                                IRValue boff = iv_emit_scale64(fn, &out, b64, g->const_stride, loc);
+                                IRValue pe = fn->next_value_id++;
+                                opt_set_value_meta(fn, pe, 8, 1, 0);
+                                opt_push_inst(&out, opt_make_inst(IR_ADD, pe, g->base, boff,
+                                                                  0, 8, 1, 0, loc));
+                                if (g->base_disp != 0) {
+                                    IRValue cd = fn->next_value_id++;
+                                    IRValue pe2 = fn->next_value_id++;
+                                    opt_set_value_meta(fn, cd, 8, 0, 0);
+                                    opt_set_value_meta(fn, pe2, 8, 1, 0);
+                                    opt_push_inst(&out, opt_make_inst(IR_CONST, cd, -1, -1,
+                                                                      g->base_disp, 8, 0, 0, loc));
+                                    opt_push_inst(&out, opt_make_inst(IR_ADD, pe2, pe, cd,
+                                                                      0, 8, 1, 0, loc));
+                                    pe = pe2;
+                                }
+                                lftr_end_v = pe;
+                            }
+                        }
+                    }
+
+                    if (j == pnext_ins) {
+                        for (int gi = 0; gi < ngroups; gi++) {
+                            if (!groups[gi].promote) continue;
+                            opt_push_inst(&out, opt_make_inst(IR_ADD, groups[gi].p_next,
+                                                              groups[gi].phi_p, p_step_v[gi],
+                                                              0, 8, 1, 0, loc));
+                            if (lftr_coalesce) {
+                                opt_push_inst(&out, opt_make_inst(IR_COPY, groups[gi].phi_p,
+                                                                  groups[gi].p_next, -1,
+                                                                  0, 8, 1, 0, loc));
+                            }
+                        }
+                    }
+
+                    if (lftr_group >= 0 && (j == biv.step_i || j == biv.latch_copy_i)) {
+                        /* Original BIV is completely dead after LFTR; drop its
+                         * self-referential update cycle directly. */
+                        if (!lftr_coalesce && j == biv.latch_copy_i) {
+                            for (int gi = 0; gi < ngroups; gi++) {
+                                if (!groups[gi].promote) continue;
+                                opt_push_inst(&out, opt_make_inst(IR_COPY, groups[gi].phi_p,
+                                                                  groups[gi].p_next, -1,
+                                                                  0, 8, 1, 0, loc));
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (lftr_group >= 0 && j == biv.cmp_i) {
+                        IRInst nc = fn->insts.data[j];
+                        nc.op = biv.continue_on_true ? IR_NE : IR_EQ;
+                        nc.a = lftr_coalesce ? groups[lftr_group].phi_p : groups[lftr_group].p_next;
+                        nc.b = lftr_end_v;
+                        nc.width = 8;
+                        nc.is_unsigned = 1;
+                        opt_push_inst(&out, nc);
+                        continue;
+                    }
+
+                    if (mem_to_use[j] >= 0) {
+                        int ui = mem_to_use[j];
+                        int gi = uses[ui].group;
+                        int64_t rel_disp = uses[ui].expr.disp - groups[gi].base_disp;
+                        IRInst nm = fn->insts.data[j];
+                        if (rel_disp == 0) {
+                            nm.a = groups[gi].phi_p;
+                        } else {
+                            IRValue cd = fn->next_value_id++;
+                            IRValue pa = fn->next_value_id++;
+                            opt_set_value_meta(fn, cd, 8, 0, 0);
+                            opt_set_value_meta(fn, pa, 8, 1, 0);
+                            opt_push_inst(&out, opt_make_inst(IR_CONST, cd, -1, -1,
+                                                              rel_disp, 8, 0, 0, nm.loc));
+                            opt_push_inst(&out, opt_make_inst(IR_ADD, pa, groups[gi].phi_p,
+                                                              cd, 0, 8, 1, 0, nm.loc));
+                            nm.a = pa;
+                        }
+                        opt_push_inst(&out, nm);
+                        continue;
+                    }
+
+                    opt_push_inst(&out, fn->insts.data[j]);
+
+                    if (!lftr_coalesce && j == biv.latch_copy_i) {
+                        for (int gi = 0; gi < ngroups; gi++) {
+                            if (!groups[gi].promote) continue;
+                            opt_push_inst(&out, opt_make_inst(IR_COPY, groups[gi].phi_p,
+                                                              groups[gi].p_next, -1,
+                                                              0, 8, 1, 0, loc));
+                        }
+                    }
+                }
+
+                free(mem_to_use);
+                free(fn->insts.data);
+                fn->insts = out;
+                changed = 1;
+            }
+        }
+    }
+
+    free(in_loop);
+    free(inst_blk);
+    free(def_cnt);
+    free(udef);
+    free(is_const);
+    free(cval);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return changed;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pass C: opt_iv_widen_64                                            */
+/* Widen 32-bit no-wrap basic IVs to 64-bit to eliminate loop-inner   */
+/* IR_SEXT / IR_ZEXT when all uses of iv/next are widenable.          */
+/* ------------------------------------------------------------------ */
+static int opt_iv_widen_64(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
+
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    if (cfg.num < 2) { cfg_free(&cfg); return 0; }
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int *inst_blk = iv_build_inst_blk(fn, &cfg);
+    char *in_loop = xmalloc(cfg.num);
+
+    int changed = 0;
+    for (size_t latch = 0; latch < cfg.num && !changed; latch++) {
+        for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
+            int header = cfg.blocks[latch].succs[s];
+            if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
+            if (!domtree_dominates(&dt, header, (int)latch)) continue;
+            int pre = iv_find_natloop(&cfg, &dt, header, (int)latch, in_loop);
+            if (pre < 0) continue;
+
+            for (size_t lci = cfg.blocks[latch].start;
+                 lci < cfg.blocks[latch].end && !changed; lci++) {
+                IvLoopInfo biv;
+                if (!iv_analyze_biv(fn, &cfg, &dt, header, (int)latch, pre, in_loop,
+                                    def_cnt, udef, is_const, cval, inst_blk, lci, &biv))
+                    continue;
+                if (biv.w != 4 || !biv.no_wrap || !biv.has_exit_cmp) continue;
+
+                IROpcode want_ext = biv.uns ? IR_ZEXT : IR_SEXT;
+                int n_ext = 0;
+                int ok = 1;
+                /* Fast loop-local check: bail immediately if no SEXT/ZEXT of iv/next in loop. */
+                {
+                    int has_loop_ext = 0;
+                    for (size_t bi = 0; bi < cfg.num && !has_loop_ext; bi++) {
+                        if (!in_loop[bi]) continue;
+                        for (size_t i = cfg.blocks[bi].start; i < cfg.blocks[bi].end; i++) {
+                            const IRInst *in = &fn->insts.data[i];
+                            if (in->op == want_ext && in->width == 8 && in->imm == 4
+                                && (in->a == biv.iv || in->a == biv.next)) {
+                                has_loop_ext = 1;
+                                break;
+                            }
+                        }
+                    }
+                    if (!has_loop_ext) continue;
+                }
+
+                /* Verify every use of biv.iv and biv.next across the whole function. */
+                int need_preloop_subst = 0;
+                for (size_t i = 0; i < fn->insts.len && ok; i++) {
+                    if (i == biv.step_i || i == biv.latch_copy_i || i == biv.cmp_i)
+                        continue;
+                    const IRInst *in = &fn->insts.data[i];
+                    if (in->op == IR_DBG_VALUE) continue;
+                    int uses_iv = iv_ptr_uses(in, biv.iv);
+                    int uses_nxt = iv_ptr_uses(in, biv.next);
+                    if (!uses_iv && !uses_nxt) continue;
+
+                    if (in->op == want_ext && in->width == 8 && in->imm == 4
+                        && (in->a == biv.iv || in->a == biv.next)) {
+                        if (in_loop[inst_blk[i]]) n_ext++;
+                        continue;
+                    }
+                    /* Pre-loop uses of biv.iv (e.g. entry guard cmp(iv, bound) in
+                     * entry block dominating pre) can read init_v directly. */
+                    if (uses_iv && !uses_nxt && !in_loop[inst_blk[i]]
+                        && domtree_dominates(&dt, inst_blk[i], pre)
+                        && (biv.init_v >= 0 || biv.init_is_const)
+                        && in->op != IR_CALL && in->op != IR_ASM) {
+                        need_preloop_subst = 1;
+                        continue;
+                    }
+                    ok = 0;
+                }
+                if (!ok || n_ext == 0) continue;
+
+                /* Widen biv.iv and biv.next to 64-bit. */
+                opt_set_value_meta(fn, biv.iv, 8, biv.uns, 0);
+                opt_set_value_meta(fn, biv.next, 8, biv.uns, 0);
+
+                size_t pre_ins = iv_block_term_pos(fn, &cfg.blocks[pre]);
+                SourceLoc loc = fn->insts.data[biv.step_i].loc;
+                IRValue bound64 = -1;
+                IRValue init32_subst = biv.init_v;
+                IRInstArray out;
+                out.cap = fn->insts.len + 16;
+                out.len = 0;
+                out.data = xmalloc(out.cap * sizeof(IRInst));
+
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    if (j == biv.init_i) {
+                        IRInst ni = fn->insts.data[j];
+                        if (ni.op == IR_CONST) {
+                            if (need_preloop_subst) {
+                                init32_subst = fn->next_value_id++;
+                                opt_set_value_meta(fn, init32_subst, 4, biv.uns, 0);
+                                opt_push_inst(&out, opt_make_inst(IR_CONST, init32_subst, -1, -1,
+                                                                  ni.imm, 4, biv.uns, 0, ni.loc));
+                            }
+                            ni.imm = biv.uns ? (int64_t)(uint64_t)(uint32_t)ni.imm
+                                             : (int64_t)(int32_t)ni.imm;
+                            ni.width = 8;
+                            opt_push_inst(&out, ni);
+                        } else {
+                            IRValue init64 = fn->next_value_id++;
+                            opt_set_value_meta(fn, init64, 8, biv.uns, 0);
+                            opt_push_inst(&out, opt_make_inst(want_ext, init64, ni.a, -1,
+                                                              4, 8, biv.uns, 0, ni.loc));
+                            ni.a = init64;
+                            ni.width = 8;
+                            opt_push_inst(&out, ni);
+                        }
+                        continue;
+                    }
+                    if (j == pre_ins) {
+                        if (biv.bound_is_const) {
+                            int64_t bv = biv.uns ? (int64_t)(uint64_t)(uint32_t)biv.bound_imm
+                                                 : (int64_t)(int32_t)biv.bound_imm;
+                            bound64 = fn->next_value_id++;
+                            opt_set_value_meta(fn, bound64, 8, biv.uns, 0);
+                            opt_push_inst(&out, opt_make_inst(IR_CONST, bound64, -1, -1,
+                                                              bv, 8, biv.uns, 0, loc));
+                        } else {
+                            bound64 = fn->next_value_id++;
+                            opt_set_value_meta(fn, bound64, 8, biv.uns, 0);
+                            opt_push_inst(&out, opt_make_inst(want_ext, bound64, biv.bound, -1,
+                                                              4, 8, biv.uns, 0, loc));
+                        }
+                    }
+                    if (j == biv.step_i) {
+                        IRInst ns = fn->insts.data[j];
+                        int64_t raw_c = (ns.op == IR_SUB) ? -biv.step : biv.step;
+                        IRValue c64 = fn->next_value_id++;
+                        opt_set_value_meta(fn, c64, 8, biv.uns, 0);
+                        opt_push_inst(&out, opt_make_inst(IR_CONST, c64, -1, -1,
+                                                          raw_c, 8, biv.uns, 0, ns.loc));
+                        if (ns.a == biv.iv) ns.b = c64;
+                        else ns.a = c64;
+                        ns.width = 8;
+                        opt_push_inst(&out, ns);
+                        continue;
+                    }
+                    if (j == biv.latch_copy_i) {
+                        IRInst nc = fn->insts.data[j];
+                        nc.width = 8;
+                        opt_push_inst(&out, nc);
+                        continue;
+                    }
+                    if (j == biv.cmp_i) {
+                        IRInst ncmp = fn->insts.data[j];
+                        IRValue ca = o1_peel_copy(fn, ncmp.a, udef, def_cnt, nv, 4);
+                        if (ca == biv.iv || ca == biv.next) {
+                            ncmp.a = ca;
+                            ncmp.b = bound64;
+                        } else {
+                            ncmp.a = bound64;
+                            ncmp.b = o1_peel_copy(fn, ncmp.b, udef, def_cnt, nv, 4);
+                        }
+                        ncmp.width = 8;
+                        opt_push_inst(&out, ncmp);
+                        continue;
+                    }
+                    const IRInst *in = &fn->insts.data[j];
+                    if (in->op == want_ext && in->width == 8 && in->imm == 4
+                        && (in->a == biv.iv || in->a == biv.next)) {
+                        opt_push_inst(&out, opt_make_inst(IR_COPY, in->dst, in->a, -1,
+                                                          0, 8, biv.uns, 0, in->loc));
+                        continue;
+                    }
+                    IRInst cpj = fn->insts.data[j];
+                    if (need_preloop_subst && !in_loop[inst_blk[j]]
+                        && domtree_dominates(&dt, inst_blk[j], pre)
+                        && cpj.op != IR_DBG_VALUE) {
+                        if (cpj.op != IR_ADDR && cpj.a == biv.iv) cpj.a = init32_subst;
+                        if (cpj.op != IR_CBR && cpj.op != IR_CALL && cpj.op != IR_ASM
+                            && cpj.b == biv.iv) cpj.b = init32_subst;
+                        if ((cpj.op == IR_SELECT || cpj.op == IR_RETURN)
+                            && cpj.c == biv.iv) cpj.c = init32_subst;
+                    }
+                    opt_push_inst(&out, cpj);
+                }
+
+                free(fn->insts.data);
+                fn->insts = out;
+                changed = 1;
+            }
+        }
+    }
+
+    free(in_loop);
+    free(inst_blk);
+    free(def_cnt);
+    free(udef);
+    free(is_const);
+    free(cval);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return changed;
+}
+
 static int opt_iv_to_pointer(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
@@ -27250,6 +28884,7 @@ static int opt_iv_to_pointer(IRFunction *fn) {
         for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
             int header = cfg.blocks[latch].succs[s];
             if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
             if (!domtree_dominates(&dt, header, (int)latch)) continue;
             if (cfg.blocks[header].num_preds < 2) continue;
             int pre = -1;
@@ -27864,6 +29499,7 @@ static int opt_lftr_to_pointer(IRFunction *fn) {
         for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
             int header = cfg.blocks[latch].succs[s];
             if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
             if (!domtree_dominates(&dt, header, (int)latch)) continue;
             if (cfg.blocks[header].num_preds < 2) continue;
             int pre = -1;
@@ -28234,6 +29870,7 @@ static int opt_iv_peel_init_to_lea(IRFunction *fn) {
         for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
             int header = cfg.blocks[latch].succs[s];
             if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
             if (!domtree_dominates(&dt, header, (int)latch)) continue;
             if (cfg.blocks[header].num_preds < 2) continue;
             int pre = -1;
@@ -28376,6 +30013,7 @@ static int opt_lftr_to_secondary(IRFunction *fn) {
         for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
             int header = cfg.blocks[latch].succs[s];
             if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
             if (!domtree_dominates(&dt, header, (int)latch)) continue;
             if (cfg.blocks[header].num_preds < 2) continue;
             int pre = -1;
@@ -28774,6 +30412,7 @@ static int opt_iv_bias_mul_add_const(IRFunction *fn) {
         for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
             int header = cfg.blocks[latch].succs[s];
             if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
             if (!domtree_dominates(&dt, header, (int)latch)) continue;
             if (cfg.blocks[header].num_preds < 2) continue;
             int pre = -1;
@@ -29271,6 +30910,7 @@ static int opt_loop_guard_ne(IRFunction *fn) {
         for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
             int header = cfg.blocks[latch].succs[s];
             if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
             if (!domtree_dominates(&dt, header, (int)latch)) continue;
             if (cfg.blocks[header].num_preds < 2) continue;
             int pre = -1, n_out = 0;
@@ -30561,6 +32201,7 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
         for (size_t s = 0; s < cfg.blocks[latch].num_succs && !changed; s++) {
             int header = cfg.blocks[latch].succs[s];
             if (header < 0 || (size_t)header >= cfg.num) continue;
+            if (cfg.blocks[header].num_preds < 2) continue;
             if (!domtree_dominates(&dt, header, (int)latch)) continue;
             if (cfg.blocks[header].num_preds < 2) continue;
 
@@ -30952,6 +32593,16 @@ static int opt_gaddr_only_store_chain(const IRFunction *fn, const int *udef,
     return 1;
 }
 
+static int opt_fn_refs_global(const IRFunction *fn, const char *gname) {
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if ((in->op == IR_GADDR || in->op == IR_GADDR_TLS)
+            && in->call_name && strcmp(in->call_name, gname) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 static int opt_dse_unloaded_static(IRModule *ir) {
     if (!ir) return 0;
     int changed = 0;
@@ -30961,10 +32612,12 @@ static int opt_dse_unloaded_static(IRModule *ir) {
             continue;
         /* Skip if any function loads it or lets the address escape. */
         int ok = 1;
+        int any_ref = 0;
         for (size_t fi = 0; fi < ir->functions.len && ok; fi++) {
             IRFunction *fn = &ir->functions.data[fi];
             int nv = fn->next_value_id;
-            if (nv <= 0) continue;
+            if (nv <= 0 || !opt_fn_refs_global(fn, g->name)) continue;
+            any_ref = 1;
             int *def_cnt = xmalloc((size_t)nv * sizeof(int));
             int *udef = xmalloc((size_t)nv * sizeof(int));
             opt_build_def_counts(fn, def_cnt, udef, NULL, NULL);
@@ -30979,16 +32632,17 @@ static int opt_dse_unloaded_static(IRModule *ir) {
             }
             free(def_cnt); free(udef);
         }
-        if (!ok) continue;
+        if (!ok || !any_ref) continue;
         /* Delete STORE_PTRs to this never-loaded static:
          *  - any store inside a natural loop
-         *  - post-loop stores of a non-constant (gcc shrink_wrap `g=acc`)
+         *  - post-loop stores of a non-constant (gcc shrink_wrap g=acc)
          * Keep post-loop constant stores: move-loop-stores often leaves an
          * invariant STORE at the exit that should remain (store_motion). */
         for (size_t fi = 0; fi < ir->functions.len; fi++) {
             IRFunction *fn = &ir->functions.data[fi];
             int nv = fn->next_value_id;
-            if (nv <= 0 || fn->insts.len == 0) continue;
+            if (nv <= 0 || fn->insts.len == 0 || !opt_fn_refs_global(fn, g->name))
+                continue;
             int *def_cnt = xmalloc((size_t)nv * sizeof(int));
             int *udef = xmalloc((size_t)nv * sizeof(int));
             char *is_const = xmalloc((size_t)nv);
@@ -31000,29 +32654,37 @@ static int opt_dse_unloaded_static(IRModule *ir) {
             domtree_build_idom(&dt, &cfg);
             char *in_any_loop = xmalloc(cfg.num ? cfg.num : 1);
             memset(in_any_loop, 0, cfg.num ? cfg.num : 1);
+            char *inloop = xmalloc(cfg.num ? cfg.num : 1);
+            int *stk = xmalloc((cfg.num ? cfg.num : 1) * sizeof(int));
             for (size_t latch = 0; latch < cfg.num; latch++) {
                 for (size_t s = 0; s < cfg.blocks[latch].num_succs; s++) {
                     int header = cfg.blocks[latch].succs[s];
+                    if (header < 0 || (size_t)header >= cfg.num) continue;
                     if (!domtree_dominates(&dt, header, (int)latch)) continue;
+                    memset(inloop, 0, cfg.num);
+                    size_t sp = 0;
+                    inloop[header] = 1;
                     in_any_loop[header] = 1;
-                    in_any_loop[latch] = 1;
-                    int grew = 1;
-                    while (grew) {
-                        grew = 0;
-                        for (size_t x = 0; x < cfg.num; x++) {
-                            if (in_any_loop[x] || !domtree_dominates(&dt, header, (int)x))
-                                continue;
-                            for (size_t ps = 0; ps < cfg.blocks[x].num_succs; ps++) {
-                                if (in_any_loop[cfg.blocks[x].succs[ps]]) {
-                                    in_any_loop[x] = 1;
-                                    grew = 1;
-                                    break;
-                                }
-                            }
+                    if ((int)latch != header) {
+                        inloop[latch] = 1;
+                        in_any_loop[latch] = 1;
+                        stk[sp++] = (int)latch;
+                    }
+                    while (sp > 0) {
+                        int cur = stk[--sp];
+                        for (size_t pi = 0; pi < cfg.blocks[cur].num_preds; pi++) {
+                            int p = cfg.blocks[cur].preds[pi];
+                            if (p < 0 || (size_t)p >= cfg.num || inloop[p]) continue;
+                            if (!domtree_dominates(&dt, header, p)) continue;
+                            inloop[p] = 1;
+                            in_any_loop[p] = 1;
+                            stk[sp++] = p;
                         }
                     }
                 }
             }
+            free(inloop);
+            free(stk);
             int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
             for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
             for (size_t b = 0; b < cfg.num; b++)
@@ -33439,53 +35101,111 @@ static void ipap_loop_depths(const CFG *cfg, const DomTree *dt, int *depth) {
     free(stack);
 }
 
+typedef struct {
+    int has_cfg;
+    CFG cfg;
+    DomTree dt;
+    int *depth;
+    int has_bp;
+    int bp_epoch;
+    BranchProfile bp;
+} IpaFnCache;
+
+typedef struct {
+    int caller_fi;
+    int blk;
+} IpaCallSite;
+
+typedef struct {
+    IpaCallSite *data;
+    size_t len;
+    size_t cap;
+} IpaSiteList;
+
+static void ipap_ensure_cfg(IpaFnCache *c, const IRFunction *fn) {
+    if (c->has_cfg) return;
+    cfg_build(&c->cfg, &fn->insts);
+    domtree_build_idom(&c->dt, &c->cfg);
+    c->depth = xmalloc((c->cfg.num ? c->cfg.num : 1) * sizeof(int));
+    ipap_loop_depths(&c->cfg, &c->dt, c->depth);
+    c->has_cfg = 1;
+}
+
+static void ipap_ensure_bp(IpaFnCache *c, const IRFunction *fn, int cold_epoch) {
+    ipap_ensure_cfg(c, fn);
+    if (c->has_bp && c->bp_epoch == cold_epoch) return;
+    if (c->has_bp) branch_profile_free(&c->bp);
+    branch_profile_compute(&c->bp, &c->cfg, fn);
+    c->has_bp = 1;
+    c->bp_epoch = cold_epoch;
+}
+
+static int ipap_site_is_cold_blk(int caller_freq, const BranchProfile *bp, int b) {
+    if (caller_freq == IPA_FREQ_COLD) return 1;
+    if (b < 0 || !bp->block_freq) return 0;
+    int f = bp->block_freq[b];
+    if (caller_freq == IPA_FREQ_ONCE
+        && (int64_t)f * 3 < (int64_t)BR_PROB_BASE * 2)
+        return 1;
+    if ((int64_t)f * 1000 < (int64_t)BR_PROB_BASE) return 1;
+    return 0;
+}
+
+static int ipap_fn_has_cold_or_noret_call(const IRModule *ir, const IRFunction *fn) {
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_CALL || in->call_callee >= 0 || !in->call_name)
+            continue;
+        if (ipap_builtin_noreturn(in->call_name)) return 1;
+        if (ipap_name_in(ir->noreturn_attr_names,
+                         ir->n_noreturn_attr_names, in->call_name))
+            return 1;
+        if (ipap_call_is_cold_target(ir, in)) {
+            int k = ipap_find(in->call_name);
+            if (k < 0) return 1;
+            int fi = ipap_fn_index(ir, in->call_name);
+            if (fi >= 0 && ir->functions.data[fi].is_noreturn) return 1;
+        }
+    }
+    return 0;
+}
+
 /* Body analysis: every path from entry to a return executes a cold (or
  * noreturn) call, and the function contains no hot loop. */
-static int ipap_body_all_paths_cold(const IRModule *ir, const IRFunction *fn) {
+static int ipap_body_all_paths_cold_cached(const IRModule *ir, const IRFunction *fn,
+                                           IpaFnCache *c, int cold_epoch) {
     if (fn->insts.len == 0) return 0;
-    CFG cfg;
-    cfg_build(&cfg, &fn->insts);
-    size_t n = cfg.num;
-    if (n == 0) { cfg_free(&cfg); return 0; }
-    DomTree dt;
-    domtree_build_idom(&dt, &cfg);
-    int *depth = xmalloc(n * sizeof(int));
-    ipap_loop_depths(&cfg, &dt, depth);
-    BranchProfile bp;
-    branch_profile_compute(&bp, &cfg, fn);
+    if (!ipap_fn_has_cold_or_noret_call(ir, fn)) return 0;
+    ipap_ensure_bp(c, fn, cold_epoch);
+    size_t n = c->cfg.num;
+    if (n == 0) return 0;
     int hot_loop = 0;
     int saw_cold = 0;
     char *mark = xmalloc(n);
     for (size_t b = 0; b < n; b++) {
-        /* Only calls that do not return (noreturn) terminate the path;
-         * a returning cold callee on a normal path says nothing about
-         * how often this function runs (that is decided by callers). */
-        mark[b] = (char)ipap_block_has_cold_or_noreturn(ir, fn, &cfg.blocks[b], 2);
+        mark[b] = (char)ipap_block_has_cold_or_noreturn(ir, fn, &c->cfg.blocks[b], 2);
         if (mark[b]) saw_cold = 1;
-        if (depth[b] > 0 && bp.block_freq && bp.block_freq[b] >= BR_PROB_BASE)
+        if (c->depth[b] > 0 && c->bp.block_freq && c->bp.block_freq[b] >= BR_PROB_BASE)
             hot_loop = 1;
     }
     int all_cold = 0;
     if (saw_cold && !hot_loop) {
-        /* Forward walk from entry; blocks with a cold/noreturn call are
-         * cut (paths through them have executed the cold call). */
         char *vis = xmalloc(n);
         memset(vis, 0, n);
         int *st = xmalloc(n * sizeof(int));
         size_t sp = 0;
         int reached_return = 0;
-        if (cfg.entry >= 0 && (size_t)cfg.entry < n) {
-            vis[cfg.entry] = 1;
-            st[sp++] = cfg.entry;
+        if (c->cfg.entry >= 0 && (size_t)c->cfg.entry < n) {
+            vis[c->cfg.entry] = 1;
+            st[sp++] = c->cfg.entry;
         }
         while (sp > 0) {
             int b = st[--sp];
-            const CFGBlock *bb = &cfg.blocks[b];
+            const CFGBlock *bb = &c->cfg.blocks[b];
             if (mark[b]) continue;
             int ends_ret = bb->end > bb->start && bb->end <= fn->insts.len
                 && fn->insts.data[bb->end - 1].op == IR_RETURN;
             if (ends_ret || bb->num_succs == 0) {
-                /* normal exit without a cold call */
                 reached_return = 1;
                 continue;
             }
@@ -33501,10 +35221,6 @@ static int ipap_body_all_paths_cold(const IRModule *ir, const IRFunction *fn) {
         free(st);
     }
     free(mark);
-    free(depth);
-    branch_profile_free(&bp);
-    domtree_free(&dt);
-    cfg_free(&cfg);
     return all_cold;
 }
 
@@ -33631,88 +35347,124 @@ static void ipa_profile_module(IRModule *ir) {
     for (size_t i = 0; i < g_ipap_n; i++)
         if (g_ipap[i].addr_taken) g_ipap[i].local = 0;
 
+    /* Build fast lookup tables, per-function CFG/BP cache, and direct
+     * call-site lists once so fixed-point iteration stays linear in edges. */
+    int *node_fn = xmalloc((g_ipap_n ? g_ipap_n : 1) * sizeof(int));
+    int *fn_node = xmalloc((nf ? nf : 1) * sizeof(int));
+    for (size_t ci = 0; ci < g_ipap_n; ci++) node_fn[ci] = -1;
+    for (size_t fi = 0; fi < nf; fi++) {
+        fn_node[fi] = ir->functions.data[fi].name
+            ? ipap_find(ir->functions.data[fi].name) : -1;
+        if (fn_node[fi] >= 0 && node_fn[fn_node[fi]] < 0)
+            node_fn[fn_node[fi]] = (int)fi;
+    }
+
+    IpaFnCache *cache = xmalloc((nf ? nf : 1) * sizeof(IpaFnCache));
+    memset(cache, 0, (nf ? nf : 1) * sizeof(IpaFnCache));
+    IpaSiteList *sites = xmalloc((g_ipap_n ? g_ipap_n : 1) * sizeof(IpaSiteList));
+    memset(sites, 0, (g_ipap_n ? g_ipap_n : 1) * sizeof(IpaSiteList));
+
+    for (size_t fj = 0; fj < nf; fj++) {
+        const IRFunction *caller = &ir->functions.data[fj];
+        int any_local_call = 0;
+        for (size_t ii = 0; ii < caller->insts.len; ii++) {
+            const IRInst *in = &caller->insts.data[ii];
+            if (in->op != IR_CALL || in->call_callee >= 0 || !in->call_name)
+                continue;
+            int ck = ipap_find(in->call_name);
+            if (ck >= 0 && g_ipap[ck].local && node_fn[ck] != (int)fj) {
+                any_local_call = 1;
+                break;
+            }
+        }
+        if (!any_local_call) continue;
+        ipap_ensure_cfg(&cache[fj], caller);
+        const CFG *cfg = &cache[fj].cfg;
+        for (size_t b = 0; b < cfg->num; b++) {
+            size_t bs = cfg->blocks[b].start;
+            size_t be = cfg->blocks[b].end;
+            if (be > caller->insts.len) be = caller->insts.len;
+            for (size_t ii = bs; ii < be; ii++) {
+                const IRInst *in = &caller->insts.data[ii];
+                if (in->op != IR_CALL || in->call_callee >= 0 || !in->call_name)
+                    continue;
+                int ck = ipap_find(in->call_name);
+                if (ck < 0 || !g_ipap[ck].local || node_fn[ck] == (int)fj)
+                    continue;
+                IpaSiteList *sl = &sites[ck];
+                if (sl->len == sl->cap) {
+                    sl->cap = sl->cap ? sl->cap * 2 : 8;
+                    sl->data = xrealloc(sl->data, sl->cap * sizeof(IpaCallSite));
+                }
+                sl->data[sl->len].caller_fi = (int)fj;
+                sl->data[sl->len].blk = (int)b;
+                sl->len++;
+            }
+        }
+    }
+
     /* Iterate body-based and call-graph inference to a fixed point. */
     int changed = 1;
     int rounds = 0;
+    int cold_epoch = 0;
     while (changed && rounds < 64) {
         changed = 0;
         rounds++;
         for (size_t ci = 0; ci < g_ipap_n; ci++) {
             IpaProfNode *nd = &g_ipap[ci];
             if (nd->explicit_cold || nd->explicit_hot) continue;
-            int fi = ipap_fn_index(ir, nd->name);
+            int fi = node_fn[ci];
             if (fi < 0) continue;
             if (nd->freq != IPA_FREQ_COLD && nd->freq != IPA_FREQ_ONCE
-                && ipap_body_all_paths_cold(ir, &ir->functions.data[fi])) {
+                && ipap_body_all_paths_cold_cached(ir, &ir->functions.data[fi],
+                                                   &cache[fi], cold_epoch)) {
                 nd->freq = IPA_FREQ_COLD;
+                cold_epoch++;
                 changed = 1;
                 continue;
             }
             if (!nd->local) continue;
             int maybe_cold = 1, maybe_once = 1, nsites = 0;
             int any_hot_site = 0;
-            for (size_t fj = 0; fj < nf; fj++) {
+            IpaSiteList *sl = &sites[ci];
+            for (size_t si = 0; si < sl->len; si++) {
+                int fj = sl->data[si].caller_fi;
+                int b = sl->data[si].blk;
                 const IRFunction *caller = &ir->functions.data[fj];
-                int has_call = 0;
-                for (size_t ii = 0; ii < caller->insts.len; ii++) {
-                    const IRInst *in = &caller->insts.data[ii];
-                    if (in->op == IR_CALL && in->call_callee < 0 && in->call_name
-                        && strcmp(in->call_name, nd->name) == 0) { has_call = 1; break; }
-                }
-                if (!has_call) continue;
-                if ((int)fj == fi) continue; /* self recursion: not an external source */
-                int ck = caller->name ? ipap_find(caller->name) : -1;
+                int ck = fn_node[fj];
                 int cfreq = ck >= 0 ? g_ipap[ck].freq : IPA_FREQ_NORMAL;
-                CFG cfg;
-                cfg_build(&cfg, &caller->insts);
-                DomTree dt;
-                domtree_build_idom(&dt, &cfg);
-                int *depth = xmalloc((cfg.num ? cfg.num : 1) * sizeof(int));
-                ipap_loop_depths(&cfg, &dt, depth);
-                BranchProfile bp;
-                branch_profile_compute(&bp, &cfg, caller);
-                for (size_t ii = 0; ii < caller->insts.len; ii++) {
-                    const IRInst *in = &caller->insts.data[ii];
-                    if (in->op != IR_CALL || in->call_callee >= 0 || !in->call_name)
-                        continue;
-                    if (strcmp(in->call_name, nd->name) != 0) continue;
-                    nsites++;
-                    int b = ipap_block_of_inst(&cfg, ii);
-                    int in_loop = (b >= 0 && depth[b] > 0);
-                    int site_cold = ipap_site_is_cold(cfreq, &cfg, &bp, ii);
-                    if (cfreq == IPA_FREQ_COLD) {
-                        maybe_once = 0;
-                    } else if (cfreq == IPA_FREQ_ONCE) {
-                        maybe_cold = 0;
-                        if (in_loop) maybe_once = 0;
-                    } else {
-                        if (!site_cold) maybe_cold = 0;
-                        maybe_once = 0;
-                    }
-                    if (cfreq != IPA_FREQ_COLD && b >= 0 && bp.block_freq
-                        && (depth[b] >= 2
-                            || (depth[b] >= 1 && bp.block_freq[b] >= BR_PROB_BASE)
-                            || bp.block_freq[b] >= 2 * BR_PROB_BASE))
-                        any_hot_site = 1;
+                ipap_ensure_bp(&cache[fj], caller, cold_epoch);
+                nsites++;
+                int in_loop = (b >= 0 && (size_t)b < cache[fj].cfg.num
+                               && cache[fj].depth[b] > 0);
+                int site_cold = ipap_site_is_cold_blk(cfreq, &cache[fj].bp, b);
+                if (cfreq == IPA_FREQ_COLD) {
+                    maybe_once = 0;
+                } else if (cfreq == IPA_FREQ_ONCE) {
+                    maybe_cold = 0;
+                    if (in_loop) maybe_once = 0;
+                } else {
+                    if (!site_cold) maybe_cold = 0;
+                    maybe_once = 0;
                 }
-                branch_profile_free(&bp);
-                free(depth);
-                domtree_free(&dt);
-                cfg_free(&cfg);
+                if (cfreq != IPA_FREQ_COLD && b >= 0
+                    && (size_t)b < cache[fj].cfg.num && cache[fj].bp.block_freq
+                    && (cache[fj].depth[b] >= 2
+                        || (cache[fj].depth[b] >= 1
+                            && cache[fj].bp.block_freq[b] >= BR_PROB_BASE)
+                        || cache[fj].bp.block_freq[b] >= 2 * BR_PROB_BASE))
+                    any_hot_site = 1;
             }
             if (nsites == 0) {
-                /* No direct call sites in this TU (possibly fully inlined
-                 * or unreferenced): no evidence either way. */
                 maybe_cold = 0;
                 maybe_once = 0;
             }
             if (maybe_cold && nd->freq != IPA_FREQ_COLD) {
                 nd->freq = IPA_FREQ_COLD;
+                cold_epoch++;
                 changed = 1;
             } else if (!maybe_cold && nd->freq == IPA_FREQ_COLD) {
-                /* Frequencies only move monotonically here; a cold
-                 * inference from an earlier round stays unless a site
-                 * is non-cold, which cannot appear later. */
+                /* Frequencies only move monotonically here. */
             } else if (!maybe_cold && any_hot_site && nd->freq != IPA_FREQ_HOT) {
                 nd->freq = IPA_FREQ_HOT;
                 changed = 1;
@@ -33722,6 +35474,20 @@ static void ipa_profile_module(IRModule *ir) {
             }
         }
     }
+
+    for (size_t fi = 0; fi < nf; fi++) {
+        if (cache[fi].has_bp) branch_profile_free(&cache[fi].bp);
+        if (cache[fi].has_cfg) {
+            free(cache[fi].depth);
+            domtree_free(&cache[fi].dt);
+            cfg_free(&cache[fi].cfg);
+        }
+    }
+    for (size_t ci = 0; ci < g_ipap_n; ci++) free(sites[ci].data);
+    free(sites);
+    free(cache);
+    free(node_fn);
+    free(fn_node);
 
     for (size_t i = 0; i < nf; i++) {
         IRFunction *fn = &ir->functions.data[i];
@@ -33926,7 +35692,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
          * then rotate loops to bottom-tested form for 1 branch/iteration. */
         /* One loop per call.  A function can have several multiplied IVs
          * (init loops plus the hot loop); keep going until they are gone. */
-        if (has_loop) {
+        if (has_loop && opt_ivopts_enabled()) {
             int sr_did = 0;
             for (int sr = 0; sr < 12 && opt_iv_sr(fn); sr++) {
                 scalar_opt_o1(fn);
@@ -34092,43 +35858,62 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_ivcanon(fn))
             scalar_opt_o1(fn);
-        /* gcc -O1 keeps the trip IV at 0..N and folds `acc + (i+C)` into
-         * `lea C(%acc,%i,1)`.  Skip IV bias that rewrites init/bound by +C. */
-        for (int ivp = 0; ivp < 6 && has_loop && opt_ivopts(fn); ivp++)
-            scalar_opt_o1(fn);
-        if (has_loop && opt_iv_bias_mul_add_const(fn))
-            scalar_opt_o1(fn);
-        if (has_loop && opt_iv_bias(fn))
-            scalar_opt_o1(fn);
-        if (has_loop && opt_lftr(fn))
-            scalar_opt_o1(fn);
-        /* Canonical guard+NE latch (gcc ivcanon/branch-count-reg shape)
-         * for step-1 counted loops LFTR leaves as cmp/jl. */
-        for (int gne = 0; gne < 4 && has_loop && opt_loop_guard_ne(fn); gne++)
-            scalar_opt_o1(fn);
-        if (has_loop && opt_iv_absorb_offset(fn))
-            scalar_opt_o1(fn);
-        if (has_loop) {
+        if (has_loop && opt_ivopts_enabled()) {
+            /* General -fivopts: hoist loop-invariant row bases out of 2D/ND
+             * indexing, promote affine pointer IVs with candidate sharing and
+             * symbolic/constant LFTR, and widen no-wrap 32-bit IVs to 64-bit. */
+            int rb_did = 0;
+            for (int rb = 0; rb < 6 && opt_iv_hoist_row_base(fn); rb++) {
+                scalar_opt_o1(fn);
+                rb_did = 1;
+            }
+            if (rb_did) {
+                opt_gvn(fn);
+                scalar_opt_o1(fn);
+            }
+            for (int af = 0; af < 4 && opt_affine_ivopts(fn); af++)
+                scalar_opt_o1(fn);
+            for (int iw = 0; iw < 4 && opt_iv_widen_64(fn); iw++)
+                scalar_opt_o1(fn);
+
+            /* gcc -O1 keeps the trip IV at 0..N and folds `acc + (i+C)` into
+             * `lea C(%acc,%i,1)`.  Skip IV bias that rewrites init/bound by +C. */
+            for (int ivp = 0; ivp < 6 && opt_ivopts(fn); ivp++)
+                scalar_opt_o1(fn);
+            if (opt_iv_bias_mul_add_const(fn))
+                scalar_opt_o1(fn);
+            if (opt_iv_bias(fn))
+                scalar_opt_o1(fn);
+            if (opt_lftr(fn))
+                scalar_opt_o1(fn);
+            /* Canonical guard+NE latch (gcc ivcanon/branch-count-reg shape)
+             * for step-1 counted loops LFTR leaves as cmp/jl. */
+            for (int gne = 0; gne < 4 && opt_loop_guard_ne(fn); gne++)
+                scalar_opt_o1(fn);
+            if (opt_iv_absorb_offset(fn))
+                scalar_opt_o1(fn);
             for (int pi = 0; pi < 4 && opt_iv_to_pointer(fn); pi++)
                 scalar_opt_o1(fn);
-        }
-        /* Promote secondary IV to the trip test before countdown rewrites
-         * the step-1 primary into sub/jne (allocation_dce/gvn gcc shape). */
-        if (has_loop && opt_lftr_to_secondary(fn))
-            scalar_opt_o1(fn);
-        if (has_loop && opt_iv_peel_init_to_lea(fn))
-            scalar_opt_o1(fn);
-        if (has_loop && opt_empty_loop_countdown(fn))
-            scalar_opt_o1(fn);
-        /* Multiple loops in one function each need a turn: a prior sibling
-         * may still carry a real index trip test that LFTR rewrites first. */
-        for (int lp = 0; lp < 4 && has_loop && opt_lftr_to_pointer(fn); lp++) {
-            scalar_opt_o1(fn);
-            if (opt_skip_known_trip(fn))
+            /* Promote secondary IV to the trip test before countdown rewrites
+             * the step-1 primary into sub/jne (allocation_dce/gvn gcc shape). */
+            if (opt_lftr_to_secondary(fn))
+                scalar_opt_o1(fn);
+            if (opt_iv_peel_init_to_lea(fn))
                 scalar_opt_o1(fn);
         }
-        if (has_loop && opt_end_add_use_ptr_iv(fn))
+        if (has_loop && opt_empty_loop_countdown(fn))
             scalar_opt_o1(fn);
+        if (has_loop && opt_ivopts_enabled()) {
+            /* Multiple loops in one function each need a turn: a prior sibling
+             * may still carry a real index trip test that LFTR rewrites first. */
+            for (int lp = 0; lp < 4 && opt_lftr_to_pointer(fn); lp++) {
+                scalar_opt_o1(fn);
+                if (opt_skip_known_trip(fn))
+                    scalar_opt_o1(fn);
+            }
+            if (opt_end_add_use_ptr_iv(fn))
+                scalar_opt_o1(fn);
+        }
         if (has_loop && opt_branch_count_reg_enabled()) {
             for (int bcr = 0; bcr < 8 && opt_branch_count_reg(fn); bcr++)
                 scalar_opt_o1(fn);
@@ -34141,8 +35926,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_form_xor_ab_sum(fn))
             scalar_opt_o1(fn);
         /* Expand each lea-friendly secondary (i*3 and i*5) to path MUL/lea. */
-        for (int ex = 0; ex < 4 && has_loop && opt_iv_expand_lea_sr(fn); ex++)
-            scalar_opt_o1(fn);
+        if (opt_ivopts_enabled()) {
+            for (int ex = 0; ex < 4 && has_loop && opt_iv_expand_lea_sr(fn); ex++)
+                scalar_opt_o1(fn);
+        }
         /* No late skip_known_trip re-run here: after unrolling/LFTR the
          * EQ/NE guard proof can fire on a remainder-loop header whose
          * stepped-IV scan only sees the local block (opt_fre -O2 lost
@@ -34216,7 +36003,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         } else if (opt_slsr(fn)) {
             scalar_opt_o1(fn);
         }
-        if (has_loop) {
+        if (has_loop && opt_ivopts_enabled()) {
             for (int ivp = 0; ivp < 4 && opt_ivopts(fn); ivp++)
                 scalar_opt_o1(fn);
             if (opt_iv_expand_lea_sr(fn))

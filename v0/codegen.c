@@ -1371,6 +1371,12 @@ void opt_set_if_conversion2(int mode);
 int opt_if_conversion2_enabled(void);
 void opt_set_fold_mem_offsets(int mode);
 int opt_fold_mem_offsets_enabled(void);
+void opt_set_wrapv(int on);
+int opt_wrapv_enabled(void);
+void opt_set_aggressive_loop_optimizations(int mode);
+int opt_aggressive_loop_optimizations_enabled(void);
+void opt_set_ivopts(int mode);
+int opt_ivopts_enabled(void);
 void opt_set_split_wide_types(int mode);
 int opt_split_wide_types_enabled(void);
 int ipa_profile_is_cold(const char *name);
@@ -16030,6 +16036,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             const IRInst *al = &fn->insts.data[aj];
             if (al->dst < 0 || al->dst >= nvals_f || !needed[al->dst]) continue;
             if (al->width != ld->width) continue;
+            if (alu_ld_at[aj] >= 0) continue;
             int is_fp_ld = value_is_float_class(fn, ld->dst);
             if (is_fp_ld) {
                 if (mid >= 0) continue;

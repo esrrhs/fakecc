@@ -5216,6 +5216,140 @@ static void test_opt_o1_alu_cbr_spilled_add_survives_call(void) {
 #endif
 }
 
+static void test_opt_o1_aggressive_loop_optimizations_flags_and_safety(void) {
+#if defined(__linux__) && defined(__x86_64__)
+    const char *src =
+        "package main;\n"
+        "int sum_i32(int *a, int n) {\n"
+        "    int s = 0;\n"
+        "    for (int i = 0; i < n; i++) s += a[i];\n"
+        "    return s;\n"
+        "}\n"
+        "int wrap_cnt(int start) {\n"
+        "    int c = 0;\n"
+        "    for (int i = start; i != start - 1; i++) {\n"
+        "        c++;\n"
+        "        if (c >= 4) break;\n"
+        "    }\n"
+        "    return c;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    int a[8];\n"
+        "    for (int i = 0; i < 8; i++) a[i] = i + 1;\n"
+        "    if (sum_i32(a, 8) != 36) return 1;\n"
+        "    if (sum_i32(a, 0) != 0) return 2;\n"
+        "    if (wrap_cnt(2147483646) != 4) return 3;\n"
+        "    return 0;\n"
+        "}\n";
+    opt_set_wrapv(0);
+    opt_set_aggressive_loop_optimizations(1);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_aggressive_loop_optimizations(0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_aggressive_loop_optimizations(-1);
+    opt_set_wrapv(1);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_wrapv(0);
+#endif
+}
+
+static void test_opt_o1_ivopts_affine_ptr_and_sharing(void) {
+#if defined(__linux__) && defined(__x86_64__)
+    const char *src =
+        "package main;\n"
+        "typedef struct { int a; int b; int c; } Triple;\n"
+        "int sum_triples(const Triple *t, int n) {\n"
+        "    int s = 0;\n"
+        "    for (int i = 0; i < n; i++) s += t[i].a + t[i].b * 2 + t[i].c * 3;\n"
+        "    return s;\n"
+        "}\n"
+        "int dot_strided(const int *x, const int *y, int n, int sx, int sy) {\n"
+        "    int s = 0;\n"
+        "    for (int i = 0; i < n; i++) s += x[i * sx] * y[i * sy];\n"
+        "    return s;\n"
+        "}\n"
+        "int sum_row(const int *m, int row, int cols) {\n"
+        "    int s = 0;\n"
+        "    for (int j = 0; j < cols; j++) s += m[row * cols + j];\n"
+        "    return s;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    Triple t[6];\n"
+        "    for (int i = 0; i < 6; i++) { t[i].a = i; t[i].b = i + 1; t[i].c = i + 2; }\n"
+        "    if (sum_triples(t, 6) != 138) return 1;\n"
+        "    int x[12], y[18];\n"
+        "    for (int i = 0; i < 12; i++) x[i] = i + 1;\n"
+        "    for (int i = 0; i < 18; i++) y[i] = i + 2;\n"
+        "    if (dot_strided(x, y, 6, 2, 3) != 447) return 2;\n"
+        "    if (sum_row(x, 2, 4) != 42) return 3;\n"
+        "    return 0;\n"
+        "}\n";
+    opt_set_ivopts(1);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_ivopts(0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_ivopts(-1);
+#endif
+}
+
+static void test_opt_o1_ivopts_widen_and_arm64(void) {
+#if defined(__linux__) && defined(__x86_64__)
+    const char *src =
+        "package main;\n"
+        "long sum_widen(const int *a, const int *b, int n) {\n"
+        "    long s = 0;\n"
+        "    for (int i = 0; i < n; i++) s += (long)a[i] + (long)b[i];\n"
+        "    return s;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    int a[8], b[8];\n"
+        "    for (int i = 0; i < 8; i++) { a[i] = i * 3; b[i] = i * 5 + 1; }\n"
+        "    if (sum_widen(a, b, 8) != 232) return 1;\n"
+        "    return 0;\n"
+        "}\n";
+    opt_set_ivopts(1);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_ivopts(0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_ivopts(-1);
+#endif
+}
+
+static void test_opt_o1_ivopts_store_iv_value_not_killed(void) {
+#if defined(__linux__) && defined(__x86_64__)
+    const char *src =
+        "package main;\n"
+        "void init_maps(int *vmap, int *omap, int nv) {\n"
+        "    for (int v = 0; v < nv; v++) { vmap[v] = v; omap[v] = v; }\n"
+        "}\n"
+        "void init_i64(long *out, int nv) {\n"
+        "    for (int v = 0; v < nv; v++) { out[v] = (long)v; }\n"
+        "}\n"
+        "void init_strided(int *arr, int n, int stride) {\n"
+        "    for (int i = 0; i < n; i++) { arr[i * stride] = i; }\n"
+        "}\n"
+        "int main(void) {\n"
+        "    int vm[16], om[16], st[48];\n"
+        "    long lout[16];\n"
+        "    for (int i = 0; i < 48; i++) st[i] = -1;\n"
+        "    init_maps(vm, om, 16);\n"
+        "    init_i64(lout, 16);\n"
+        "    init_strided(st, 16, 3);\n"
+        "    for (int i = 0; i < 16; i++) {\n"
+        "        if (vm[i] != i || om[i] != i) return 1;\n"
+        "        if (lout[i] != (long)i) return 2;\n"
+        "        if (st[i * 3] != i) return 3;\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n";
+    opt_set_ivopts(1);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_ivopts(0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_ivopts(-1);
+#endif
+}
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -5294,5 +5428,9 @@ int main(void) {
     test_opt_o1_shrink_wrap_separate_arm64();
     test_opt_o1_shrink_wrap_separate_empty_frame_no_redzone();
     test_opt_o1_alu_cbr_spilled_add_survives_call();
+    test_opt_o1_aggressive_loop_optimizations_flags_and_safety();
+    test_opt_o1_ivopts_affine_ptr_and_sharing();
+    test_opt_o1_ivopts_widen_and_arm64();
+    test_opt_o1_ivopts_store_iv_value_not_killed();
     return t_finalize();
 }

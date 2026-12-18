@@ -1,4 +1,5 @@
 #include "fakecc/scev.h"
+#include "fakecc/opt.h"
 #include "fakecc/cfg.h"
 #include "fakecc/domtree.h"
 #include "fakecc/common.h"
@@ -1193,11 +1194,20 @@ static int scev_compute_niter(ScevCtx *ctx, ScevNiter *out) {
         return 0;
     }
 
+    /* With -faggressive-loop-optimizations (and without -fwrapv), C signed
+     * integer overflow on the loop IV update is UB, so a signed IV with a
+     * non-constant symbolic bound cannot wrap past INT_MAX/INT_MIN on the
+     * latch increment.  Constant bounds still use exact headroom checks so
+     * guaranteed-overflowing bounds like i <= INT_MAX are not folded. */
+    int agg_nsw = (!cmp_uns && !lhs->is_unsigned && (cmp_w == 4 || cmp_w == 8)
+                   && rhs->kind != SCEV_CONST
+                   && opt_aggressive_loop_optimizations_enabled());
+
     /* ---- Case 3: LT (s > 0) ---- */
     if (cont_op == IR_LT) {
         if (s <= 0) return 0;
         uint64_t abs_s = (uint64_t)s;
-        if (abs_s > 1
+        if (abs_s > 1 && !agg_nsw
             && !scev_bound_has_headroom(ctx, rhs, cmp_w, cmp_uns,
                                         abs_s - 1, 1))
             return 0;
@@ -1235,7 +1245,7 @@ static int scev_compute_niter(ScevCtx *ctx, ScevNiter *out) {
     if (cont_op == IR_LE) {
         if (s <= 0) return 0;
         uint64_t abs_s = (uint64_t)s;
-        if (!scev_bound_has_headroom(ctx, rhs, cmp_w, cmp_uns, abs_s, 1))
+        if (!agg_nsw && !scev_bound_has_headroom(ctx, rhs, cmp_w, cmp_uns, abs_s, 1))
             return 0;
         if (both_const) {
             int cond = cmp_uns ? (bu <= ru) : (bs <= rs);
@@ -1264,7 +1274,7 @@ static int scev_compute_niter(ScevCtx *ctx, ScevNiter *out) {
     if (cont_op == IR_GT) {
         if (s >= 0) return 0;
         uint64_t abs_s = (uint64_t)(-s);
-        if (abs_s > 1
+        if (abs_s > 1 && !agg_nsw
             && !scev_bound_has_headroom(ctx, rhs, cmp_w, cmp_uns,
                                         abs_s - 1, 0))
             return 0;
@@ -1302,7 +1312,7 @@ static int scev_compute_niter(ScevCtx *ctx, ScevNiter *out) {
     if (cont_op == IR_GE) {
         if (s >= 0) return 0;
         uint64_t abs_s = (uint64_t)(-s);
-        if (!scev_bound_has_headroom(ctx, rhs, cmp_w, cmp_uns, abs_s, 0))
+        if (!agg_nsw && !scev_bound_has_headroom(ctx, rhs, cmp_w, cmp_uns, abs_s, 0))
             return 0;
         if (both_const) {
             int cond = cmp_uns ? (bu >= ru) : (bs >= rs);
