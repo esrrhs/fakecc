@@ -6310,6 +6310,235 @@ static void test_opt_o1_schedule_fusion_x64_and_arm64(void) {
     T_ASSERT_EQ_INT(xon.n_bytes, xoff.n_bytes);
 }
 
+static void test_opt_o1_pass_flags_table_and_behavior(void) {
+    /* 1. Verify every table-driven pass flag:
+     *    - default off at -O0, default on at -O1
+     *    - -fno-<name> forces off even at -O1
+     *    - -f<name> forces on even at -O0
+     *    - reset (-1) restores default */
+    for (int i = 0; i < OPT_PF_COUNT; i++) {
+        OptPassFlag f = (OptPassFlag)i;
+        const char *name = opt_pass_flag_name(f);
+        T_ASSERT(name != NULL && name[0] != '\0');
+
+        opt_set_pass_flag(f, -1);
+        opt_set_level(0);
+        T_ASSERT_EQ_INT(opt_pass_flag_enabled(f), 0);
+        opt_set_level(1);
+        T_ASSERT_EQ_INT(opt_pass_flag_enabled(f), 1);
+
+        char buf[96];
+        snprintf(buf, sizeof(buf), "-fno-%s", name);
+        T_ASSERT_EQ_INT(opt_parse_pass_flag(buf), 1);
+        opt_set_level(1);
+        T_ASSERT_EQ_INT(opt_pass_flag_enabled(f), 0);
+
+        snprintf(buf, sizeof(buf), "-f%s", name);
+        T_ASSERT_EQ_INT(opt_parse_pass_flag(buf), 1);
+        opt_set_level(0);
+        T_ASSERT_EQ_INT(opt_pass_flag_enabled(f), 1);
+
+        opt_set_pass_flag(f, -1);
+    }
+    T_ASSERT_EQ_INT(opt_parse_pass_flag("-fnonexistent-gcc-pass-xyz"), 0);
+    T_ASSERT_EQ_INT(opt_parse_pass_flag("-fno-nonexistent-gcc-pass-xyz"), 0);
+    T_ASSERT_EQ_INT(opt_parse_pass_flag("-O1"), 0);
+
+    /* 2. Behavioral contrast: -fno-tree-sra vs -ftree-sra */
+    {
+        const char *src =
+            "package main;\n"
+            "struct Pair { int a; int b; };\n"
+            "int use_pair(int n, int y) {\n"
+            "    struct Pair p;\n"
+            "    p.a = 0;\n"
+            "    p.b = y;\n"
+            "    for (int i = 0; i < n; i++) p.a += p.b + i;\n"
+            "    return p.a + p.b;\n"
+            "}\n";
+        opt_set_pass_flag(OPT_PF_TREE_SRA, -1);
+        int alloc_on = count_ir_ops_simple(src, 1, "use_pair", IR_ALLOCA, NULL);
+        opt_set_pass_flag(OPT_PF_TREE_SRA, 0);
+        int alloc_off = count_ir_ops_simple(src, 1, "use_pair", IR_ALLOCA, NULL);
+        opt_set_pass_flag(OPT_PF_TREE_SRA, -1);
+        T_ASSERT_EQ_INT(alloc_on, 0);
+        T_ASSERT(alloc_off >= 1);
+    }
+
+    /* 3. Behavioral contrast: -fno-tree-fre vs -ftree-fre */
+    {
+        const char *src =
+            "package main;\n"
+            "int dup_load(int *p) {\n"
+            "    int a = *p;\n"
+            "    int b = *p;\n"
+            "    return a + b;\n"
+            "}\n";
+        opt_set_pass_flag(OPT_PF_TREE_FRE, -1);
+        int loads_on = count_ir_ops_simple(src, 1, "dup_load", IR_LOAD_PTR, NULL);
+        opt_set_pass_flag(OPT_PF_TREE_FRE, 0);
+        int loads_off = count_ir_ops_simple(src, 1, "dup_load", IR_LOAD_PTR, NULL);
+        opt_set_pass_flag(OPT_PF_TREE_FRE, -1);
+        T_ASSERT_EQ_INT(loads_on, 1);
+        T_ASSERT(loads_off >= 2);
+    }
+
+    /* 4. Behavioral contrast: -fno-jump-tables vs -fjump-tables */
+    {
+        const char *src =
+            "package main;\n"
+            "int sw8(int x) {\n"
+            "    switch (x) {\n"
+            "    case 0: return 11;\n"
+            "    case 1: return 22;\n"
+            "    case 2: return 33;\n"
+            "    case 3: return 44;\n"
+            "    case 4: return 55;\n"
+            "    case 5: return 66;\n"
+            "    case 6: return 77;\n"
+            "    case 7: return 88;\n"
+            "    default: return -1;\n"
+            "    }\n"
+            "}\n";
+        opt_set_pass_flag(OPT_PF_JUMP_TABLES, -1);
+        int jt_on = count_ir_ops_simple(src, 1, "sw8", IR_BR_TABLE, NULL);
+        opt_set_pass_flag(OPT_PF_JUMP_TABLES, 0);
+        int jt_off = count_ir_ops_simple(src, 1, "sw8", IR_BR_TABLE, NULL);
+        opt_set_pass_flag(OPT_PF_JUMP_TABLES, -1);
+        T_ASSERT(jt_on >= 1);
+        T_ASSERT_EQ_INT(jt_off, 0);
+    }
+
+    /* 5. Behavioral contrast: -fno-peephole vs -fpeephole */
+    {
+        const char *src =
+            "package main;\n"
+            "int mul1(int x) { return x * 1; }\n";
+        opt_set_pass_flag(OPT_PF_PEEPHOLE, -1);
+        int mul_on = count_ir_ops_simple(src, 1, "mul1", IR_MUL, NULL);
+        opt_set_pass_flag(OPT_PF_PEEPHOLE, 0);
+        int mul_off = count_ir_ops_simple(src, 1, "mul1", IR_MUL, NULL);
+        opt_set_pass_flag(OPT_PF_PEEPHOLE, -1);
+        T_ASSERT_EQ_INT(mul_on, 0);
+        T_ASSERT(mul_off >= 1);
+    }
+
+    /* 6. Behavioral contrast: -fno-if-conversion vs -fif-conversion */
+    {
+        const char *src =
+            "package main;\n"
+            "int cond_add(int c, int a, int b) {\n"
+            "    int r = b;\n"
+            "    if (c) r = a + 7;\n"
+            "    return r;\n"
+            "}\n";
+        opt_set_pass_flag(OPT_PF_SSA_PHIOPT, 0);
+        opt_set_pass_flag(OPT_PF_IF_CONVERSION, -1);
+        int sel_on = count_ir_ops_simple(src, 1, "cond_add", IR_SELECT, NULL);
+        opt_set_pass_flag(OPT_PF_IF_CONVERSION, 0);
+        int sel_off = count_ir_ops_simple(src, 1, "cond_add", IR_SELECT, NULL);
+        opt_set_pass_flag(OPT_PF_IF_CONVERSION, -1);
+        opt_set_pass_flag(OPT_PF_SSA_PHIOPT, -1);
+        T_ASSERT(sel_on >= 1);
+        T_ASSERT_EQ_INT(sel_off, 0);
+    }
+
+    /* 7. Behavioral contrast: -fno-early-inlining vs -fearly-inlining */
+    {
+        const char *src =
+            "package main;\n"
+            "static int tiny_add(int a, int b) { return a + b + 3; }\n"
+            "int caller2(int x, int y) {\n"
+            "    return tiny_add(x, y) + tiny_add(y, x);\n"
+            "}\n";
+        opt_set_pass_flag(OPT_PF_EARLY_INLINING, -1);
+        int calls_on = count_ir_ops_simple(src, 1, "caller2", IR_CALL, "tiny_add");
+        opt_set_pass_flag(OPT_PF_EARLY_INLINING, 0);
+        int calls_off = count_ir_ops_simple(src, 1, "caller2", IR_CALL, "tiny_add");
+        opt_set_pass_flag(OPT_PF_EARLY_INLINING, -1);
+        T_ASSERT_EQ_INT(calls_on, 0);
+        T_ASSERT_EQ_INT(calls_off, 2);
+    }
+
+    /* 8. Behavioral contrast: -fno-guess-branch-probability vs default */
+    {
+        const char *src =
+            "package main;\n"
+            "int sum_n(int n) {\n"
+            "    int s = 0;\n"
+            "    for (int i = 0; i < n; i++) s += i;\n"
+            "    return s;\n"
+            "}\n";
+        TokenArray tokens;
+        token_array_init(&tokens);
+        T_ASSERT_EQ_INT(lex(src, "<opt_guess_bp>", &tokens), FAKECC_OK);
+        TranslationUnit tu;
+        tu_init(&tu);
+        T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+        T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+        IRModule ir;
+        ir_module_init(&ir);
+        T_ASSERT_EQ_INT(ir_generate(&tu, &ir, 0), FAKECC_OK);
+        CFG cfg;
+        cfg_build(&cfg, &ir.functions.data[0].insts);
+
+        opt_set_level(1);
+        opt_set_pass_flag(OPT_PF_GUESS_BRANCH_PROBABILITY, -1);
+        BranchProfile bp_on;
+        branch_profile_compute(&bp_on, &cfg, &ir.functions.data[0]);
+        int skewed_on = 0;
+        for (size_t b = 0; b < cfg.num; b++) {
+            if (cfg.blocks[b].num_succs == 2 &&
+                branch_profile_edge_prob(&bp_on, b, 0) != BR_PROB_BASE / 2)
+                skewed_on = 1;
+        }
+        branch_profile_free(&bp_on);
+
+        opt_set_pass_flag(OPT_PF_GUESS_BRANCH_PROBABILITY, 0);
+        BranchProfile bp_off;
+        branch_profile_compute(&bp_off, &cfg, &ir.functions.data[0]);
+        int skewed_off = 0;
+        for (size_t b = 0; b < cfg.num; b++) {
+            if (cfg.blocks[b].num_succs == 2 &&
+                branch_profile_edge_prob(&bp_off, b, 0) != BR_PROB_BASE / 2)
+                skewed_off = 1;
+        }
+        branch_profile_free(&bp_off);
+        opt_set_pass_flag(OPT_PF_GUESS_BRANCH_PROBABILITY, -1);
+
+        cfg_free(&cfg);
+        ir_module_free(&ir);
+        tu_free(&tu);
+        token_array_free(&tokens);
+        T_ASSERT_EQ_INT(skewed_on, 1);
+        T_ASSERT_EQ_INT(skewed_off, 0);
+    }
+
+    /* 9. Behavioral contrast: -fno-tree-loop-im / -fno-move-loop-invariants */
+    {
+#if defined(__x86_64__) && defined(__linux__)
+        const char *run_src =
+            "package main;\n"
+            "int hoist_mul(int *a, int n, int x, int y) {\n"
+            "    int s = 0;\n"
+            "    for (int i = 0; i < n; i++) s += a[i] + x * y;\n"
+            "    return s;\n"
+            "}\n"
+            "int main(void) {\n"
+            "    int a[4] = {1, 2, 3, 4};\n"
+            "    return hoist_mul(a, 4, 3, 5) == 70 ? 0 : 1;\n"
+            "}\n";
+        opt_set_pass_flag(OPT_PF_TREE_LOOP_IM, 0);
+        T_ASSERT_EQ_INT(compile_and_run_bcdce(run_src, 1), 0);
+        opt_set_pass_flag(OPT_PF_TREE_LOOP_IM, -1);
+        opt_set_pass_flag(OPT_PF_MOVE_LOOP_INVARIANTS, 0);
+        T_ASSERT_EQ_INT(compile_and_run_bcdce(run_src, 1), 0);
+        opt_set_pass_flag(OPT_PF_MOVE_LOOP_INVARIANTS, -1);
+#endif
+    }
+}
+
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -6410,5 +6639,6 @@ int main(void) {
     test_opt_o1_defer_pop_and_flags();
     test_opt_o1_split_ivs_in_unroller_and_flags();
     test_opt_o1_schedule_fusion_x64_and_arm64();
+    test_opt_o1_pass_flags_table_and_behavior();
     return t_finalize();
 }

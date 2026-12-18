@@ -1,4 +1,5 @@
 #include "fakecc/predict.h"
+#include "fakecc/opt.h"
 #include "fakecc/domtree.h"
 #include "fakecc/common.h"
 
@@ -427,6 +428,11 @@ void branch_profile_compute(BranchProfile *bp, const CFG *cfg,
             off += ns;
             assign_even(bp->succ_prob[b], ns);
         }
+    }
+
+    if (!opt_pass_flag_enabled(OPT_PF_GUESS_BRANCH_PROBABILITY)) {
+        for (size_t b = 0; b < n; b++) bp->block_freq[b] = BR_PROB_BASE;
+        return;
     }
 
     int nv = fn->next_value_id;

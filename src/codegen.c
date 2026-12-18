@@ -5346,7 +5346,7 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
     /* BXOR with a sete/cas_bool 0/1: xor only the low byte into the other
      * operand's home (gcc sete then later movzbl; here the bool's high bits
      * may be stale when cas_bool skipped the clear xor). */
-    if (g_codegen_o1_mode && !is_mul && !need_flags && inst->op == IR_BXOR
+    if (g_codegen_o1_mode && opt_pass_flag_enabled(OPT_PF_PEEPHOLE) && !is_mul && !need_flags && inst->op == IR_BXOR
         && !inst->is_float) {
         int bool_is_b = 0;
         IRValue bv = -1, ov = -1;
@@ -5372,7 +5372,7 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
         /* BAND x, 0xff/0xffff -> movzbl/movzwl (gcc-style; avoids and+mov).
          * O1+ only: O0 keeps locals in memory and a broad movzbl rewrite
          * has miscompiled tls there. */
-        if (g_codegen_o1_mode && !is_mul && !need_flags && inst->op == IR_BAND
+        if (g_codegen_o1_mode && opt_pass_flag_enabled(OPT_PF_PEEPHOLE) && !is_mul && !need_flags && inst->op == IR_BAND
             && (imm_b == 0xff || imm_b == 0xffff)
             && (width == 4 || width == 8)) {
             int sh = gp_home(ra, inst->a);

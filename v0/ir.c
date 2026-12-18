@@ -1070,6 +1070,49 @@ void opt_set_split_ivs_in_unroller(int mode);
 int opt_split_ivs_in_unroller_enabled(void);
 void opt_set_schedule_fusion(int mode);
 int opt_schedule_fusion_enabled(void);
+enum OptPassFlag {
+    OPT_PF_TREE_CCP = 0,
+    OPT_PF_TREE_BIT_CCP,
+    OPT_PF_TREE_COPY_PROP,
+    OPT_PF_TREE_DCE,
+    OPT_PF_TREE_DSE,
+    OPT_PF_TREE_DOMINATOR_OPTS,
+    OPT_PF_TREE_FORWPROP,
+    OPT_PF_TREE_FRE,
+    OPT_PF_TREE_LOOP_IM,
+    OPT_PF_TREE_LOOP_IVCANON,
+    OPT_PF_TREE_LOOP_OPTIMIZE,
+    OPT_PF_TREE_CH,
+    OPT_PF_TREE_PTA,
+    OPT_PF_TREE_REASSOC,
+    OPT_PF_TREE_SCEV_CPROP,
+    OPT_PF_TREE_SINK,
+    OPT_PF_TREE_SLSR,
+    OPT_PF_TREE_SRA,
+    OPT_PF_TREE_PHIPROP,
+    OPT_PF_TREE_COALESCE_VARS,
+    OPT_PF_TREE_TER,
+    OPT_PF_SSA_PHIOPT,
+    OPT_PF_SSA_BACKPROP,
+    OPT_PF_THREAD_JUMPS,
+    OPT_PF_MOVE_LOOP_INVARIANTS,
+    OPT_PF_MOVE_LOOP_STORES,
+    OPT_PF_FORWARD_PROPAGATE,
+    OPT_PF_PEEPHOLE,
+    OPT_PF_JUMP_TABLES,
+    OPT_PF_EARLY_INLINING,
+    OPT_PF_INLINE_FUNCTIONS_CALLED_ONCE,
+    OPT_PF_GUESS_BRANCH_PROBABILITY,
+    OPT_PF_DCE,
+    OPT_PF_IF_CONVERSION,
+    OPT_PF_COUNT
+};typedef enum OptPassFlag OptPassFlag;
+void opt_set_level(int opt_level);
+int opt_get_level(void);
+void opt_set_pass_flag(OptPassFlag flag, int mode);
+int opt_pass_flag_enabled(OptPassFlag flag);
+int opt_parse_pass_flag(const char *arg);
+const char *opt_pass_flag_name(OptPassFlag flag);
 void opt_set_freestanding(int on);
 enum TargetArch {
     TARGET_ARCH_UNKNOWN = 0,
@@ -4038,6 +4081,7 @@ static IRValue lower_sizeof_type(IRFunction *fn, IRSymTable *st, Type t, SourceL
 static int switch_emit_jump_table(IRFunction *fn, IRValue v, int vw,
                                   SwitchCase *cases, int n, int default_lbl,
                                   SourceLoc loc) {
+    if (!opt_pass_flag_enabled(OPT_PF_JUMP_TABLES)) return 0;
     if (n <= 0 || vw <= 0 || vw > 8) return 0;
     int nd = 0;
     for (int i = 0; i < n; i++)
@@ -4266,6 +4310,7 @@ static int sw_eval_bit_test(const SwRange *r, int i, int j, int *cost_out) {
     return 1;
 }
 static int sw_eval_jump_table(const SwRange *r, int i, int j, int *cost_out) {
+    if (!opt_pass_flag_enabled(OPT_PF_JUMP_TABLES)) return 0;
     if (j <= i) return 0;
     uint64_t range = r[j].hi_key - r[i].lo_key;
     if (range < 3 || range > 255) return 0;
@@ -13846,6 +13891,8 @@ IRValue hi8;
     if (df) fn->insts.data[fn->insts.len - 1].is_float = 1;
 }
 int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
+    if (pin_locals) opt_set_level(0);
+    else if (opt_get_level() <= 0) opt_set_level(1);
     fakecc_clear_error();
     g_ir_module = ir;
     g_str_counter = 0;

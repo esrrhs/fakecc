@@ -1070,6 +1070,49 @@ void opt_set_split_ivs_in_unroller(int mode);
 int opt_split_ivs_in_unroller_enabled(void);
 void opt_set_schedule_fusion(int mode);
 int opt_schedule_fusion_enabled(void);
+enum OptPassFlag {
+    OPT_PF_TREE_CCP = 0,
+    OPT_PF_TREE_BIT_CCP,
+    OPT_PF_TREE_COPY_PROP,
+    OPT_PF_TREE_DCE,
+    OPT_PF_TREE_DSE,
+    OPT_PF_TREE_DOMINATOR_OPTS,
+    OPT_PF_TREE_FORWPROP,
+    OPT_PF_TREE_FRE,
+    OPT_PF_TREE_LOOP_IM,
+    OPT_PF_TREE_LOOP_IVCANON,
+    OPT_PF_TREE_LOOP_OPTIMIZE,
+    OPT_PF_TREE_CH,
+    OPT_PF_TREE_PTA,
+    OPT_PF_TREE_REASSOC,
+    OPT_PF_TREE_SCEV_CPROP,
+    OPT_PF_TREE_SINK,
+    OPT_PF_TREE_SLSR,
+    OPT_PF_TREE_SRA,
+    OPT_PF_TREE_PHIPROP,
+    OPT_PF_TREE_COALESCE_VARS,
+    OPT_PF_TREE_TER,
+    OPT_PF_SSA_PHIOPT,
+    OPT_PF_SSA_BACKPROP,
+    OPT_PF_THREAD_JUMPS,
+    OPT_PF_MOVE_LOOP_INVARIANTS,
+    OPT_PF_MOVE_LOOP_STORES,
+    OPT_PF_FORWARD_PROPAGATE,
+    OPT_PF_PEEPHOLE,
+    OPT_PF_JUMP_TABLES,
+    OPT_PF_EARLY_INLINING,
+    OPT_PF_INLINE_FUNCTIONS_CALLED_ONCE,
+    OPT_PF_GUESS_BRANCH_PROBABILITY,
+    OPT_PF_DCE,
+    OPT_PF_IF_CONVERSION,
+    OPT_PF_COUNT
+};typedef enum OptPassFlag OptPassFlag;
+void opt_set_level(int opt_level);
+int opt_get_level(void);
+void opt_set_pass_flag(OptPassFlag flag, int mode);
+int opt_pass_flag_enabled(OptPassFlag flag);
+int opt_parse_pass_flag(const char *arg);
+const char *opt_pass_flag_name(OptPassFlag flag);
 void opt_set_freestanding(int on);
 struct EmitRebase {
     uint64_t slot;
@@ -1613,11 +1656,85 @@ typedef struct FILE FILE;
 typedef long fpos_t;
 static int g_opt_o2_mode;
 static int g_opt_level_cur;
-static int g_opt_ira_hoist_pressure_override = -1;
+static int g_opt_pass_flags[OPT_PF_COUNT];
+static const char * g_opt_pass_flag_names[OPT_PF_COUNT] = {
+    "tree-ccp",
+    "tree-bit-ccp",
+    "tree-copy-prop",
+    "tree-dce",
+    "tree-dse",
+    "tree-dominator-opts",
+    "tree-forwprop",
+    "tree-fre",
+    "tree-loop-im",
+    "tree-loop-ivcanon",
+    "tree-loop-optimize",
+    "tree-ch",
+    "tree-pta",
+    "tree-reassoc",
+    "tree-scev-cprop",
+    "tree-sink",
+    "tree-slsr",
+    "tree-sra",
+    "tree-phiprop",
+    "tree-coalesce-vars",
+    "tree-ter",
+    "ssa-phiopt",
+    "ssa-backprop",
+    "thread-jumps",
+    "move-loop-invariants",
+    "move-loop-stores",
+    "forward-propagate",
+    "peephole",
+    "jump-tables",
+    "early-inlining",
+    "inline-functions-called-once",
+    "guess-branch-probability",
+    "dce",
+    "if-conversion"
+};
 struct LoadPhiIns { size_t at; IRValue phi, val; };
 typedef struct LoadPhiIns LoadPhiIns;
 struct IV { IRValue iv; int64_t step, init; size_t step_i, copy_i, init_i; };
 typedef struct IV IV;
+void opt_set_level(int opt_level) {
+    g_opt_level_cur = opt_level;
+}
+int opt_get_level(void) {
+    return g_opt_level_cur;
+}
+void opt_set_pass_flag(OptPassFlag flag, int mode) {
+    if (flag < 0 || flag >= OPT_PF_COUNT) return;
+    if (mode < 0) g_opt_pass_flags[flag] = 0;
+    else g_opt_pass_flags[flag] = mode ? 2 : 1;
+}
+int opt_pass_flag_enabled(OptPassFlag flag) {
+    if (flag < 0 || flag >= OPT_PF_COUNT) return 0;
+    if (g_opt_pass_flags[flag] == 1) return 0;
+    if (g_opt_pass_flags[flag] == 2) return 1;
+    return g_opt_level_cur > 0 ? 1 : 0;
+}
+const char *opt_pass_flag_name(OptPassFlag flag) {
+    if (flag < 0 || flag >= OPT_PF_COUNT) return ((void*)0);
+    return g_opt_pass_flag_names[flag];
+}
+int opt_parse_pass_flag(const char *arg) {
+    if (!arg || arg[0] != '-' || arg[1] != 'f') return 0;
+    int val = 1;
+    const char *name = arg + 2;
+    if (runtime.strncmp(arg, "-fno-", 5) == 0) {
+        val = 0;
+        name = arg + 5;
+    }
+    for (int i = 0; i < OPT_PF_COUNT; i++) {
+        if (runtime.strcmp(name, g_opt_pass_flag_names[i]) == 0) {
+            opt_set_pass_flag((OptPassFlag)i, val);
+            return 1;
+        }
+    }
+    return 0;
+}
+static int g_opt_ira_hoist_pressure_override = -1;
 void opt_set_ira_hoist_pressure(int mode) {
     g_opt_ira_hoist_pressure_override = (mode < 0) ? -1 : (mode ? 1 : 0);
 }
@@ -2589,6 +2706,7 @@ static int opt_split_wide_ptr_loads(IRFunction *fn) {
     return 1;
 }
 static int opt_sroa(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_SRA)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
     if (fn_has_setjmp_or_asm(fn)) return 0;
@@ -3507,19 +3625,28 @@ static void opt_inline_module(IRModule *ir) {
                         }
                     }
                 }
-                int ok_size;
+                int allow_early = opt_pass_flag_enabled(OPT_PF_EARLY_INLINING);
+                int allow_once = opt_pass_flag_enabled(OPT_PF_INLINE_FUNCTIONS_CALLED_ONCE);
+                int ok_size = 0;
                 if (g_opt_o2_mode) {
-                    ok_size = (sz <= 60)
-                              || (sz <= 240 && cc <= 16)
-                              || (sz <= 500 && cc <= 8)
-                              || (sz <= 800 && cc <= 4)
-                              || (sz <= 1200 && cc <= 2 && has_brt);
+                    if (allow_early) {
+                        ok_size = (sz <= 60)
+                                  || (sz <= 240 && cc <= 16)
+                                  || (sz <= 500 && cc <= 8)
+                                  || (sz <= 800 && cc <= 4)
+                                  || (sz <= 1200 && cc <= 2 && has_brt);
+                    }
+                    if (!ok_size && allow_once && cc == 1 && sz <= 4000)
+                        ok_size = 1;
                 } else {
-                    ok_size = (sz <= 40)
-                              || (sz <= 120 && cc <= 8)
-                              || (sz <= 200 && cc <= 3)
-                              || (sz <= 380 && cc <= 2 && has_brt)
-                              || (cc == 1 && sz <= 4000);
+                    if (allow_early) {
+                        ok_size = (sz <= 40)
+                                  || (sz <= 120 && cc <= 8)
+                                  || (sz <= 200 && cc <= 3)
+                                  || (sz <= 380 && cc <= 2 && has_brt);
+                    }
+                    if (!ok_size && allow_once && cc == 1 && sz <= 4000)
+                        ok_size = 1;
                 }
                 if (always) ok_size = 1;
                 if (!ok_size) continue;
@@ -3959,6 +4086,7 @@ static void gvn_dfs(GvnCtx *ctx, int b) {
     ctx->g_len = saved_g;
 }
 static int opt_gvn(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_FRE)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -4043,6 +4171,7 @@ static int ipa_modref_call_may_read(const IRModule *ir, const IRFunction *fn,
                                     const int64_t *cval, const IRInst *call,
                                     const MemKey *key, int width);
 static int opt_licm(IRModule *ir, IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_LOOP_IM) || !opt_pass_flag_enabled(OPT_PF_MOVE_LOOP_INVARIANTS)) return 0;
     if (fn->next_value_id <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn))
         return 0;
     int total_changed = 0;
@@ -4858,6 +4987,7 @@ static int dist_gep_val_safe(const IRFunction *fn, const int *def_cnt,
     return 1;
 }
 static int opt_dist_gep(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_FORWARD_PROPAGATE)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
     int has_sext48 = 0;
@@ -7036,6 +7166,9 @@ static int ipa_modref_call_may_read(const IRModule *ir, const IRFunction *fn,
     return 0;
 }
 static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
+    int allow_fre = opt_pass_flag_enabled(OPT_PF_TREE_FRE);
+    int allow_dse = opt_pass_flag_enabled(OPT_PF_TREE_DSE);
+    if (!allow_fre && !allow_dse) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_setjmp_or_asm(fn)) return 0;
     CFG cfg;
@@ -7246,13 +7379,13 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                         slots[s].was_read = 1;
                     }
                 }
-                if (hit >= 0) {
+                if (allow_fre && hit >= 0) {
                     in->op = IR_COPY;
                     in->a = slots[hit].val;
                     in->b = -1;
                     in->imm = 0;
                     changed = 1;
-                } else if (!mem_killed && blk->num_preds == 2
+                } else if (allow_fre && !mem_killed && blk->num_preds == 2
                            && n_load_phi < LOAD_PHI_MAX
                            && !in->is_volatile && !is_ld && w >= 4) {
                     int p0 = blk->preds[0], p1 = blk->preds[1];
@@ -7394,7 +7527,7 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                     int al = mem_alias_pta(ir, &pta, &k, w, &slots[s].key, slots[s].width);
                     if (al == 0) {
                         slots[nw++] = slots[s];
-                    } else if (al == 2 && slots[s].from_store
+                    } else if (allow_dse && al == 2 && slots[s].from_store
                                && !slots[s].was_read && slots[s].store_idx >= 0) {
                         dead_inst[slots[s].store_idx] = 1;
                         changed = 1;
@@ -8446,6 +8579,7 @@ static void opt_lsp_emit_writeback(IRInstArray *out, const IRModule *ir,
     }
 }
 static int opt_loop_scalar_promote(const IRModule *ir, IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_LOOP_IM) || !opt_pass_flag_enabled(OPT_PF_MOVE_LOOP_STORES)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -9530,6 +9664,7 @@ static int licm_loop_writes_keys(const IRModule *ir, const IRFunction *fn,
     return 0;
 }
 static int opt_licm_pure_call(IRModule *ir, IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_LOOP_IM) || !opt_pass_flag_enabled(OPT_PF_MOVE_LOOP_INVARIANTS)) return 0;
     if (!ir || !fn || fn->next_value_id <= 0 || fn->insts.len == 0)
         return 0;
     if (fn_has_nonlocal_cf(fn)) return 0;
@@ -10617,6 +10752,7 @@ static int ch_map_clone_lbl(int lbl, const int *orig_lbl, const int *clone_lbl,
     return lbl;
 }
 static int opt_copy_loop_headers(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_CH)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
     for (size_t ii = 0; ii < fn->insts.len; ii++) {
@@ -11147,6 +11283,7 @@ static int rotate_hdr_op_pure(IROpcode op) {
     }
 }
 static int opt_loop_rotate(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_CH)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
     int total_changed = 0;
@@ -15171,6 +15308,7 @@ static int opt_ifconv_rare_mask_condition(const IRFunction *fn,
     return (m & (m + 1)) == 0;
 }
 static int opt_select_abs(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_IF_CONVERSION)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -15274,6 +15412,7 @@ static int opt_select_abs(IRFunction *fn) {
     return changed;
 }
 static int opt_if_convert(IRFunction *fn, int allow_diamond) {
+    if (!opt_pass_flag_enabled(OPT_PF_IF_CONVERSION)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0
         || fn_has_nonlocal_cf(fn))
         return 0;
@@ -15629,6 +15768,7 @@ static int opt_match_bxor1(const IRFunction *fn, const int *udef,
     return 0;
 }
 static int opt_select_xor1(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_IF_CONVERSION)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0) return 0;
     int nv = fn->next_value_id;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -15856,6 +15996,7 @@ static int opt_select_cond_add(IRFunction *fn) {
     return 1;
 }
 static int opt_reassoc_add(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_REASSOC)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0) return 0;
     int n_add = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
@@ -16105,6 +16246,7 @@ static int opt_jt_edge_known(const IRFunction *fn, const CFG *cfg,
     return known[pred];
 }
 static int opt_jump_thread(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_THREAD_JUMPS)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0
         || fn_has_nonlocal_cf(fn))
         return 0;
@@ -19773,6 +19915,7 @@ static IRValue o1_insert_const(IRFunction *fn, int64_t imm, int width,
     return v;
 }
 static int opt_ter(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_TER)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -19835,6 +19978,7 @@ static int opt_ter(IRFunction *fn) {
     return changed;
 }
 static int opt_ter_expr(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_TER)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 2 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -20437,6 +20581,7 @@ static void dom_dfs(DomWalkCtx *cx, int blk) {
     *cx->nsp = sp0;
 }
 static int opt_dom_opts(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_DOMINATOR_OPTS)) return 0;
     if (g_opt_o2_mode) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
@@ -20497,6 +20642,7 @@ static int opt_dom_opts(IRFunction *fn) {
     return cx.changed;
 }
 static int opt_ccp(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_CCP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -20568,6 +20714,7 @@ static int opt_ccp(IRFunction *fn) {
     return changed;
 }
 static int opt_forwprop(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_FORWPROP) || !opt_pass_flag_enabled(OPT_PF_FORWARD_PROPAGATE)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -20728,6 +20875,7 @@ static int opt_commute_dying_lhs(IRFunction *fn) {
     return changed;
 }
 static int opt_sink_add_imm_after_base(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_SINK)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -20821,6 +20969,7 @@ static int opt_sink_add_imm_after_base(IRFunction *fn) {
     return changed;
 }
 static int opt_sink(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_SINK)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -20904,6 +21053,7 @@ static int opt_sink(IRFunction *fn) {
     return changed;
 }
 static int opt_phiopt(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_SSA_PHIOPT)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -21117,6 +21267,7 @@ static int opt_phiopt(IRFunction *fn) {
     return changed;
 }
 static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_MOVE_LOOP_STORES)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -21499,6 +21650,7 @@ static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
     return changed;
 }
 static int opt_bit_disjoint_add(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_BIT_CCP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -21587,6 +21739,7 @@ static int opt_bit_disjoint_add(IRFunction *fn) {
     return changed;
 }
 static int opt_bit_cbr_range(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_BIT_CCP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -22126,6 +22279,7 @@ static int bitlat_inst_uses_val(const IRInst *in, IRValue v) {
     return 0;
 }
 static int opt_bit_ccp(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_BIT_CCP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -22745,6 +22899,7 @@ static IRValue backprop_strip_operand_mask(const IRFunction *fn, IRValue opv,
     return -1;
 }
 static int opt_ssa_backprop(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_SSA_BACKPROP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -23274,6 +23429,7 @@ static int opt_ssa_backprop(IRFunction *fn) {
     return changed;
 }
 static int opt_bit_mask_ifconv(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_IF_CONVERSION)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -23620,6 +23776,7 @@ static int opt_compare_elim(IRFunction *fn) {
     return changed;
 }
 static int opt_phiprop(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_PHIPROP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -23691,6 +23848,7 @@ static int fre_ops_match(const IRFunction *fn, const int *udef, const int *def_c
     return 0;
 }
 static int opt_fre_div(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_FRE)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 2 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -24173,6 +24331,7 @@ static int bcdce_call_removable(const IRFunction *fn, const IRInst *in) {
     return 0;
 }
 static int opt_dce_pure_const_calls(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_DCE) || !opt_pass_flag_enabled(OPT_PF_DCE)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
     char *used = xmalloc((size_t)nv);
@@ -24247,6 +24406,7 @@ static int opt_dce_pure_const_calls(IRFunction *fn) {
     return changed;
 }
 static int opt_pure_call_cse(const IRModule *ir, IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_FRE)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 2 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -24328,9 +24488,11 @@ static int opt_pure_call_cse(const IRModule *ir, IRFunction *fn) {
     return changed;
 }
 static int opt_scev_cprop(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_SCEV_CPROP)) return 0;
     return scev_cprop(fn);
 }
 static int opt_scev_exit_store(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_SCEV_CPROP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -24601,6 +24763,7 @@ static int opt_slsr_insert(IRFunction *fn, size_t at, IRInst in) {
     return 1;
 }
 static int opt_slsr(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_SLSR)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len < 4
         || fn_has_nonlocal_cf(fn))
         return 0;
@@ -25935,6 +26098,7 @@ static int opt_gcse_lm(const IRModule *ir, IRFunction *fn) {
     return changed;
 }
 static int opt_load_pre2(const IRModule *ir, IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_FRE)) return 0;
     if (!opt_gcse_lm_enabled()) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
@@ -28956,6 +29120,7 @@ static int opt_iv_to_pointer(IRFunction *fn) {
     return changed;
 }
 static int opt_combine_acc_adds(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_REASSOC)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -30404,6 +30569,7 @@ static int opt_iv_bias(IRFunction *fn) {
     return changed;
 }
 static int opt_ivcanon(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_LOOP_IVCANON)) return 0;
     int changed = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *in = &fn->insts.data[i];
@@ -30431,6 +30597,7 @@ static int opt_ivcanon(IRFunction *fn) {
     return changed;
 }
 static int opt_loop_guard_ne(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_LOOP_IVCANON)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -31522,6 +31689,7 @@ static int opt_coalesce_countdown_sub(IRFunction *fn) {
     return changed;
 }
 static int opt_empty_loop_countdown(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_LOOP_IVCANON)) return 0;
     if (!opt_branch_count_reg_enabled()) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
@@ -32505,6 +32673,7 @@ static int opt_fn_refs_global(const IRFunction *fn, const char *gname) {
     return 0;
 }
 static int opt_dse_unloaded_static(IRModule *ir) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_DSE)) return 0;
     if (!ir) return 0;
     int changed = 0;
     for (size_t gi = 0; gi < ir->globals.len; gi++) {
@@ -33019,6 +33188,7 @@ static int mdce_nonnull_region_is_noop(const IRFunction *fn, const CFG *cfg,
     return region_ok;
 }
 static int opt_dead_alloc_stores(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_DSE)) return 0;
     int mdce_lvl = opt_malloc_dce_level();
     if (mdce_lvl <= 0 && !opt_allocation_dce_enabled()) return 0;
     int nv = fn->next_value_id;
@@ -33943,6 +34113,7 @@ static int opt_layout_diamond_cross_jmp(IRFunction *fn) {
     return changed;
 }
 static int opt_sink_cbr_block_copies(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_SINK)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -35678,7 +35849,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     }
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
-        int has_loop = fn_has_potential_loop(fn);
+        int has_loop = opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) && fn_has_potential_loop(fn);
         int ch = 0;
         if (opt_malloc_dce(fn)) {
             opt_sroa(fn);
@@ -36072,13 +36243,14 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     }
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
-        if (fn_has_potential_loop(fn) && opt_branch_count_reg_enabled()) {
+        int allow_loop = opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) && fn_has_potential_loop(fn);
+        if (allow_loop && opt_branch_count_reg_enabled()) {
             for (int bcr = 0; bcr < 8 && opt_branch_count_reg(fn); bcr++)
                 scalar_opt_o1(fn);
         }
-        if (fn_has_potential_loop(fn) && opt_empty_loop_countdown(fn))
+        if (allow_loop && opt_empty_loop_countdown(fn))
             scalar_opt_o1(fn);
-        if (fn_has_potential_loop(fn))
+        if (allow_loop)
             (void)opt_coalesce_countdown_sub(fn);
     }
     opt_remove_unref_static(ir);

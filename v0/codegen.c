@@ -1418,6 +1418,49 @@ void opt_set_split_ivs_in_unroller(int mode);
 int opt_split_ivs_in_unroller_enabled(void);
 void opt_set_schedule_fusion(int mode);
 int opt_schedule_fusion_enabled(void);
+enum OptPassFlag {
+    OPT_PF_TREE_CCP = 0,
+    OPT_PF_TREE_BIT_CCP,
+    OPT_PF_TREE_COPY_PROP,
+    OPT_PF_TREE_DCE,
+    OPT_PF_TREE_DSE,
+    OPT_PF_TREE_DOMINATOR_OPTS,
+    OPT_PF_TREE_FORWPROP,
+    OPT_PF_TREE_FRE,
+    OPT_PF_TREE_LOOP_IM,
+    OPT_PF_TREE_LOOP_IVCANON,
+    OPT_PF_TREE_LOOP_OPTIMIZE,
+    OPT_PF_TREE_CH,
+    OPT_PF_TREE_PTA,
+    OPT_PF_TREE_REASSOC,
+    OPT_PF_TREE_SCEV_CPROP,
+    OPT_PF_TREE_SINK,
+    OPT_PF_TREE_SLSR,
+    OPT_PF_TREE_SRA,
+    OPT_PF_TREE_PHIPROP,
+    OPT_PF_TREE_COALESCE_VARS,
+    OPT_PF_TREE_TER,
+    OPT_PF_SSA_PHIOPT,
+    OPT_PF_SSA_BACKPROP,
+    OPT_PF_THREAD_JUMPS,
+    OPT_PF_MOVE_LOOP_INVARIANTS,
+    OPT_PF_MOVE_LOOP_STORES,
+    OPT_PF_FORWARD_PROPAGATE,
+    OPT_PF_PEEPHOLE,
+    OPT_PF_JUMP_TABLES,
+    OPT_PF_EARLY_INLINING,
+    OPT_PF_INLINE_FUNCTIONS_CALLED_ONCE,
+    OPT_PF_GUESS_BRANCH_PROBABILITY,
+    OPT_PF_DCE,
+    OPT_PF_IF_CONVERSION,
+    OPT_PF_COUNT
+};typedef enum OptPassFlag OptPassFlag;
+void opt_set_level(int opt_level);
+int opt_get_level(void);
+void opt_set_pass_flag(OptPassFlag flag, int mode);
+int opt_pass_flag_enabled(OptPassFlag flag);
+int opt_parse_pass_flag(const char *arg);
+const char *opt_pass_flag_name(OptPassFlag flag);
 void opt_set_freestanding(int on);
 enum Reg {
     REG_RAX = 0,
@@ -5898,7 +5941,7 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
         else if (inst->op == IR_BOR) { rr_op = 0x09; imm_ext = 1; }
         else if (inst->op == IR_BXOR) { rr_op = 0x31; imm_ext = 6; }
     }
-    if (g_codegen_o1_mode && !is_mul && !need_flags && inst->op == IR_BXOR
+    if (g_codegen_o1_mode && opt_pass_flag_enabled(OPT_PF_PEEPHOLE) && !is_mul && !need_flags && inst->op == IR_BXOR
         && !inst->is_float) {
         int bool_is_b = 0;
         IRValue bv = -1, ov = -1;
@@ -5921,7 +5964,7 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
         (void)bool_is_b;
     }
     if (fb) {
-        if (g_codegen_o1_mode && !is_mul && !need_flags && inst->op == IR_BAND
+        if (g_codegen_o1_mode && opt_pass_flag_enabled(OPT_PF_PEEPHOLE) && !is_mul && !need_flags && inst->op == IR_BAND
             && (imm_b == 0xff || imm_b == 0xffff)
             && (width == 4 || width == 8)) {
             int sh = gp_home(ra, inst->a);

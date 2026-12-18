@@ -2735,7 +2735,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
      * simply colors independently). */
     int *coal_parent = NULL;
     int *coal_color = NULL;
-    if (ra_o1_mode && n > 0 && pref_color) {
+    if (ra_o1_mode && opt_pass_flag_enabled(OPT_PF_TREE_COALESCE_VARS) && n > 0 && pref_color) {
         coal_parent = xmalloc((size_t)n * sizeof(int));
         coal_color = xmalloc((size_t)n * sizeof(int));
         for (int v = 0; v < n; v++) {

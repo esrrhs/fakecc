@@ -1,4 +1,5 @@
 #include "fakecc/pta.h"
+#include "fakecc/opt.h"
 #include "fakecc/common.h"
 
 #include <stdlib.h>
@@ -195,6 +196,7 @@ enum {
 void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
                PtaCalleeQueryFn callee_fn, void *callee_ctx) {
     memset(pta, 0, sizeof(*pta));
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_PTA)) return;
     pta->callee_fn = callee_fn;
     pta->callee_ctx = callee_ctx;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0) return;

@@ -19,6 +19,89 @@
 
 static int g_opt_o2_mode;
 static int g_opt_level_cur;
+
+/* 0 = default (-O1+ on, -O0 off), 1 = forced off, 2 = forced on. */
+static int g_opt_pass_flags[OPT_PF_COUNT];
+
+static const char *const g_opt_pass_flag_names[OPT_PF_COUNT] = {
+    "tree-ccp",
+    "tree-bit-ccp",
+    "tree-copy-prop",
+    "tree-dce",
+    "tree-dse",
+    "tree-dominator-opts",
+    "tree-forwprop",
+    "tree-fre",
+    "tree-loop-im",
+    "tree-loop-ivcanon",
+    "tree-loop-optimize",
+    "tree-ch",
+    "tree-pta",
+    "tree-reassoc",
+    "tree-scev-cprop",
+    "tree-sink",
+    "tree-slsr",
+    "tree-sra",
+    "tree-phiprop",
+    "tree-coalesce-vars",
+    "tree-ter",
+    "ssa-phiopt",
+    "ssa-backprop",
+    "thread-jumps",
+    "move-loop-invariants",
+    "move-loop-stores",
+    "forward-propagate",
+    "peephole",
+    "jump-tables",
+    "early-inlining",
+    "inline-functions-called-once",
+    "guess-branch-probability",
+    "dce",
+    "if-conversion"
+};
+
+void opt_set_level(int opt_level) {
+    g_opt_level_cur = opt_level;
+}
+
+int opt_get_level(void) {
+    return g_opt_level_cur;
+}
+
+void opt_set_pass_flag(OptPassFlag flag, int mode) {
+    if (flag < 0 || flag >= OPT_PF_COUNT) return;
+    if (mode < 0) g_opt_pass_flags[flag] = 0;
+    else g_opt_pass_flags[flag] = mode ? 2 : 1;
+}
+
+int opt_pass_flag_enabled(OptPassFlag flag) {
+    if (flag < 0 || flag >= OPT_PF_COUNT) return 0;
+    if (g_opt_pass_flags[flag] == 1) return 0;
+    if (g_opt_pass_flags[flag] == 2) return 1;
+    return g_opt_level_cur > 0 ? 1 : 0;
+}
+
+const char *opt_pass_flag_name(OptPassFlag flag) {
+    if (flag < 0 || flag >= OPT_PF_COUNT) return NULL;
+    return g_opt_pass_flag_names[flag];
+}
+
+int opt_parse_pass_flag(const char *arg) {
+    if (!arg || arg[0] != '-' || arg[1] != 'f') return 0;
+    int val = 1;
+    const char *name = arg + 2;
+    if (strncmp(arg, "-fno-", 5) == 0) {
+        val = 0;
+        name = arg + 5;
+    }
+    for (int i = 0; i < OPT_PF_COUNT; i++) {
+        if (strcmp(name, g_opt_pass_flag_names[i]) == 0) {
+            opt_set_pass_flag((OptPassFlag)i, val);
+            return 1;
+        }
+    }
+    return 0;
+}
 static int g_opt_ira_hoist_pressure_override = -1;
 
 void opt_set_ira_hoist_pressure(int mode) {
@@ -1153,6 +1236,7 @@ static int opt_split_wide_ptr_loads(IRFunction *fn) {
 }
 
 static int opt_sroa(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_SRA)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
     /* Functions with setjmp/longjmp/inline asm intentionally pin allocas to
@@ -2181,23 +2265,31 @@ static void opt_inline_module(IRModule *ir) {
                         }
                     }
                 }
-                int ok_size;
+                int allow_early = opt_pass_flag_enabled(OPT_PF_EARLY_INLINING);
+                int allow_once = opt_pass_flag_enabled(OPT_PF_INLINE_FUNCTIONS_CALLED_ONCE);
+                int ok_size = 0;
                 if (g_opt_o2_mode) {
-                    ok_size = (sz <= 60)
-                              || (sz <= 240 && cc <= 16)
-                              || (sz <= 500 && cc <= 8)
-                              || (sz <= 800 && cc <= 4)
-                              || (sz <= 1200 && cc <= 2 && has_brt);
+                    if (allow_early) {
+                        ok_size = (sz <= 60)
+                                  || (sz <= 240 && cc <= 16)
+                                  || (sz <= 500 && cc <= 8)
+                                  || (sz <= 800 && cc <= 4)
+                                  || (sz <= 1200 && cc <= 2 && has_brt);
+                    }
+                    if (!ok_size && allow_once && cc == 1 && sz <= 4000)
+                        ok_size = 1;
                 } else {
-                    /* GCC -O1 enables -finline-functions-called-once
-                     * (max-inline-functions-called-once-insns = 4000): a static
-                     * function with a single call site is inlined even when it
-                     * is larger than the small-function limits. */
-                    ok_size = (sz <= 40)
-                              || (sz <= 120 && cc <= 8)
-                              || (sz <= 200 && cc <= 3)
-                              || (sz <= 380 && cc <= 2 && has_brt)
-                              || (cc == 1 && sz <= 4000);
+                    /* GCC -O1 enables -fearly-inlining for small helpers and
+                     * -finline-functions-called-once (max insns = 4000) for
+                     * static functions with a single call site. */
+                    if (allow_early) {
+                        ok_size = (sz <= 40)
+                                  || (sz <= 120 && cc <= 8)
+                                  || (sz <= 200 && cc <= 3)
+                                  || (sz <= 380 && cc <= 2 && has_brt);
+                    }
+                    if (!ok_size && allow_once && cc == 1 && sz <= 4000)
+                        ok_size = 1;
                 }
                 if (always) ok_size = 1;
                 if (!ok_size) continue;
@@ -2684,6 +2776,7 @@ static void gvn_dfs(GvnCtx *ctx, int b) {
 }
 
 static int opt_gvn(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_FRE)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
 
@@ -2781,6 +2874,7 @@ static int ipa_modref_call_may_read(const IRModule *ir, const IRFunction *fn,
                                     const int64_t *cval, const IRInst *call,
                                     const MemKey *key, int width);
 static int opt_licm(IRModule *ir, IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_LOOP_IM) || !opt_pass_flag_enabled(OPT_PF_MOVE_LOOP_INVARIANTS)) return 0;
     if (fn->next_value_id <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn))
         return 0;
 
@@ -3702,6 +3796,7 @@ static int dist_gep_val_safe(const IRFunction *fn, const int *def_cnt,
 }
 
 static int opt_dist_gep(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_FORWARD_PROPAGATE)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
     int has_sext48 = 0;
@@ -6151,6 +6246,9 @@ static int ipa_modref_call_may_read(const IRModule *ir, const IRFunction *fn,
 
 
 static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
+    int allow_fre = opt_pass_flag_enabled(OPT_PF_TREE_FRE);
+    int allow_dse = opt_pass_flag_enabled(OPT_PF_TREE_DSE);
+    if (!allow_fre && !allow_dse) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_setjmp_or_asm(fn)) return 0;
 
@@ -6417,13 +6515,13 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                         slots[s].was_read = 1;
                     }
                 }
-                if (hit >= 0) {
+                if (allow_fre && hit >= 0) {
                     in->op = IR_COPY;
                     in->a = slots[hit].val;
                     in->b = -1;
                     in->imm = 0;
                     changed = 1;
-                } else if (!mem_killed && blk->num_preds == 2
+                } else if (allow_fre && !mem_killed && blk->num_preds == 2
                            && n_load_phi < LOAD_PHI_MAX
                            && !in->is_volatile && !is_ld && w >= 4) {
                     int p0 = blk->preds[0], p1 = blk->preds[1];
@@ -6573,7 +6671,7 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                     int al = mem_alias_pta(ir, &pta, &k, w, &slots[s].key, slots[s].width);
                     if (al == 0) {
                         slots[nw++] = slots[s];
-                    } else if (al == 2 && slots[s].from_store
+                    } else if (allow_dse && al == 2 && slots[s].from_store
                                && !slots[s].was_read && slots[s].store_idx >= 0) {
                         /* Overwritten before any aliasing read: dead store! */
                         dead_inst[slots[s].store_idx] = 1;
@@ -7753,6 +7851,7 @@ static void opt_lsp_emit_writeback(IRInstArray *out, const IRModule *ir,
 }
 
 static int opt_loop_scalar_promote(const IRModule *ir, IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_LOOP_IM) || !opt_pass_flag_enabled(OPT_PF_MOVE_LOOP_STORES)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
 
@@ -8981,6 +9080,7 @@ static int licm_loop_writes_keys(const IRModule *ir, const IRFunction *fn,
 }
 
 static int opt_licm_pure_call(IRModule *ir, IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_LOOP_IM) || !opt_pass_flag_enabled(OPT_PF_MOVE_LOOP_INVARIANTS)) return 0;
     if (!ir || !fn || fn->next_value_id <= 0 || fn->insts.len == 0)
         return 0;
     if (fn_has_nonlocal_cf(fn)) return 0;
@@ -10232,6 +10332,7 @@ static int ch_map_clone_lbl(int lbl, const int *orig_lbl, const int *clone_lbl,
 }
 
 static int opt_copy_loop_headers(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_CH)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
 
@@ -10852,6 +10953,7 @@ static int rotate_hdr_op_pure(IROpcode op) {
 }
 
 static int opt_loop_rotate(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_CH)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
 
@@ -15298,6 +15400,7 @@ static int opt_ifconv_rare_mask_condition(const IRFunction *fn,
  * form `(x ^ s) - s` with s = x >>> (bits-1).  Avoids a codegen hazard where
  * fused cmp+cmov sees a coalesced in-place neg of the compare operand. */
 static int opt_select_abs(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_IF_CONVERSION)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -15408,6 +15511,7 @@ static int opt_select_abs(IRFunction *fn) {
 }
 
 static int opt_if_convert(IRFunction *fn, int allow_diamond) {
+    if (!opt_pass_flag_enabled(OPT_PF_IF_CONVERSION)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0
         || fn_has_nonlocal_cf(fn))
         return 0;
@@ -15816,6 +15920,7 @@ static int opt_match_bxor1(const IRFunction *fn, const int *udef,
 /* SELECT(c, x^1, x) → x^c ; SELECT(c, x, x^1) → x^(c^1).
  * Requires a proven 0/1 condition.  Generalizes the sync bool-CAS cmov. */
 static int opt_select_xor1(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_IF_CONVERSION)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0) return 0;
     int nv = fn->next_value_id;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -16085,6 +16190,7 @@ static int opt_select_cond_add(IRFunction *fn) {
  * Lets scalar_peephole fold all constants in `x + (i+1) + (i+2) + ...` into
  * one constant add and eliminates live-range pressure from eager `i+k` temps. */
 static int opt_reassoc_add(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_REASSOC)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0) return 0;
     int n_add = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
@@ -16362,6 +16468,7 @@ static int opt_jt_edge_known(const IRFunction *fn, const CFG *cfg,
 }
 
 static int opt_jump_thread(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_THREAD_JUMPS)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0
         || fn_has_nonlocal_cf(fn))
         return 0;
@@ -20380,6 +20487,7 @@ static IRValue o1_insert_const(IRFunction *fn, int64_t imm, int width,
  * opt_ccp's job; this covers variable==variable facts, whose uses
  * then fold (x==y tests become x==x, copies collapse). */
 static int opt_ter(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_TER)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -20452,6 +20560,7 @@ static int opt_ter(IRFunction *fn) {
  * the defining expression at the use site — the SSA->normal effect of
  * -ftree-ter — without waiting for out-of-SSA. */
 static int opt_ter_expr(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_TER)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 2 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -21149,6 +21258,7 @@ static void dom_dfs(DomWalkCtx *cx, int blk) {
 }
 
 static int opt_dom_opts(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_DOMINATOR_OPTS)) return 0;
     /* -O2 CFG after unroll/peel/ivcanon can re-test an edge predicate as a
      * latch; keep DOM opts on the -O1 pipeline only. */
     if (g_opt_o2_mode) return 0;
@@ -21223,6 +21333,7 @@ static int opt_dom_opts(IRFunction *fn) {
  * From `c = (x == K); CBR c, T, F`, rewrite uses of x to K in the
  * equality successor when that block has a single predecessor. */
 static int opt_ccp(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_CCP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
 
@@ -21308,6 +21419,7 @@ static int opt_ccp(IRFunction *fn) {
  * op; never mutate or reuse a later CONST (avoids use-before-def and
  * shared-imm bugs). Also COPY-of-COPY and trunc(ext) identity. */
 static int opt_forwprop(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_FORWPROP) || !opt_pass_flag_enabled(OPT_PF_FORWARD_PROPAGATE)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -21494,6 +21606,7 @@ static int opt_commute_dying_lhs(IRFunction *fn) {
  * result is only needed after that point.  Enables in-place `add $imm, %base`
  * (gcc combine_stack work: xor with x, then `add $3, %edi`, xor again). */
 static int opt_sink_add_imm_after_base(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_SINK)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -21599,6 +21712,7 @@ static int opt_sink_add_imm_after_base(IRFunction *fn) {
 }
 
 static int opt_sink(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_SINK)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
 
@@ -21699,6 +21813,7 @@ static int opt_sink(IRFunction *fn) {
  *     for ⊕ in {ADD, SUB, BOR, BXOR}.  Float and overflowing ops are
  *     refused; non-restrict alias concerns do not apply (pure SSA). */
 static int opt_phiopt(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_SSA_PHIOPT)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
 
@@ -21937,6 +22052,7 @@ static int opt_phiopt(IRFunction *fn) {
  * Other mem ops are allowed when PTA/mem_alias proves they are disjoint;
  * real calls/asm still block, but pure bit builtins do not. */
 static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_MOVE_LOOP_STORES)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
 
@@ -22370,6 +22486,7 @@ static int opt_move_loop_stores(const IRModule *ir, IRFunction *fn) {
 /* t = x & K; y = t + (x & M) with K&M==0 → y = x & (K|M).
  * Matches gcc bit-CCP rewriting t+(x&0xff) when t=x&0x80000000. */
 static int opt_bit_disjoint_add(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_BIT_CCP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -22465,6 +22582,7 @@ static int opt_bit_disjoint_add(IRFunction *fn) {
 /* (x & K) == 0 is always true when 0 <= x < N <= K (K power of two).
  * Replace the CBR with BR to the true edge (gcc bit-CCP range). */
 static int opt_bit_cbr_range(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_BIT_CCP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -23069,6 +23187,7 @@ static int bitlat_inst_uses_val(const IRInst *in, IRValue v) {
 }
 
 static int opt_bit_ccp(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_BIT_CCP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
 
@@ -23755,6 +23874,7 @@ static IRValue backprop_strip_operand_mask(const IRFunction *fn, IRValue opv,
 }
 
 static int opt_ssa_backprop(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_SSA_BACKPROP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
 
@@ -24328,6 +24448,7 @@ static int opt_ssa_backprop(IRFunction *fn) {
  * zero edge computes t+(x&M) with disjoint K,M and a counted IV bound N<=K
  * (K power of two) proves the nonzero edge dead — gcc bit-CCP shape. */
 static int opt_bit_mask_ifconv(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_IF_CONVERSION)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -24721,6 +24842,7 @@ static int opt_compare_elim(IRFunction *fn) {
  * Here: if both predecessors end with STORE_PTR to the same pointer SSA
  * that the join loads, forward the stored values via COPY (same pointer). */
 static int opt_phiprop(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_PHIPROP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -24806,6 +24928,7 @@ static int fre_ops_match(const IRFunction *fn, const int *udef, const int *def_c
 }
 
 static int opt_fre_div(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_FRE)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 2 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -25381,6 +25504,7 @@ static int bcdce_call_removable(const IRFunction *fn, const IRInst *in) {
  * proven IPA_CONST or IPA_PURE, IPA_FINITE, and !MAY_TRAP.  Non-finite
  * (looping / recursive) calls are kept so DCE cannot swallow a hang. */
 static int opt_dce_pure_const_calls(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_DCE) || !opt_pass_flag_enabled(OPT_PF_DCE)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
     char *used = xmalloc((size_t)nv);
@@ -25463,6 +25587,7 @@ static int opt_dce_pure_const_calls(IRFunction *fn) {
 }
 
 static int opt_pure_call_cse(const IRModule *ir, IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_FRE)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 2 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -25551,6 +25676,7 @@ static int opt_pure_call_cse(const IRModule *ir, IRFunction *fn) {
 /* Full Scalar Evolution & Final-Value Replacement (gcc -ftree-scev-cprop).
  * Implementation lives in src/scev.c. */
 static int opt_scev_cprop(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_SCEV_CPROP)) return 0;
     return scev_cprop(fn);
 }
 
@@ -25558,6 +25684,7 @@ static int opt_scev_cprop(IRFunction *fn) {
  * of a secondary IV (init 0, const step) locked to primary iv < lim.
  * At exit the last body saw sec=(lim-1)*step → fold store to that const. */
 static int opt_scev_exit_store(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_SCEV_CPROP)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 8 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -25879,6 +26006,7 @@ static int opt_slsr_insert(IRFunction *fn, size_t at, IRInst in) {
 }
 
 static int opt_slsr(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_SLSR)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len < 4
         || fn_has_nonlocal_cf(fn))
         return 0;
@@ -27343,6 +27471,7 @@ static int opt_gcse_lm(const IRModule *ir, IRFunction *fn) {
 }
 
 static int opt_load_pre2(const IRModule *ir, IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_FRE)) return 0;
     if (!opt_gcse_lm_enabled()) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
@@ -30734,6 +30863,7 @@ static int opt_iv_to_pointer(IRFunction *fn) {
  * `acc = acc + x; acc = acc + y` the same way so SLSR can collapse
  * affine sums such as (3*x+i)+(x+i) -> 4*x+2*i (opt_pta / gcc -O1). */
 static int opt_combine_acc_adds(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_REASSOC)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -32381,6 +32511,7 @@ static int opt_iv_bias(IRFunction *fn) {
  * addend is CONST 1 already canonical; fold `i = 1 + i` to `i = i + 1`
  * so later IV-SR sees a uniform shape. */
 static int opt_ivcanon(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_LOOP_IVCANON)) return 0;
     int changed = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *in = &fn->insts.data[i];
@@ -32419,6 +32550,7 @@ static int opt_ivcanon(IRFunction *fn) {
  * codegen emits the same cmp/jne as gcc instead of re-testing <.
  * Body uses of the IV are irrelevant: values are unchanged. */
 static int opt_loop_guard_ne(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_LOOP_IVCANON)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -33686,6 +33818,7 @@ static int opt_coalesce_countdown_sub(IRFunction *fn) {
  * count and the IV is otherwise unused, rewrite to `iv = N; iv = iv - 1;
  * cmp/jne` shape so codegen can emit sub/jne like gcc -O1. */
 static int opt_empty_loop_countdown(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) || !opt_pass_flag_enabled(OPT_PF_TREE_LOOP_IVCANON)) return 0;
     if (!opt_branch_count_reg_enabled()) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
@@ -34781,6 +34914,7 @@ static int opt_fn_refs_global(const IRFunction *fn, const char *gname) {
 }
 
 static int opt_dse_unloaded_static(IRModule *ir) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_DSE)) return 0;
     if (!ir) return 0;
     int changed = 0;
     for (size_t gi = 0; gi < ir->globals.len; gi++) {
@@ -35365,6 +35499,7 @@ static int mdce_nonnull_region_is_noop(const IRFunction *fn, const CFG *cfg,
 /* Dead heap allocations, dead stores/inits to them, free(NULL), and
  * -fmalloc-dce=2 safe NULL-check elimination. */
 static int opt_dead_alloc_stores(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_DSE)) return 0;
     int mdce_lvl = opt_malloc_dce_level();
     if (mdce_lvl <= 0 && !opt_allocation_dce_enabled()) return 0;
     int nv = fn->next_value_id;
@@ -36461,6 +36596,7 @@ static int opt_layout_diamond_cross_jmp(IRFunction *fn) {
  * arm-private setup (gcc sink: rare `mov`+xor stays in the rare arm;
  * common can then fold its COPY of the trip IV into `add`). */
 static int opt_sink_cbr_block_copies(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_SINK)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -38456,7 +38592,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
      * load/store forwarding + loop scalar global promotion + GVN/CSE + LICM. */
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
-        int has_loop = fn_has_potential_loop(fn);
+        int has_loop = opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) && fn_has_potential_loop(fn);
         int ch = 0;
         /* gcc -fmalloc-dce: non-escaping malloc/free pairs on the stack. */
         if (opt_malloc_dce(fn)) {
@@ -38942,13 +39078,14 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
      * load forwarding can hide the loads its escape check keys on. */
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
-        if (fn_has_potential_loop(fn) && opt_branch_count_reg_enabled()) {
+        int allow_loop = opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) && fn_has_potential_loop(fn);
+        if (allow_loop && opt_branch_count_reg_enabled()) {
             for (int bcr = 0; bcr < 8 && opt_branch_count_reg(fn); bcr++)
                 scalar_opt_o1(fn);
         }
-        if (fn_has_potential_loop(fn) && opt_empty_loop_countdown(fn))
+        if (allow_loop && opt_empty_loop_countdown(fn))
             scalar_opt_o1(fn);
-        if (fn_has_potential_loop(fn))
+        if (allow_loop)
             (void)opt_coalesce_countdown_sub(fn);
     }
 

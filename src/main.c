@@ -1062,6 +1062,8 @@ int main(int argc, char **argv) {
             opt_set_schedule_fusion(1);
         } else if (strcmp(argv[i], "-fno-schedule-fusion") == 0) {
             opt_set_schedule_fusion(0);
+        } else if (opt_parse_pass_flag(argv[i])) {
+            /* Table-driven GCC -O1 pass toggle (-f<pass> / -fno-<pass>). */
         } else if (strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (strcmp(argv[i], "-fno-math-errno") == 0) {

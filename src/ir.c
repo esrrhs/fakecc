@@ -3341,6 +3341,7 @@ static IRValue lower_sizeof_type(IRFunction *fn, IRSymTable *st, Type t, SourceL
 static int switch_emit_jump_table(IRFunction *fn, IRValue v, int vw,
                                   SwitchCase *cases, int n, int default_lbl,
                                   SourceLoc loc) {
+    if (!opt_pass_flag_enabled(OPT_PF_JUMP_TABLES)) return 0;
     if (n <= 0 || vw <= 0 || vw > 8) return 0;
     int nd = 0;
     for (int i = 0; i < n; i++)
@@ -3614,6 +3615,7 @@ static int sw_eval_bit_test(const SwRange *r, int i, int j, int *cost_out) {
 /* Dense multi-target jump table cluster (density >= 50%, span in [4, 256]).
  * Single-target clusters are left to SIMPLE (contiguous) or BIT_TEST. */
 static int sw_eval_jump_table(const SwRange *r, int i, int j, int *cost_out) {
+    if (!opt_pass_flag_enabled(OPT_PF_JUMP_TABLES)) return 0;
     if (j <= i) return 0;
     uint64_t range = r[j].hi_key - r[i].lo_key;
     if (range < 3 || range > 255) return 0;
@@ -14225,6 +14227,8 @@ static void lower_init_list(IRFunction *fn, IRSymTable *st, IRValue base,
 }
 
 int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
+    if (pin_locals) opt_set_level(0);
+    else if (opt_get_level() <= 0) opt_set_level(1);
     fakecc_clear_error();
     /* Publish module + reset string counter for lower_expr's use. */
     g_ir_module = ir;

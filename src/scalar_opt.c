@@ -1,4 +1,5 @@
 #include "fakecc/scalar_opt.h"
+#include "fakecc/opt.h"
 #include "fakecc/cfg.h"
 #include "fakecc/common.h"
 #include "fakecc/domtree.h"
@@ -2417,12 +2418,16 @@ void scalar_opt_o1(IRFunction *fn) {
         /* Before this iteration folds uses away. */
         mark_used_int_consts(fn);
         changed |= scalar_kill_shadowed_copies(fn);
-        changed |= scalar_copyprop(fn);
+        if (opt_pass_flag_enabled(OPT_PF_TREE_COPY_PROP))
+            changed |= scalar_copyprop(fn);
         changed |= scalar_constfold(fn);
-        changed |= scalar_peephole(fn);
-        changed |= scalar_strength_reduce(fn);
+        if (opt_pass_flag_enabled(OPT_PF_PEEPHOLE)) {
+            changed |= scalar_peephole(fn);
+            changed |= scalar_strength_reduce(fn);
+        }
         changed |= scalar_cfg_simplify(fn);
-        changed |= scalar_dce_o1(fn);
+        if (opt_pass_flag_enabled(OPT_PF_TREE_DCE) && opt_pass_flag_enabled(OPT_PF_DCE))
+            changed |= scalar_dce_o1(fn);
         if (!changed) break;
     }
     peephole_o1_mode = 0;
