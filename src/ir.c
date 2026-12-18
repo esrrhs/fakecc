@@ -11018,9 +11018,15 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                           e->loc);
         }
 
+        int lv_vol = lv->type.is_volatile;
+        if (!lv_vol && lv->kind == EX_VAR) {
+            const IRSlot *ve = irsymtable_find(st, lv->u.var.name);
+            if (ve && ve->ty.is_volatile) lv_vol = 1;
+        }
         IRValue rhs = lower_expr(fn, st, e->u.comp.rvalue);
         IRValue old = new_value(fn);
         emit_inst_w(fn, IR_LOAD_PTR, old, addr, -1, 0, lw, lu, e->loc);
+        mark_last_volatile(fn, lv_vol);
         if (is_float) set_value_float(fn, old, 1);
         IRValue scaled;
         int op_w = is_float ? lw : arith_w;
@@ -11060,6 +11066,7 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
             back = coerce(fn, back, 4, 0, lw, lu, e->loc);
         }
         emit_inst_w(fn, IR_STORE_PTR, -1, addr, back, 0, lw, lu, e->loc);
+        mark_last_volatile(fn, lv_vol);
         return back;
     }
     case EX_COMMA: {

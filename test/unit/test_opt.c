@@ -4241,6 +4241,259 @@ static void test_opt_o1_if_conversion2(void) {
     T_ASSERT_EQ_INT(aon.n_words, aoff.n_words);
 }
 
+static int count_in_loop_ops(const IRFunction *fn, IROpcode op) {
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    if (cfg.num < 2) { cfg_free(&cfg); return 0; }
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    char *in_loop = calloc(cfg.num, 1);
+    int *stk = malloc(cfg.num * sizeof(int));
+    for (size_t bi = 0; bi < cfg.num; bi++) {
+        for (size_t si = 0; si < cfg.blocks[bi].num_succs; si++) {
+            int h = cfg.blocks[bi].succs[si];
+            if (h < 0 || (size_t)h >= cfg.num || !domtree_dominates(&dt, h, (int)bi))
+                continue;
+            in_loop[h] = 1;
+            size_t sp = 0;
+            if (!in_loop[bi]) { in_loop[bi] = 1; stk[sp++] = (int)bi; }
+            while (sp > 0) {
+                int cur = stk[--sp];
+                for (size_t pi = 0; pi < cfg.blocks[cur].num_preds; pi++) {
+                    int pr = cfg.blocks[cur].preds[pi];
+                    if (pr >= 0 && (size_t)pr < cfg.num && !in_loop[pr]) {
+                        in_loop[pr] = 1;
+                        stk[sp++] = pr;
+                    }
+                }
+            }
+        }
+    }
+    int cnt = 0;
+    for (size_t bi = 0; bi < cfg.num; bi++) {
+        if (!in_loop[bi]) continue;
+        for (size_t ii = cfg.blocks[bi].start; ii < cfg.blocks[bi].end; ii++)
+            if (fn->insts.data[ii].op == op) cnt++;
+    }
+    free(stk);
+    free(in_loop);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return cnt;
+}
+
+static const IRFunction *find_ir_fn(const IRModule *ir, const char *name) {
+    for (size_t i = 0; i < ir->functions.len; i++) {
+        if (ir->functions.data[i].name
+            && strcmp(ir->functions.data[i].name, name) == 0)
+            return &ir->functions.data[i];
+    }
+    return NULL;
+}
+
+static void test_opt_o1_loop_im_global_and_tls_promote(void) {
+    const char *src =
+        "package main;\n"
+        "static int g_ro = 7;\n"
+        "static int g_rw = 10;\n"
+        "static short g_short = 3;\n"
+        "static __thread int tls_ro = 5;\n"
+        "static __thread int tls_rw = 2;\n"
+        "static __thread int tls_arr[64];\n"
+        "__attribute__((noinline)) int global_ro_loop(int n) {\n"
+        "    int s = 0;\n"
+        "    for (int i = 0; i < n; i++) s += g_ro + i;\n"
+        "    return s;\n"
+        "}\n"
+        "__attribute__((noinline)) void global_rw_loop(int n) {\n"
+        "    for (int i = 0; i < n; i++) g_rw += i;\n"
+        "}\n"
+        "__attribute__((noinline)) void global_short_loop(int n) {\n"
+        "    for (int i = 0; i < n; i++) g_short = (short)(g_short + 1);\n"
+        "}\n"
+        "__attribute__((noinline)) int tls_ro_and_rw_loop(int n) {\n"
+        "    for (int i = 0; i < n; i++) tls_rw += tls_ro + i;\n"
+        "    return tls_rw;\n"
+        "}\n"
+        "__attribute__((noinline)) int tls_addr_hoist_loop(int n) {\n"
+        "    int s = 0;\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        tls_arr[i & 63] = i;\n"
+        "        s += tls_arr[i & 63];\n"
+        "    }\n"
+        "    return s;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    if (global_ro_loop(10) != 70 + 45) return 1;\n"
+        "    global_rw_loop(10);\n"
+        "    if (g_rw != 55) return 2;\n"
+        "    global_short_loop(10);\n"
+        "    if (g_short != 13) return 3;\n"
+        "    if (tls_ro_and_rw_loop(10) != 2 + 50 + 45) return 4;\n"
+        "    if (tls_addr_hoist_loop(10) != 45) return 5;\n"
+        "    return 0;\n"
+        "}\n";
+
+    TranslationUnit tu;
+    TokenArray tokens;
+    IRModule *ir = ipap_compile_module(src, 1, -1, &tu, &tokens);
+    const IRFunction *f_gro = find_ir_fn(ir, "global_ro_loop");
+    const IRFunction *f_grw = find_ir_fn(ir, "global_rw_loop");
+    const IRFunction *f_gsh = find_ir_fn(ir, "global_short_loop");
+    const IRFunction *f_tls = find_ir_fn(ir, "tls_ro_and_rw_loop");
+    const IRFunction *f_tarr = find_ir_fn(ir, "tls_addr_hoist_loop");
+    T_ASSERT(f_gro && f_grw && f_gsh && f_tls && f_tarr);
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_gro, IR_LOAD_PTR), 0);
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_grw, IR_LOAD_PTR), 0);
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_grw, IR_STORE_PTR), 0);
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_gsh, IR_LOAD_PTR), 0);
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_gsh, IR_STORE_PTR), 0);
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_tls, IR_LOAD_PTR), 0);
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_tls, IR_STORE_PTR), 0);
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_tls, IR_GADDR_TLS), 0);
+    /* TLS array address must be hoisted out of the loop and CSE'd. */
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_tarr, IR_GADDR_TLS), 0);
+    ipap_free_module(ir, &tu, &tokens);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+#endif
+}
+
+static void test_opt_o1_loop_im_modref_alias_volatile_atomic(void) {
+    const char *src =
+        "package main;\n"
+        "static int g_clean = 1;\n"
+        "int g_ext = 1;\n"
+        "static int g_alias_target = 1;\n"
+        "static volatile int g_vol = 1;\n"
+        "static int g_atom = 1;\n"
+        "__attribute__((noinline)) int pure_fn(int x) { return x * 3 + 1; }\n"
+        "__attribute__((noinline)) void clobber_ext(int v) { g_ext += v; }\n"
+        "__attribute__((noinline)) void promote_with_pure_call(int n) {\n"
+        "    for (int i = 0; i < n; i++) g_clean += pure_fn(i);\n"
+        "}\n"
+        "__attribute__((noinline)) void no_promote_writable_call(int n) {\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        g_ext += 1;\n"
+        "        clobber_ext(i);\n"
+        "    }\n"
+        "}\n"
+        "__attribute__((noinline)) void no_promote_ptr_alias(int *p, int n) {\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        g_alias_target += 1;\n"
+        "        *p += 2;\n"
+        "    }\n"
+        "}\n"
+        "__attribute__((noinline)) void promote_disjoint_ptr(int *p, int n) {\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        g_clean += 1;\n"
+        "        *p += 2;\n"
+        "    }\n"
+        "}\n"
+        "__attribute__((noinline)) void no_promote_volatile(int n) {\n"
+        "    for (int i = 0; i < n; i++) g_vol += 1;\n"
+        "}\n"
+        "__attribute__((noinline)) void no_promote_atomic(int n) {\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        int v = __atomic_load_n(&g_atom, 5);\n"
+        "        __atomic_store_n(&g_atom, v + 1, 5);\n"
+        "    }\n"
+        "}\n"
+        "int *leak_alias_target(void) { return &g_alias_target; }\n"
+        "int main(void) {\n"
+        "    promote_with_pure_call(5);\n"
+        "    if (g_clean != 1 + (1+4+7+10+13)) return 1;\n"
+        "    no_promote_writable_call(5);\n"
+        "    if (g_ext != 1 + 5 + 10) return 2;\n"
+        "    no_promote_ptr_alias(leak_alias_target(), 5);\n"
+        "    if (g_alias_target != 1 + 15) return 3;\n"
+        "    int loc = 0;\n"
+        "    promote_disjoint_ptr(&loc, 5);\n"
+        "    if (g_clean != 36 + 5 || loc != 10) return 4;\n"
+        "    no_promote_volatile(5);\n"
+        "    if (g_vol != 6) return 5;\n"
+        "    no_promote_atomic(5);\n"
+        "    if (g_atom != 6) return 6;\n"
+        "    return 0;\n"
+        "}\n";
+
+    TranslationUnit tu;
+    TokenArray tokens;
+    IRModule *ir = ipap_compile_module(src, 1, -1, &tu, &tokens);
+    const IRFunction *f_pure = find_ir_fn(ir, "promote_with_pure_call");
+    const IRFunction *f_wcall = find_ir_fn(ir, "no_promote_writable_call");
+    const IRFunction *f_alias = find_ir_fn(ir, "no_promote_ptr_alias");
+    const IRFunction *f_disj = find_ir_fn(ir, "promote_disjoint_ptr");
+    const IRFunction *f_vol = find_ir_fn(ir, "no_promote_volatile");
+    const IRFunction *f_atom = find_ir_fn(ir, "no_promote_atomic");
+    T_ASSERT(f_pure && f_wcall && f_alias && f_disj && f_vol && f_atom);
+    /* Pure call and non-escaping static vs *p: promoted out of loop. */
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_pure, IR_LOAD_PTR), 0);
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_pure, IR_STORE_PTR), 0);
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_disj, IR_LOAD_PTR), 1); /* only *p */
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_disj, IR_STORE_PTR), 1); /* only *p */
+    /* Writable call, aliasing pointer, volatile, atomic: must stay in loop. */
+    T_ASSERT(count_in_loop_ops(f_wcall, IR_STORE_PTR) >= 1);
+    T_ASSERT(count_in_loop_ops(f_alias, IR_STORE_PTR) >= 2);
+    T_ASSERT(count_in_loop_ops(f_vol, IR_STORE_PTR) >= 1);
+    T_ASSERT(count_in_loop_ops(f_atom, IR_STORE_PTR) >= 1);
+    ipap_free_module(ir, &tu, &tokens);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+#endif
+}
+
+static void test_opt_o1_loop_im_cond_store_and_multiexit(void) {
+    const char *src =
+        "package main;\n"
+        "static int g_cond = 100;\n"
+        "static int g_multi = 0;\n"
+        "static __thread int tls_multi = 10;\n"
+        "__attribute__((noinline)) void cond_store_loop(int n, int trig) {\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        if (i == trig) g_cond = i + 50;\n"
+        "    }\n"
+        "}\n"
+        "__attribute__((noinline)) int multiexit_loop(int n, int stop) {\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        g_multi += i + 1;\n"
+        "        tls_multi += 2;\n"
+        "        if (i == stop) break;\n"
+        "        if (i == stop + 10) return g_multi + tls_multi;\n"
+        "    }\n"
+        "    return g_multi + tls_multi;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    /* Condition never fires: g_cond must remain 100 (and no store). */\n"
+        "    cond_store_loop(10, -1);\n"
+        "    if (g_cond != 100) return 1;\n"
+        "    /* Condition fires at i==4: g_cond becomes 54. */\n"
+        "    cond_store_loop(10, 4);\n"
+        "    if (g_cond != 54) return 2;\n"
+        "    /* Multi-exit break at i==3: 4 trips -> g_multi=1+2+3+4=10, tls=18. */\n"
+        "    int r1 = multiexit_loop(10, 3);\n"
+        "    if (r1 != 28 || g_multi != 10 || tls_multi != 18) return 3;\n"
+        "    /* Multi-exit normal exit (stop=99): 5 trips -> g_multi+=15, tls+=10. */\n"
+        "    int r2 = multiexit_loop(5, 99);\n"
+        "    if (r2 != 53 || g_multi != 25 || tls_multi != 28) return 4;\n"
+        "    return 0;\n"
+        "}\n";
+
+    TranslationUnit tu;
+    TokenArray tokens;
+    IRModule *ir = ipap_compile_module(src, 1, -1, &tu, &tokens);
+    const IRFunction *f_cond = find_ir_fn(ir, "cond_store_loop");
+    const IRFunction *f_multi = find_ir_fn(ir, "multiexit_loop");
+    T_ASSERT(f_cond && f_multi);
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_cond, IR_STORE_PTR), 0);
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_multi, IR_LOAD_PTR), 0);
+    T_ASSERT_EQ_INT(count_in_loop_ops(f_multi, IR_STORE_PTR), 0);
+    ipap_free_module(ir, &tu, &tokens);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+#endif
+}
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -4308,5 +4561,8 @@ int main(void) {
     test_opt_o1_combine_stack_adjustments();
     test_opt_o1_post_ra_dse();
     test_opt_o1_if_conversion2();
+    test_opt_o1_loop_im_global_and_tls_promote();
+    test_opt_o1_loop_im_modref_alias_volatile_atomic();
+    test_opt_o1_loop_im_cond_store_and_multiexit();
     return t_finalize();
 }
