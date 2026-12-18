@@ -5350,6 +5350,272 @@ static void test_opt_o1_ivopts_store_iv_value_not_killed(void) {
 #endif
 }
 
+
+static int count_ipa_ops(const char *src, int opt_level,
+                         int pc_mode, int mr_mode, int ref_mode, int refa_mode,
+                         const char *fn_name, IROpcode op1, IROpcode op2) {
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<ipa>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt_set_ipa_pure_const(pc_mode);
+    opt_set_ipa_modref(mr_mode);
+    opt_set_ipa_reference(ref_mode);
+    opt_set_ipa_reference_addressable(refa_mode);
+    opt(&ir, opt_level, 0);
+    opt_set_ipa_pure_const(-1);
+    opt_set_ipa_modref(-1);
+    opt_set_ipa_reference(-1);
+    opt_set_ipa_reference_addressable(-1);
+    int cnt = 0;
+    for (size_t fi = 0; fi < ir.functions.len; fi++) {
+        IRFunction *f = &ir.functions.data[fi];
+        if (!f->name || strcmp(f->name, fn_name) != 0) continue;
+        for (size_t i = 0; i < f->insts.len; i++) {
+            IROpcode op = f->insts.data[i].op;
+            if (op == op1 || op == op2) cnt++;
+        }
+        break;
+    }
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    return cnt;
+}
+
+static void test_opt_o1_ipa_pure_const_callgraph_cse_dce(void) {
+    const char *src =
+        "package main;\n"
+        "struct Pair { int a; int b; };\n"
+        "int g_cnt;\n"
+        "__attribute__((noinline)) int leaf_const(int x) { return x * 3 + 1; }\n"
+        "__attribute__((noinline)) int mid_const(int x) { return leaf_const(x) + leaf_const(x); }\n"
+        "__attribute__((noinline)) int leaf_pure_a(struct Pair *s) { return s->a * 2; }\n"
+        "__attribute__((noinline)) int mid_pure_a(struct Pair *s) { return leaf_pure_a(s) + 1; }\n"
+        "__attribute__((noinline)) void write_b(struct Pair *s, int v) { s->b = v; }\n"
+        "__attribute__((noinline)) int impure_inc(int x) { g_cnt += 1; return x + g_cnt; }\n"
+        "int test_const_cse_dce(int x, int c) {\n"
+        "    int unused = mid_const(x + 1);\n"
+        "    (void)unused;\n"
+        "    int r = mid_const(x);\n"
+        "    if (c) r += mid_const(x);\n"
+        "    return r;\n"
+        "}\n"
+        "int test_pure_modref_cse(struct Pair *s) {\n"
+        "    int x = mid_pure_a(s);\n"
+        "    write_b(s, 77);\n"
+        "    int y = mid_pure_a(s);\n"
+        "    return x + y;\n"
+        "}\n"
+        "int test_impure_neg(int x) {\n"
+        "    int a = impure_inc(x);\n"
+        "    int b = impure_inc(x);\n"
+        "    return a + b;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    struct Pair p = { 5, 1 };\n"
+        "    if (test_const_cse_dce(4, 1) != 52) return 1;\n"
+        "    if (test_pure_modref_cse(&p) != 22 || p.b != 77) return 2;\n"
+        "    g_cnt = 0;\n"
+        "    if (test_impure_neg(10) != 23 || g_cnt != 2) return 3;\n"
+        "    return 0;\n"
+        "}\n";
+    /* mid_const: dead call removed + dominated call CSE'd -> 1 IR_CALL. */
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, 1, -1, -1, -1, "test_const_cse_dce",
+                                  IR_CALL, IR_CALL), 1);
+    /* With -fno-ipa-pure-const: all 3 calls remain. */
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, 0, -1, -1, -1, "test_const_cse_dce",
+                                  IR_CALL, IR_CALL), 3);
+    /* mid_pure_a reads only s->a; write_b writes s->b -> 2nd mid_pure_a CSE'd
+     * leaving 2 calls (1 mid_pure_a + 1 write_b). */
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, 1, 1, -1, -1, "test_pure_modref_cse",
+                                  IR_CALL, IR_CALL), 2);
+    /* With -fno-ipa-pure-const: both mid_pure_a calls remain (3 calls total). */
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, 0, 1, -1, -1, "test_pure_modref_cse",
+                                  IR_CALL, IR_CALL), 3);
+    /* Impure function must NEVER be CSE'd or DCE'd. */
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, 1, 1, -1, -1, "test_impure_neg",
+                                  IR_CALL, IR_CALL), 2);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 0), 0);
+#endif
+}
+
+static void test_opt_o1_ipa_pure_const_nested_licm_and_attrs(void) {
+    const char *src =
+        "package main;\n"
+        "struct Pair { int a; int b; };\n"
+        "__attribute__((const)) extern int ext_const_fn(int x);\n"
+        "__attribute__((noinline)) int inner_a(struct Pair *s) { return s->a + 3; }\n"
+        "__attribute__((noinline)) int outer_a(struct Pair *s) { return inner_a(s) * 2; }\n"
+        "__attribute__((noinline)) int wrap_ext_const(int x) { return ext_const_fn(x) + 1; }\n"
+        "int loop_nested_pure(struct Pair *s, int n) {\n"
+        "    int sum = 0;\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        s->b = i;\n"
+        "        sum += outer_a(s);\n"
+        "    }\n"
+        "    return sum;\n"
+        "}\n"
+        "int ext_const_cse(int x, int c) {\n"
+        "    int a = wrap_ext_const(x);\n"
+        "    if (c) a += wrap_ext_const(x);\n"
+        "    return a;\n"
+        "}\n";
+    /* wrap_ext_const inherits const from __attribute__((const)) ext_const_fn:
+     * dominated call CSE'd -> 1 call under -fipa-pure-const, 2 under -fno. */
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, 1, -1, -1, -1, "ext_const_cse",
+                                  IR_CALL, IR_CALL), 1);
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, 0, -1, -1, -1, "ext_const_cse",
+                                  IR_CALL, IR_CALL), 2);
+    /* Verify loop_nested_pure hoists outer_a(s) out of the loop body:
+     * the sole IR_CALL in loop_nested_pure appears before the loop store. */
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<ipa_licm>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, 0), FAKECC_OK);
+    opt_set_ipa_pure_const(1);
+    opt_set_ipa_modref(1);
+    opt(&ir, 1, 0);
+    opt_set_ipa_pure_const(-1);
+    opt_set_ipa_modref(-1);
+    int call_in_loop = -1;
+    for (size_t fi = 0; fi < ir.functions.len; fi++) {
+        IRFunction *f = &ir.functions.data[fi];
+        if (!f->name || strcmp(f->name, "loop_nested_pure") != 0) continue;
+        int seen_store = 0;
+        call_in_loop = 0;
+        for (size_t i = 0; i < f->insts.len; i++) {
+            IROpcode op = f->insts.data[i].op;
+            if (op == IR_STORE_PTR) seen_store = 1;
+            if (op == IR_CALL && seen_store) call_in_loop = 1;
+        }
+        break;
+    }
+    T_ASSERT_EQ_INT(call_in_loop, 0);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+}
+
+static void test_opt_o1_ipa_modref_store_fwd_and_ptr_inc(void) {
+    const char *src =
+        "package main;\n"
+        "struct Pair { int a; int b; };\n"
+        "__attribute__((noinline)) void write_b(struct Pair *s, int v) { s->b = v; }\n"
+        "__attribute__((noinline)) void fill_inc(int *p, int n) {\n"
+        "    for (int i = 0; i < n; i++) *p++ = i;\n"
+        "}\n"
+        "int store_fwd_across(struct Pair *s, int x) {\n"
+        "    s->a = x;\n"
+        "    write_b(s, 9);\n"
+        "    return s->a;\n"
+        "}\n"
+        "int load_across_ptr_inc(int * restrict a, int * restrict q) {\n"
+        "    int v1 = *q;\n"
+        "    fill_inc(a, 4);\n"
+        "    int v2 = *q;\n"
+        "    return v1 + v2;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    struct Pair p = { 0, 0 };\n"
+        "    int arr[4] = { 0, 0, 0, 0 };\n"
+        "    int q = 13;\n"
+        "    if (store_fwd_across(&p, 42) != 42 || p.b != 9) return 1;\n"
+        "    if (load_across_ptr_inc(arr, &q) != 26 || arr[3] != 3) return 2;\n"
+        "    return 0;\n"
+        "}\n";
+    /* s->a = x forwarded across write_b(s, 9) -> 0 loads under -fipa-modref,
+     * 1 load under -fno-ipa-modref. */
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, -1, 1, -1, -1, "store_fwd_across",
+                                  IR_LOAD_PTR, IR_LOAD_PTR), 0);
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, -1, 0, -1, -1, "store_fwd_across",
+                                  IR_LOAD_PTR, IR_LOAD_PTR), 1);
+    /* fill_inc uses *p++ = i; provenance proves only param 0 is written ->
+     * *q forwarded across fill_inc(a, 4) -> 1 load under -fipa-modref,
+     * 2 loads under -fno-ipa-modref. */
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, -1, 1, -1, -1, "load_across_ptr_inc",
+                                  IR_LOAD_PTR, IR_LOAD_PTR), 1);
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, -1, 0, -1, -1, "load_across_ptr_inc",
+                                  IR_LOAD_PTR, IR_LOAD_PTR), 2);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 0), 0);
+#endif
+}
+
+static void test_opt_o1_ipa_reference_and_addressable_toggles(void) {
+    const char *src =
+        "package main;\n"
+        "extern void ext_opaque(void);\n"
+        "static int ro_g[4] = { 7, 11, 13, 17 };\n"
+        "static int ne_g = 11;\n"
+        "void set_ne(int v) { ne_g = v; }\n"
+        "int read_ro_across_ext(int i) {\n"
+        "    int a = ro_g[i];\n"
+        "    ext_opaque();\n"
+        "    int b = ro_g[i];\n"
+        "    return a + b;\n"
+        "}\n"
+        "int read_ne_across_ptr_store(int *p) {\n"
+        "    int a = ne_g;\n"
+        "    *p = 99;\n"
+        "    int b = ne_g;\n"
+        "    return a + b;\n"
+        "}\n";
+    /* -fipa-reference: ro_g is never written and never escapes -> 1 load
+     * across ext_opaque(); -fno-ipa-reference -> 2 loads. */
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, -1, -1, 1, -1, "read_ro_across_ext",
+                                  IR_LOAD_PTR, IR_LOAD_PTR), 1);
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, -1, -1, 0, -1, "read_ro_across_ext",
+                                  IR_LOAD_PTR, IR_LOAD_PTR), 2);
+    /* -fipa-reference-addressable: ne_g is static and never address-taken ->
+     * *p cannot alias ne_g -> 1 load; -fno-ipa-reference-addressable -> 2 loads. */
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, -1, -1, -1, 1, "read_ne_across_ptr_store",
+                                  IR_LOAD_PTR, IR_LOAD_PTR), 1);
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, -1, -1, -1, 0, "read_ne_across_ptr_store",
+                                  IR_LOAD_PTR, IR_LOAD_PTR), 2);
+}
+
+static void test_opt_o1_ipa_modref_indirect_and_extern_negative(void) {
+    const char *src =
+        "package main;\n"
+        "int g_mut;\n"
+        "extern void ext_unknown(int *p);\n"
+        "int read_across_ext(int *p) {\n"
+        "    int a = *p;\n"
+        "    ext_unknown(p);\n"
+        "    int b = *p;\n"
+        "    return a + b;\n"
+        "}\n"
+        "int read_across_indirect(void (*fp)(int *), int *p) {\n"
+        "    int a = *p;\n"
+        "    fp(p);\n"
+        "    int b = *p;\n"
+        "    return a + b;\n"
+        "}\n";
+    /* Both unknown external call and indirect call must conservatively reload *p. */
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, 1, 1, 1, 1, "read_across_ext",
+                                  IR_LOAD_PTR, IR_LOAD_PTR), 2);
+    T_ASSERT_EQ_INT(count_ipa_ops(src, 1, 1, 1, 1, 1, "read_across_indirect",
+                                  IR_LOAD_PTR, IR_LOAD_PTR), 2);
+}
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -5432,5 +5698,10 @@ int main(void) {
     test_opt_o1_ivopts_affine_ptr_and_sharing();
     test_opt_o1_ivopts_widen_and_arm64();
     test_opt_o1_ivopts_store_iv_value_not_killed();
+    test_opt_o1_ipa_pure_const_callgraph_cse_dce();
+    test_opt_o1_ipa_pure_const_nested_licm_and_attrs();
+    test_opt_o1_ipa_modref_store_fwd_and_ptr_inc();
+    test_opt_o1_ipa_reference_and_addressable_toggles();
+    test_opt_o1_ipa_modref_indirect_and_extern_negative();
     return t_finalize();
 }

@@ -4341,22 +4341,84 @@ static int fn_has_potential_loop(const IRFunction *fn);
  * across calls that do not receive their address, so opt_local_mem can
  * retain those slots instead of killing everything at every call.
  * Computed once per module in opt(); names point into ir->globals. */
+static int g_opt_ipa_pure_const_override = -1;
+static int g_opt_ipa_reference_override = -1;
+static int g_opt_ipa_reference_addressable_override = -1;
+
+void opt_set_ipa_pure_const(int mode) {
+    g_opt_ipa_pure_const_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_ipa_pure_const_enabled(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_ipa_pure_const_override >= 0) return g_opt_ipa_pure_const_override;
+    return 1;
+}
+
+void opt_set_ipa_reference(int mode) {
+    g_opt_ipa_reference_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_ipa_reference_enabled(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_ipa_reference_override >= 0) return g_opt_ipa_reference_override;
+    return 1;
+}
+
+void opt_set_ipa_reference_addressable(int mode) {
+    g_opt_ipa_reference_addressable_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_ipa_reference_addressable_enabled(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_ipa_reference_addressable_override >= 0)
+        return g_opt_ipa_reference_addressable_override;
+    return 1;
+}
+
+static uint32_t ipa_hash_str(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static size_t ipa_ht_cap_for(size_t n) {
+    size_t cap = 16;
+    while (cap < n * 2 + 1) cap <<= 1;
+    return cap;
+}
+
 static char **g_ipa_readonly = NULL;
 static size_t g_ipa_n_readonly = 0;
+static int *g_ipa_ro_ht = NULL;
+static size_t g_ipa_ro_ht_cap = 0;
+
 static char **g_ipa_noescape = NULL;
 static size_t g_ipa_n_noescape = 0;
+static int *g_ipa_ne_ht = NULL;
+static size_t g_ipa_ne_ht_cap = 0;
 
 static int ipa_global_readonly(const char *name) {
-    if (!name) return 0;
-    for (size_t i = 0; i < g_ipa_n_readonly; i++)
-        if (strcmp(g_ipa_readonly[i], name) == 0) return 1;
+    if (!opt_ipa_reference_enabled() || !name || !g_ipa_ro_ht || g_ipa_ro_ht_cap == 0)
+        return 0;
+    size_t mask = g_ipa_ro_ht_cap - 1;
+    size_t slot = ipa_hash_str(name) & mask;
+    while (g_ipa_ro_ht[slot] >= 0) {
+        if (strcmp(g_ipa_readonly[g_ipa_ro_ht[slot]], name) == 0) return 1;
+        slot = (slot + 1) & mask;
+    }
     return 0;
 }
 
 static int ipa_global_noescape(const char *name) {
-    if (!name) return 0;
-    for (size_t i = 0; i < g_ipa_n_noescape; i++)
-        if (strcmp(g_ipa_noescape[i], name) == 0) return 1;
+    if (!opt_ipa_reference_addressable_enabled() || !name || !g_ipa_ne_ht || g_ipa_ne_ht_cap == 0)
+        return 0;
+    size_t mask = g_ipa_ne_ht_cap - 1;
+    size_t slot = ipa_hash_str(name) & mask;
+    while (g_ipa_ne_ht[slot] >= 0) {
+        if (strcmp(g_ipa_noescape[g_ipa_ne_ht[slot]], name) == 0) return 1;
+        slot = (slot + 1) & mask;
+    }
     return 0;
 }
 
@@ -4466,17 +4528,39 @@ static void ipa_compute_readonly(const IRModule *ir) {
         if (cand[gi] && !stored[gi] && !escaped[gi]) cnt++;
         if (cand[gi] && ir->globals.data[gi].is_static && !escaped[gi]) ne_cnt++;
     }
-    if (cnt) {
+    if (cnt && opt_ipa_reference_enabled()) {
         g_ipa_readonly = xmalloc(cnt * sizeof(char *));
-        for (size_t gi = 0; gi < ng; gi++)
-            if (cand[gi] && !stored[gi] && !escaped[gi])
-                g_ipa_readonly[g_ipa_n_readonly++] = ir->globals.data[gi].name;
+        g_ipa_ro_ht_cap = ipa_ht_cap_for(cnt);
+        g_ipa_ro_ht = xmalloc(g_ipa_ro_ht_cap * sizeof(int));
+        for (size_t k = 0; k < g_ipa_ro_ht_cap; k++) g_ipa_ro_ht[k] = -1;
+        size_t mask = g_ipa_ro_ht_cap - 1;
+        for (size_t gi = 0; gi < ng; gi++) {
+            if (cand[gi] && !stored[gi] && !escaped[gi]) {
+                int idx = (int)g_ipa_n_readonly;
+                char *nm = ir->globals.data[gi].name;
+                g_ipa_readonly[g_ipa_n_readonly++] = nm;
+                size_t slot = ipa_hash_str(nm) & mask;
+                while (g_ipa_ro_ht[slot] >= 0) slot = (slot + 1) & mask;
+                g_ipa_ro_ht[slot] = idx;
+            }
+        }
     }
-    if (ne_cnt) {
+    if (ne_cnt && opt_ipa_reference_addressable_enabled()) {
         g_ipa_noescape = xmalloc(ne_cnt * sizeof(char *));
-        for (size_t gi = 0; gi < ng; gi++)
-            if (cand[gi] && ir->globals.data[gi].is_static && !escaped[gi])
-                g_ipa_noescape[g_ipa_n_noescape++] = ir->globals.data[gi].name;
+        g_ipa_ne_ht_cap = ipa_ht_cap_for(ne_cnt);
+        g_ipa_ne_ht = xmalloc(g_ipa_ne_ht_cap * sizeof(int));
+        for (size_t k = 0; k < g_ipa_ne_ht_cap; k++) g_ipa_ne_ht[k] = -1;
+        size_t mask = g_ipa_ne_ht_cap - 1;
+        for (size_t gi = 0; gi < ng; gi++) {
+            if (cand[gi] && ir->globals.data[gi].is_static && !escaped[gi]) {
+                int idx = (int)g_ipa_n_noescape;
+                char *nm = ir->globals.data[gi].name;
+                g_ipa_noescape[g_ipa_n_noescape++] = nm;
+                size_t slot = ipa_hash_str(nm) & mask;
+                while (g_ipa_ne_ht[slot] >= 0) slot = (slot + 1) & mask;
+                g_ipa_ne_ht[slot] = idx;
+            }
+        }
     }
     free(cand); free(stored); free(escaped);
 }
@@ -4485,9 +4569,15 @@ static void ipa_free_readonly(void) {
     free(g_ipa_readonly);
     g_ipa_readonly = NULL;
     g_ipa_n_readonly = 0;
+    free(g_ipa_ro_ht);
+    g_ipa_ro_ht = NULL;
+    g_ipa_ro_ht_cap = 0;
     free(g_ipa_noescape);
     g_ipa_noescape = NULL;
     g_ipa_n_noescape = 0;
+    free(g_ipa_ne_ht);
+    g_ipa_ne_ht = NULL;
+    g_ipa_ne_ht_cap = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -4563,23 +4653,40 @@ typedef struct IpaModrefFnCache {
     char *is_const;
     int64_t *cval;
     uint32_t *pmask;            /* per-SSA bitmask of formal params 0..31 flowing into it */
+    char *ptr_other;            /* 1 = value may derive from non-param pointer source */
 } IpaModrefFnCache;
 
 static IpaModrefSum *g_ipa_modref = NULL;
 static size_t g_ipa_n_modref = 0;
+static int *g_ipa_modref_ht = NULL;
+static size_t g_ipa_modref_ht_cap = 0;
+
+enum {
+    IPA_EXT_NONE  = 0,
+    IPA_EXT_PURE  = 1,
+    IPA_EXT_CONST = 2
+};
+static int ipa_ext_callee_kind(const IRModule *ir, const char *name);
+static int ipa_ext_callee_is_finite_nothrow(const IRModule *ir, const char *name);
+static int ipa_ext_returns_arg(const char *name);
 
 static IpaModrefSum *ipa_modref_find(const char *name) {
-    if (!name) return NULL;
-    for (size_t i = 0; i < g_ipa_n_modref; i++) {
-        if (g_ipa_modref[i].eligible && g_ipa_modref[i].name
-            && strcmp(g_ipa_modref[i].name, name) == 0)
-            return &g_ipa_modref[i];
+    if (!name || !g_ipa_modref || !g_ipa_modref_ht || g_ipa_modref_ht_cap == 0)
+        return NULL;
+    size_t mask = g_ipa_modref_ht_cap - 1;
+    size_t slot = ipa_hash_str(name) & mask;
+    while (g_ipa_modref_ht[slot] >= 0) {
+        int idx = g_ipa_modref_ht[slot];
+        if (strcmp(g_ipa_modref[idx].name, name) == 0)
+            return &g_ipa_modref[idx];
+        slot = (slot + 1) & mask;
     }
     return NULL;
 }
 
 /* -fipa-pure-const queries (summary must have been built). */
 static int ipa_pc_has(const char *name, unsigned bit) {
+    if (!opt_ipa_pure_const_enabled()) return 0;
     IpaModrefSum *s = ipa_modref_find(name);
     return s && (s->pc_flags & bit) != 0;
 }
@@ -4686,14 +4793,17 @@ static int ipa_modref_is_cmp_op(IROpcode op) {
  * call-graph fixed-point propagation in ipa_modref_merge_calls. */
 static void ipa_modref_analyze_escape(const IRFunction *fn,
                                       uint32_t *pmask,
+                                      char *ptr_other,
                                       uint32_t *escape_out) {
     int nv = fn->next_value_id;
     uint32_t esc = 0;
     if (nv <= 0 || !pmask) {
+        if (ptr_other && nv > 0) memset(ptr_other, 1, (size_t)nv);
         if (escape_out) *escape_out = ~0u;
         return;
     }
     memset(pmask, 0, (size_t)nv * sizeof(uint32_t));
+    if (ptr_other) memset(ptr_other, 0, (size_t)nv);
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *in = &fn->insts.data[i];
         if (in->op != IR_PARAM) break;
@@ -4709,24 +4819,48 @@ static void ipa_modref_analyze_escape(const IRFunction *fn,
             IROpcode op = in->op;
             if (in->dst < 0 || in->dst >= nv) continue;
             uint32_t add = 0;
-            if (op == IR_COPY || op == IR_SEXT || op == IR_ZEXT
-                || op == IR_TRUNC || op == IR_BITCAST) {
-                if (in->a >= 0 && in->a < nv) add |= pmask[in->a];
-            } else if (op == IR_ADD || op == IR_SUB) {
-                if (in->a >= 0 && in->a < nv) add |= pmask[in->a];
-                if (in->b >= 0 && in->b < nv) add |= pmask[in->b];
-            } else if (op == IR_SELECT) {
-                if (in->a >= 0 && in->a < nv) add |= pmask[in->a];
-                if (in->b >= 0 && in->b < nv) add |= pmask[in->b];
+            char oth = 0;
+            if (op == IR_PARAM || op == IR_CONST) {
+                /* PARAM sets pmask above; CONST is pure integer offset. */
+            } else if (op == IR_COPY || op == IR_SEXT || op == IR_ZEXT
+                       || op == IR_TRUNC || op == IR_BITCAST) {
+                if (in->a >= 0 && in->a < nv) {
+                    add |= pmask[in->a];
+                    if (ptr_other) oth |= ptr_other[in->a];
+                }
+            } else if (op == IR_ADD || op == IR_SUB || op == IR_SELECT) {
+                if (in->a >= 0 && in->a < nv) {
+                    add |= pmask[in->a];
+                    if (ptr_other) oth |= ptr_other[in->a];
+                }
+                if (in->b >= 0 && in->b < nv) {
+                    add |= pmask[in->b];
+                    if (ptr_other) oth |= ptr_other[in->b];
+                }
+            } else if (op == IR_ALLOCA || op == IR_ADDR || op == IR_GADDR
+                       || op == IR_GADDR_TLS || op == IR_FADDR
+                       || op == IR_LOAD || op == IR_LOAD_PTR
+                       || op == IR_CALL || op == IR_ASM || op == IR_DYN_ALLOCA) {
+                oth = 1;
+            } else {
+                if (in->a >= 0 && in->a < nv && (pmask[in->a] || (ptr_other && ptr_other[in->a])))
+                    oth = 1;
+                if (in->b >= 0 && in->b < nv && (pmask[in->b] || (ptr_other && ptr_other[in->b])))
+                    oth = 1;
             }
             if ((pmask[in->dst] | add) != pmask[in->dst]) {
                 pmask[in->dst] |= add;
+                changed = 1;
+            }
+            if (ptr_other && oth && !ptr_other[in->dst]) {
+                ptr_other[in->dst] = 1;
                 changed = 1;
             }
         }
         if (!changed) { converged = 1; break; }
     }
     if (!converged) {
+        if (ptr_other) memset(ptr_other, 1, (size_t)nv);
         if (escape_out) *escape_out = ~0u;
         return;
     }
@@ -4796,15 +4930,14 @@ static void ipa_modref_analyze_escape(const IRFunction *fn,
 /* Classify one pointer write into the summary.  Callee-local allocas / fresh
  * heap objects do not affect the caller's pre-call memory. */
 static void ipa_modref_note_store_ptr(IpaModrefSum *s, const IRFunction *fn,
-                                      const int *udef, const char *is_const,
-                                      const int64_t *cval, IRValue ptr,
+                                      const IpaModrefFnCache *fc, IRValue ptr,
                                       int width, int force_any_off) {
-    if (!s || ptr < 0) {
+    if (!s || !fc || ptr < 0) {
         if (s) s->flags |= IPA_MR_WRITES_UNKNOWN;
         return;
     }
     MemKey k;
-    mem_decompose_ptr(fn, udef, is_const, cval, ptr, &k);
+    mem_decompose_ptr(fn, fc->udef, fc->is_const, fc->cval, ptr, &k);
     if (k.obj_kind == 2 || k.obj_kind == 3) {
         /* Local alloca or callee-fresh malloc: invisible to caller. */
         return;
@@ -4826,12 +4959,21 @@ static void ipa_modref_note_store_ptr(IpaModrefSum *s, const IRFunction *fn,
         s->flags |= IPA_MR_WRITES_UNKNOWN;
         return;
     }
+    if (fc->pmask && fc->ptr_other && ptr < fc->nv
+        && !fc->ptr_other[ptr] && fc->pmask[ptr] != 0) {
+        uint32_t m = fc->pmask[ptr];
+        s->write_param_bits |= m;
+        for (int pidx = 0; pidx < IPA_MR_MAX_PARAMS; pidx++) {
+            if (m & (1u << pidx))
+                ipa_modref_add_param_access(&s->wparam[pidx], 1, 0, 0);
+        }
+        return;
+    }
     s->flags |= IPA_MR_WRITES_UNKNOWN;
 }
 
 static void ipa_modref_note_store(IpaModrefSum *s, const IRFunction *fn,
-                                 const int *udef, const char *is_const,
-                                 const int64_t *cval, const IRInst *in) {
+                                 const IpaModrefFnCache *fc, const IRInst *in) {
     if (!s || !in) return;
     if (in->is_volatile) {
         s->flags |= IPA_MR_WRITES_UNKNOWN;
@@ -4842,8 +4984,7 @@ static void ipa_modref_note_store(IpaModrefSum *s, const IRFunction *fn,
         return;
     }
     if (in->op == IR_STORE_PTR) {
-        ipa_modref_note_store_ptr(s, fn, udef, is_const, cval, in->a,
-                                  in->width, 0);
+        ipa_modref_note_store_ptr(s, fn, fc, in->a, in->width, 0);
         return;
     }
     s->flags |= IPA_MR_WRITES_UNKNOWN;
@@ -4851,15 +4992,14 @@ static void ipa_modref_note_store(IpaModrefSum *s, const IRFunction *fn,
 
 /* Classify one pointer read into the read summary. */
 static void ipa_modref_note_load_ptr(IpaModrefSum *s, const IRFunction *fn,
-                                     const int *udef, const char *is_const,
-                                     const int64_t *cval, IRValue ptr,
+                                     const IpaModrefFnCache *fc, IRValue ptr,
                                      int width, int force_any_off) {
-    if (!s || ptr < 0) {
+    if (!s || !fc || ptr < 0) {
         if (s) s->flags |= IPA_MR_READS_UNKNOWN;
         return;
     }
     MemKey k;
-    mem_decompose_ptr(fn, udef, is_const, cval, ptr, &k);
+    mem_decompose_ptr(fn, fc->udef, fc->is_const, fc->cval, ptr, &k);
     if (k.obj_kind == 2 || k.obj_kind == 3) {
         /* Local alloca or callee-fresh malloc: invisible to caller. */
         return;
@@ -4881,12 +5021,21 @@ static void ipa_modref_note_load_ptr(IpaModrefSum *s, const IRFunction *fn,
         s->flags |= IPA_MR_READS_UNKNOWN;
         return;
     }
+    if (fc->pmask && fc->ptr_other && ptr < fc->nv
+        && !fc->ptr_other[ptr] && fc->pmask[ptr] != 0) {
+        uint32_t m = fc->pmask[ptr];
+        s->read_param_bits |= m;
+        for (int pidx = 0; pidx < IPA_MR_MAX_PARAMS; pidx++) {
+            if (m & (1u << pidx))
+                ipa_modref_add_param_access(&s->rparam[pidx], 1, 0, 0);
+        }
+        return;
+    }
     s->flags |= IPA_MR_READS_UNKNOWN;
 }
 
 static void ipa_modref_note_load(IpaModrefSum *s, const IRFunction *fn,
-                                const int *udef, const char *is_const,
-                                const int64_t *cval, const IRInst *in) {
+                                const IpaModrefFnCache *fc, const IRInst *in) {
     if (!s || !in) return;
     if (in->is_volatile) {
         s->flags |= IPA_MR_READS_UNKNOWN;
@@ -4897,8 +5046,7 @@ static void ipa_modref_note_load(IpaModrefSum *s, const IRFunction *fn,
         return;
     }
     if (in->op == IR_LOAD_PTR) {
-        ipa_modref_note_load_ptr(s, fn, udef, is_const, cval, in->a,
-                                 in->width, 0);
+        ipa_modref_note_load_ptr(s, fn, fc, in->a, in->width, 0);
         return;
     }
     s->flags |= IPA_MR_READS_UNKNOWN;
@@ -4918,7 +5066,7 @@ static void ipa_modref_analyze_body(IpaModrefSum *s, const IRFunction *fn,
     const int *udef = fc->udef;
     const char *is_const = fc->is_const;
     const int64_t *cval = fc->cval;
-    ipa_modref_analyze_escape(fn, fc->pmask, &s->escape_param_bits);
+    ipa_modref_analyze_escape(fn, fc->pmask, fc->ptr_other, &s->escape_param_bits);
 
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *in = &fn->insts.data[i];
@@ -4956,7 +5104,7 @@ static void ipa_modref_analyze_body(IpaModrefSum *s, const IRFunction *fn,
             continue;
         }
         if (in->op == IR_STORE || in->op == IR_STORE_PTR) {
-            ipa_modref_note_store(s, fn, udef, is_const, cval, in);
+            ipa_modref_note_store(s, fn, fc, in);
             {
                 MemKey k;
                 if (in->op == IR_STORE) {
@@ -4973,7 +5121,7 @@ static void ipa_modref_analyze_body(IpaModrefSum *s, const IRFunction *fn,
             }
         }
         if (in->op == IR_LOAD || in->op == IR_LOAD_PTR) {
-            ipa_modref_note_load(s, fn, udef, is_const, cval, in);
+            ipa_modref_note_load(s, fn, fc, in);
             {
                 MemKey k;
                 if (in->op == IR_LOAD) {
@@ -4992,7 +5140,7 @@ static void ipa_modref_analyze_body(IpaModrefSum *s, const IRFunction *fn,
         }
         if (in->op == IR_CALL && in->a >= 0) {
             /* Direct aggregate return writes into *in->a. */
-            ipa_modref_note_store_ptr(s, fn, udef, is_const, cval, in->a, 0, 1);
+            ipa_modref_note_store_ptr(s, fn, fc, in->a, 0, 1);
             {
                 MemKey k;
                 mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
@@ -5069,7 +5217,8 @@ static int ipa_modref_map_callee_param(IpaModrefSum *s, const IRFunction *fn,
 }
 
 /* Merge effects of direct calls inside fn into summary s.  Returns 1 if s changed. */
-static int ipa_modref_merge_calls(IpaModrefSum *s, const IRFunction *fn,
+static int ipa_modref_merge_calls(const IRModule *ir, IpaModrefSum *s,
+                                  const IRFunction *fn,
                                   const IpaModrefFnCache *fc) {
     int changed = 0;
     unsigned old_flags = s->flags;
@@ -5127,6 +5276,27 @@ static int ipa_modref_merge_calls(IpaModrefSum *s, const IRFunction *fn,
         }
         IpaModrefSum *cal = ipa_modref_find(in->call_name);
         if (!cal) {
+            int ek = opt_ipa_pure_const_enabled()
+                ? ipa_ext_callee_kind(ir, in->call_name) : IPA_EXT_NONE;
+            if (ek == IPA_EXT_CONST) {
+                if (!ipa_ext_callee_is_finite_nothrow(ir, in->call_name)) {
+                    s->pc_flags &= ~IPA_PC_FINITE;
+                    s->pc_flags |= IPA_PC_MAY_TRAP;
+                }
+                continue;
+            }
+            if (ek == IPA_EXT_PURE) {
+                s->flags |= IPA_MR_READS_UNKNOWN;
+                s->pc_flags &= ~(IPA_PC_CONST | IPA_PC_FINITE);
+                s->pc_flags |= IPA_PC_MAY_TRAP;
+                if (ipa_ext_returns_arg(in->call_name) && pmask && in->call_args) {
+                    for (int k = 0; k < in->call_nargs; k++) {
+                        IRValue av = in->call_args[k];
+                        if (av >= 0 && av < nv) s->escape_param_bits |= pmask[av];
+                    }
+                }
+                continue;
+            }
             /* External or weak / unsummarized: conservative. */
             s->flags |= IPA_MR_UNKNOWN_CALL;
             s->pc_flags &= ~(IPA_PC_PURE | IPA_PC_CONST | IPA_PC_FINITE);
@@ -5273,6 +5443,10 @@ static void ipa_compute_modref(const IRModule *ir) {
     g_ipa_modref = xmalloc(n * sizeof(IpaModrefSum));
     memset(g_ipa_modref, 0, n * sizeof(IpaModrefSum));
     g_ipa_n_modref = n;
+    g_ipa_modref_ht_cap = ipa_ht_cap_for(n);
+    g_ipa_modref_ht = xmalloc(g_ipa_modref_ht_cap * sizeof(int));
+    for (size_t k = 0; k < g_ipa_modref_ht_cap; k++) g_ipa_modref_ht[k] = -1;
+    size_t mr_mask = g_ipa_modref_ht_cap - 1;
 
     IpaModrefFnCache *caches = xmalloc(n * sizeof(IpaModrefFnCache));
     memset(caches, 0, n * sizeof(IpaModrefFnCache));
@@ -5291,6 +5465,11 @@ static void ipa_compute_modref(const IRModule *ir) {
             continue;
         }
         s->eligible = 1;
+        {
+            size_t slot = ipa_hash_str(fn->name) & mr_mask;
+            while (g_ipa_modref_ht[slot] >= 0) slot = (slot + 1) & mr_mask;
+            g_ipa_modref_ht[slot] = (int)i;
+        }
         int nv = fn->next_value_id;
         if (nv > 0) {
             caches[i].nv = nv;
@@ -5299,6 +5478,7 @@ static void ipa_compute_modref(const IRModule *ir) {
             caches[i].is_const = xmalloc((size_t)nv);
             caches[i].cval = xmalloc((size_t)nv * sizeof(int64_t));
             caches[i].pmask = xmalloc((size_t)nv * sizeof(uint32_t));
+            caches[i].ptr_other = xmalloc((size_t)nv);
             opt_build_def_counts(fn, caches[i].def_cnt, caches[i].udef,
                                  caches[i].is_const, caches[i].cval);
         }
@@ -5311,7 +5491,7 @@ static void ipa_compute_modref(const IRModule *ir) {
         int any = 0;
         for (size_t i = 0; i < n; i++) {
             if (!g_ipa_modref[i].eligible) continue;
-            if (ipa_modref_merge_calls(&g_ipa_modref[i], &ir->functions.data[i],
+            if (ipa_modref_merge_calls(ir, &g_ipa_modref[i], &ir->functions.data[i],
                                        &caches[i])) {
                 any = 1;
                 if (iter == 23) {
@@ -5334,6 +5514,7 @@ static void ipa_compute_modref(const IRModule *ir) {
         free(caches[i].is_const);
         free(caches[i].cval);
         free(caches[i].pmask);
+        free(caches[i].ptr_other);
     }
     free(caches);
 }
@@ -5356,7 +5537,28 @@ static int opt_pta_callee_query(void *ctx, const char *name, PtaCalleeInfo *out)
         if (s && (s->pc_flags & IPA_PC_CONST)) out->is_const = 1;
         return 1;
     }
-    if (!s || !s->eligible) return 0;
+    if (!s || !s->eligible) {
+        int ek = opt_ipa_pure_const_enabled() ? ipa_ext_callee_kind(ir, name) : IPA_EXT_NONE;
+        if (ek == IPA_EXT_CONST) {
+            out->is_const = 1;
+            out->is_pure = 1;
+            out->has_escape_bits = 1;
+            out->escape_param_bits = 0u;
+            out->no_escape = 1;
+            return 1;
+        }
+        if (ek == IPA_EXT_PURE) {
+            out->is_pure = 1;
+            out->reads_unknown = 1;
+            if (!ipa_ext_returns_arg(name)) {
+                out->has_escape_bits = 1;
+                out->escape_param_bits = 0u;
+                out->no_escape = 1;
+            }
+            return 1;
+        }
+        return 0;
+    }
     out->has_escape_bits = 1;
     out->escape_param_bits = s->escape_param_bits;
     out->no_escape = (s->escape_param_bits == 0u
@@ -5391,6 +5593,9 @@ static void ipa_free_modref(void) {
     free(g_ipa_modref);
     g_ipa_modref = NULL;
     g_ipa_n_modref = 0;
+    free(g_ipa_modref_ht);
+    g_ipa_modref_ht = NULL;
+    g_ipa_modref_ht_cap = 0;
 }
 
 /* Whole-object (offset-independent) may-alias check between two MemKeys.
@@ -5456,7 +5661,7 @@ static int ipa_modref_param_may_alias(const IRModule *ir, const PtaResult *pta,
  * - Retain load-forward slots the callee does not clobber.
  * Returns 1 if the summary was precise enough to use. */
 static int ipa_modref_filter_slots(const IRModule *ir, const IRFunction *fn,
-                                  const PtaResult *pta,
+                                  const PtaResult *pta, const int *def_cnt,
                                   const int *udef, const char *is_const,
                                   const int64_t *cval, const IRInst *call,
                                   MemSlot *slots, int *nslots_io,
@@ -5464,9 +5669,13 @@ static int ipa_modref_filter_slots(const IRModule *ir, const IRFunction *fn,
     if (!opt_ipa_modref_enabled()) return 0;
     if (!call || !call->call_name || call->call_callee >= 0) return 0;
     IpaModrefSum *s = ipa_modref_find(call->call_name);
-    if (!s || !s->eligible) return 0;
-    if (s->flags & (IPA_MR_WRITES_UNKNOWN | IPA_MR_UNKNOWN_CALL))
+    if (!s || !s->eligible) {
+        int ek = opt_ipa_pure_const_enabled()
+            ? ipa_ext_callee_kind(ir, call->call_name) : IPA_EXT_NONE;
+        if (ek < IPA_EXT_PURE) return 0;
+    } else if (s->flags & (IPA_MR_WRITES_UNKNOWN | IPA_MR_UNKNOWN_CALL)) {
         return 0;
+    }
 
     int nslots = *nslots_io;
     /* Collect stores later in this block before the next CF boundary.
@@ -5506,13 +5715,31 @@ static int ipa_modref_filter_slots(const IRModule *ir, const IRFunction *fn,
 
         if (sl.from_store) {
             /* Retain pending stores the callee neither reads nor clobbers
-             * so a later full overwrite can still DSE them.  Poison val
-             * so load-forward/load-phi never consume a cross-call store
-             * RHS (Bug A: opt_val_width(-1) -> bogus IR_COPY). */
+             * so a later full overwrite can still DSE them.  Also allow
+             * cross-call store-to-load forwarding when the stored SSA RHS
+             * is a single-def pre-call value safe from post-call stores. */
             if (ipa_modref_call_may_read(ir, fn, pta, udef, is_const, cval, call,
                                          &sl.key, sl.width))
                 sl.was_read = 1;
-            sl.val = -1;
+            int can_fwd = (sl.val >= 0 && sl.val < fn->next_value_id
+                           && def_cnt && def_cnt[sl.val] == 1
+                           && sl.key.obj_kind >= 1 && sl.key.obj_kind <= 5
+                           && sl.val != call->dst && sl.val != call->b
+                           && sl.val != call->c && sl.val != call->d);
+            if (can_fwd && call->call_args) {
+                for (int k = 0; k < call->call_nargs; k++)
+                    if (call->call_args[k] == sl.val) { can_fwd = 0; break; }
+            }
+            if (can_fwd) {
+                for (int p = 0; p < n_post; p++) {
+                    if (mem_alias_pta(ir, pta, &post_stores[p], 8,
+                                      &sl.key, sl.width) != 0) {
+                        can_fwd = 0;
+                        break;
+                    }
+                }
+            }
+            if (!can_fwd) sl.val = -1;
             slots[w2++] = sl;
             continue;
         }
@@ -5561,11 +5788,16 @@ static int ipa_modref_call_may_clobber(const IRModule *ir, const IRFunction *fn,
             return 1;
     }
 
+    if (key->obj_kind == 1 && key->gname && ipa_global_readonly(key->gname))
+        return 0;
     if (pta && pta->valid && !pta_call_may_clobber(pta, ir, call,
             key->obj_kind, key->base_v, key->gname, key->ptr_v))
         return 0;
     if (mem_is_fresh_alloc_call(call) || mem_is_free_call(call)) return 0;
     if (call->call_callee >= 0 || !call->call_name) return 1;
+    if (opt_ipa_pure_const_enabled()
+        && ipa_ext_callee_kind(ir, call->call_name) >= IPA_EXT_PURE)
+        return 0;
     if (!opt_ipa_modref_enabled()) return 1;
 
     {
@@ -5646,6 +5878,9 @@ static int ipa_modref_call_may_read(const IRModule *ir, const IRFunction *fn,
         return 0;
     if (mem_is_fresh_alloc_call(call) || mem_is_free_call(call)) return 0;
     if (call->call_callee >= 0 || !call->call_name) return 1;
+    if (opt_ipa_pure_const_enabled()
+        && ipa_ext_callee_kind(ir, call->call_name) == IPA_EXT_CONST)
+        return 0;
     if (!opt_ipa_modref_enabled()) return 1;
 
     /* Do NOT early-out on licm_fn_is_pure: that predicate only proves the
@@ -5834,7 +6069,7 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                         }
                         nslots = w2;
                         keep_slots = 1;
-                    } else if (ipa_modref_filter_slots(ir, fn, &pta, udef, is_const,
+                    } else if (ipa_modref_filter_slots(ir, fn, &pta, def_cnt, udef, is_const,
                                                        cval, in, slots,
                                                        &nslots, i)) {
                         /* gcc -fipa-modref: keep non-clobbered global/heap loads. */
@@ -8042,10 +8277,123 @@ static const IRFunction *licm_find_fn(const IRModule *ir, const char *name) {
 
 /* Conservative purity: no stores, no calls, no asm, no nonlocal CF,
  * no volatile accesses.  Loads and arithmetic are fine. */
+/* Return 1 if instruction mid may clobber any memory location read by pure
+ * direct call whose modref summary is s (NULL => external/unknown pure
+ * callee whose read set is opaque, so any write clobbers it). */
+static int ipa_pure_call_clobbered_by_inst(const IRModule *ir,
+                                           const IRFunction *fn,
+                                           const PtaResult *pta,
+                                           const int *udef,
+                                           const char *is_const,
+                                           const int64_t *cval,
+                                           const IRInst *call,
+                                           const IpaModrefSum *s,
+                                           const IRInst *mid) {
+    if (!mid) return 0;
+    if (mid->is_volatile) return 1;
+    if (mid->op == IR_ASM || mid->op == IR_DYN_ALLOCA
+        || mid->op == IR_STACK_SAVE || mid->op == IR_STACK_RESTORE
+        || mid->op == IR_LONGJMP || opt_op_vec_store(mid->op))
+        return 1;
+
+    int opaque_reads = (!s || !s->eligible
+                        || (s->flags & (IPA_MR_READS_UNKNOWN
+                                        | IPA_MR_READS_ANY_GLOBAL
+                                        | IPA_MR_UNKNOWN_CALL)));
+
+    if (mid->op == IR_STORE || mid->op == IR_STORE_PTR) {
+        if (opaque_reads) return 1;
+        MemKey sk;
+        if (mid->op == IR_STORE) {
+            memset(&sk, 0, sizeof(sk));
+            sk.obj_kind = 2;
+            sk.base_v = mid->a;
+            sk.ptr_v = -1;
+            sk.idx_v = -1;
+        } else {
+            mem_decompose_ptr(fn, udef, is_const, cval, mid->a, &sk);
+        }
+        int sw = mid->width > 0 ? mid->width : 8;
+        if (s->read_param_bits && call->call_args) {
+            for (int k = 0; k < call->call_nargs && k < 32; k++) {
+                if (!(s->read_param_bits & (1u << k))) continue;
+                MemKey ak;
+                mem_decompose_ptr(fn, udef, is_const, cval, call->call_args[k], &ak);
+                const IpaModrefParamAccess *pa =
+                    (k < IPA_MR_MAX_PARAMS) ? &s->rparam[k] : NULL;
+                if (ipa_modref_param_may_alias(ir, pta, &ak, pa,
+                                               k >= IPA_MR_MAX_PARAMS, &sk, sw))
+                    return 1;
+            }
+        }
+        for (int g = 0; g < s->n_rg; g++) {
+            MemKey gk;
+            memset(&gk, 0, sizeof(gk));
+            gk.obj_kind = 1;
+            gk.gname = s->rgnames[g];
+            gk.ptr_v = -1;
+            gk.idx_v = -1;
+            if (ipa_modref_base_may_alias(ir, pta, &gk, &sk))
+                return 1;
+        }
+        return 0;
+    }
+
+    if (mid->op == IR_CALL) {
+        if (o1_is_pure_bit_builtin(mid)) return 0;
+        if (mid->call_callee < 0 && mid->call_name) {
+            if (opt_ipa_pure_const_enabled()
+                && (ipa_pc_is_pure(mid->call_name)
+                    || ipa_pc_is_const(mid->call_name)
+                    || ipa_ext_callee_kind(ir, mid->call_name) >= IPA_EXT_PURE))
+                return 0;
+        }
+        if (opaque_reads) return 1;
+        if (s->read_param_bits && call->call_args) {
+            for (int k = 0; k < call->call_nargs && k < 32; k++) {
+                if (!(s->read_param_bits & (1u << k))) continue;
+                MemKey ak;
+                mem_decompose_ptr(fn, udef, is_const, cval, call->call_args[k], &ak);
+                const IpaModrefParamAccess *pa =
+                    (k < IPA_MR_MAX_PARAMS) ? &s->rparam[k] : NULL;
+                if (k >= IPA_MR_MAX_PARAMS || !pa || pa->any_offset || pa->n_ranges <= 0) {
+                    if (ipa_modref_call_may_clobber(ir, fn, pta, udef, is_const,
+                                                    cval, mid, &ak, 8))
+                        return 1;
+                } else {
+                    for (int ri = 0; ri < pa->n_ranges; ri++) {
+                        MemKey rk = ak;
+                        mem_off_add(&rk.off, pa->ranges[ri].off);
+                        if (ipa_modref_call_may_clobber(ir, fn, pta, udef, is_const,
+                                                        cval, mid, &rk,
+                                                        pa->ranges[ri].width))
+                            return 1;
+                    }
+                }
+            }
+        }
+        for (int g = 0; g < s->n_rg; g++) {
+            MemKey gk;
+            memset(&gk, 0, sizeof(gk));
+            gk.obj_kind = 1;
+            gk.gname = s->rgnames[g];
+            gk.ptr_v = -1;
+            gk.idx_v = -1;
+            if (ipa_modref_call_may_clobber(ir, fn, pta, udef, is_const,
+                                            cval, mid, &gk, 8))
+                return 1;
+        }
+        return 0;
+    }
+
+    return 0;
+}
+
 static int licm_fn_is_pure(const IRFunction *callee) {
     if (!callee || !callee->name) return 0;
     if (callee->needs_apply || callee->needs_apply_args || callee->is_naked)
         return 0;
+    if (!opt_ipa_pure_const_enabled()) return 0;
     /* Prefer module -fipa-pure-const summary (call-graph aware). */
     if (g_ipa_modref && g_ipa_n_modref > 0) {
         IpaModrefSum *s = ipa_modref_find(callee->name);
@@ -8566,14 +8914,16 @@ static int opt_licm_pure_call(IRModule *ir, IRFunction *fn) {
                     if (call->dst < 0 && (call->a >= 0 || call->x87_pair || call->imm != 0))
                         continue;
 
+                    if (!opt_ipa_pure_const_enabled()) continue;
                     const IRFunction *callee = licm_find_fn(ir, cname);
-                    if (!callee || !licm_fn_is_pure(callee)) continue;
-                    /* may_trap is enforced for DCE (must not delete a
-                     * trapping call).  For LICM, existing load-key /
-                     * loop-write checks plus invariant args keep hoist
-                     * sound for the same traps the loop would already
-                     * execute; a full always-executed proof is left to
-                     * a later pass. */
+                    IpaModrefSum *csum = ipa_modref_find(cname);
+                    int is_const_call = o1_is_pure_bit_builtin(call)
+                        || (csum && (csum->pc_flags & IPA_PC_CONST))
+                        || (!callee && ipa_ext_callee_kind(ir, cname) == IPA_EXT_CONST);
+                    int is_pure_call = is_const_call
+                        || (callee && licm_fn_is_pure(callee))
+                        || (!callee && ipa_ext_callee_kind(ir, cname) == IPA_EXT_PURE);
+                    if (!is_pure_call) continue;
 
                     /* All args available in / hoistable to the preheader. */
                     char *need_hoist = xmalloc(fn->insts.len);
@@ -8588,18 +8938,60 @@ static int opt_licm_pure_call(IRModule *ir, IRFunction *fn) {
                     }
                     if (!args_ok) { free(need_hoist); continue; }
 
-                    MemKey keys[16];
-                    int nkeys = 0;
-                    if (!licm_callee_load_keys(callee, fn, udef, is_const, cval,
-                                               call, keys, &nkeys, 16)) {
-                        free(need_hoist);
-                        continue;
+                    int lwk = 0;
+                    if (!is_const_call) {
+                        PtaResult pta;
+                        pta_build(&pta, ir, fn, opt_pta_callee_query, (void *)ir);
+                        if (csum && csum->eligible) {
+                            for (size_t lbi = 0; lbi < nb && !lwk; lbi++) {
+                                if (!in_loop[lbi]) continue;
+                                for (size_t lii = cfg.blocks[lbi].start;
+                                     lii < cfg.blocks[lbi].end; lii++) {
+                                    if (lii == ii) continue;
+                                    if (ipa_pure_call_clobbered_by_inst(
+                                            ir, fn, &pta, udef, is_const, cval,
+                                            call, csum, &fn->insts.data[lii])) {
+                                        lwk = 1;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if (callee) {
+                            MemKey keys[16];
+                            int nkeys = 0;
+                            if (!licm_callee_load_keys(callee, fn, udef, is_const, cval,
+                                                       call, keys, &nkeys, 16)) {
+                                lwk = 1;
+                            } else {
+                                lwk = licm_loop_writes_keys(ir, fn, &pta, &cfg, in_loop,
+                                                            udef, is_const, cval,
+                                                            keys, nkeys, ii);
+                            }
+                        } else {
+                            if ((int)bi != header) {
+                                lwk = 1;
+                            } else {
+                                for (size_t lbi = 0; lbi < nb && !lwk; lbi++) {
+                                    if (!in_loop[lbi]) continue;
+                                    for (size_t lii = cfg.blocks[lbi].start;
+                                         lii < cfg.blocks[lbi].end; lii++) {
+                                        if (lii == ii) continue;
+                                        if (ipa_pure_call_clobbered_by_inst(
+                                                ir, fn, &pta, udef, is_const, cval,
+                                                call, NULL, &fn->insts.data[lii])) {
+                                            lwk = 1;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pta_free(&pta);
+                    } else if (!callee && !o1_is_pure_bit_builtin(call)
+                               && !ipa_ext_callee_is_finite_nothrow(ir, cname)
+                               && (int)bi != header) {
+                        lwk = 1;
                     }
-                    PtaResult pta;
-                    pta_build(&pta, ir, fn, opt_pta_callee_query, (void *)ir);
-                    int lwk = licm_loop_writes_keys(ir, fn, &pta, &cfg, in_loop,
-                                                    udef, is_const, cval, keys, nkeys, ii);
-                    pta_free(&pta);
                     if (lwk) {
                         free(need_hoist);
                         continue;
@@ -24210,23 +24602,28 @@ static int o1_is_pure_bit_builtin(const IRInst *inst) {
  * the no-clobber scan below since they may read memory. */
 static int o1_call_is_pure_cse(const IRModule *ir, const IRInst *in) {
     if (!in || in->op != IR_CALL || in->is_volatile) return 0;
-    if (!in->call_name || in->call_callee >= 0 || !in->call_args) return 0;
+    if (!in->call_name || in->call_callee >= 0) return 0;
+    if (in->call_nargs > 0 && !in->call_args) return 0;
     if (o1_is_pure_bit_builtin(in)) return 1;
+    if (!opt_ipa_pure_const_enabled()) return 0;
     /* IPA_CONST / IPA_PURE from -fipa-pure-const (call-graph fixed point). */
     if (g_ipa_modref && g_ipa_n_modref > 0) {
         if (ipa_pc_is_const(in->call_name) || ipa_pc_is_pure(in->call_name))
             return 1;
-        return 0;
     }
+    if (ipa_ext_callee_kind(ir, in->call_name) >= IPA_EXT_PURE)
+        return 1;
     const IRFunction *callee = licm_find_fn(ir, in->call_name);
     return callee && licm_fn_is_pure(callee);
 }
 
-static int o1_call_is_ipa_const(const IRInst *in) {
+static int o1_call_is_ipa_const(const IRModule *ir, const IRInst *in) {
     if (!in || in->op != IR_CALL || in->is_volatile) return 0;
     if (o1_is_pure_bit_builtin(in)) return 1;
+    if (!opt_ipa_pure_const_enabled()) return 0;
     if (!in->call_name || in->call_callee >= 0) return 0;
-    return ipa_pc_is_const(in->call_name);
+    if (ipa_pc_is_const(in->call_name)) return 1;
+    return ipa_ext_callee_kind(ir, in->call_name) == IPA_EXT_CONST;
 }
 
 static int o1_range_clobbers_mem(const IRModule *ir, const IRFunction *fn,
@@ -24509,6 +24906,70 @@ static int bcdce_bit_builtin(const char *n) {
         || strstr(n, "clrsb") || strstr(n, "bswap");
 }
 
+static const char *const ipa_ext_const_lib[] = {
+    "abs", "labs", "llabs", "imaxabs", NULL
+};
+
+static const char *const ipa_ext_pure_lib[] = {
+    "strlen", "strnlen", "strcmp", "strncmp", "memcmp",
+    "strchr", "strrchr", "memchr", "strspn", "strcspn", "strpbrk", "strstr",
+    NULL
+};
+
+static int ipa_ext_returns_arg(const char *name) {
+    if (!name) return 1;
+    if (strncmp(name, "__builtin_", 10) == 0) name += 10;
+    return strcmp(name, "strchr") == 0 || strcmp(name, "strrchr") == 0
+        || strcmp(name, "memchr") == 0 || strcmp(name, "strpbrk") == 0
+        || strcmp(name, "strstr") == 0;
+}
+
+static int ipa_ext_callee_is_finite_nothrow(const IRModule *ir, const char *name) {
+    if (!name) return 0;
+    int explicit_builtin = 0;
+    const char *n = name;
+    if (strncmp(n, "__builtin_", 10) == 0) {
+        explicit_builtin = 1;
+        n += 10;
+    }
+    if (!explicit_builtin) {
+        if (g_no_builtin || g_opt_freestanding) return 0;
+        if (ir_builtin_disabled(n)) return 0;
+    }
+    if (ir && bcdce_tu_defines(ir, n)) return 0;
+    return bcdce_list_has(ipa_ext_const_lib, n);
+}
+
+static int ipa_ext_callee_kind(const IRModule *ir, const char *name) {
+    if (!name) return IPA_EXT_NONE;
+    int explicit_builtin = 0;
+    const char *n = name;
+    if (strncmp(n, "__builtin_", 10) == 0) {
+        explicit_builtin = 1;
+        n += 10;
+    }
+    if (ir && !explicit_builtin) {
+        if (bcdce_tu_defines(ir, name)) return IPA_EXT_NONE;
+        if (bcdce_name_in(ir->const_attr_names, ir->n_const_attr_names, name))
+            return IPA_EXT_CONST;
+        if (bcdce_name_in(ir->pure_attr_names, ir->n_pure_attr_names, name))
+            return IPA_EXT_PURE;
+    } else if (ir && explicit_builtin) {
+        if (bcdce_name_in(ir->const_attr_names, ir->n_const_attr_names, name))
+            return IPA_EXT_CONST;
+        if (bcdce_name_in(ir->pure_attr_names, ir->n_pure_attr_names, name))
+            return IPA_EXT_PURE;
+    }
+    if (!explicit_builtin) {
+        if (g_no_builtin || g_opt_freestanding) return IPA_EXT_NONE;
+        if (ir_builtin_disabled(n)) return IPA_EXT_NONE;
+    }
+    if (ir && bcdce_tu_defines(ir, n)) return IPA_EXT_NONE;
+    if (bcdce_list_has(ipa_ext_const_lib, n)) return IPA_EXT_CONST;
+    if (bcdce_list_has(ipa_ext_pure_lib, n)) return IPA_EXT_PURE;
+    return IPA_EXT_NONE;
+}
+
 /* Is this direct call removable by -ftree-builtin-call-dce? */
 static int bcdce_call_removable(const IRFunction *fn, const IRInst *in) {
     const IRModule *ir = g_bcdce_module;
@@ -24661,6 +25122,8 @@ static int opt_pure_call_cse(const IRModule *ir, IRFunction *fn) {
         for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++)
             inst_blk[i] = (int)b;
 
+    PtaResult pta;
+    int pta_built = 0;
     int changed = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *a = &fn->insts.data[i];
@@ -24668,7 +25131,8 @@ static int opt_pure_call_cse(const IRModule *ir, IRFunction *fn) {
         if (a->dst < 0 || a->dst >= nv || def_cnt[a->dst] != 1) continue;
         int ba = inst_blk[i];
         if (ba < 0) continue;
-        int a_is_bit = o1_is_pure_bit_builtin(a);
+        int a_is_const = o1_call_is_ipa_const(ir, a);
+        IpaModrefSum *a_sum = a_is_const ? NULL : ipa_modref_find(a->call_name);
         for (size_t j = i + 1; j < fn->insts.len; j++) {
             IRInst *b = &fn->insts.data[j];
             if (!o1_call_is_pure_cse(ir, b)) continue;
@@ -24685,12 +25149,29 @@ static int opt_pure_call_cse(const IRModule *ir, IRFunction *fn) {
             int bb = inst_blk[j];
             if (bb < 0 || !domtree_dominates(&dt, ba, bb)) continue;
             /* IPA_CONST / bit builtins touch no memory: dominance suffices.
-             * IPA_PURE may read memory the caller writes, so they only
-             * fold within one block with no intervening write. */
-            int a_is_const = a_is_bit || o1_call_is_ipa_const(a);
-            if (!a_is_const
-                && (bb != ba || o1_range_clobbers_mem(ir, fn, i, j)))
-                continue;
+             * IPA_PURE may read memory: within one block, check via modref+PTA
+             * whether any intervening store/call clobbers its read set. */
+            if (!a_is_const) {
+                if (bb != ba) continue;
+                if (a_sum && a_sum->eligible && opt_ipa_modref_enabled()) {
+                    if (!pta_built) {
+                        pta_build(&pta, ir, fn, opt_pta_callee_query, (void *)ir);
+                        pta_built = 1;
+                    }
+                    int clob = 0;
+                    for (size_t k = i + 1; k < j; k++) {
+                        if (ipa_pure_call_clobbered_by_inst(
+                                ir, fn, &pta, udef, is_const, cval,
+                                a, a_sum, &fn->insts.data[k])) {
+                            clob = 1;
+                            break;
+                        }
+                    }
+                    if (clob) continue;
+                } else if (o1_range_clobbers_mem(ir, fn, i, j)) {
+                    continue;
+                }
+            }
             opt_free_inst_aux(b);
             b->op = IR_COPY;
             b->a = a->dst;
@@ -24703,6 +25184,7 @@ static int opt_pure_call_cse(const IRModule *ir, IRFunction *fn) {
             changed = 1;
         }
     }
+    if (pta_built) pta_free(&pta);
     free(inst_blk); free(def_cnt); free(udef); free(is_const); free(cval);
     domtree_free(&dt); cfg_free(&cfg);
     return changed;

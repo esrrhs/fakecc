@@ -69,6 +69,21 @@ int opt_tree_builtin_call_dce_enabled(void);
 void opt_set_ipa_modref(int mode);
 int opt_ipa_modref_enabled(void);
 
+/* -fipa-pure-const / -fno-ipa-pure-const override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_ipa_pure_const(int mode);
+int opt_ipa_pure_const_enabled(void);
+
+/* -fipa-reference / -fno-ipa-reference override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_ipa_reference(int mode);
+int opt_ipa_reference_enabled(void);
+
+/* -fipa-reference-addressable / -fno-ipa-reference-addressable override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_ipa_reference_addressable(int mode);
+int opt_ipa_reference_addressable_enabled(void);
+
 /* -fipa-profile / -fno-ipa-profile override:
  * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
 void opt_set_ipa_profile(int mode);

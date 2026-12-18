@@ -922,6 +922,18 @@ int main(int argc, char **argv) {
             opt_set_ipa_modref(1);
         } else if (strcmp(argv[i], "-fno-ipa-modref") == 0) {
             opt_set_ipa_modref(0);
+        } else if (strcmp(argv[i], "-fipa-pure-const") == 0) {
+            opt_set_ipa_pure_const(1);
+        } else if (strcmp(argv[i], "-fno-ipa-pure-const") == 0) {
+            opt_set_ipa_pure_const(0);
+        } else if (strcmp(argv[i], "-fipa-reference") == 0) {
+            opt_set_ipa_reference(1);
+        } else if (strcmp(argv[i], "-fno-ipa-reference") == 0) {
+            opt_set_ipa_reference(0);
+        } else if (strcmp(argv[i], "-fipa-reference-addressable") == 0) {
+            opt_set_ipa_reference_addressable(1);
+        } else if (strcmp(argv[i], "-fno-ipa-reference-addressable") == 0) {
+            opt_set_ipa_reference_addressable(0);
         } else if (strcmp(argv[i], "-fipa-profile") == 0) {
             opt_set_ipa_profile(1);
         } else if (strcmp(argv[i], "-fno-ipa-profile") == 0) {

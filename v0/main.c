@@ -1405,6 +1405,12 @@ void opt_set_tree_builtin_call_dce(int mode);
 int opt_tree_builtin_call_dce_enabled(void);
 void opt_set_ipa_modref(int mode);
 int opt_ipa_modref_enabled(void);
+void opt_set_ipa_pure_const(int mode);
+int opt_ipa_pure_const_enabled(void);
+void opt_set_ipa_reference(int mode);
+int opt_ipa_reference_enabled(void);
+void opt_set_ipa_reference_addressable(int mode);
+int opt_ipa_reference_addressable_enabled(void);
 void opt_set_ipa_profile(int mode);
 int opt_ipa_profile_enabled(void);
 void opt_set_shrink_wrap(int mode);
@@ -2339,6 +2345,18 @@ int main(int argc, char **argv) {
             opt_set_ipa_modref(1);
         } else if (runtime.strcmp(argv[i], "-fno-ipa-modref") == 0) {
             opt_set_ipa_modref(0);
+        } else if (runtime.strcmp(argv[i], "-fipa-pure-const") == 0) {
+            opt_set_ipa_pure_const(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ipa-pure-const") == 0) {
+            opt_set_ipa_pure_const(0);
+        } else if (runtime.strcmp(argv[i], "-fipa-reference") == 0) {
+            opt_set_ipa_reference(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ipa-reference") == 0) {
+            opt_set_ipa_reference(0);
+        } else if (runtime.strcmp(argv[i], "-fipa-reference-addressable") == 0) {
+            opt_set_ipa_reference_addressable(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ipa-reference-addressable") == 0) {
+            opt_set_ipa_reference_addressable(0);
         } else if (runtime.strcmp(argv[i], "-fipa-profile") == 0) {
             opt_set_ipa_profile(1);
         } else if (runtime.strcmp(argv[i], "-fno-ipa-profile") == 0) {
