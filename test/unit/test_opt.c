@@ -5830,6 +5830,257 @@ static void test_opt_o1_lifetime_dse_alloca_free_and_memset(void) {
     T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, 2, 0, 0, "live_escaped_alloca", IR_STORE_PTR, NULL), 1);
 }
 
+
+/* Helper to compile + opt a C snippet and count IR ops in a named function. */
+static int count_ir_ops_simple(const char *src, int opt_level, const char *fn_name,
+                               IROpcode op, const char *call_name) {
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<opt_ahead43>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+    int cnt = 0;
+    for (size_t i = 0; i < ir.functions.len; i++) {
+        IRFunction *fn = &ir.functions.data[i];
+        if (!fn->name || strcmp(fn->name, fn_name) != 0) continue;
+        for (size_t k = 0; k < fn->insts.len; k++) {
+            const IRInst *in = &fn->insts.data[k];
+            if (in->op != op) continue;
+            if (call_name && (!in->call_name || strcmp(in->call_name, call_name) != 0))
+                continue;
+            cnt++;
+        }
+    }
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    return cnt;
+}
+
+static void run_opt_for_ipa_query(const char *src, int opt_level) {
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<opt_ipa_sa>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+}
+
+static void test_opt_o1_ipa_strict_aliasing_tbaa_and_negatives(void) {
+    const char *src =
+        "package main;\n"
+        "static __attribute__((noinline)) void write_ints(int *p, int n) {\n"
+        "    for (int i = 0; i < n; i++) p[i] = i;\n"
+        "}\n"
+        "static __attribute__((noinline)) void write_chars(char *p, int n) {\n"
+        "    for (int i = 0; i < n; i++) p[i] = (char)i;\n"
+        "}\n"
+        "float float_across_int_call(int *ip, float *fp, int n) {\n"
+        "    float a = *fp;\n"
+        "    write_ints(ip, n);\n"
+        "    return a + *fp;\n"
+        "}\n"
+        "float float_across_char_call(char *cp, float *fp, int n) {\n"
+        "    float a = *fp;\n"
+        "    write_chars(cp, n);\n"
+        "    return a + *fp;\n"
+        "}\n"
+        "int int_across_int_call(int *a, int *b, int n) {\n"
+        "    int x = *b;\n"
+        "    write_ints(a, n);\n"
+        "    return x + *b;\n"
+        "}\n";
+
+    /* With -fstrict-aliasing + -fipa-strict-aliasing: int* write cannot alias float*. */
+    opt_set_strict_aliasing(1);
+    opt_set_ipa_strict_aliasing(1);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "float_across_int_call", IR_LOAD_PTR, NULL), 1);
+    /* C11 char* aliases everything, even under strict aliasing. */
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "float_across_char_call", IR_LOAD_PTR, NULL), 2);
+    /* Same-type int* vs int* still aliases. */
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "int_across_int_call", IR_LOAD_PTR, NULL), 2);
+
+    /* With -fno-ipa-strict-aliasing: conservative no TBAA in IPA. */
+    opt_set_strict_aliasing(1);
+    opt_set_ipa_strict_aliasing(0);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "float_across_int_call", IR_LOAD_PTR, NULL), 2);
+
+    /* With -fno-strict-aliasing: conservative no TBAA even if -fipa-strict-aliasing is on. */
+    opt_set_strict_aliasing(0);
+    opt_set_ipa_strict_aliasing(1);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "float_across_int_call", IR_LOAD_PTR, NULL), 2);
+
+    opt_set_strict_aliasing(-1);
+    opt_set_ipa_strict_aliasing(-1);
+}
+
+static void test_opt_o1_ipa_stack_alignment_callgraph_and_negatives(void) {
+    const char *src =
+        "package main;\n"
+        "extern int ext_bar(int x);\n"
+        "static __attribute__((noinline)) int leaf_8b(int x) {\n"
+        "    int a = x + 1;\n"
+        "    return a * 3;\n"
+        "}\n"
+        "static __attribute__((noinline)) int calls_leaf(int x) {\n"
+        "    return leaf_8b(x) + 1;\n"
+        "}\n"
+        "static __attribute__((noinline)) int calls_ext(int x) {\n"
+        "    return ext_bar(x) + 1;\n"
+        "}\n"
+        "static __attribute__((noinline)) int has_a32(int x) {\n"
+        "    __attribute__((aligned(32))) int buf[8];\n"
+        "    buf[x & 7] = x;\n"
+        "    return buf[(x + 1) & 7];\n"
+        "}\n"
+        "static __attribute__((noinline)) int calls_a32(int x) {\n"
+        "    return has_a32(x) + 2;\n"
+        "}\n"
+        "int pub_simple(int x) {\n"
+        "    return leaf_8b(x);\n"
+        "}\n"
+        "int entry_pub(int x) {\n"
+        "    return calls_leaf(x) + calls_ext(x) + calls_a32(x);\n"
+        "}\n";
+
+    opt_set_ipa_stack_alignment(1);
+    run_opt_for_ipa_query(src, 1);
+    T_ASSERT_EQ_INT(ipa_fn_required_stack_align("leaf_8b"), 8);
+    T_ASSERT_EQ_INT(ipa_fn_required_stack_align("calls_leaf"), 8);
+    T_ASSERT_EQ_INT(ipa_fn_required_stack_align("calls_ext"), 16);
+    T_ASSERT(ipa_fn_required_stack_align("has_a32") >= 32);
+    T_ASSERT(ipa_fn_required_stack_align("calls_a32") >= 32);
+    T_ASSERT_EQ_INT(ipa_fn_required_stack_align("pub_simple"), 16);
+    T_ASSERT(ipa_fn_required_stack_align("entry_pub") >= 32);
+
+    /* Disabled via -fno-ipa-stack-alignment: always returns 16 conservatively. */
+    opt_set_ipa_stack_alignment(0);
+    run_opt_for_ipa_query(src, 1);
+    T_ASSERT_EQ_INT(ipa_fn_required_stack_align("leaf_8b"), 16);
+    T_ASSERT_EQ_INT(ipa_fn_required_stack_align("calls_leaf"), 16);
+    opt_set_ipa_stack_alignment(-1);
+}
+
+static void test_opt_o1_inline_atomics_and_no_inline_fallback(void) {
+    const char *src =
+        "package main;\n"
+        "int do_atomics(int *p, int *exp, int v) {\n"
+        "    int a = __atomic_load_n(p, 5);\n"
+        "    __atomic_store_n(p, v, 5);\n"
+        "    int b = __atomic_exchange_n(p, v + 1, 5);\n"
+        "    int ok = __atomic_compare_exchange_n(p, exp, v + 2, 0, 5, 5);\n"
+        "    int c = __atomic_fetch_add(p, 3, 5);\n"
+        "    return a + b + ok + c;\n"
+        "}\n";
+
+    /* Default (-finline-atomics): inline native atomics, 0 libatomic calls. */
+    opt_set_inline_atomics(-1);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "do_atomics", IR_CALL, "__atomic_load_4"), 0);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "do_atomics", IR_CALL, "__atomic_store_4"), 0);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "do_atomics", IR_CALL, "__atomic_exchange_4"), 0);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "do_atomics", IR_CALL, "__atomic_compare_exchange_4"), 0);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "do_atomics", IR_CALL, "__atomic_fetch_add_4"), 0);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "do_atomics", IR_CALL, "__fakecc_swp"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "do_atomics", IR_CALL, "__fakecc_cas"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "do_atomics", IR_CALL, "__fakecc_ldadd"), 1);
+
+    /* Explicit -fno-inline-atomics: lower to libatomic runtime calls. */
+    opt_set_inline_atomics(0);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "do_atomics", IR_CALL, "__atomic_load_4"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "do_atomics", IR_CALL, "__atomic_store_4"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "do_atomics", IR_CALL, "__atomic_exchange_4"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "do_atomics", IR_CALL, "__atomic_compare_exchange_4"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "do_atomics", IR_CALL, "__atomic_fetch_add_4"), 1);
+    opt_set_inline_atomics(-1);
+}
+
+static void test_opt_o1_function_cse_gvn_and_licm(void) {
+    const char *src =
+        "package main;\n"
+        "extern int target_fn(int x);\n"
+        "extern void sink_fp(int (*f)(int));\n"
+        "int dup_faddr(int c) {\n"
+        "    sink_fp(target_fn);\n"
+        "    if (c) sink_fp(target_fn);\n"
+        "    sink_fp(target_fn);\n"
+        "    return c;\n"
+        "}\n";
+
+    /* Default -O1 (-ffunction-cse): GVN merges all 3 IR_FADDR(target_fn) into 1. */
+    opt_set_function_cse(-1);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "dup_faddr", IR_FADDR, "target_fn"), 1);
+
+    /* -fno-function-cse: all 3 IR_FADDR(target_fn) remain distinct. */
+    opt_set_function_cse(0);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "dup_faddr", IR_FADDR, "target_fn"), 3);
+    opt_set_function_cse(-1);
+}
+
+static void test_opt_o1_gcse_lm_global_forward_diamond_loop_and_negatives(void) {
+    const char *src =
+        "package main;\n"
+        "int cross_block_fwd(int *p, int c) {\n"
+        "    int a = *p;\n"
+        "    int t = 0;\n"
+        "    if (c) { t = c + 1; } else { t = c + 2; }\n"
+        "    return a + t + *p;\n"
+        "}\n"
+        "int diamond_load_motion(int *p, int c) {\n"
+        "    int r;\n"
+        "    if (c) {\n"
+        "        r = *p + 10;\n"
+        "    } else {\n"
+        "        r = *p + 20;\n"
+        "    }\n"
+        "    return r;\n"
+        "}\n"
+        "int neg_alias_clobber(int *p, int *q, int c) {\n"
+        "    int a = *p;\n"
+        "    if (c) { *q = 7; }\n"
+        "    return a + *p;\n"
+        "}\n"
+        "int neg_diamond_overwrite(int *p, int c, int v1, int v2) {\n"
+        "    *p = v1;\n"
+        "    if (c) { *p = v2; }\n"
+        "    return *p;\n"
+        "}\n"
+        "int neg_volatile(volatile int *vp, int c) {\n"
+        "    int a = *vp;\n"
+        "    int t = c ? 1 : 2;\n"
+        "    return a + t + *vp;\n"
+        "}\n";
+
+    /* Default -O1 (-fgcse-lm): cross-block load forwarded & diamond load hoisted to 1 load. */
+    opt_set_gcse_lm(-1);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "cross_block_fwd", IR_LOAD_PTR, NULL), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "diamond_load_motion", IR_LOAD_PTR, NULL), 1);
+    /* Negatives: aliasing store on one branch & volatile MUST keep 2 loads. */
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "neg_alias_clobber", IR_LOAD_PTR, NULL), 2);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "neg_diamond_overwrite", IR_LOAD_PTR, NULL), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "neg_volatile", IR_LOAD_PTR, NULL), 2);
+
+    /* -fno-gcse-lm: diamond_load_motion keeps 2 loads. */
+    opt_set_gcse_lm(0);
+    T_ASSERT_EQ_INT(count_ir_ops_simple(src, 1, "diamond_load_motion", IR_LOAD_PTR, NULL), 2);
+    opt_set_gcse_lm(-1);
+}
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -5920,5 +6171,10 @@ int main(void) {
     test_opt_o1_malloc_dce_and_allocation_dce();
     test_opt_o1_malloc_dce_same_tu_redef();
     test_opt_o1_lifetime_dse_alloca_free_and_memset();
+    test_opt_o1_ipa_strict_aliasing_tbaa_and_negatives();
+    test_opt_o1_ipa_stack_alignment_callgraph_and_negatives();
+    test_opt_o1_inline_atomics_and_no_inline_fallback();
+    test_opt_o1_function_cse_gvn_and_licm();
+    test_opt_o1_gcse_lm_global_forward_diamond_loop_and_negatives();
     return t_finalize();
 }

@@ -183,6 +183,40 @@ int opt_allocation_dce_enabled(void);
 void opt_set_lifetime_dse(int mode);
 int opt_lifetime_dse_level(void);
 
+/* -fstrict-aliasing / -fno-strict-aliasing override:
+ * -1 = default (enabled at -O2+, disabled at -O0/-O1), 0 = off, 1 = on. */
+void opt_set_strict_aliasing(int mode);
+int opt_strict_aliasing_enabled(void);
+
+/* -fipa-strict-aliasing / -fno-ipa-strict-aliasing override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on.
+ * Effective when both -fstrict-aliasing and -fipa-strict-aliasing are on. */
+void opt_set_ipa_strict_aliasing(int mode);
+int opt_ipa_strict_aliasing_enabled(void);
+
+/* -fipa-stack-alignment / -fno-ipa-stack-alignment override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_ipa_stack_alignment(int mode);
+int opt_ipa_stack_alignment_enabled(void);
+/* Query computed required stack alignment (8/16/32/64) for NAME after opt().
+ * Returns 16 conservatively when disabled, external, indirect, or unknown. */
+int ipa_fn_required_stack_align(const char *name);
+
+/* -finline-atomics / -fno-inline-atomics override:
+ * -1 = default (enabled at all -O levels, matching GCC), 0 = off, 1 = on. */
+void opt_set_inline_atomics(int mode);
+int opt_inline_atomics_enabled(void);
+
+/* -ffunction-cse / -fno-function-cse override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_function_cse(int mode);
+int opt_function_cse_enabled(void);
+
+/* -fgcse-lm / -fno-gcse-lm override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_gcse_lm(int mode);
+int opt_gcse_lm_enabled(void);
+
 /* -ffreestanding / -fhosted: freestanding implies -fno-builtin. */
 void opt_set_freestanding(int on);
 

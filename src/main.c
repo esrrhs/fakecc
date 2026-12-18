@@ -1018,6 +1018,30 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-flifetime-dse=0") == 0 ||
                    strcmp(argv[i], "-fno-lifetime-dse") == 0) {
             opt_set_lifetime_dse(0);
+        } else if (strcmp(argv[i], "-fstrict-aliasing") == 0) {
+            opt_set_strict_aliasing(1);
+        } else if (strcmp(argv[i], "-fno-strict-aliasing") == 0) {
+            opt_set_strict_aliasing(0);
+        } else if (strcmp(argv[i], "-fipa-strict-aliasing") == 0) {
+            opt_set_ipa_strict_aliasing(1);
+        } else if (strcmp(argv[i], "-fno-ipa-strict-aliasing") == 0) {
+            opt_set_ipa_strict_aliasing(0);
+        } else if (strcmp(argv[i], "-fipa-stack-alignment") == 0) {
+            opt_set_ipa_stack_alignment(1);
+        } else if (strcmp(argv[i], "-fno-ipa-stack-alignment") == 0) {
+            opt_set_ipa_stack_alignment(0);
+        } else if (strcmp(argv[i], "-finline-atomics") == 0) {
+            opt_set_inline_atomics(1);
+        } else if (strcmp(argv[i], "-fno-inline-atomics") == 0) {
+            opt_set_inline_atomics(0);
+        } else if (strcmp(argv[i], "-ffunction-cse") == 0) {
+            opt_set_function_cse(1);
+        } else if (strcmp(argv[i], "-fno-function-cse") == 0) {
+            opt_set_function_cse(0);
+        } else if (strcmp(argv[i], "-fgcse-lm") == 0) {
+            opt_set_gcse_lm(1);
+        } else if (strcmp(argv[i], "-fno-gcse-lm") == 0) {
+            opt_set_gcse_lm(0);
         } else if (strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (strcmp(argv[i], "-fno-math-errno") == 0) {

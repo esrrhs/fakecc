@@ -1449,6 +1449,19 @@ void opt_set_allocation_dce(int mode);
 int opt_allocation_dce_enabled(void);
 void opt_set_lifetime_dse(int mode);
 int opt_lifetime_dse_level(void);
+void opt_set_strict_aliasing(int mode);
+int opt_strict_aliasing_enabled(void);
+void opt_set_ipa_strict_aliasing(int mode);
+int opt_ipa_strict_aliasing_enabled(void);
+void opt_set_ipa_stack_alignment(int mode);
+int opt_ipa_stack_alignment_enabled(void);
+int ipa_fn_required_stack_align(const char *name);
+void opt_set_inline_atomics(int mode);
+int opt_inline_atomics_enabled(void);
+void opt_set_function_cse(int mode);
+int opt_function_cse_enabled(void);
+void opt_set_gcse_lm(int mode);
+int opt_gcse_lm_enabled(void);
 void opt_set_freestanding(int on);
 struct PkgContext;
 int parse(const TokenArray *tokens, TranslationUnit *tu);
@@ -2447,6 +2460,30 @@ int main(int argc, char **argv) {
         } else if (runtime.strcmp(argv[i], "-flifetime-dse=0") == 0 ||
                    runtime.strcmp(argv[i], "-fno-lifetime-dse") == 0) {
             opt_set_lifetime_dse(0);
+        } else if (runtime.strcmp(argv[i], "-fstrict-aliasing") == 0) {
+            opt_set_strict_aliasing(1);
+        } else if (runtime.strcmp(argv[i], "-fno-strict-aliasing") == 0) {
+            opt_set_strict_aliasing(0);
+        } else if (runtime.strcmp(argv[i], "-fipa-strict-aliasing") == 0) {
+            opt_set_ipa_strict_aliasing(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ipa-strict-aliasing") == 0) {
+            opt_set_ipa_strict_aliasing(0);
+        } else if (runtime.strcmp(argv[i], "-fipa-stack-alignment") == 0) {
+            opt_set_ipa_stack_alignment(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ipa-stack-alignment") == 0) {
+            opt_set_ipa_stack_alignment(0);
+        } else if (runtime.strcmp(argv[i], "-finline-atomics") == 0) {
+            opt_set_inline_atomics(1);
+        } else if (runtime.strcmp(argv[i], "-fno-inline-atomics") == 0) {
+            opt_set_inline_atomics(0);
+        } else if (runtime.strcmp(argv[i], "-ffunction-cse") == 0) {
+            opt_set_function_cse(1);
+        } else if (runtime.strcmp(argv[i], "-fno-function-cse") == 0) {
+            opt_set_function_cse(0);
+        } else if (runtime.strcmp(argv[i], "-fgcse-lm") == 0) {
+            opt_set_gcse_lm(1);
+        } else if (runtime.strcmp(argv[i], "-fno-gcse-lm") == 0) {
+            opt_set_gcse_lm(0);
         } else if (runtime.strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (runtime.strcmp(argv[i], "-fno-math-errno") == 0) {

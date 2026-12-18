@@ -1072,9 +1072,9 @@ int pta_call_may_clobber(const PtaResult *pta, const IRModule *ir,
     if (pta_readonly_libcall_kind(call) != 0) return 0;
 
     /* A direct callee with per-parameter nocapture may still write through
-     * a non-escaping pointer argument (e.g. helper(&local_x) where local_x
-     * is not in external_mask).  Check any written argument before using
-     * external_mask to return 0. */
+     * a non-escaping pointer argument (e.g. helper(&local_x) or **p where
+     * local_x is reachable via p).  Expand transitive derefs when
+     * writes_unknown is set before using external_mask to return 0. */
     if (call->call_callee < 0 && call->call_name && pta->callee_fn) {
         PtaCalleeInfo ci;
         memset(&ci, 0, sizeof(ci));
@@ -1086,9 +1086,42 @@ int pta_call_may_clobber(const PtaResult *pta, const IRModule *ir,
                         && !(ci.write_param_bits & (1u << k)))
                         continue;
                     IRValue av = call->call_args[k];
-                    if (av >= 0 && av < pta->nv
-                        && pta_sets_may_alias(pta, &pta->pt[av], &target))
-                        return 1;
+                    if (av >= 0 && av < pta->nv) {
+                        PtaSet reach = pta->pt[av];
+                        if (ci.writes_unknown) {
+                            int nw = pta->nwords;
+                            PtaSet work = reach;
+                            for (int it = 0; it < 8; it++) {
+                                PtaSet next;
+                                ps_zero(&next, nw);
+                                int any = 0;
+                                for (int wi = 0; wi < nw; wi++) {
+                                    uint64_t bits = work.w[wi];
+                                    while (bits) {
+                                        int b = 0;
+                                        while (((bits >> b) & 1ULL) == 0) b++;
+                                        bits &= ~(1ULL << b);
+                                        int l = wi * 64 + b;
+                                        if (l >= PTA_LOC_FIRST_OBJ && l < pta->nlocs) {
+                                            if (ps_union(&next, &pta->loc_pt[l], nw))
+                                                any = 1;
+                                        }
+                                    }
+                                }
+                                if (!any) break;
+                                int added = 0;
+                                for (int wi = 0; wi < nw; wi++) {
+                                    uint64_t fresh = next.w[wi] & ~reach.w[wi];
+                                    work.w[wi] = fresh;
+                                    reach.w[wi] |= fresh;
+                                    if (fresh) added = 1;
+                                }
+                                if (!added) break;
+                            }
+                        }
+                        if (pta_sets_may_alias(pta, &reach, &target))
+                            return 1;
+                    }
                 }
             }
         }

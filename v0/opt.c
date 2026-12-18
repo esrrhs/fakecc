@@ -1047,6 +1047,19 @@ void opt_set_allocation_dce(int mode);
 int opt_allocation_dce_enabled(void);
 void opt_set_lifetime_dse(int mode);
 int opt_lifetime_dse_level(void);
+void opt_set_strict_aliasing(int mode);
+int opt_strict_aliasing_enabled(void);
+void opt_set_ipa_strict_aliasing(int mode);
+int opt_ipa_strict_aliasing_enabled(void);
+void opt_set_ipa_stack_alignment(int mode);
+int opt_ipa_stack_alignment_enabled(void);
+int ipa_fn_required_stack_align(const char *name);
+void opt_set_inline_atomics(int mode);
+int opt_inline_atomics_enabled(void);
+void opt_set_function_cse(int mode);
+int opt_function_cse_enabled(void);
+void opt_set_gcse_lm(int mode);
+int opt_gcse_lm_enabled(void);
 void opt_set_freestanding(int on);
 struct EmitRebase {
     uint64_t slot;
@@ -3629,8 +3642,10 @@ static int gvn_op_pure(IROpcode op) {
     case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
     case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: case IR_FCMP:
     case IR_SITOFP: case IR_FPTOSI: case IR_FPEXT: case IR_FPTRUNC:
-    case IR_GADDR: case IR_GADDR_TLS: case IR_FADDR:
+    case IR_GADDR: case IR_GADDR_TLS:
         return 1;
+    case IR_FADDR:
+        return opt_function_cse_enabled();
     default:
         return 0;
     }
@@ -3995,6 +4010,7 @@ struct MemKey {
     IRValue idx_v;
     int64_t idx_scale;
     int64_t off;
+    uint8_t tbaa_mask;
 };typedef struct MemKey MemKey;
 static void mem_decompose_ptr(const IRFunction *fn, const int *udef,
                               const char *is_const, const int64_t *cval,
@@ -4353,8 +4369,11 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
                             int tier = -1;
                             if (in->op == IR_GADDR_TLS) {
                                 tier = 2;
-                            } else if (in->op == IR_GADDR || in->op == IR_FADDR) {
+                            } else if (in->op == IR_GADDR) {
                                 tier = 1;
+                            } else if (in->op == IR_FADDR) {
+                                if (!opt_function_cse_enabled()) continue;
+                                tier = (in_loop_uses[in->dst] >= 2) ? 2 : 1;
                             } else {
                                 int hoist_ok = licm_op_hoistable(in->op);
                                 if (!hoist_ok && (in->op == IR_DIV || in->op == IR_MOD)
@@ -5655,6 +5674,85 @@ int opt_ipa_modref_enabled(void) {
     if (g_opt_ipa_modref_override >= 0) return g_opt_ipa_modref_override;
     return 1;
 }
+static int g_opt_strict_aliasing_override = -1;
+void opt_set_strict_aliasing(int mode) {
+    g_opt_strict_aliasing_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_strict_aliasing_enabled(void) {
+    if (g_opt_strict_aliasing_override >= 0) return g_opt_strict_aliasing_override;
+    return g_opt_level_cur >= 2;
+}
+static int g_opt_ipa_strict_aliasing_override = -1;
+void opt_set_ipa_strict_aliasing(int mode) {
+    g_opt_ipa_strict_aliasing_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_ipa_strict_aliasing_enabled(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_ipa_strict_aliasing_override >= 0) return g_opt_ipa_strict_aliasing_override;
+    return 1;
+}
+static int g_opt_ipa_stack_alignment_override = -1;
+void opt_set_ipa_stack_alignment(int mode) {
+    g_opt_ipa_stack_alignment_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_ipa_stack_alignment_enabled(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_ipa_stack_alignment_override >= 0) return g_opt_ipa_stack_alignment_override;
+    return 1;
+}
+static int g_opt_inline_atomics_override = -1;
+void opt_set_inline_atomics(int mode) {
+    g_opt_inline_atomics_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_inline_atomics_enabled(void) {
+    if (g_opt_inline_atomics_override >= 0) return g_opt_inline_atomics_override;
+    return 1;
+}
+static int g_opt_function_cse_override = -1;
+void opt_set_function_cse(int mode) {
+    g_opt_function_cse_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_function_cse_enabled(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_function_cse_override >= 0) return g_opt_function_cse_override;
+    return 1;
+}
+static int g_opt_gcse_lm_override = -1;
+void opt_set_gcse_lm(int mode) {
+    g_opt_gcse_lm_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_gcse_lm_enabled(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_gcse_lm_override >= 0) return g_opt_gcse_lm_override;
+    return 1;
+}
+enum {
+    IPA_TBAA_CHAR = 1u << 0,
+    IPA_TBAA_I16 = 1u << 1,
+    IPA_TBAA_I32 = 1u << 2,
+    IPA_TBAA_I64 = 1u << 3,
+    IPA_TBAA_F32 = 1u << 4,
+    IPA_TBAA_F64 = 1u << 5,
+    IPA_TBAA_ANY = 0xFFu
+};
+static uint8_t ipa_tbaa_class(int width, int is_float) {
+    if (width <= 1 || width > 8 || is_float > 1) return IPA_TBAA_ANY;
+    if (is_float == 1) {
+        if (width == 4) return IPA_TBAA_F32;
+        if (width == 8) return IPA_TBAA_F64;
+        return IPA_TBAA_ANY;
+    }
+    if (width == 2) return IPA_TBAA_I16;
+    if (width == 4) return IPA_TBAA_I32;
+    if (width == 8) return IPA_TBAA_I64;
+    return IPA_TBAA_ANY;
+}
+static int ipa_tbaa_may_alias(uint8_t m1, uint8_t m2) {
+    if (m1 == 0 || m2 == 0) return 1;
+    if (m1 == IPA_TBAA_ANY || m2 == IPA_TBAA_ANY) return 1;
+    if ((m1 & IPA_TBAA_CHAR) || (m2 & IPA_TBAA_CHAR)) return 1;
+    return (m1 & m2) != 0;
+}
 enum {
     IPA_MR_WRITES_UNKNOWN = 1u,
     IPA_MR_UNKNOWN_CALL = 2u,
@@ -5675,11 +5773,13 @@ enum {
 struct IpaModrefRange {
     int64_t off;
     int width;
+    uint8_t tbaa_mask;
 };typedef struct IpaModrefRange IpaModrefRange;
 struct IpaModrefParamAccess {
     IpaModrefRange ranges[IPA_MR_MAX_ACCESSES];
     int n_ranges;
     int any_offset;
+    uint8_t any_tbaa_mask;
 };typedef struct IpaModrefParamAccess IpaModrefParamAccess;
 struct IpaModrefSum {
     const char *name;
@@ -5782,8 +5882,15 @@ static int ipa_modref_add_read_global(IpaModrefSum *s, const char *gname) {
     return 1;
 }
 static int ipa_modref_add_param_access(IpaModrefParamAccess *pa,
-                                       int any_offset, int64_t off, int width) {
-    if (!pa || pa->any_offset) return 0;
+                                       int any_offset, int64_t off, int width,
+                                       uint8_t tbaa_mask) {
+    if (!pa) return 0;
+    if (tbaa_mask == 0) tbaa_mask = IPA_TBAA_ANY;
+    int ch = 0;
+    uint8_t old_any = pa->any_tbaa_mask;
+    pa->any_tbaa_mask |= tbaa_mask;
+    if (pa->any_tbaa_mask != old_any) ch = 1;
+    if (pa->any_offset) return ch;
     if (any_offset || width <= 0) {
         pa->any_offset = 1;
         pa->n_ranges = 0;
@@ -5794,8 +5901,13 @@ static int ipa_modref_add_param_access(IpaModrefParamAccess *pa,
         int64_t a1 = a0 + pa->ranges[i].width;
         int64_t b0 = off;
         int64_t b1 = off + width;
-        if (b0 >= a0 && b1 <= a1)
-            return 0;
+        if (b0 >= a0 && b1 <= a1) {
+            if ((pa->ranges[i].tbaa_mask | tbaa_mask) != pa->ranges[i].tbaa_mask) {
+                pa->ranges[i].tbaa_mask |= tbaa_mask;
+                return 1;
+            }
+            return ch;
+        }
     }
     if (pa->n_ranges >= IPA_MR_MAX_ACCESSES) {
         pa->any_offset = 1;
@@ -5804,6 +5916,7 @@ static int ipa_modref_add_param_access(IpaModrefParamAccess *pa,
     }
     pa->ranges[pa->n_ranges].off = off;
     pa->ranges[pa->n_ranges].width = width;
+    pa->ranges[pa->n_ranges].tbaa_mask = tbaa_mask;
     pa->n_ranges++;
     return 1;
 }
@@ -5949,7 +6062,8 @@ static void ipa_modref_analyze_escape(const IRFunction *fn,
 }
 static void ipa_modref_note_store_ptr(IpaModrefSum *s, const IRFunction *fn,
                                       const IpaModrefFnCache *fc, IRValue ptr,
-                                      int width, int force_any_off) {
+                                      int width, int is_float, int force_any_off) {
+    uint8_t tbaa = (width > 0) ? ipa_tbaa_class(width, is_float) : IPA_TBAA_ANY;
     if (!s || !fc || ptr < 0) {
         if (s) s->flags |= IPA_MR_WRITES_UNKNOWN;
         return;
@@ -5969,7 +6083,7 @@ static void ipa_modref_note_store_ptr(IpaModrefSum *s, const IRFunction *fn,
             s->write_param_bits |= (1u << pidx);
             if (pidx < IPA_MR_MAX_PARAMS) {
                 int any_off = (force_any_off || k.idx_v >= 0 || width <= 0) ? 1 : 0;
-                ipa_modref_add_param_access(&s->wparam[pidx], any_off, k.off, width);
+                ipa_modref_add_param_access(&s->wparam[pidx], any_off, k.off, width, tbaa);
             }
             return;
         }
@@ -5982,7 +6096,7 @@ static void ipa_modref_note_store_ptr(IpaModrefSum *s, const IRFunction *fn,
         s->write_param_bits |= m;
         for (int pidx = 0; pidx < IPA_MR_MAX_PARAMS; pidx++) {
             if (m & (1u << pidx))
-                ipa_modref_add_param_access(&s->wparam[pidx], 1, 0, 0);
+                ipa_modref_add_param_access(&s->wparam[pidx], 1, 0, 0, tbaa);
         }
         return;
     }
@@ -5999,14 +6113,15 @@ static void ipa_modref_note_store(IpaModrefSum *s, const IRFunction *fn,
         return;
     }
     if (in->op == IR_STORE_PTR) {
-        ipa_modref_note_store_ptr(s, fn, fc, in->a, in->width, 0);
+        ipa_modref_note_store_ptr(s, fn, fc, in->a, in->width, in->is_float, 0);
         return;
     }
     s->flags |= IPA_MR_WRITES_UNKNOWN;
 }
 static void ipa_modref_note_load_ptr(IpaModrefSum *s, const IRFunction *fn,
                                      const IpaModrefFnCache *fc, IRValue ptr,
-                                     int width, int force_any_off) {
+                                     int width, int is_float, int force_any_off) {
+    uint8_t tbaa = (width > 0) ? ipa_tbaa_class(width, is_float) : IPA_TBAA_ANY;
     if (!s || !fc || ptr < 0) {
         if (s) s->flags |= IPA_MR_READS_UNKNOWN;
         return;
@@ -6026,7 +6141,7 @@ static void ipa_modref_note_load_ptr(IpaModrefSum *s, const IRFunction *fn,
             s->read_param_bits |= (1u << pidx);
             if (pidx < IPA_MR_MAX_PARAMS) {
                 int any_off = (force_any_off || k.idx_v >= 0 || width <= 0) ? 1 : 0;
-                ipa_modref_add_param_access(&s->rparam[pidx], any_off, k.off, width);
+                ipa_modref_add_param_access(&s->rparam[pidx], any_off, k.off, width, tbaa);
             }
             return;
         }
@@ -6039,7 +6154,7 @@ static void ipa_modref_note_load_ptr(IpaModrefSum *s, const IRFunction *fn,
         s->read_param_bits |= m;
         for (int pidx = 0; pidx < IPA_MR_MAX_PARAMS; pidx++) {
             if (m & (1u << pidx))
-                ipa_modref_add_param_access(&s->rparam[pidx], 1, 0, 0);
+                ipa_modref_add_param_access(&s->rparam[pidx], 1, 0, 0, tbaa);
         }
         return;
     }
@@ -6056,7 +6171,7 @@ static void ipa_modref_note_load(IpaModrefSum *s, const IRFunction *fn,
         return;
     }
     if (in->op == IR_LOAD_PTR) {
-        ipa_modref_note_load_ptr(s, fn, fc, in->a, in->width, 0);
+        ipa_modref_note_load_ptr(s, fn, fc, in->a, in->width, in->is_float, 0);
         return;
     }
     s->flags |= IPA_MR_READS_UNKNOWN;
@@ -6146,7 +6261,7 @@ static void ipa_modref_analyze_body(IpaModrefSum *s, const IRFunction *fn,
             }
         }
         if (in->op == IR_CALL && in->a >= 0) {
-            ipa_modref_note_store_ptr(s, fn, fc, in->a, 0, 1);
+            ipa_modref_note_store_ptr(s, fn, fc, in->a, 0, 0, 1);
             {
                 MemKey k;
                 mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
@@ -6196,13 +6311,15 @@ static int ipa_modref_map_callee_param(IpaModrefSum *s, const IRFunction *fn,
         if (pidx < IPA_MR_MAX_PARAMS) {
             IpaModrefParamAccess *dst_pa = is_write ? &s->wparam[pidx] : &s->rparam[pidx];
             if (cal_any_off || !cal_pa || cal_pa->any_offset || ak.idx_v >= 0) {
-                if (ipa_modref_add_param_access(dst_pa, 1, 0, 0)) ch = 1;
+                uint8_t tm = cal_pa ? cal_pa->any_tbaa_mask : IPA_TBAA_ANY;
+                if (ipa_modref_add_param_access(dst_pa, 1, 0, 0, tm)) ch = 1;
             } else {
                 for (int ri = 0; ri < cal_pa->n_ranges; ri++) {
                     int64_t combined = ak.off;
                     mem_off_add(&combined, cal_pa->ranges[ri].off);
                     if (ipa_modref_add_param_access(dst_pa, 0, combined,
-                                                    cal_pa->ranges[ri].width))
+                                                    cal_pa->ranges[ri].width,
+                                                    cal_pa->ranges[ri].tbaa_mask))
                         ch = 1;
                 }
             }
@@ -6602,14 +6719,31 @@ static int ipa_modref_base_may_alias(const IRModule *ir, const PtaResult *pta,
     }
     return 1;
 }
+static int ipa_modref_same_concrete_base(const MemKey *a, const MemKey *b) {
+    if (!a || !b) return 0;
+    if (a->obj_kind == 2 && b->obj_kind == 2 && a->base_v == b->base_v) return 1;
+    if (a->obj_kind == 1 && b->obj_kind == 1 && a->gname && b->gname
+        && runtime.strcmp(a->gname, b->gname) == 0) return 1;
+    return 0;
+}
 static int ipa_modref_param_may_alias(const IRModule *ir, const PtaResult *pta,
                                       const MemKey *ak,
                                       const IpaModrefParamAccess *pa,
                                       int force_any_off,
                                       const MemKey *key, int width) {
-    if (force_any_off || !pa || pa->any_offset || pa->n_ranges <= 0)
+    int use_tbaa = opt_strict_aliasing_enabled()
+                   && opt_ipa_strict_aliasing_enabled()
+                   && key && key->tbaa_mask != 0
+                   && !ipa_modref_same_concrete_base(ak, key);
+    if (force_any_off || !pa || pa->any_offset || pa->n_ranges <= 0) {
+        if (use_tbaa && pa && pa->any_tbaa_mask != 0
+            && !ipa_tbaa_may_alias(pa->any_tbaa_mask, key->tbaa_mask))
+            return 0;
         return ipa_modref_base_may_alias(ir, pta, ak, key);
+    }
     for (int ri = 0; ri < pa->n_ranges; ri++) {
+        if (use_tbaa && !ipa_tbaa_may_alias(pa->ranges[ri].tbaa_mask, key->tbaa_mask))
+            continue;
         MemKey sk = *ak;
         mem_off_add(&sk.off, pa->ranges[ri].off);
         if (mem_alias_pta(ir, pta, &sk, pa->ranges[ri].width, key, width) != 0)
@@ -7046,6 +7180,7 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                 } else {
                     mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
                 }
+                k.tbaa_mask = ipa_tbaa_class(w, isf);
                 int hit = -1;
                 for (int s = 0; s < nslots; s++) {
                     int al = mem_alias_pta(ir, &pta, &k, w, &slots[s].key, slots[s].width);
@@ -7215,6 +7350,7 @@ static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
                 } else {
                     mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
                 }
+                k.tbaa_mask = ipa_tbaa_class(w, isf);
                 int nw = 0;
                 for (int s = 0; s < nslots; s++) {
                     int al = mem_alias_pta(ir, &pta, &k, w, &slots[s].key, slots[s].width);
@@ -25071,7 +25207,630 @@ static IRValue pre_clone_chain(IRFunction *fn, const int *udef,
     (*curp)++;
     return nd;
 }
+enum { GCSE_LM_MAX_CANDS = 64 };
+struct GcseLmCand {
+    MemKey key;
+    int width;
+    int is_float;
+    int is_unsigned;
+    IRValue ptr_ssa;
+    IROpcode load_op;
+};typedef struct GcseLmCand GcseLmCand;
+static int gcse_lm_find_or_add(GcseLmCand *cands, int *ncands,
+                               const IRModule *ir, const PtaResult *pta,
+                               const MemKey *k, int w, int isf, int isu,
+                               IRValue ptr_ssa, IROpcode load_op, int allow_add) {
+    for (int i = 0; i < *ncands; i++) {
+        if (cands[i].width == w && cands[i].is_float == isf
+            && mem_alias_pta(ir, pta, k, w, &cands[i].key, cands[i].width) == 2) {
+            if (w >= 4 || cands[i].is_unsigned == isu)
+                return i;
+        }
+    }
+    if (!allow_add || *ncands >= GCSE_LM_MAX_CANDS) return -1;
+    int idx = (*ncands)++;
+    cands[idx].key = *k;
+    cands[idx].width = w;
+    cands[idx].is_float = isf;
+    cands[idx].is_unsigned = isu;
+    cands[idx].ptr_ssa = ptr_ssa;
+    cands[idx].load_op = load_op;
+    return idx;
+}
+static int gcse_lm_is_barrier(const IRInst *in) {
+    if (!in) return 1;
+    if (in->op == IR_ASM || in->op == IR_DYN_ALLOCA || in->op == IR_LONGJMP
+        || opt_op_vec_store(in->op))
+        return 1;
+    if (in->is_volatile) return 1;
+    if ((in->op == IR_LOAD_PTR || in->op == IR_STORE_PTR) && in->imm != 0)
+        return 1;
+    return 0;
+}
+static int gcse_lm_may_trap_op(const IRInst *in) {
+    if (!in) return 1;
+    if (gcse_lm_is_barrier(in)) return 1;
+    if (in->op == IR_CALL || in->op == IR_DIV || in->op == IR_MOD
+        || in->op == IR_STORE || in->op == IR_STORE_PTR
+        || in->op == IR_LOAD_PTR)
+        return 1;
+    return 0;
+}
+static int opt_gcse_lm(const IRModule *ir, IRFunction *fn) {
+    if (!opt_gcse_lm_enabled()) return 0;
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    if (cfg.num < 2 || cfg.num > 512) {
+        cfg_free(&cfg);
+        return 0;
+    }
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
+    for (size_t b = 0; b < cfg.num; b++)
+        for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++)
+            inst_blk[i] = (int)b;
+    PtaResult pta;
+    pta_build(&pta, ir, fn, opt_pta_callee_query, (void *)ir);
+    GcseLmCand cands[GCSE_LM_MAX_CANDS];
+    int ncands = 0;
+    for (size_t b = 0; b < cfg.num && ncands < GCSE_LM_MAX_CANDS; b++) {
+        for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end && ncands < GCSE_LM_MAX_CANDS; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op != IR_LOAD && in->op != IR_LOAD_PTR) continue;
+            if (in->is_volatile || (in->op == IR_LOAD_PTR && in->imm != 0)) continue;
+            if (in->dst < 0 || in->dst >= nv || def_cnt[in->dst] != 1) continue;
+            int w = in->width;
+            int isf = opt_val_float(fn, in->dst);
+            if ((w != 1 && w != 2 && w != 4 && w != 8) || isf > 1 || opt_val_is_ld(fn, in->dst))
+                continue;
+            if (in->a < 0 || in->a >= nv || def_cnt[in->a] != 1) continue;
+            MemKey k;
+            if (in->op == IR_LOAD) {
+                runtime.memset(&k, 0, sizeof(k));
+                k.obj_kind = 2;
+                k.base_v = in->a;
+                k.ptr_v = -1;
+                k.idx_v = -1;
+            } else {
+                mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
+            }
+            if (k.base_v >= 0 && (k.base_v >= nv || def_cnt[k.base_v] != 1)) continue;
+            if (k.idx_v >= 0 && (k.idx_v >= nv || def_cnt[k.idx_v] != 1)) continue;
+            k.tbaa_mask = ipa_tbaa_class(w, isf);
+            gcse_lm_find_or_add(cands, &ncands, ir, &pta, &k, w, isf ? 1 : 0,
+                                in->is_unsigned, in->a, in->op, 1);
+        }
+    }
+    if (ncands == 0) {
+        pta_free(&pta);
+        runtime.free(inst_blk);
+        runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+        domtree_free(&dt);
+        cfg_free(&cfg);
+        return 0;
+    }
+    uint64_t all_mask = (ncands == 64) ? ~0ULL : ((1ULL << ncands) - 1ULL);
+    size_t nb = cfg.num;
+    uint64_t *gen = xmalloc(nb * sizeof(uint64_t));
+    uint64_t *kill = xmalloc(nb * sizeof(uint64_t));
+    IRValue (*val_in)[GCSE_LM_MAX_CANDS] = xmalloc(nb * sizeof(*val_in));
+    IRValue (*val_out)[GCSE_LM_MAX_CANDS] = xmalloc(nb * sizeof(*val_out));
+    unsigned char (*val_in_st)[GCSE_LM_MAX_CANDS] = xmalloc(nb * sizeof(*val_in_st));
+    unsigned char (*val_out_st)[GCSE_LM_MAX_CANDS] = xmalloc(nb * sizeof(*val_out_st));
+    unsigned char (*val_in_isu)[GCSE_LM_MAX_CANDS] = xmalloc(nb * sizeof(*val_in_isu));
+    unsigned char (*val_out_isu)[GCSE_LM_MAX_CANDS] = xmalloc(nb * sizeof(*val_out_isu));
+    IRValue (*gen_val)[GCSE_LM_MAX_CANDS] = xmalloc(nb * sizeof(*gen_val));
+    unsigned char (*gen_from_store)[GCSE_LM_MAX_CANDS] = xmalloc(nb * sizeof(*gen_from_store));
+    unsigned char (*gen_isu)[GCSE_LM_MAX_CANDS] = xmalloc(nb * sizeof(*gen_isu));
+    runtime.memset(gen, 0, nb * sizeof(uint64_t));
+    runtime.memset(kill, 0, nb * sizeof(uint64_t));
+    runtime.memset(val_in_st, 0, nb * sizeof(*val_in_st));
+    runtime.memset(val_out_st, 0, nb * sizeof(*val_out_st));
+    runtime.memset(val_in_isu, 0, nb * sizeof(*val_in_isu));
+    runtime.memset(val_out_isu, 0, nb * sizeof(*val_out_isu));
+    runtime.memset(gen_from_store, 0, nb * sizeof(*gen_from_store));
+    runtime.memset(gen_isu, 0, nb * sizeof(*gen_isu));
+    for (size_t b = 0; b < nb; b++)
+        for (int c = 0; c < ncands; c++) {
+            gen_val[b][c] = -1;
+            val_in[b][c] = (b == 0) ? -1 : -2;
+            val_out[b][c] = -2;
+        }
+    for (size_t b = 0; b < nb; b++) {
+        for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (gcse_lm_is_barrier(in)) {
+                kill[b] = all_mask;
+                gen[b] = 0;
+                continue;
+            }
+            if (in->op == IR_CALL) {
+                if (!o1_is_pure_bit_builtin(in)) {
+                    kill[b] = all_mask;
+                    gen[b] = 0;
+                }
+                continue;
+            }
+            if (in->op == IR_STORE || in->op == IR_STORE_PTR) {
+                int w = in->width;
+                int isf = (in->b >= 0 && in->b < nv) ? opt_val_float(fn, in->b) : 0;
+                if ((w != 1 && w != 2 && w != 4 && w != 8) || isf > 1) {
+                    kill[b] = all_mask;
+                    gen[b] = 0;
+                    continue;
+                }
+                MemKey sk;
+                if (in->op == IR_STORE) {
+                    runtime.memset(&sk, 0, sizeof(sk));
+                    sk.obj_kind = 2;
+                    sk.base_v = in->a;
+                    sk.ptr_v = -1;
+                    sk.idx_v = -1;
+                } else {
+                    mem_decompose_ptr(fn, udef, is_const, cval, in->a, &sk);
+                }
+                sk.tbaa_mask = ipa_tbaa_class(w, isf);
+                for (int c = 0; c < ncands; c++) {
+                    int al = mem_alias_pta(ir, &pta, &sk, w, &cands[c].key, cands[c].width);
+                    if (al != 0) {
+                        kill[b] |= (1ULL << c);
+                        gen[b] &= ~(1ULL << c);
+                        if (al == 2 && cands[c].width == w && cands[c].is_float == (isf ? 1 : 0)
+                            && in->b >= 0 && in->b < nv && def_cnt[in->b] == 1
+                            && opt_val_width(fn, in->b) == w
+                            && opt_val_float(fn, in->b) == isf
+                            && !opt_val_is_ld(fn, in->b)) {
+                            gen[b] |= (1ULL << c);
+                            gen_val[b][c] = in->b;
+                            gen_from_store[b][c] = 1;
+                            gen_isu[b][c] = (unsigned char)in->is_unsigned;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (in->op == IR_LOAD || in->op == IR_LOAD_PTR) {
+                if (in->dst < 0 || in->dst >= nv || def_cnt[in->dst] != 1) continue;
+                int w = in->width;
+                int isf = opt_val_float(fn, in->dst);
+                if ((w != 1 && w != 2 && w != 4 && w != 8) || isf > 1 || opt_val_is_ld(fn, in->dst))
+                    continue;
+                MemKey lk;
+                if (in->op == IR_LOAD) {
+                    runtime.memset(&lk, 0, sizeof(lk));
+                    lk.obj_kind = 2;
+                    lk.base_v = in->a;
+                    lk.ptr_v = -1;
+                    lk.idx_v = -1;
+                } else {
+                    mem_decompose_ptr(fn, udef, is_const, cval, in->a, &lk);
+                }
+                lk.tbaa_mask = ipa_tbaa_class(w, isf);
+                int c = gcse_lm_find_or_add(cands, &ncands, ir, &pta, &lk, w, isf ? 1 : 0,
+                                            in->is_unsigned, in->a, in->op, 0);
+                if (c >= 0) {
+                    gen[b] |= (1ULL << c);
+                    gen_val[b][c] = in->dst;
+                    gen_from_store[b][c] = 0;
+                    gen_isu[b][c] = (unsigned char)in->is_unsigned;
+                }
+            }
+        }
+    }
+    for (size_t b = 0; b < nb; b++) {
+        for (int c = 0; c < ncands; c++) {
+            uint64_t bit = 1ULL << c;
+            if (gen[b] & bit) {
+                val_out[b][c] = gen_val[b][c];
+                val_out_st[b][c] = gen_from_store[b][c];
+                val_out_isu[b][c] = gen_isu[b][c];
+            } else if (kill[b] & bit) {
+                val_out[b][c] = -1;
+            } else {
+                val_out[b][c] = val_in[b][c];
+            }
+        }
+    }
+    int converged = 0;
+    int max_iters = (int)nb + 16;
+    if (max_iters < 64) max_iters = 64;
+    for (int iter = 0; iter < max_iters; iter++) {
+        int dch = 0;
+        for (size_t b = 1; b < nb; b++) {
+            const CFGBlock *blk = &cfg.blocks[b];
+            for (int c = 0; c < ncands; c++) {
+                IRValue nin = (blk->num_preds == 0) ? -1 : -2;
+                unsigned char nst = 0, nisu = 0;
+                for (size_t pi = 0; pi < blk->num_preds; pi++) {
+                    int p = blk->preds[pi];
+                    if (p < 0 || (size_t)p >= nb) { nin = -1; break; }
+                    IRValue pv = val_out[p][c];
+                    if (pv == -2) continue;
+                    if (pv == -1) { nin = -1; break; }
+                    if (nin == -2) {
+                        nin = pv;
+                        nst = val_out_st[p][c];
+                        nisu = val_out_isu[p][c];
+                    } else if (nin != pv || nst != val_out_st[p][c] || nisu != val_out_isu[p][c]) {
+                        nin = -1;
+                        break;
+                    }
+                }
+                uint64_t bit = 1ULL << c;
+                IRValue nout;
+                unsigned char ost = 0, oisu = 0;
+                if (kill[b] & bit) {
+                    if (gen[b] & bit) {
+                        nout = gen_val[b][c];
+                        ost = gen_from_store[b][c];
+                        oisu = gen_isu[b][c];
+                    } else {
+                        nout = -1;
+                    }
+                } else if (nin >= 0) {
+                    nout = nin;
+                    ost = nst;
+                    oisu = nisu;
+                } else if (gen[b] & bit) {
+                    nout = gen_val[b][c];
+                    ost = gen_from_store[b][c];
+                    oisu = gen_isu[b][c];
+                } else {
+                    nout = nin;
+                }
+                if (nin != val_in[b][c] || nout != val_out[b][c]
+                    || nst != val_in_st[b][c] || ost != val_out_st[b][c]
+                    || nisu != val_in_isu[b][c] || oisu != val_out_isu[b][c]) {
+                    val_in[b][c] = nin;
+                    val_in_st[b][c] = nst;
+                    val_in_isu[b][c] = nisu;
+                    val_out[b][c] = nout;
+                    val_out_st[b][c] = ost;
+                    val_out_isu[b][c] = oisu;
+                    dch = 1;
+                }
+            }
+        }
+        if (!dch) { converged = 1; break; }
+    }
+    int changed = 0;
+    for (size_t b = 1; converged && b < nb; b++) {
+        uint64_t cur = 0;
+        for (int c = 0; c < ncands; c++)
+            if (val_in[b][c] >= 0) cur |= (1ULL << c);
+        if (cur == 0) continue;
+        for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end && cur != 0; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if (gcse_lm_is_barrier(in)) {
+                cur = 0;
+                break;
+            }
+            if (in->op == IR_CALL) {
+                if (!o1_is_pure_bit_builtin(in)) {
+                    cur = 0;
+                    break;
+                }
+                continue;
+            }
+            if (in->op == IR_STORE || in->op == IR_STORE_PTR) {
+                int w = in->width;
+                int isf = (in->b >= 0 && in->b < nv) ? opt_val_float(fn, in->b) : 0;
+                if ((w != 1 && w != 2 && w != 4 && w != 8) || isf > 1) {
+                    cur = 0;
+                    break;
+                }
+                MemKey sk;
+                if (in->op == IR_STORE) {
+                    runtime.memset(&sk, 0, sizeof(sk));
+                    sk.obj_kind = 2;
+                    sk.base_v = in->a;
+                    sk.ptr_v = -1;
+                    sk.idx_v = -1;
+                } else {
+                    mem_decompose_ptr(fn, udef, is_const, cval, in->a, &sk);
+                }
+                sk.tbaa_mask = ipa_tbaa_class(w, isf);
+                for (int c = 0; c < ncands; c++) {
+                    if (!(cur & (1ULL << c))) continue;
+                    if (mem_alias_pta(ir, &pta, &sk, w, &cands[c].key, cands[c].width) != 0)
+                        cur &= ~(1ULL << c);
+                }
+                continue;
+            }
+            if (in->op == IR_LOAD || in->op == IR_LOAD_PTR) {
+                if (in->dst < 0 || in->dst >= nv) continue;
+                int w = in->width;
+                int isf = opt_val_float(fn, in->dst);
+                if ((w != 1 && w != 2 && w != 4 && w != 8) || isf > 1 || opt_val_is_ld(fn, in->dst))
+                    continue;
+                MemKey lk;
+                if (in->op == IR_LOAD) {
+                    runtime.memset(&lk, 0, sizeof(lk));
+                    lk.obj_kind = 2;
+                    lk.base_v = in->a;
+                    lk.ptr_v = -1;
+                    lk.idx_v = -1;
+                } else {
+                    mem_decompose_ptr(fn, udef, is_const, cval, in->a, &lk);
+                }
+                lk.tbaa_mask = ipa_tbaa_class(w, isf);
+                int c = gcse_lm_find_or_add(cands, &ncands, ir, &pta, &lk, w, isf ? 1 : 0,
+                                            in->is_unsigned, in->a, in->op, 0);
+                if (c < 0 || !(cur & (1ULL << c))) continue;
+                IRValue rv = val_in[b][c];
+                if (rv >= 0 && rv < nv && def_cnt[rv] == 1 && rv != in->dst
+                    && opt_val_float(fn, rv) == isf
+                    && !opt_val_is_ld(fn, rv)) {
+                    int ok_w = (w >= 4)
+                        ? (opt_val_width(fn, rv) == w)
+                        : (!val_in_st[b][c]
+                           && (int)val_in_isu[b][c] == in->is_unsigned
+                           && opt_val_width(fn, rv) == opt_val_width(fn, in->dst));
+                    if (ok_w) {
+                        int dpos = udef[rv];
+                        if (dpos >= 0 && inst_blk[dpos] >= 0
+                            && inst_blk[dpos] != (int)b
+                            && domtree_dominates(&dt, inst_blk[dpos], (int)b)) {
+                            in->op = IR_COPY;
+                            in->a = rv;
+                            in->b = -1;
+                            in->imm = 0;
+                            changed = 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!changed) {
+        for (size_t b = 0; b < nb && !changed; b++) {
+            const CFGBlock *dblk = &cfg.blocks[b];
+            if (dblk->end <= dblk->start) continue;
+            size_t cbr_idx = dblk->end - 1;
+            const IRInst *cb = &fn->insts.data[cbr_idx];
+            if (cb->op != IR_CBR) continue;
+            int tb = cfg_find_label(&cfg, (int)cb->imm);
+            int fb = cfg_find_label(&cfg, cb->b);
+            if (tb < 0 || fb < 0 || tb == fb || tb == (int)b || fb == (int)b) continue;
+            if (cfg.blocks[tb].num_preds != 1 || cfg.blocks[fb].num_preds != 1
+                || cfg.blocks[tb].preds[0] != (int)b
+                || cfg.blocks[fb].preds[0] != (int)b)
+                continue;
+            int t_inst = -1, t_cand = -1;
+            for (size_t i = cfg.blocks[tb].start; i < cfg.blocks[tb].end; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op == IR_LABEL || in->op == IR_DBG_VALUE) continue;
+                if ((in->op == IR_LOAD || in->op == IR_LOAD_PTR)
+                    && !in->is_volatile && !(in->op == IR_LOAD_PTR && in->imm != 0)
+                    && in->dst >= 0 && in->dst < nv && def_cnt[in->dst] == 1) {
+                    int w = in->width;
+                    int isf = opt_val_float(fn, in->dst);
+                    if ((w == 1 || w == 2 || w == 4 || w == 8) && isf <= 1 && !opt_val_is_ld(fn, in->dst)) {
+                        MemKey lk;
+                        if (in->op == IR_LOAD) {
+                            runtime.memset(&lk, 0, sizeof(lk));
+                            lk.obj_kind = 2; lk.base_v = in->a; lk.ptr_v = -1; lk.idx_v = -1;
+                        } else {
+                            mem_decompose_ptr(fn, udef, is_const, cval, in->a, &lk);
+                        }
+                        lk.tbaa_mask = ipa_tbaa_class(w, isf);
+                        int c = gcse_lm_find_or_add(cands, &ncands, ir, &pta, &lk, w, isf ? 1 : 0,
+                                                    in->is_unsigned, in->a, in->op, 0);
+                        if (c >= 0 && in->a >= 0 && in->a < nv && def_cnt[in->a] == 1) {
+                            int ap = udef[in->a];
+                            if (ap >= 0 && inst_blk[ap] >= 0
+                                && domtree_dominates(&dt, inst_blk[ap], (int)b)) {
+                                t_inst = (int)i;
+                                t_cand = c;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (gcse_lm_may_trap_op(in)) break;
+            }
+            if (t_inst < 0 || t_cand < 0) continue;
+            int f_inst = -1;
+            const IRInst *ti = &fn->insts.data[t_inst];
+            for (size_t i = cfg.blocks[fb].start; i < cfg.blocks[fb].end; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op == IR_LABEL || in->op == IR_DBG_VALUE) continue;
+                if (in->op == ti->op && !in->is_volatile
+                    && !(in->op == IR_LOAD_PTR && in->imm != 0)
+                    && in->width == ti->width && in->is_unsigned == ti->is_unsigned
+                    && in->dst >= 0 && in->dst < nv && def_cnt[in->dst] == 1
+                    && opt_val_float(fn, in->dst) == opt_val_float(fn, ti->dst)) {
+                    MemKey lk;
+                    if (in->op == IR_LOAD) {
+                        runtime.memset(&lk, 0, sizeof(lk));
+                        lk.obj_kind = 2; lk.base_v = in->a; lk.ptr_v = -1; lk.idx_v = -1;
+                    } else {
+                        mem_decompose_ptr(fn, udef, is_const, cval, in->a, &lk);
+                    }
+                    lk.tbaa_mask = ipa_tbaa_class(in->width, opt_val_float(fn, in->dst));
+                    int c = gcse_lm_find_or_add(cands, &ncands, ir, &pta, &lk, in->width,
+                                                opt_val_float(fn, in->dst) ? 1 : 0,
+                                                in->is_unsigned, in->a, in->op, 0);
+                    if (c == t_cand) {
+                        f_inst = (int)i;
+                        break;
+                    }
+                }
+                if (gcse_lm_may_trap_op(in)) break;
+            }
+            if (f_inst < 0) continue;
+            IRValue hv = fn->next_value_id++;
+            int isf = opt_val_float(fn, ti->dst);
+            opt_set_value_meta(fn, hv, opt_val_width(fn, ti->dst), ti->is_unsigned, isf ? 1 : 0);
+            IRInst hoisted = *ti;
+            hoisted.dst = hv;
+            hoisted.call_name = ((void*)0);
+            hoisted.call_args = ((void*)0);
+            hoisted.call_arg_on_stack = ((void*)0);
+            hoisted.call_arg_nbytes = ((void*)0);
+            hoisted.asm_constraints = ((void*)0);
+            hoisted.asm_clobbers = ((void*)0);
+            fn->insts.data[t_inst].op = IR_COPY;
+            fn->insts.data[t_inst].a = hv;
+            fn->insts.data[t_inst].b = -1;
+            fn->insts.data[t_inst].imm = 0;
+            fn->insts.data[f_inst].op = IR_COPY;
+            fn->insts.data[f_inst].a = hv;
+            fn->insts.data[f_inst].b = -1;
+            fn->insts.data[f_inst].imm = 0;
+            IRInstArray nia;
+            nia.len = 0;
+            nia.cap = fn->insts.len + 1;
+            nia.data = xmalloc(nia.cap * sizeof(IRInst));
+            for (size_t k = 0; k < fn->insts.len; k++) {
+                if (k == cbr_idx) nia.data[nia.len++] = hoisted;
+                nia.data[nia.len++] = fn->insts.data[k];
+            }
+            runtime.free(fn->insts.data);
+            fn->insts = nia;
+            changed = 1;
+        }
+    }
+    if (!changed) {
+        char *in_loop = xmalloc(nb);
+        int *work = xmalloc(nb * sizeof(int));
+        for (size_t latch = 0; latch < nb && !changed; latch++) {
+            const CFGBlock *lb = &cfg.blocks[latch];
+            for (size_t si = 0; si < lb->num_succs && !changed; si++) {
+                int hdr = lb->succs[si];
+                if (hdr < 0 || (size_t)hdr >= nb) continue;
+                if (!domtree_dominates(&dt, hdr, (int)latch)) continue;
+                runtime.memset(in_loop, 0, nb);
+                in_loop[hdr] = 1;
+                int wtop = 0;
+                if (!in_loop[latch]) {
+                    in_loop[latch] = 1;
+                    work[wtop++] = (int)latch;
+                }
+                while (wtop > 0) {
+                    int cur_b = work[--wtop];
+                    const CFGBlock *cb2 = &cfg.blocks[cur_b];
+                    for (size_t pi = 0; pi < cb2->num_preds; pi++) {
+                        int p = cb2->preds[pi];
+                        if (p >= 0 && (size_t)p < nb && !in_loop[p]) {
+                            in_loop[p] = 1;
+                            work[wtop++] = p;
+                        }
+                    }
+                }
+                int ph = -1, n_out = 0;
+                for (size_t pi = 0; pi < cfg.blocks[hdr].num_preds; pi++) {
+                    int p = cfg.blocks[hdr].preds[pi];
+                    if (p >= 0 && (size_t)p < nb && !in_loop[p]) {
+                        ph = p;
+                        n_out++;
+                    }
+                }
+                if (n_out != 1 || ph < 0) continue;
+                if (cfg.blocks[ph].num_succs != 1 || cfg.blocks[ph].succs[0] != hdr)
+                    continue;
+                uint64_t loop_kill = 0;
+                for (size_t b = 0; b < nb; b++)
+                    if (in_loop[b]) loop_kill |= kill[b];
+                int hoist_at = -1;
+                for (size_t i = cfg.blocks[hdr].start; i < cfg.blocks[hdr].end; i++) {
+                    const IRInst *in = &fn->insts.data[i];
+                    if (in->op == IR_LABEL || in->op == IR_DBG_VALUE) continue;
+                    if ((in->op == IR_LOAD || in->op == IR_LOAD_PTR)
+                        && !in->is_volatile && !(in->op == IR_LOAD_PTR && in->imm != 0)
+                        && in->dst >= 0 && in->dst < nv && def_cnt[in->dst] == 1
+                        && in->a >= 0 && in->a < nv && def_cnt[in->a] == 1) {
+                        int ap = udef[in->a];
+                        if (ap >= 0 && inst_blk[ap] >= 0 && !in_loop[inst_blk[ap]]
+                            && domtree_dominates(&dt, inst_blk[ap], ph)) {
+                            int w = in->width;
+                            int isf = opt_val_float(fn, in->dst);
+                            if ((w == 1 || w == 2 || w == 4 || w == 8) && isf <= 1
+                                && !opt_val_is_ld(fn, in->dst)) {
+                                MemKey lk;
+                                if (in->op == IR_LOAD) {
+                                    runtime.memset(&lk, 0, sizeof(lk));
+                                    lk.obj_kind = 2; lk.base_v = in->a; lk.ptr_v = -1; lk.idx_v = -1;
+                                } else {
+                                    mem_decompose_ptr(fn, udef, is_const, cval, in->a, &lk);
+                                }
+                                lk.tbaa_mask = ipa_tbaa_class(w, isf);
+                                int c = gcse_lm_find_or_add(cands, &ncands, ir, &pta, &lk, w,
+                                                            isf ? 1 : 0, in->is_unsigned,
+                                                            in->a, in->op, 0);
+                                if (c >= 0 && !(loop_kill & (1ULL << c))) {
+                                    hoist_at = (int)i;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (gcse_lm_may_trap_op(in)) break;
+                }
+                if (hoist_at < 0) continue;
+                size_t ins_pos = cfg.blocks[ph].end;
+                if (ins_pos > cfg.blocks[ph].start) {
+                    IROpcode top = fn->insts.data[ins_pos - 1].op;
+                    if (top == IR_BR || top == IR_CBR || top == IR_RETURN
+                        || top == IR_BR_TABLE || top == IR_JMP_PTR)
+                        ins_pos--;
+                }
+                const IRInst *li = &fn->insts.data[hoist_at];
+                IRValue hv = fn->next_value_id++;
+                int isf = opt_val_float(fn, li->dst);
+                opt_set_value_meta(fn, hv, opt_val_width(fn, li->dst), li->is_unsigned, isf ? 1 : 0);
+                IRInst hoisted = *li;
+                hoisted.dst = hv;
+                hoisted.call_name = ((void*)0);
+                hoisted.call_args = ((void*)0);
+                hoisted.call_arg_on_stack = ((void*)0);
+                hoisted.call_arg_nbytes = ((void*)0);
+                hoisted.asm_constraints = ((void*)0);
+                hoisted.asm_clobbers = ((void*)0);
+                fn->insts.data[hoist_at].op = IR_COPY;
+                fn->insts.data[hoist_at].a = hv;
+                fn->insts.data[hoist_at].b = -1;
+                fn->insts.data[hoist_at].imm = 0;
+                IRInstArray nia;
+                nia.len = 0;
+                nia.cap = fn->insts.len + 1;
+                nia.data = xmalloc(nia.cap * sizeof(IRInst));
+                for (size_t k = 0; k < fn->insts.len; k++) {
+                    if (k == ins_pos) nia.data[nia.len++] = hoisted;
+                    nia.data[nia.len++] = fn->insts.data[k];
+                }
+                if (ins_pos == fn->insts.len) nia.data[nia.len++] = hoisted;
+                runtime.free(fn->insts.data);
+                fn->insts = nia;
+                changed = 1;
+            }
+        }
+        runtime.free(in_loop);
+        runtime.free(work);
+    }
+    runtime.free(gen); runtime.free(kill);
+    runtime.free(val_in); runtime.free(val_out);
+    runtime.free(val_in_st); runtime.free(val_out_st);
+    runtime.free(val_in_isu); runtime.free(val_out_isu);
+    runtime.free(gen_val); runtime.free(gen_from_store); runtime.free(gen_isu);
+    pta_free(&pta);
+    runtime.free(inst_blk);
+    runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return changed;
+}
 static int opt_load_pre2(const IRModule *ir, IRFunction *fn) {
+    if (!opt_gcse_lm_enabled()) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || fn_has_nonlocal_cf(fn)) return 0;
     CFG cfg;
@@ -34151,6 +34910,137 @@ int ipa_profile_is_hot(const char *name) {
     int k = ipap_find(name);
     return k >= 0 && g_ipap[k].freq == IPA_FREQ_HOT;
 }
+struct IpaStackAlignEntry {
+    char *name;
+    int req_align;
+};typedef struct IpaStackAlignEntry IpaStackAlignEntry;
+static IpaStackAlignEntry *g_ipa_sa = ((void*)0);
+static size_t g_ipa_sa_n = 0;
+static void ipa_free_stack_alignment(void) {
+    for (size_t i = 0; i < g_ipa_sa_n; i++)
+        runtime.free(g_ipa_sa[i].name);
+    runtime.free(g_ipa_sa);
+    g_ipa_sa = ((void*)0);
+    g_ipa_sa_n = 0;
+}
+int ipa_fn_required_stack_align(const char *name) {
+    if (!name || !opt_ipa_stack_alignment_enabled() || !g_ipa_sa || g_ipa_sa_n == 0)
+        return 16;
+    for (size_t i = 0; i < g_ipa_sa_n; i++) {
+        if (runtime.strcmp(g_ipa_sa[i].name, name) == 0)
+            return g_ipa_sa[i].req_align;
+    }
+    return 16;
+}
+static void ipa_compute_stack_alignment(const IRModule *ir) {
+    ipa_free_stack_alignment();
+    if (!ir || !opt_ipa_stack_alignment_enabled() || ir->functions.len == 0)
+        return;
+    size_t n = ir->functions.len;
+    g_ipa_sa = xmalloc(n * sizeof(IpaStackAlignEntry));
+    runtime.memset(g_ipa_sa, 0, n * sizeof(IpaStackAlignEntry));
+    g_ipa_sa_n = n;
+    char *addr_taken = xmalloc(n);
+    runtime.memset(addr_taken, 0, n);
+    for (size_t i = 0; i < n; i++) {
+        const IRFunction *fn = &ir->functions.data[i];
+        g_ipa_sa[i].name = xstrdup(fn->name ? fn->name : "");
+        g_ipa_sa[i].req_align = 8;
+        for (size_t k = 0; k < fn->insts.len; k++) {
+            const IRInst *in = &fn->insts.data[k];
+            if (in->op == IR_FADDR && in->call_name) {
+                for (size_t j = 0; j < n; j++) {
+                    if (ir->functions.data[j].name
+                        && runtime.strcmp(ir->functions.data[j].name, in->call_name) == 0) {
+                        addr_taken[j] = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for (size_t gi = 0; gi < ir->globals.len; gi++) {
+        const IRGlobal *g = &ir->globals.data[gi];
+        for (int fi = 0; fi < g->num_fixups; fi++) {
+            if (!g->fixups[fi].sym) continue;
+            for (size_t j = 0; j < n; j++) {
+                if (ir->functions.data[j].name
+                    && runtime.strcmp(ir->functions.data[j].name, g->fixups[fi].sym) == 0) {
+                    addr_taken[j] = 1;
+                    break;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        const IRFunction *fn = &ir->functions.data[i];
+        int req = 8;
+        if (!fn->is_static || fn->is_weak || addr_taken[i]
+            || fn->is_variadic || fn->has_dyn_alloca
+            || fn->needs_apply || fn->needs_apply_args
+            || fn->is_constructor || fn->is_destructor || fn->is_used) {
+            req = 16;
+        }
+        if (fn->ra_xmm) {
+            const RAResult *xra = (const RAResult *)fn->ra_xmm;
+            if (xra->stack_size > 0 && req < 16) req = 16;
+        }
+        for (size_t k = 0; k < fn->insts.len; k++) {
+            const IRInst *in = &fn->insts.data[k];
+            if (in->op == IR_ALLOCA) {
+                if (in->imm >= 16 && (int)in->imm > req) req = (int)in->imm;
+                if (in->align16 >= 16 && in->align16 > req) req = in->align16;
+            } else if (in->op == IR_DYN_ALLOCA || in->op == IR_ASM || in->op == IR_LONGJMP
+                       || opt_op_vec_store(in->op)
+                       || (in->op >= IR_VADD && in->op <= IR_VNARROW)) {
+                if (req < 16) req = 16;
+            } else if (in->op == IR_PARAM && in->align16) {
+                int pa = in->align16 > 1 ? in->align16 : 16;
+                if (pa > req) req = pa;
+            } else if (in->width >= 16 || in->is_float > 1) {
+                if (req < 16) req = 16;
+            } else if (in->op == IR_CALL) {
+                if (in->call_callee >= 0 || !in->call_name) {
+                    if (req < 16) req = 16;
+                } else {
+                    int found = 0;
+                    for (size_t j = 0; j < n; j++) {
+                        if (ir->functions.data[j].name
+                            && runtime.strcmp(ir->functions.data[j].name, in->call_name) == 0) {
+                            found = 1;
+                            break;
+                        }
+                    }
+                    if (!found && req < 16) req = 16;
+                }
+            }
+        }
+        g_ipa_sa[i].req_align = req;
+    }
+    for (int iter = 0; iter < 32; iter++) {
+        int ch = 0;
+        for (size_t i = 0; i < n; i++) {
+            const IRFunction *fn = &ir->functions.data[i];
+            for (size_t k = 0; k < fn->insts.len; k++) {
+                const IRInst *in = &fn->insts.data[k];
+                if (in->op != IR_CALL || in->call_callee >= 0 || !in->call_name)
+                    continue;
+                for (size_t j = 0; j < n; j++) {
+                    if (ir->functions.data[j].name
+                        && runtime.strcmp(ir->functions.data[j].name, in->call_name) == 0) {
+                        if (g_ipa_sa[j].req_align > g_ipa_sa[i].req_align) {
+                            g_ipa_sa[i].req_align = g_ipa_sa[j].req_align;
+                            ch = 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (!ch) break;
+    }
+    runtime.free(addr_taken);
+}
 static int ipap_block_has_cold_or_noreturn(const IRModule *ir,
                                            const IRFunction *fn,
                                            const CFGBlock *b,
@@ -34600,6 +35490,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     ra_set_o2_mode(g_opt_o2_mode);
     codegen_set_o1_mode(opt_level > 0);
     if (opt_level == 0) {
+        ipa_free_stack_alignment();
         opt_inline_module(ir);
         opt_remove_inline_only(ir);
         for (size_t i = 0; i < ir->functions.len; i++) {
@@ -34696,6 +35587,12 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             ch = 1;
         }
         if (opt_local_mem(ir, fn)) { scalar_opt_o1(fn); ch = 1; }
+        if (opt_gcse_lm_enabled()) {
+            for (int glm = 0; glm < 4 && opt_gcse_lm(ir, fn); glm++) {
+                scalar_opt_o1(fn);
+                ch = 1;
+            }
+        }
         if (opt_bypass_agg_copy(ir, fn, want_debug)) { scalar_opt_o1(fn); ch = 1; }
         if (opt_forward_agg_call_ret(ir, fn, want_debug)) { scalar_opt_o1(fn); ch = 1; }
         if (opt_gvn(fn)) { scalar_opt_o1(fn); ch = 1; }
@@ -35113,6 +36010,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     }
     ra_set_reserve_va_scratch(0);
     ra_set_module(((void*)0));
+    ipa_compute_stack_alignment(ir);
     ipa_free_readonly();
     ipa_free_modref();
     ra_set_o1_mode(0);

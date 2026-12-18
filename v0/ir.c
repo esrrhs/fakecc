@@ -1047,6 +1047,19 @@ void opt_set_allocation_dce(int mode);
 int opt_allocation_dce_enabled(void);
 void opt_set_lifetime_dse(int mode);
 int opt_lifetime_dse_level(void);
+void opt_set_strict_aliasing(int mode);
+int opt_strict_aliasing_enabled(void);
+void opt_set_ipa_strict_aliasing(int mode);
+int opt_ipa_strict_aliasing_enabled(void);
+void opt_set_ipa_stack_alignment(int mode);
+int opt_ipa_stack_alignment_enabled(void);
+int ipa_fn_required_stack_align(const char *name);
+void opt_set_inline_atomics(int mode);
+int opt_inline_atomics_enabled(void);
+void opt_set_function_cse(int mode);
+int opt_function_cse_enabled(void);
+void opt_set_gcse_lm(int mode);
+int opt_gcse_lm_enabled(void);
 void opt_set_freestanding(int on);
 enum TargetArch {
     TARGET_ARCH_UNKNOWN = 0,
@@ -8688,6 +8701,193 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                 is_f = p0->type.pointee->kind == TY_FLOAT;
             }
             IRValue addr = lower_expr(fn, st, p0);
+            if (!opt_inline_atomics_enabled()
+                && (sz == 1 || sz == 2 || sz == 4 || sz == 8)) {
+                char rtname[64];
+                if (runtime.strcmp(sname, "__atomic_load_n") == 0) {
+                    IRValue mo = (e->u.call.args.len > 1)
+                        ? lower_expr(fn, st, e->u.call.args.data[1])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 1) {
+                        emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, mo, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_load_%d", sz);
+                    IRValue rargs[2] = { addr, mo };
+                    IRValue v = emit_runtime_call(fn, rtname, rargs, 2, sz, is_f ? 1 : 0, e->loc);
+                    set_value_type(fn, v, sz, is_u);
+                    if (is_f) set_value_float(fn, v, 1);
+                    return v;
+                }
+                if (runtime.strcmp(sname, "__atomic_load") == 0 && e->u.call.args.len >= 2) {
+                    IRValue retp = lower_expr(fn, st, e->u.call.args.data[1]);
+                    IRValue mo = (e->u.call.args.len > 2)
+                        ? lower_expr(fn, st, e->u.call.args.data[2])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 2) {
+                        emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, mo, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_load_%d", sz);
+                    IRValue rargs[2] = { addr, mo };
+                    IRValue v = emit_runtime_call(fn, rtname, rargs, 2, sz, is_f ? 1 : 0, e->loc);
+                    set_value_type(fn, v, sz, is_u);
+                    if (is_f) set_value_float(fn, v, 1);
+                    emit_inst_w(fn, IR_STORE_PTR, -1, retp, v, 0, sz, is_u, e->loc);
+                    return -1;
+                }
+                if (runtime.strcmp(sname, "__atomic_store_n") == 0 && e->u.call.args.len >= 2) {
+                    IRValue val = lower_expr(fn, st, e->u.call.args.data[1]);
+                    IRValue mo = (e->u.call.args.len > 2)
+                        ? lower_expr(fn, st, e->u.call.args.data[2])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 2) {
+                        emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, mo, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_store_%d", sz);
+                    IRValue rargs[3] = { addr, val, mo };
+                    emit_runtime_call_void(fn, rtname, rargs, 3, e->loc);
+                    return -1;
+                }
+                if (runtime.strcmp(sname, "__atomic_store") == 0 && e->u.call.args.len >= 2) {
+                    IRValue valp = lower_expr(fn, st, e->u.call.args.data[1]);
+                    IRValue val = new_value(fn);
+                    emit_inst_w(fn, IR_LOAD_PTR, val, valp, -1, 0, sz, is_u, e->loc);
+                    set_value_type(fn, val, sz, is_u);
+                    if (is_f) set_value_float(fn, val, 1);
+                    IRValue mo = (e->u.call.args.len > 2)
+                        ? lower_expr(fn, st, e->u.call.args.data[2])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 2) {
+                        emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, mo, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_store_%d", sz);
+                    IRValue rargs[3] = { addr, val, mo };
+                    emit_runtime_call_void(fn, rtname, rargs, 3, e->loc);
+                    return -1;
+                }
+                if (runtime.strcmp(sname, "__atomic_exchange_n") == 0 && e->u.call.args.len >= 2) {
+                    IRValue val = lower_expr(fn, st, e->u.call.args.data[1]);
+                    IRValue mo = (e->u.call.args.len > 2)
+                        ? lower_expr(fn, st, e->u.call.args.data[2])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 2) {
+                        emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, mo, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_exchange_%d", sz);
+                    IRValue rargs[3] = { addr, val, mo };
+                    IRValue oldv = emit_runtime_call(fn, rtname, rargs, 3, sz, is_f ? 1 : 0, e->loc);
+                    set_value_type(fn, oldv, sz, is_u);
+                    if (is_f) set_value_float(fn, oldv, 1);
+                    return oldv;
+                }
+                if (runtime.strcmp(sname, "__atomic_exchange") == 0 && e->u.call.args.len >= 3) {
+                    IRValue valp = lower_expr(fn, st, e->u.call.args.data[1]);
+                    IRValue retp = lower_expr(fn, st, e->u.call.args.data[2]);
+                    IRValue val = new_value(fn);
+                    emit_inst_w(fn, IR_LOAD_PTR, val, valp, -1, 0, sz, is_u, e->loc);
+                    set_value_type(fn, val, sz, is_u);
+                    if (is_f) set_value_float(fn, val, 1);
+                    IRValue mo = (e->u.call.args.len > 3)
+                        ? lower_expr(fn, st, e->u.call.args.data[3])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 3) {
+                        emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, mo, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_exchange_%d", sz);
+                    IRValue rargs[3] = { addr, val, mo };
+                    IRValue oldv = emit_runtime_call(fn, rtname, rargs, 3, sz, is_f ? 1 : 0, e->loc);
+                    set_value_type(fn, oldv, sz, is_u);
+                    if (is_f) set_value_float(fn, oldv, 1);
+                    emit_inst_w(fn, IR_STORE_PTR, -1, retp, oldv, 0, sz, is_u, e->loc);
+                    return -1;
+                }
+                if ((runtime.strcmp(sname, "__atomic_compare_exchange_n") == 0 ||
+                     runtime.strcmp(sname, "__atomic_compare_exchange") == 0) &&
+                    e->u.call.args.len >= 3) {
+                    int is_n = runtime.strcmp(sname, "__atomic_compare_exchange_n") == 0;
+                    IRValue exp_ptr = lower_expr(fn, st, e->u.call.args.data[1]);
+                    IRValue desired;
+                    if (is_n) {
+                        desired = lower_expr(fn, st, e->u.call.args.data[2]);
+                    } else {
+                        IRValue dp = lower_expr(fn, st, e->u.call.args.data[2]);
+                        desired = new_value(fn);
+                        emit_inst_w(fn, IR_LOAD_PTR, desired, dp, -1, 0, sz, is_u, e->loc);
+                        set_value_type(fn, desired, sz, is_u);
+                        if (is_f) set_value_float(fn, desired, 1);
+                    }
+                    IRValue weak_v = (e->u.call.args.len > 3)
+                        ? lower_expr(fn, st, e->u.call.args.data[3])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 3) {
+                        emit_inst_w(fn, IR_CONST, weak_v, -1, -1, 0, 4, 0, e->loc);
+                        set_value_type(fn, weak_v, 4, 0);
+                    }
+                    IRValue succ_v = (e->u.call.args.len > 4)
+                        ? lower_expr(fn, st, e->u.call.args.data[4])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 4) {
+                        emit_inst_w(fn, IR_CONST, succ_v, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, succ_v, 4, 0);
+                    }
+                    IRValue fail_v = (e->u.call.args.len > 5)
+                        ? lower_expr(fn, st, e->u.call.args.data[5])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 5) {
+                        emit_inst_w(fn, IR_CONST, fail_v, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, fail_v, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_compare_exchange_%d", sz);
+                    IRValue rargs[6] = { addr, exp_ptr, desired, weak_v, succ_v, fail_v };
+                    IRValue ok = emit_runtime_call(fn, rtname, rargs, 6, 1, 0, e->loc);
+                    set_value_type(fn, ok, 1, 1);
+                    return ok;
+                }
+                if (!is_f && e->u.call.args.len >= 2) {
+                    const char *op_nm = ((void*)0);
+                    int fetch_old = 0, opc = 0, is_nand = 0;
+                    if (runtime.strcmp(sname, "__atomic_fetch_add") == 0) { op_nm = "add"; fetch_old = 1; opc = IR_ADD; }
+                    else if (runtime.strcmp(sname, "__atomic_add_fetch") == 0) { op_nm = "add"; opc = IR_ADD; }
+                    else if (runtime.strcmp(sname, "__atomic_fetch_sub") == 0) { op_nm = "sub"; fetch_old = 1; opc = IR_SUB; }
+                    else if (runtime.strcmp(sname, "__atomic_sub_fetch") == 0) { op_nm = "sub"; opc = IR_SUB; }
+                    else if (runtime.strcmp(sname, "__atomic_fetch_and") == 0) { op_nm = "and"; fetch_old = 1; opc = IR_BAND; }
+                    else if (runtime.strcmp(sname, "__atomic_and_fetch") == 0) { op_nm = "and"; opc = IR_BAND; }
+                    else if (runtime.strcmp(sname, "__atomic_fetch_or") == 0) { op_nm = "or"; fetch_old = 1; opc = IR_BOR; }
+                    else if (runtime.strcmp(sname, "__atomic_or_fetch") == 0) { op_nm = "or"; opc = IR_BOR; }
+                    else if (runtime.strcmp(sname, "__atomic_fetch_xor") == 0) { op_nm = "xor"; fetch_old = 1; opc = IR_BXOR; }
+                    else if (runtime.strcmp(sname, "__atomic_xor_fetch") == 0) { op_nm = "xor"; opc = IR_BXOR; }
+                    else if (runtime.strcmp(sname, "__atomic_fetch_nand") == 0) { op_nm = "nand"; fetch_old = 1; is_nand = 1; }
+                    else if (runtime.strcmp(sname, "__atomic_nand_fetch") == 0) { op_nm = "nand"; is_nand = 1; }
+                    if (op_nm) {
+                        IRValue delta = lower_expr(fn, st, e->u.call.args.data[1]);
+                        IRValue mo = (e->u.call.args.len > 2)
+                            ? lower_expr(fn, st, e->u.call.args.data[2])
+                            : new_value(fn);
+                        if (e->u.call.args.len <= 2) {
+                            emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                            set_value_type(fn, mo, 4, 0);
+                        }
+                        runtime.snprintf(rtname, sizeof(rtname), "__atomic_fetch_%s_%d", op_nm, sz);
+                        IRValue rargs[3] = { addr, delta, mo };
+                        IRValue oldv = emit_runtime_call(fn, rtname, rargs, 3, sz, 0, e->loc);
+                        set_value_type(fn, oldv, sz, is_u);
+                        if (fetch_old) return oldv;
+                        if (is_nand) {
+                            IRValue both = emit_bin_w(fn, IR_BAND, oldv, delta, sz, is_u, e->loc);
+                            IRValue res = new_value(fn);
+                            emit_inst_w(fn, IR_BNOT, res, both, -1, 0, sz, is_u, e->loc);
+                            set_value_type(fn, res, sz, is_u);
+                            return res;
+                        }
+                        return emit_bin_w(fn, opc, oldv, delta, sz, is_u, e->loc);
+                    }
+                }
+            }
             if (runtime.strcmp(sname, "__atomic_load_n") == 0) {
                 long long ord = 5;
                 if (e->u.call.args.len > 1) {

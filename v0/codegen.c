@@ -1395,6 +1395,19 @@ void opt_set_allocation_dce(int mode);
 int opt_allocation_dce_enabled(void);
 void opt_set_lifetime_dse(int mode);
 int opt_lifetime_dse_level(void);
+void opt_set_strict_aliasing(int mode);
+int opt_strict_aliasing_enabled(void);
+void opt_set_ipa_strict_aliasing(int mode);
+int opt_ipa_strict_aliasing_enabled(void);
+void opt_set_ipa_stack_alignment(int mode);
+int opt_ipa_stack_alignment_enabled(void);
+int ipa_fn_required_stack_align(const char *name);
+void opt_set_inline_atomics(int mode);
+int opt_inline_atomics_enabled(void);
+void opt_set_function_cse(int mode);
+int opt_function_cse_enabled(void);
+void opt_set_gcse_lm(int mode);
+int opt_gcse_lm_enabled(void);
 void opt_set_freestanding(int on);
 enum Reg {
     REG_RAX = 0,
@@ -12930,9 +12943,27 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 ld_off[inst->dst] = -(cs_save_area + gp_spill_area + xmm_spill_area + pinned_area + ld_area);
             }
         }
+        int fn_has_any_call = 0;
+        int fn_has_align16_slot = 0;
+        for (size_t cai = 0; cai < fn->insts.len; cai++) {
+            const IRInst *ci = &fn->insts.data[cai];
+            if (ci->op == IR_CALL || ci->op == IR_DYN_ALLOCA || ci->op == IR_ASM)
+                fn_has_any_call = 1;
+            if (ci->op == IR_ALLOCA && ci->imm >= 16)
+                fn_has_align16_slot = 1;
+        }
+        int ipa_req_align = (opt_ipa_stack_alignment_enabled()
+                             && target_current()->os != TOS_WINDOWS
+                             && fn->is_static && !fn->is_weak
+                             && !fn_has_any_call && !fn_has_align16_slot
+                             && !fn->is_variadic && !fn->has_dyn_alloca
+                             && !fn->needs_apply && !fn->needs_apply_args
+                             && xmm_spill_area == 0 && ld_area == 0)
+            ? ipa_fn_required_stack_align(fn->name) : 16;
+        int frame_align = (ipa_req_align > 0 && ipa_req_align <= 8) ? 8 : 16;
         int stack_size = gp_spill_area + xmm_spill_area + pinned_area + ld_area;
         if (!ra && stack_size == 0) stack_size = 8 * fn->next_value_id;
-        if (stack_size % 16 != 0) stack_size += 16 - (stack_size % 16);
+        if (stack_size % frame_align != 0) stack_size += frame_align - (stack_size % frame_align);
         int apply_args_rsp_off = -1, apply_result_rsp_off = -1, apply_saved_sp_rsp_off = -1;
         int aligned_call_saved_sp_rsp_off = -1;
         int bottom_extra = 0;
@@ -12963,7 +12994,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             bottom_extra += 8;
         }
         stack_size += bottom_extra;
-        if (stack_size % 16 != 0) stack_size += 16 - (stack_size % 16);
+        if (stack_size % frame_align != 0) stack_size += frame_align - (stack_size % frame_align);
         curr_cs_count = cs_count;
         int omit_fp = 0;
         int stack_params = 0;
@@ -13055,7 +13086,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 && ((cs_count * 8 + stack_size) & 15) == 0)
                 stack_size += 8;
         } else {
-            if ((cs_count & 1) != 0) stack_size += 8;
+            if (frame_align >= 16 && (cs_count & 1) != 0) stack_size += 8;
         }
         int frame_down = cs_save_area + stack_size;
         int apply_args_rbp_off = (apply_args_rsp_off >= 0)

@@ -13565,9 +13565,31 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
         }
 
+        /* -fipa-stack-alignment: internal static leaf functions with no
+         * 16B+ stack/SIMD alignment needs (and non-Win64 ABI) only need 8B
+         * stack alignment rather than 16B padding. */
+        int fn_has_any_call = 0;
+        int fn_has_align16_slot = 0;
+        for (size_t cai = 0; cai < fn->insts.len; cai++) {
+            const IRInst *ci = &fn->insts.data[cai];
+            if (ci->op == IR_CALL || ci->op == IR_DYN_ALLOCA || ci->op == IR_ASM)
+                fn_has_any_call = 1;
+            if (ci->op == IR_ALLOCA && ci->imm >= 16)
+                fn_has_align16_slot = 1;
+        }
+        int ipa_req_align = (opt_ipa_stack_alignment_enabled()
+                             && target_current()->os != TOS_WINDOWS
+                             && fn->is_static && !fn->is_weak
+                             && !fn_has_any_call && !fn_has_align16_slot
+                             && !fn->is_variadic && !fn->has_dyn_alloca
+                             && !fn->needs_apply && !fn->needs_apply_args
+                             && xmm_spill_area == 0 && ld_area == 0)
+            ? ipa_fn_required_stack_align(fn->name) : 16;
+        int frame_align = (ipa_req_align > 0 && ipa_req_align <= 8) ? 8 : 16;
+
         int stack_size = gp_spill_area + xmm_spill_area + pinned_area + ld_area;
         if (!ra && stack_size == 0) stack_size = 8 * fn->next_value_id;
-        if (stack_size % 16 != 0) stack_size += 16 - (stack_size % 16);
+        if (stack_size % frame_align != 0) stack_size += frame_align - (stack_size % frame_align);
 
         /* Variadic save area stays at the bottom of the frame (rsp after
          * `sub $stack_size`) so va_start can recover it as [rbp - frame_down]
@@ -13608,7 +13630,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             bottom_extra += 8;
         }
         stack_size += bottom_extra;
-        if (stack_size % 16 != 0) stack_size += 16 - (stack_size % 16);
+        if (stack_size % frame_align != 0) stack_size += frame_align - (stack_size % frame_align);
 
         /* Alignment invariant: on entry rsp % 16 == 8 (call pushed ret).
          * After "push rbp" rsp % 16 == 0.  Each callee-saved push adds 8;
@@ -13736,7 +13758,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 && ((cs_count * 8 + stack_size) & 15) == 0)
                 stack_size += 8;
         } else {
-            if ((cs_count & 1) != 0) stack_size += 8;
+            if (frame_align >= 16 && (cs_count & 1) != 0) stack_size += 8;
         }
 
 
