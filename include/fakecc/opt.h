@@ -217,6 +217,31 @@ int opt_function_cse_enabled(void);
 void opt_set_gcse_lm(int mode);
 int opt_gcse_lm_enabled(void);
 
+/* -freorder-blocks / -fno-reorder-blocks override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_reorder_blocks(int mode);
+int opt_reorder_blocks_enabled(void);
+
+/* -ftoplevel-reorder / -fno-toplevel-reorder override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_toplevel_reorder(int mode);
+int opt_toplevel_reorder_enabled(void);
+
+/* -fdefer-pop / -fno-defer-pop override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_defer_pop(int mode);
+int opt_defer_pop_enabled(void);
+
+/* -fsplit-ivs-in-unroller / -fno-split-ivs-in-unroller override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_split_ivs_in_unroller(int mode);
+int opt_split_ivs_in_unroller_enabled(void);
+
+/* -fschedule-fusion / -fno-schedule-fusion override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_schedule_fusion(int mode);
+int opt_schedule_fusion_enabled(void);
+
 /* -ffreestanding / -fhosted: freestanding implies -fno-builtin. */
 void opt_set_freestanding(int on);
 

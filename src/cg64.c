@@ -7822,6 +7822,18 @@ static void emit_function(C64 *c, int fi) {
         A64_RUN_POST_PASS(a64_auto_inc_dec);
     if (opt_fold_mem_offsets_enabled())
         A64_RUN_POST_PASS(a64_fold_mem_offsets);
+    if (opt_schedule_fusion_enabled()) {
+        int has_volatile_mem = 0;
+        for (size_t ji = 0; ji < fn->insts.len; ji++) {
+            const IRInst *ins = &fn->insts.data[ji];
+            if ((ins->op == IR_LOAD || ins->op == IR_STORE || ins->op == IR_LOAD_PTR || ins->op == IR_STORE_PTR) && ins->is_volatile) {
+                has_volatile_mem = 1;
+                break;
+            }
+        }
+        if (!has_volatile_mem)
+            A64_RUN_POST_PASS(a64_schedule_fusion);
+    }
     #undef A64_RUN_POST_PASS
 
     if (dbg_func_idx >= 0) {

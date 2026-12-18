@@ -1042,6 +1042,26 @@ int main(int argc, char **argv) {
             opt_set_gcse_lm(1);
         } else if (strcmp(argv[i], "-fno-gcse-lm") == 0) {
             opt_set_gcse_lm(0);
+        } else if (strcmp(argv[i], "-freorder-blocks") == 0) {
+            opt_set_reorder_blocks(1);
+        } else if (strcmp(argv[i], "-fno-reorder-blocks") == 0) {
+            opt_set_reorder_blocks(0);
+        } else if (strcmp(argv[i], "-ftoplevel-reorder") == 0) {
+            opt_set_toplevel_reorder(1);
+        } else if (strcmp(argv[i], "-fno-toplevel-reorder") == 0) {
+            opt_set_toplevel_reorder(0);
+        } else if (strcmp(argv[i], "-fdefer-pop") == 0) {
+            opt_set_defer_pop(1);
+        } else if (strcmp(argv[i], "-fno-defer-pop") == 0) {
+            opt_set_defer_pop(0);
+        } else if (strcmp(argv[i], "-fsplit-ivs-in-unroller") == 0) {
+            opt_set_split_ivs_in_unroller(1);
+        } else if (strcmp(argv[i], "-fno-split-ivs-in-unroller") == 0) {
+            opt_set_split_ivs_in_unroller(0);
+        } else if (strcmp(argv[i], "-fschedule-fusion") == 0) {
+            opt_set_schedule_fusion(1);
+        } else if (strcmp(argv[i], "-fno-schedule-fusion") == 0) {
+            opt_set_schedule_fusion(0);
         } else if (strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (strcmp(argv[i], "-fno-math-errno") == 0) {

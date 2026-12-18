@@ -1462,6 +1462,16 @@ void opt_set_function_cse(int mode);
 int opt_function_cse_enabled(void);
 void opt_set_gcse_lm(int mode);
 int opt_gcse_lm_enabled(void);
+void opt_set_reorder_blocks(int mode);
+int opt_reorder_blocks_enabled(void);
+void opt_set_toplevel_reorder(int mode);
+int opt_toplevel_reorder_enabled(void);
+void opt_set_defer_pop(int mode);
+int opt_defer_pop_enabled(void);
+void opt_set_split_ivs_in_unroller(int mode);
+int opt_split_ivs_in_unroller_enabled(void);
+void opt_set_schedule_fusion(int mode);
+int opt_schedule_fusion_enabled(void);
 void opt_set_freestanding(int on);
 struct PkgContext;
 int parse(const TokenArray *tokens, TranslationUnit *tu);
@@ -2484,6 +2494,26 @@ int main(int argc, char **argv) {
             opt_set_gcse_lm(1);
         } else if (runtime.strcmp(argv[i], "-fno-gcse-lm") == 0) {
             opt_set_gcse_lm(0);
+        } else if (runtime.strcmp(argv[i], "-freorder-blocks") == 0) {
+            opt_set_reorder_blocks(1);
+        } else if (runtime.strcmp(argv[i], "-fno-reorder-blocks") == 0) {
+            opt_set_reorder_blocks(0);
+        } else if (runtime.strcmp(argv[i], "-ftoplevel-reorder") == 0) {
+            opt_set_toplevel_reorder(1);
+        } else if (runtime.strcmp(argv[i], "-fno-toplevel-reorder") == 0) {
+            opt_set_toplevel_reorder(0);
+        } else if (runtime.strcmp(argv[i], "-fdefer-pop") == 0) {
+            opt_set_defer_pop(1);
+        } else if (runtime.strcmp(argv[i], "-fno-defer-pop") == 0) {
+            opt_set_defer_pop(0);
+        } else if (runtime.strcmp(argv[i], "-fsplit-ivs-in-unroller") == 0) {
+            opt_set_split_ivs_in_unroller(1);
+        } else if (runtime.strcmp(argv[i], "-fno-split-ivs-in-unroller") == 0) {
+            opt_set_split_ivs_in_unroller(0);
+        } else if (runtime.strcmp(argv[i], "-fschedule-fusion") == 0) {
+            opt_set_schedule_fusion(1);
+        } else if (runtime.strcmp(argv[i], "-fno-schedule-fusion") == 0) {
+            opt_set_schedule_fusion(0);
         } else if (runtime.strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (runtime.strcmp(argv[i], "-fno-math-errno") == 0) {

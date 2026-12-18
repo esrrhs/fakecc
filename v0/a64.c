@@ -236,6 +236,9 @@ int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
 int a64_combine_stack_adjustments(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                                   const uint32_t *pinned_offs, size_t npinned,
                                   uint32_t *out_remap);
+int a64_schedule_fusion(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                        const uint32_t *pinned_offs, size_t npinned,
+                        uint32_t *out_remap);
 struct A64PrivSlot {
     int base_reg;
     int32_t off;
@@ -3916,6 +3919,186 @@ int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
     runtime.free(word_bb);
     runtime.free(bb_end);
     runtime.free(bb_start);
+    runtime.free(deleted);
+    runtime.free(leader);
+    runtime.free(pinned);
+    runtime.free(words);
+    return changes;
+}
+struct A64UimmMem {
+    int is_load;
+    int width;
+    int rn;
+    int rt;
+    int off;
+};typedef struct A64UimmMem A64UimmMem;
+static int a64_parse_uimm_gp_mem(uint32_t w, A64UimmMem *out) {
+    uint32_t top = w & 0xFFC00000u;
+    if (top == 0xF9400000u) {
+        out->is_load = 1; out->width = 8;
+    } else if (top == 0xF9000000u) {
+        out->is_load = 0; out->width = 8;
+    } else if (top == 0xB9400000u) {
+        out->is_load = 1; out->width = 4;
+    } else if (top == 0xB9000000u) {
+        out->is_load = 0; out->width = 4;
+    } else {
+        return 0;
+    }
+    out->rn = (int)((w >> 5) & 31u);
+    out->rt = (int)(w & 31u);
+    out->off = (int)(((w >> 10) & 0xFFFu) * (uint32_t)out->width);
+    return 1;
+}
+static int a64_insn_mem_kind(uint32_t w, const A64InsnInfo *inf) {
+    if (inf->is_barrier) return 3;
+    if ((w & 0x3B000000u) == 0x39000000u ||
+        (w & 0x3B200000u) == 0x38000000u ||
+        (w & 0x3B200C00u) == 0x38200800u) {
+        int v = (int)((w >> 26) & 1u);
+        int opc = (int)((w >> 22) & 3u);
+        if (opc == 0 || (v && opc == 2)) return 2;
+        return 1;
+    }
+    if ((w & 0x3A000000u) == 0x28000000u) {
+        int lbit = (int)((w >> 22) & 1u);
+        return lbit ? 1 : 2;
+    }
+    return 0;
+}
+static uint32_t a64_encode_pair_offset(int is_load, int width,
+                                       int rt1, int rt2, int rn, int off) {
+    uint32_t base;
+    int scaled;
+    if (width == 8) {
+        base = is_load ? 0xA9400000u : 0xA9000000u;
+        scaled = off / 8;
+    } else {
+        base = is_load ? 0x29400000u : 0x29000000u;
+        scaled = off / 4;
+    }
+    return base
+        | (uint32_t)((scaled & 0x7F) << 15)
+        | (uint32_t)((rt2 & 31) << 10)
+        | (uint32_t)((rn & 31) << 5)
+        | (uint32_t)(rt1 & 31);
+}
+int a64_schedule_fusion(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                        const uint32_t *pinned_offs, size_t npinned,
+                        uint32_t *out_remap) {
+    if (!a || fn_end <= fn_start || ((fn_end - fn_start) & 3u) != 0) {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+        return 0;
+    }
+    size_t nwords = (fn_end - fn_start) / 4u;
+    if (nwords < 2) {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+        return 0;
+    }
+    uint32_t *words = xmalloc(nwords * sizeof(uint32_t));
+    for (size_t i = 0; i < nwords; i++)
+        words[i] = read_word_at(a, fn_start + (uint32_t)(i * 4u));
+    uint8_t *pinned = xmalloc(nwords);
+    uint8_t *leader = xmalloc(nwords);
+    uint8_t *deleted = xmalloc(nwords);
+    runtime.memset(deleted, 0, nwords);
+    a64_mark_pinned_and_leaders(a, fn_start, fn_end, words, nwords,
+                                pinned_offs, npinned, pinned, leader);
+    int changes = 0;
+    size_t ndel = 0;
+    size_t bs = 0;
+    while (bs < nwords) {
+        size_t be = bs + 1;
+        while (be < nwords && !leader[be]) be++;
+        for (size_t i = bs; i < be; i++) {
+            if (deleted[i] || pinned[i]) continue;
+            A64UimmMem mi;
+            if (!a64_parse_uimm_gp_mem(words[i], &mi)) continue;
+            if (mi.is_load && (mi.rt == 31 || mi.rt == mi.rn)) continue;
+            size_t limit = (i + 16 < be) ? (i + 16) : be;
+            for (size_t j = i + 1; j < limit; j++) {
+                if (deleted[j]) continue;
+                if (pinned[j]) break;
+                A64UimmMem mj;
+                if (a64_parse_uimm_gp_mem(words[j], &mj) &&
+                    mj.is_load == mi.is_load &&
+                    mj.width == mi.width &&
+                    mj.rn == mi.rn &&
+                    (mj.off == mi.off + mi.width || mi.off == mj.off + mi.width)) {
+                    int min_off = (mi.off < mj.off) ? mi.off : mj.off;
+                    int max_pair_off = (mi.width == 8) ? 504 : 252;
+                    int rt1 = (mi.off < mj.off) ? mi.rt : mj.rt;
+                    int rt2 = (mi.off < mj.off) ? mj.rt : mi.rt;
+                    int pair_ok = (min_off >= 0 && min_off <= max_pair_off);
+                    if (mi.is_load && (rt1 == rt2 || rt1 == 31 || rt2 == 31))
+                        pair_ok = 0;
+                    if (pair_ok) {
+                        int can_hoist_j = 1;
+                        int can_sink_i = 1;
+                        for (size_t k = i + 1; k < j; k++) {
+                            if (deleted[k]) continue;
+                            if (pinned[k]) { can_hoist_j = can_sink_i = 0; break; }
+                            A64InsnInfo inf = a64_decode_info(words[k]);
+                            if (inf.is_branch || inf.is_ret || inf.is_ind_br ||
+                                inf.is_barrier) {
+                                can_hoist_j = can_sink_i = 0;
+                                break;
+                            }
+                            if ((inf.def_gp & gp_bit_sp(mi.rn)) != 0) {
+                                can_hoist_j = can_sink_i = 0;
+                                break;
+                            }
+                            int mk = a64_insn_mem_kind(words[k], &inf);
+                            if (mi.is_load) {
+                                if (mk == 2 || mk == 3) {
+                                    can_hoist_j = can_sink_i = 0;
+                                    break;
+                                }
+                                if (((inf.use_gp | inf.def_gp) & gp_bit_zr(mj.rt)) != 0)
+                                    can_hoist_j = 0;
+                                if (((inf.use_gp | inf.def_gp) & gp_bit_zr(mi.rt)) != 0)
+                                    can_sink_i = 0;
+                            } else {
+                                if (mk != 0) {
+                                    can_hoist_j = can_sink_i = 0;
+                                    break;
+                                }
+                                if ((inf.def_gp & gp_bit_zr(mj.rt)) != 0)
+                                    can_hoist_j = 0;
+                                if ((inf.def_gp & gp_bit_zr(mi.rt)) != 0)
+                                    can_sink_i = 0;
+                            }
+                        }
+                        if (can_hoist_j || can_sink_i) {
+                            uint32_t pw = a64_encode_pair_offset(
+                                mi.is_load, mi.width, rt1, rt2, mi.rn, min_off);
+                            if (can_hoist_j) {
+                                words[i] = pw;
+                                deleted[j] = 1;
+                            } else {
+                                deleted[i] = 1;
+                                words[j] = pw;
+                            }
+                            ndel++;
+                            changes++;
+                            break;
+                        }
+                    }
+                }
+                A64InsnInfo jinf = a64_decode_info(words[j]);
+                if (jinf.is_branch || jinf.is_ret || jinf.is_ind_br ||
+                    jinf.is_barrier || (jinf.def_gp & gp_bit_sp(mi.rn)) != 0)
+                    break;
+            }
+        }
+        bs = be;
+    }
+    if (ndel > 0) {
+        a64_compact_words(a, fn_start, fn_end, words, deleted, nwords,
+                          out_remap);
+    } else {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+    }
     runtime.free(deleted);
     runtime.free(leader);
     runtime.free(pinned);

@@ -1119,6 +1119,16 @@ void opt_set_function_cse(int mode);
 int opt_function_cse_enabled(void);
 void opt_set_gcse_lm(int mode);
 int opt_gcse_lm_enabled(void);
+void opt_set_reorder_blocks(int mode);
+int opt_reorder_blocks_enabled(void);
+void opt_set_toplevel_reorder(int mode);
+int opt_toplevel_reorder_enabled(void);
+void opt_set_defer_pop(int mode);
+int opt_defer_pop_enabled(void);
+void opt_set_split_ivs_in_unroller(int mode);
+int opt_split_ivs_in_unroller_enabled(void);
+void opt_set_schedule_fusion(int mode);
+int opt_schedule_fusion_enabled(void);
 void opt_set_freestanding(int on);
 enum A64GpReg {
     A64_X0 = 0, A64_X1 = 1, A64_X2 = 2, A64_X3 = 3,

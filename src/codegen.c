@@ -387,13 +387,22 @@ typedef struct {
 } X64PostEv;
 
 typedef struct {
-    int          active;
-    int          hold;
+    size_t   start;
+    size_t   end;
+    uint32_t use_gp;
+    int      reads_mem;
+} X64FlagsSpan;
+
+typedef struct {
+    int           active;
+    int           hold;
     const Buffer *buf;
-    X64PostEv   *evs;
-    size_t       nevs, cap_evs;
-    X64PrivSlot *slots;
-    size_t       nslots;
+    X64PostEv    *evs;
+    size_t        nevs, cap_evs;
+    X64PrivSlot  *slots;
+    size_t        nslots;
+    X64FlagsSpan *flags_spans;
+    size_t        nflags_spans, cap_flags_spans;
 } X64PostState;
 
 static X64PostState g_x64_post;
@@ -408,6 +417,26 @@ static void x64_post_clear(void) {
     free(g_x64_post.slots);
     g_x64_post.slots = NULL;
     g_x64_post.nslots = 0;
+    free(g_x64_post.flags_spans);
+    g_x64_post.flags_spans = NULL;
+    g_x64_post.nflags_spans = g_x64_post.cap_flags_spans = 0;
+}
+
+static void x64_post_note_flags_set(const Buffer *b, size_t start, size_t end,
+                                    uint32_t use_gp, int reads_mem) {
+    if (!g_x64_post.active || b != g_x64_post.buf || end <= start) return;
+    if (g_x64_post.nflags_spans >= g_x64_post.cap_flags_spans) {
+        g_x64_post.cap_flags_spans = g_x64_post.cap_flags_spans
+            ? g_x64_post.cap_flags_spans * 2 : 32;
+        g_x64_post.flags_spans = xrealloc(
+            g_x64_post.flags_spans,
+            g_x64_post.cap_flags_spans * sizeof(X64FlagsSpan));
+    }
+    X64FlagsSpan *fs = &g_x64_post.flags_spans[g_x64_post.nflags_spans++];
+    fs->start = start;
+    fs->end = end;
+    fs->use_gp = use_gp;
+    fs->reads_mem = reads_mem ? 1 : 0;
 }
 
 static void x64_post_begin(const Buffer *buf, X64PrivSlot *slots, size_t nslots) {
@@ -662,6 +691,27 @@ void opt_set_fold_mem_offsets(int mode) {
 int opt_fold_mem_offsets_enabled(void) {
     if (g_opt_fold_mem_offsets_override >= 0)
         return g_opt_fold_mem_offsets_override;
+    return g_codegen_o1_mode;
+}
+
+static int g_opt_defer_pop_override = -1;
+static int g_opt_schedule_fusion_override = -1;
+
+void opt_set_defer_pop(int mode) {
+    g_opt_defer_pop_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_defer_pop_enabled(void) {
+    if (g_opt_defer_pop_override >= 0) return g_opt_defer_pop_override;
+    return g_codegen_o1_mode;
+}
+
+void opt_set_schedule_fusion(int mode) {
+    g_opt_schedule_fusion_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_schedule_fusion_enabled(void) {
+    if (g_opt_schedule_fusion_override >= 0) return g_opt_schedule_fusion_override;
     return g_codegen_o1_mode;
 }
 
@@ -1027,9 +1077,13 @@ static void emit_cmp_rr_w(Buffer *b, int dst, int src, int width) {
     dst = rcp_oldest_gp(b, dst, w64 ? 8 : 4, 0, 0);
     src = rcp_oldest_gp(b, src, w64 ? 8 : 4, 0, 0);
     int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
     emit_rex_if(b, w64, src, 0, dst);
     emit_byte(b, 0x39);
     emit_modrm(b, 3, src, dst);
+    x64_post_note_flags_set(b, st, b->len,
+                            (1u << (unsigned)(dst & 15)) | (1u << (unsigned)(src & 15)),
+                            0);
     spill_fwd_end_keep(sfk);
 }
 
@@ -1042,9 +1096,13 @@ static void emit_cmp_r_disp(Buffer *b, int reg, int base, int off, int width) {
         base = rcp_oldest_gp(b, base, 8, 1, 0);
     frame_base_off(&base, &off);
     int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
     emit_rex_if(b, w64, reg, 0, base);
     emit_byte(b, 0x3B);
     emit_modrm_disp(b, reg, base, off);
+    x64_post_note_flags_set(b, st, b->len,
+                            (1u << (unsigned)(reg & 15)) | (1u << (unsigned)(base & 15)),
+                            1);
     spill_fwd_end_keep(sfk);
 }
 
@@ -1056,9 +1114,13 @@ static void emit_cmp_disp_r(Buffer *b, int base, int off, int reg, int width) {
         base = rcp_oldest_gp(b, base, 8, 1, 0);
     frame_base_off(&base, &off);
     int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
     emit_rex_if(b, w64, reg, 0, base);
     emit_byte(b, 0x39);
     emit_modrm_disp(b, reg, base, off);
+    x64_post_note_flags_set(b, st, b->len,
+                            (1u << (unsigned)(reg & 15)) | (1u << (unsigned)(base & 15)),
+                            1);
     spill_fwd_end_keep(sfk);
 }
 
@@ -1066,6 +1128,7 @@ static void emit_cmp_imm_w(Buffer *b, int dst, int32_t imm, int width) {
     int w64 = alu_w64(width);
     dst = rcp_oldest_gp(b, dst, w64 ? 8 : 4, 0, 0);
     int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
     emit_rex_if(b, w64, 0, 0, dst);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -1076,6 +1139,7 @@ static void emit_cmp_imm_w(Buffer *b, int dst, int32_t imm, int width) {
         emit_modrm(b, 3, 7, dst);
         emit_int32(b, imm);
     }
+    x64_post_note_flags_set(b, st, b->len, 1u << (unsigned)(dst & 15), 0);
     spill_fwd_end_keep(sfk);
 }
 
@@ -1083,9 +1147,11 @@ static void emit_test_r_w(Buffer *b, int r, int width) {
     int w64 = alu_w64(width);
     r = rcp_oldest_gp(b, r, w64 ? 8 : 4, 0, 0);
     int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
     emit_rex_if(b, w64, r, 0, r);
     emit_byte(b, 0x85);
     emit_modrm(b, 3, r, r);
+    x64_post_note_flags_set(b, st, b->len, 1u << (unsigned)(r & 15), 0);
     spill_fwd_end_keep(sfk);
 }
 
@@ -1096,6 +1162,7 @@ static void emit_test_imm_w(Buffer *b, int r, int32_t imm, int width) {
     int sfk = spill_fwd_begin_keep();
     if (width >= 4 && imm >= 0 && imm <= 0xff) {
         r = rcp_oldest_gp(b, r, 1, 0, 0);
+        size_t st = b->len;
         if (r >= 8)
             emit_rex_if(b, 0, 0, 0, r);      /* REX.B for r8b.. */
         else if (r >= 4)
@@ -1103,15 +1170,18 @@ static void emit_test_imm_w(Buffer *b, int r, int32_t imm, int width) {
         emit_byte(b, 0xF6);
         emit_modrm(b, 3, 0, r);
         emit_byte(b, (uint8_t)imm);
+        x64_post_note_flags_set(b, st, b->len, 1u << (unsigned)(r & 15), 0);
         spill_fwd_end_keep(sfk);
         return;
     }
     int w64 = alu_w64(width);
     r = rcp_oldest_gp(b, r, w64 ? 8 : 4, 0, 0);
+    size_t st = b->len;
     emit_rex_if(b, w64, 0, 0, r);
     emit_byte(b, 0xF7);
     emit_modrm(b, 3, 0, r);
     emit_int32(b, imm);
+    x64_post_note_flags_set(b, st, b->len, 1u << (unsigned)(r & 15), 0);
     spill_fwd_end_keep(sfk);
 }
 
@@ -1158,10 +1228,12 @@ static void emit_idiv_rcx(Buffer *b) {
 static void emit_cmp_imm32(Buffer *b, int reg, int32_t imm) {
     reg = rcp_oldest_gp(b, reg, 8, 0, 0);
     int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
     emit_rex_wrb(b, 1, 0, reg);
     emit_byte(b, 0x81);
     emit_modrm(b, 3, 7, reg);
     emit_int32(b, imm);
+    x64_post_note_flags_set(b, st, b->len, 1u << (unsigned)(reg & 15), 0);
     spill_fwd_end_keep(sfk);
 }
 
@@ -1359,9 +1431,11 @@ static void patch_rel32(Buffer *b, size_t patch_off, size_t target_off) {
 static void emit_test_rr(Buffer *b, int r) {
     r = rcp_oldest_gp(b, r, 8, 0, 0);
     int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
     emit_rex_wrb(b, 1, r, r);
     emit_byte(b, 0x85);
     emit_modrm(b, 3, r, r);
+    x64_post_note_flags_set(b, st, b->len, 1u << (unsigned)(r & 15), 0);
     spill_fwd_end_keep(sfk);
 }
 
@@ -6577,6 +6651,22 @@ static void x64_apply_code_edits(
             g_x64_post.evs[i].end =
                 rel_map(remap, fn_start, fn_end, g_x64_post.evs[i].end);
     }
+    for (size_t i = 0; i < g_x64_post.nflags_spans; i++) {
+        X64FlagsSpan *fs = &g_x64_post.flags_spans[i];
+        if (fs->end <= fs->start) continue;
+        int overlap = 0;
+        for (size_t ei = 0; ei < nedits; ei++) {
+            size_t es = edits[ei].old_off;
+            size_t ee = es + edits[ei].old_len;
+            if (es < fs->end && ee > fs->start) { overlap = 1; break; }
+        }
+        if (overlap) {
+            fs->start = fs->end = 0;
+        } else if (fs->start >= fn_start && fs->end <= fn_end) {
+            fs->start = rel_map(remap, fn_start, fn_end, fs->start);
+            fs->end = rel_map(remap, fn_start, fn_end, fs->end);
+        }
+    }
 
     free(remap);
 }
@@ -7088,6 +7178,187 @@ static size_t x64_encode_mov_rr(int dst, int src, int is64,
     out_bytes[n++] = 0x89;
     out_bytes[n++] = (uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7));
     return n;
+}
+
+/* Decode one side-effect-safe, non-EFLAGS-modifying x86-64 mov/lea/movzx/movsxd
+ * instruction starting at p[0..rem).  Returns exact byte length or 0 if unsafe. */
+static size_t x64_decode_nonflag_insn(const uint8_t *p, size_t rem,
+                                      uint32_t *out_def_gp, int *out_writes_mem) {
+    if (rem == 0) return 0;
+    *out_def_gp = 0;
+    *out_writes_mem = 0;
+    size_t idx = 0;
+    uint8_t rex = 0;
+    if ((p[idx] & 0xF0) == 0x40) {
+        rex = p[idx++];
+        if (idx >= rem) return 0;
+    }
+    int w = (rex >> 3) & 1;
+    int r = (rex >> 2) & 1;
+    int b = rex & 1;
+    uint8_t op = p[idx++];
+
+    /* mov r32, imm32 (0xB8..0xBF) or mov r64, imm64 (REX.W 0xB8..0xBF) */
+    if ((op & 0xF8) == 0xB8) {
+        size_t imm_len = w ? 8 : 4;
+        if (idx + imm_len > rem) return 0;
+        int dst = (op & 7) | (b << 3);
+        *out_def_gp = 1u << (unsigned)dst;
+        return idx + imm_len;
+    }
+
+    int is_two_byte = 0;
+    uint8_t op2 = 0;
+    if (op == 0x0F) {
+        if (idx >= rem) return 0;
+        op2 = p[idx++];
+        if (op2 != 0xB6 && op2 != 0xB7) return 0; /* movzx only */
+        is_two_byte = 1;
+    } else if (op != 0x89 && op != 0x8B && op != 0x8D && op != 0xC7 && op != 0x63) {
+        return 0;
+    }
+
+    if (idx >= rem) return 0;
+    uint8_t modrm = p[idx++];
+    int mod = modrm >> 6;
+    int reg = ((modrm >> 3) & 7) | (r << 3);
+    int rm  = (modrm & 7) | (b << 3);
+    if (op == 0x8D && mod == 3) return 0;
+    if (op == 0xC7 && ((modrm >> 3) & 7) != 0) return 0;
+
+    if (mod != 3) {
+        if ((rm & 7) == 4) {
+            if (idx >= rem) return 0;
+            uint8_t sib = p[idx++];
+            int base_low = sib & 7;
+            if (mod == 0 && base_low == 5) idx += 4;
+        } else if (mod == 0 && (rm & 7) == 5) {
+            /* RIP-relative addressing: do not relocate. */
+            return 0;
+        }
+        if (mod == 1) idx += 1;
+        else if (mod == 2) idx += 4;
+    }
+    if (op == 0xC7) idx += 4;
+    if (idx > rem) return 0;
+
+    if (is_two_byte || op == 0x8B || op == 0x8D || op == 0x63) {
+        *out_def_gp = 1u << (unsigned)reg;
+    } else if (op == 0x89) {
+        if (mod == 3) *out_def_gp = 1u << (unsigned)rm;
+        else *out_writes_mem = 1;
+    } else if (op == 0xC7) {
+        if (mod == 3) *out_def_gp = 1u << (unsigned)rm;
+        else *out_writes_mem = 1;
+    }
+    return idx;
+}
+
+/* x86-64 -fschedule-fusion (post-RA hardware macro-op fusion):
+ * When a recorded cmp/test is separated from its consuming jcc by one or more
+ * non-EFLAGS-modifying mov/lea/movzx/movsxd instructions that do not clobber
+ * cmp/test's inputs, sink cmp/test immediately before jcc via an equal-length
+ * in-place swap so Intel/AMD frontends macro-fuse cmp+jcc / test+jcc. */
+static void x64_post_schedule_fusion(
+    EmitModule *out, size_t fn_start,
+    const size_t *label_off, int nlabels,
+    const size_t *align_pad_at, const int *align_pad_len,
+    const Patch *patches, size_t num_patches,
+    const CallPatch *call_patches, size_t num_call_patches,
+    const FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    const DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t prologue_end_pc, size_t after_sub_rsp_pc,
+    size_t reloc_base, int want_debug) {
+    if (num_patches == 0 || g_x64_post.nflags_spans == 0) return;
+    size_t fn_end = out->text.len;
+    uint8_t *d = (uint8_t *)out->text.data;
+
+    for (size_t pi = 0; pi < num_patches; pi++) {
+        size_t po = patches[pi].patch_off;
+        size_t jcc_end = patches[pi].after_off;
+        if (po < fn_start + 2 || jcc_end > fn_end || po + 4 != jcc_end)
+            continue;
+        size_t jcc_off = po - 2;
+        if (d[jcc_off] != 0x0F || (d[jcc_off + 1] & 0xF0) != 0x80)
+            continue;
+
+        /* Find the latest recorded cmp/test strictly before jcc_off. */
+        int best = -1;
+        for (size_t fi = 0; fi < g_x64_post.nflags_spans; fi++) {
+            const X64FlagsSpan *fs = &g_x64_post.flags_spans[fi];
+            if (fs->end <= fs->start || fs->start < fn_start || fs->end > jcc_off)
+                continue;
+            if (best < 0 || fs->end > g_x64_post.flags_spans[best].end)
+                best = (int)fi;
+        }
+        if (best < 0) continue;
+        X64FlagsSpan *fs = &g_x64_post.flags_spans[best];
+        if (fs->end == jcc_off) continue; /* already adjacent -> fused */
+        size_t cmp_len = fs->end - fs->start;
+        size_t mid_len = jcc_off - fs->end;
+        if (cmp_len == 0 || mid_len == 0 || cmp_len + mid_len > 48)
+            continue;
+
+        /* Ensure no label, local branch target, patch, or dbg_obs sits in
+         * (fs->start, jcc_off]. */
+        int blocked = 0;
+        if (label_off) {
+            for (int L = 0; L < nlabels; L++) {
+                if (label_off[L] > fs->start && label_off[L] <= jcc_off) {
+                    blocked = 1; break;
+                }
+            }
+        }
+        for (size_t r = 0; !blocked && r < g_n_rel_locals; r++) {
+            size_t to = g_rel_locals[r].target_off;
+            if (to > fs->start && to <= jcc_off) blocked = 1;
+        }
+        for (size_t pk = 0; !blocked && pk < num_patches; pk++) {
+            if (patches[pk].patch_off >= fs->start && patches[pk].patch_off < jcc_off)
+                blocked = 1;
+        }
+        if (want_debug) {
+            for (size_t di = 0; !blocked && di < num_dbg_obs; di++) {
+                if (dbg_obs[di].pc > fs->start && dbg_obs[di].pc < jcc_off)
+                    blocked = 1;
+            }
+        }
+        if (blocked) continue;
+        if (x64_span_is_pinned(fs->start, cmp_len + mid_len, out, reloc_base,
+                               call_patches, num_call_patches,
+                               fnaddr_patches, num_fnaddr_patches,
+                               align_pad_at, align_pad_len, nlabels,
+                               after_sub_rsp_pc, prologue_end_pc, want_debug))
+            continue;
+
+        /* Verify every intervening instruction in [fs->end, jcc_off) is a
+         * non-EFLAGS-modifying mov/lea/movzx/movsxd that does not clobber
+         * cmp/test's inputs. */
+        size_t cur = fs->end;
+        uint32_t mid_defs = 0;
+        int mid_writes_mem = 0;
+        int ok = 1;
+        while (cur < jcc_off) {
+            uint32_t dg = 0;
+            int wm = 0;
+            size_t ilen = x64_decode_nonflag_insn(d + cur, jcc_off - cur, &dg, &wm);
+            if (ilen == 0) { ok = 0; break; }
+            mid_defs |= dg;
+            if (wm) mid_writes_mem = 1;
+            cur += ilen;
+        }
+        if (!ok || cur != jcc_off) continue;
+        if ((mid_defs & fs->use_gp) != 0) continue;
+        if (fs->reads_mem && mid_writes_mem) continue;
+
+        /* Equal-length in-place swap: [cmp][mid] -> [mid][cmp] */
+        uint8_t tmp[48];
+        memcpy(tmp, d + fs->end, mid_len);
+        memcpy(tmp + mid_len, d + fs->start, cmp_len);
+        memcpy(d + fs->start, tmp, cmp_len + mid_len);
+        fs->start = jcc_off - cmp_len;
+        fs->end = jcc_off;
+    }
 }
 
 /* x86-64 -fif-conversion2 (post-RA short conditional branch -> cmovcc) */
@@ -24576,7 +24847,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             break;
                         }
                     }
-                    can_fold = (g_codegen_o1_mode && !fn->has_dyn_alloca
+                    can_fold = (opt_defer_pop_enabled() && !fn->has_dyn_alloca
                                 && pending > 0
                                 && !inst->call_is_variadic && n_stack > 0
                                 && stack_simple && max_al <= 16);
@@ -25087,7 +25358,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * (below) — deferred state is emission-order, and
                      * omit-fp offsets bake curr_rsp_delta; crossing a CFG
                      * merge with a live defer mismatches runtime rsp. */
-                    if (g_codegen_o1_mode && cleanup > 0
+                    if (opt_defer_pop_enabled() && cleanup > 0
                         && !fn->has_dyn_alloca) {
                         deferred_rsp_cleanup = cleanup;
                     } else if (cleanup > 0) {
@@ -26332,6 +26603,17 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     &prologue_end_pc, &after_push_rbp_pc,
                     &after_mov_rbp_pc, &after_sub_rsp_pc,
                     fn_reloc_base, fn_line_base, dbg_func_idx, want_debug);
+            }
+            if (opt_schedule_fusion_enabled()) {
+                x64_post_schedule_fusion(
+                    out, start_offset, label_off, nlabels,
+                    align_pad_at, align_pad_len,
+                    patches, num_patches,
+                    call_patches + fn_call_base, num_call_patches - fn_call_base,
+                    fnaddr_patches + fn_fnaddr_base, num_fnaddr_patches - fn_fnaddr_base,
+                    dbg_obs, num_dbg_obs,
+                    prologue_end_pc, after_sub_rsp_pc,
+                    fn_reloc_base, want_debug);
             }
         }
         x64_post_clear();

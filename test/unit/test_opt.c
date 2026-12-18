@@ -6081,6 +6081,235 @@ static void test_opt_o1_gcse_lm_global_forward_diamond_loop_and_negatives(void) 
     opt_set_gcse_lm(-1);
 }
 
+static void test_opt_o1_reorder_blocks_trace_and_flags(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline, cold)) int cold_err(int x) { return x - 1; }\n"
+        "__attribute__((noinline)) int hot_work(int x) { return x * 3 + 1; }\n"
+        "int branch_layout(int x) {\n"
+        "    if (__builtin_expect(x == 0, 0)) {\n"
+        "        return cold_err(x);\n"
+        "    }\n"
+        "    return hot_work(x);\n"
+        "}\n"
+        "int switch_safe(int x) {\n"
+        "    switch (x) {\n"
+        "    case 0: return 10;\n"
+        "    case 1: return 20;\n"
+        "    case 2: return 30;\n"
+        "    case 3: return 40;\n"
+        "    default: return -1;\n"
+        "    }\n"
+        "}\n";
+
+    /* Default -O1 (-freorder-blocks): cold_err call is sunk after hot_work call. */
+    opt_set_reorder_blocks(-1);
+    {
+        TranslationUnit tu;
+        TokenArray tokens;
+        IRModule *ir = ipap_compile_module(src, 1, -1, &tu, &tokens);
+        const IRFunction *fn = find_ir_fn(ir, "branch_layout");
+        T_ASSERT(fn != NULL);
+        int cold_pos = -1, hot_pos = -1;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_CALL && in->call_name) {
+                if (strcmp(in->call_name, "cold_err") == 0) cold_pos = (int)i;
+                if (strcmp(in->call_name, "hot_work") == 0) hot_pos = (int)i;
+            }
+        }
+        T_ASSERT(hot_pos >= 0 && cold_pos >= 0);
+        T_ASSERT(hot_pos < cold_pos);
+        T_ASSERT(find_ir_fn(ir, "switch_safe") != NULL);
+        ir_module_free(ir); free(ir); tu_free(&tu); token_array_free(&tokens);
+    }
+
+    /* -fno-reorder-blocks: preserves original order (cold_err before hot_work). */
+    opt_set_reorder_blocks(0);
+    {
+        TranslationUnit tu;
+        TokenArray tokens;
+        IRModule *ir = ipap_compile_module(src, 1, -1, &tu, &tokens);
+        const IRFunction *fn = find_ir_fn(ir, "branch_layout");
+        T_ASSERT(fn != NULL);
+        int cold_pos = -1, hot_pos = -1;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_CALL && in->call_name) {
+                if (strcmp(in->call_name, "cold_err") == 0) cold_pos = (int)i;
+                if (strcmp(in->call_name, "hot_work") == 0) hot_pos = (int)i;
+            }
+        }
+        T_ASSERT(hot_pos >= 0 && cold_pos >= 0);
+        T_ASSERT(cold_pos < hot_pos);
+        ir_module_free(ir); free(ir); tu_free(&tu); token_array_free(&tokens);
+    }
+    opt_set_reorder_blocks(-1);
+}
+
+static void test_opt_o1_toplevel_reorder_hot_cold_and_flags(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline, cold)) int fn_cold(int x) { return x - 7; }\n"
+        "__attribute__((noinline)) int fn_norm(int x) { return x + 1; }\n"
+        "__attribute__((noinline, hot)) int fn_hot(int x) { return x * 2; }\n";
+
+    /* Default -O1 (-ftoplevel-reorder): hot -> normal -> cold. */
+    opt_set_toplevel_reorder(-1);
+    {
+        TranslationUnit tu;
+        TokenArray tokens;
+        IRModule *ir = ipap_compile_module(src, 1, -1, &tu, &tokens);
+        int i_hot = -1, i_norm = -1, i_cold = -1;
+        for (size_t i = 0; i < ir->functions.len; i++) {
+            const char *nm = ir->functions.data[i].name;
+            if (!nm) continue;
+            if (strcmp(nm, "fn_hot") == 0) i_hot = (int)i;
+            else if (strcmp(nm, "fn_norm") == 0) i_norm = (int)i;
+            else if (strcmp(nm, "fn_cold") == 0) i_cold = (int)i;
+        }
+        T_ASSERT(i_hot >= 0 && i_norm >= 0 && i_cold >= 0);
+        T_ASSERT(i_hot < i_norm && i_norm < i_cold);
+        ir_module_free(ir); free(ir); tu_free(&tu); token_array_free(&tokens);
+    }
+
+    /* -fno-toplevel-reorder: strictly preserves source order cold -> norm -> hot. */
+    opt_set_toplevel_reorder(0);
+    {
+        TranslationUnit tu;
+        TokenArray tokens;
+        IRModule *ir = ipap_compile_module(src, 1, -1, &tu, &tokens);
+        int i_hot = -1, i_norm = -1, i_cold = -1;
+        for (size_t i = 0; i < ir->functions.len; i++) {
+            const char *nm = ir->functions.data[i].name;
+            if (!nm) continue;
+            if (strcmp(nm, "fn_hot") == 0) i_hot = (int)i;
+            else if (strcmp(nm, "fn_norm") == 0) i_norm = (int)i;
+            else if (strcmp(nm, "fn_cold") == 0) i_cold = (int)i;
+        }
+        T_ASSERT(i_hot >= 0 && i_norm >= 0 && i_cold >= 0);
+        T_ASSERT(i_cold < i_norm && i_norm < i_hot);
+        ir_module_free(ir); free(ir); tu_free(&tu); token_array_free(&tokens);
+    }
+    opt_set_toplevel_reorder(-1);
+}
+
+static void test_opt_o1_defer_pop_and_flags(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) int sink8(int a, int b, int c, int d,\n"
+        "                                    int e, int f, int g, int h) {\n"
+        "    return a + b + c + d + e + f + g + h;\n"
+        "}\n"
+        "int two_stack_calls(int x) {\n"
+        "    int r1 = sink8(x, 1, 2, 3, 4, 5, 6, 7);\n"
+        "    int r2 = sink8(r1, 1, 2, 3, 4, 5, 6, 8);\n"
+        "    return r2;\n"
+        "}\n";
+
+    /* Isolate -fdefer-pop from -fcombine-stack-adjustments. */
+    X64FnStats on, off;
+    opt_set_defer_pop(1);
+    inspect_x64_fn_stats(src, "two_stack_calls", 1, 0, -1, -1, &on);
+    opt_set_defer_pop(0);
+    inspect_x64_fn_stats(src, "two_stack_calls", 1, 0, -1, -1, &off);
+    opt_set_defer_pop(-1);
+    T_ASSERT(on.n_sp_adj < off.n_sp_adj);
+}
+
+static void test_opt_o1_split_ivs_in_unroller_and_flags(void) {
+    const char *src =
+        "package main;\n"
+        "int sum_arr(const int *a, int n) {\n"
+        "    int s = 0;\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        s += a[i] ^ i;\n"
+        "    }\n"
+        "    return s;\n"
+        "}\n";
+
+    int direct_on = 0, direct_off = 0;
+    for (int mode = 0; mode < 2; mode++) {
+        opt_set_split_ivs_in_unroller(mode == 0 ? 1 : 0);
+        TranslationUnit tu;
+        TokenArray tokens;
+        IRModule *ir = ipap_compile_module(src, 2, -1, &tu, &tokens);
+        const IRFunction *fn = find_ir_fn(ir, "sum_arr");
+        T_ASSERT(fn != NULL);
+        int seen2 = 0, seen3 = 0, seen4 = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_CONST) {
+                if (in->imm == 2) seen2 = 1;
+                if (in->imm == 3) seen3 = 1;
+                if (in->imm == 4) seen4 = 1;
+            }
+        }
+        int cnt = seen2 + seen3 + seen4;
+        if (mode == 0) direct_on = cnt;
+        else direct_off = cnt;
+        ir_module_free(ir); free(ir); tu_free(&tu); token_array_free(&tokens);
+    }
+    opt_set_split_ivs_in_unroller(-1);
+    T_ASSERT(direct_on >= 2);
+    T_ASSERT(direct_on >= direct_off);
+}
+
+static void test_opt_o1_schedule_fusion_x64_and_arm64(void) {
+    const char *src_pair =
+        "package main;\n"
+        "long load_pair64(const long *p) {\n"
+        "    long a = p[0];\n"
+        "    long b = p[1];\n"
+        "    return a + b;\n"
+        "}\n"
+        "void store_pair64(long *p, long a, long b) {\n"
+        "    p[0] = a;\n"
+        "    p[1] = b;\n"
+        "}\n"
+        "long vol_pair64(const volatile long *p) {\n"
+        "    long a = p[0];\n"
+        "    long b = p[1];\n"
+        "    return a + b;\n"
+        "}\n";
+
+    /* ARM64: -fschedule-fusion fuses adjacent ldr/str into ldp/stp, shrinking word count. */
+    A64FnStats lon, loff, son, soff, von, voff;
+    opt_set_schedule_fusion(1);
+    inspect_arm64_fn_stats(src_pair, "load_pair64", 1, -1, -1, -1, &lon);
+    inspect_arm64_fn_stats(src_pair, "store_pair64", 1, -1, -1, -1, &son);
+    inspect_arm64_fn_stats(src_pair, "vol_pair64", 1, -1, -1, -1, &von);
+    opt_set_schedule_fusion(0);
+    inspect_arm64_fn_stats(src_pair, "load_pair64", 1, -1, -1, -1, &loff);
+    inspect_arm64_fn_stats(src_pair, "store_pair64", 1, -1, -1, -1, &soff);
+    inspect_arm64_fn_stats(src_pair, "vol_pair64", 1, -1, -1, -1, &voff);
+    opt_set_schedule_fusion(-1);
+    T_ASSERT(lon.n_words < loff.n_words);
+    T_ASSERT(son.n_words < soff.n_words);
+    /* Volatile negative: must NOT fuse/shrink. */
+    T_ASSERT_EQ_INT(von.n_words, voff.n_words);
+
+    /* x86-64: macro-op fusion preserves exact size & compiles cleanly on cmp+jcc. */
+    const char *src_x64 =
+        "package main;\n"
+        "__attribute__((noinline)) int sink8(int a, int b, int c, int d,\n"
+        "                                    int e, int f, int g, int h) {\n"
+        "    return a + b + c + d + e + f + g + h;\n"
+        "}\n"
+        "int cmp_branch(int x, int y) {\n"
+        "    int r = sink8(x, y, 1, 2, 3, 4, 5, 6);\n"
+        "    if (r > 10) return r + 1;\n"
+        "    return r - 1;\n"
+        "}\n";
+    X64FnStats xon, xoff;
+    opt_set_schedule_fusion(1);
+    inspect_x64_fn_stats(src_x64, "cmp_branch", 1, -1, -1, -1, &xon);
+    opt_set_schedule_fusion(0);
+    inspect_x64_fn_stats(src_x64, "cmp_branch", 1, -1, -1, -1, &xoff);
+    opt_set_schedule_fusion(-1);
+    T_ASSERT_EQ_INT(xon.n_bytes, xoff.n_bytes);
+}
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -6176,5 +6405,10 @@ int main(void) {
     test_opt_o1_inline_atomics_and_no_inline_fallback();
     test_opt_o1_function_cse_gvn_and_licm();
     test_opt_o1_gcse_lm_global_forward_diamond_loop_and_negatives();
+    test_opt_o1_reorder_blocks_trace_and_flags();
+    test_opt_o1_toplevel_reorder_hot_cold_and_flags();
+    test_opt_o1_defer_pop_and_flags();
+    test_opt_o1_split_ivs_in_unroller_and_flags();
+    test_opt_o1_schedule_fusion_x64_and_arm64();
     return t_finalize();
 }

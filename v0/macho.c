@@ -269,6 +269,9 @@ int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
 int a64_combine_stack_adjustments(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                                   const uint32_t *pinned_offs, size_t npinned,
                                   uint32_t *out_remap);
+int a64_schedule_fusion(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                        const uint32_t *pinned_offs, size_t npinned,
+                        uint32_t *out_remap);
 struct A64PrivSlot {
     int base_reg;
     int32_t off;

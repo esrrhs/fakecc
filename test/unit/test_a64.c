@@ -1161,6 +1161,57 @@ static void test_fold_mem_offsets(void) {
     a64_free(&a);
 }
 
+static void test_schedule_fusion(void) {
+    A64Asm a;
+
+    /* 1. Adjacent 64-bit LDRs at consecutive offsets -> LDP */
+    a64_init(&a);
+    a64_ldr64(&a, A64_X0, A64_X2, 0);
+    a64_ldr64(&a, A64_X1, A64_X2, 8);
+    a64_add_reg(&a, A64_X0, A64_X0, A64_X1, A64_LSL, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_schedule_fusion(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    {
+        uint32_t w0 = (uint32_t)(uint8_t)a.code.data[0]
+                    | ((uint32_t)(uint8_t)a.code.data[1] << 8)
+                    | ((uint32_t)(uint8_t)a.code.data[2] << 16)
+                    | ((uint32_t)(uint8_t)a.code.data[3] << 24);
+        /* LDP X0, X1, [X2, #0] */
+        T_ASSERT((w0 & 0xFFC00000u) == 0xA9400000u);
+    }
+    a64_free(&a);
+
+    /* 2. Reorderable 32-bit STRs (reverse offset order, independent ALU between) -> STP */
+    a64_init(&a);
+    a64_str32(&a, A64_X0, A64_X2, 4);
+    a64_add_imm12(&a, A64_X3, A64_X4, 1, 0, 0, 0);
+    a64_str32(&a, A64_X1, A64_X2, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_schedule_fusion(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    a64_free(&a);
+
+    /* 3. NEGATIVE: intervening store blocks LDR pairing */
+    a64_init(&a);
+    a64_ldr64(&a, A64_X0, A64_X2, 0);
+    a64_str64(&a, A64_X5, A64_X6, 0);
+    a64_ldr64(&a, A64_X1, A64_X2, 8);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_schedule_fusion(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    T_ASSERT_EQ_INT(a.code.len, 16);
+    a64_free(&a);
+
+    /* 4. NEGATIVE: LDP with Rt1 == Rt2 is UNPREDICTABLE in ARMv8-A -> refuse */
+    a64_init(&a);
+    a64_ldr64(&a, A64_X0, A64_X2, 0);
+    a64_ldr64(&a, A64_X0, A64_X2, 8);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_schedule_fusion(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    a64_free(&a);
+}
+
 int main(void) {
     test_golden_match();
     test_mov_imm64();
@@ -1178,5 +1229,6 @@ int main(void) {
     test_dse();
     test_if_conversion2();
     test_fold_mem_offsets();
+    test_schedule_fusion();
     return t_finalize();
 }

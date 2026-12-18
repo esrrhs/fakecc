@@ -292,6 +292,14 @@ int a64_combine_stack_adjustments(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                                   const uint32_t *pinned_offs, size_t npinned,
                                   uint32_t *out_remap);
 
+/* Post-emission GCC -fschedule-fusion pass on one function's A64 word range.
+ * Pairs adjacent or safely reorderable same-base consecutive-offset 32-bit
+ * or 64-bit unsigned-immediate LDR/STR instructions into LDP/STP pairs while
+ * enforcing ARMv8-A register, aliasing, and pinned/volatile constraints. */
+int a64_schedule_fusion(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                        const uint32_t *pinned_offs, size_t npinned,
+                        uint32_t *out_remap);
+
 /* Non-escaping private stack slot descriptor for post-RA -fdse. */
 typedef struct {
     int     base_reg; /* A64_FP (29) or A64_SP (31) */
