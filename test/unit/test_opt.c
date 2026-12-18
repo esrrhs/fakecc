@@ -1417,6 +1417,129 @@ static void test_opt_o1_auto_inc_dec_arm64(void) {
     T_ASSERT_EQ_INT(post_o0, 0);
 }
 
+
+/* ================================================================ */
+/* Test: -O1 opt_ivopts scaling accounts for step_dst uses          */
+/* ================================================================ */
+
+static void test_opt_o1_ivopts_scale_step_dst_use(void) {
+    /* Case 1: both i and (i+1) are multiplied by 3 (CSE'd with latch step).
+     * Scaling i by 3 must also rewrite MUL(step_dst, 3) -> COPY step_dst,
+     * leaving zero IR_MUL instructions in the loop (not a double-scaled 9*(i+1)). */
+    const char *src_mul =
+        "package main;\n"
+        "unsigned f_mul(void) {\n"
+        "    unsigned i, acc = 0;\n"
+        "    for (i = 0; i < 1000u; i++)\n"
+        "        acc += (i * 3u + 7u) ^ ((i + 1u) * 3u + 7u);\n"
+        "    return acc;\n"
+        "}\n";
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src_mul, "<ivopts_step_mul>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, 0), FAKECC_OK);
+    opt(&ir, 1, 0);
+    T_ASSERT(ir.functions.len >= 1);
+    IRFunction *fn = &ir.functions.data[0];
+    T_ASSERT_EQ_INT(count_op(&fn->insts, IR_MUL), 0);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+
+    /* Case 2: i is multiplied by 3, while (i+1) is used unscaled in XOR.
+     * Scaling i by 3 would silently scale step_dst=(i+1) and corrupt XOR,
+     * so opt_ivopts must refuse scaling (bound stays 1000, not 3000). */
+    const char *src_bare =
+        "package main;\n"
+        "unsigned f_bare(void) {\n"
+        "    unsigned i, acc = 0;\n"
+        "    for (i = 0; i < 1000u; i++)\n"
+        "        acc += (i * 3u) ^ (i + 1u);\n"
+        "    return acc;\n"
+        "}\n";
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src_bare, "<ivopts_step_bare>", &tokens), FAKECC_OK);
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, 0), FAKECC_OK);
+    opt(&ir, 1, 0);
+    T_ASSERT(ir.functions.len >= 1);
+    fn = &ir.functions.data[0];
+    int saw_scaled_bound = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        if (fn->insts.data[i].op == IR_CONST && fn->insts.data[i].imm == 3000)
+            saw_scaled_bound = 1;
+    }
+    T_ASSERT_EQ_INT(saw_scaled_bound, 0);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+}
+
+/* ================================================================ */
+/* Test: -O1 opt_iv_to_pointer respects hoisted GADDR def order     */
+/* ================================================================ */
+
+static void test_opt_o1_iv_to_pointer_hoisted_gaddr(void) {
+    /* Global array base hoisted to the end of preheader (after piv_init_i)
+     * must be defined before any pointer-IV init COPY/ADD reads it. */
+    const char *src =
+        "package main;\n"
+        "static const char *tbl[8] = { \"a\", \"bb\", \"ccc\", \"d\", \"ee\", \"f\", \"gg\", \"h\" };\n"
+        "int sum_lens(void) {\n"
+        "    int total = 0;\n"
+        "    for (int i = 0; i < 8; i++) {\n"
+        "        const char *s = tbl[i];\n"
+        "        int n = 0;\n"
+        "        while (s[n]) n++;\n"
+        "        total += n + (int)tbl[i][0];\n"
+        "    }\n"
+        "    return total;\n"
+        "}\n";
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<iv_ptr_gaddr_order>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, 0), FAKECC_OK);
+    opt(&ir, 1, 0);
+    T_ASSERT(ir.functions.len >= 1);
+    IRFunction *fn = &ir.functions.data[0];
+
+    /* For every IR_GADDR defining value v, no instruction before it in the
+     * entry/preheader straight-line prefix may read v. */
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *g = &fn->insts.data[i];
+        if (g->op != IR_GADDR || g->dst < 0) continue;
+        IRValue gv = g->dst;
+        for (size_t j = 0; j < i; j++) {
+            const IRInst *u = &fn->insts.data[j];
+            if (u->op == IR_LABEL) break; /* stay within entry block */
+            int reads_gv = (u->op != IR_ADDR && u->a == gv)
+                || (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM && u->b == gv);
+            T_ASSERT_EQ_INT(reads_gv, 0);
+        }
+    }
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+}
+
 /* ---- main ---- */
 
 int main(void) {
@@ -1447,5 +1570,7 @@ int main(void) {
     test_opt_o1_tree_ch_skip_dowhile();
     test_opt_o1_tree_ch_skip_budget_and_forbidden();
     test_opt_o1_auto_inc_dec_arm64();
+    test_opt_o1_ivopts_scale_step_dst_use();
+    test_opt_o1_iv_to_pointer_hoisted_gaddr();
     return t_finalize();
 }
