@@ -71,6 +71,7 @@ typedef struct {
     int               frame_locals;
     int               call_area;
     int               save_total;  /* fp/lr + callee-saved saves bytes  */
+    int               omit_fp;     /* 1: -fomit-frame-pointer (SP-based) */
     int               vararg_off;  /* fp offset of the first anonymous arg */
     /* fp-relative slot holding the SP a dynamic alloca left behind, or -1 when
      * the function does not allocate dynamically.  emit_call lowers SP past the
@@ -704,7 +705,21 @@ static void mov_sp_like(A64Asm *a, int rd, int rn) {
 /* rd = fp + off (off usually negative).  The offset is materialized into
  * rd itself when it does not fit imm12, so no second scratch is needed
  * (callers may have data in x16/x17). */
+static void emit_addr_add(C64 *c, int rd, int disp);
+
 static void emit_fp_addr(C64 *c, int rd, int off) {
+    if (c->omit_fp) {
+        int sp_off = c->frame_locals + off;
+        if (sp_off == 0) {
+            mov_sp_like(c->as, rd, A64_SP);
+        } else if (sp_off > 0 && sp_off <= 4095) {
+            a64_add_imm12(c->as, rd, A64_SP, (unsigned)sp_off, 0, 1, 0);
+        } else {
+            mov_sp_like(c->as, rd, A64_SP);
+            emit_addr_add(c, rd, sp_off);
+        }
+        return;
+    }
     if (off == 0) {
         a64_mov_reg(c->as, rd, A64_FP, 1);
     } else if (off < 0 && off >= -4095) {
@@ -782,27 +797,29 @@ static int alloca_align_of(const C64 *c, IRValue slot, int nv) {
  * value (seen as a wrong sum once spill slots sit below fp-256). */
 static void frame_load(C64 *c, int rt, int off, int width, int uns, int aln) {
     A64Asm *a = c->as;
-    if (aln <= 16 && off >= -256 && off <= 255) {
+    int base = c->omit_fp ? A64_SP : A64_FP;
+    int eff  = c->omit_fp ? (c->frame_locals + off) : off;
+    if (aln <= 16 && eff >= -256 && eff <= 255) {
         switch (width) {
         case 1:
             if (uns)
-                a64_ldur8(a, rt, A64_FP, off);
+                a64_ldur8(a, rt, base, eff);
             else
-                a64_ldursb64(a, rt, A64_FP, off);
+                a64_ldursb64(a, rt, base, eff);
             break;
         case 2:
             if (uns)
-                a64_ldur16(a, rt, A64_FP, off);
+                a64_ldur16(a, rt, base, eff);
             else
-                a64_ldursh64(a, rt, A64_FP, off);
+                a64_ldursh64(a, rt, base, eff);
             break;
         case 4:
             if (uns)
-                a64_ldur32(a, rt, A64_FP, off);
+                a64_ldur32(a, rt, base, eff);
             else
-                a64_ldursw(a, rt, A64_FP, off);
+                a64_ldursw(a, rt, base, eff);
             break;
-        default: a64_ldur64(a, rt, A64_FP, off); break;
+        default: a64_ldur64(a, rt, base, eff); break;
         }
         return;
     }
@@ -812,12 +829,14 @@ static void frame_load(C64 *c, int rt, int off, int width, int uns, int aln) {
 
 static void frame_store(C64 *c, int valrt, int off, int width, int aln) {
     A64Asm *a = c->as;
-    if (aln <= 16 && off >= -256 && off <= 255) {
+    int base = c->omit_fp ? A64_SP : A64_FP;
+    int eff  = c->omit_fp ? (c->frame_locals + off) : off;
+    if (aln <= 16 && eff >= -256 && eff <= 255) {
         switch (width) {
-        case 1: a64_stur8(a, valrt, A64_FP, off); break;
-        case 2: a64_stur16(a, valrt, A64_FP, off); break;
-        case 4: a64_stur32(a, valrt, A64_FP, off); break;
-        default: a64_stur64(a, valrt, A64_FP, off); break;
+        case 1: a64_stur8(a, valrt, base, eff); break;
+        case 2: a64_stur16(a, valrt, base, eff); break;
+        case 4: a64_stur32(a, valrt, base, eff); break;
+        default: a64_stur64(a, valrt, base, eff); break;
         }
         return;
     }
@@ -4458,6 +4477,54 @@ static int cmp_cond(const IRInst *s) {
     }
 }
 
+static int cmp_cond_swapped(const IRInst *s) {
+    switch (s->op) {
+    case IR_EQ: return A64_EQ;
+    case IR_NE: return A64_NE;
+    case IR_LT: return s->is_unsigned ? A64_HI : A64_GT;
+    case IR_LE: return s->is_unsigned ? A64_CS : A64_GE;
+    case IR_GT: return s->is_unsigned ? A64_CC : A64_LT;
+    case IR_GE: return s->is_unsigned ? A64_LS : A64_LE;
+    default:    return A64_EQ;
+    }
+}
+
+/* Emit CMP for an integer comparison IRInst and return the A64 cond code.
+ * Uses CMP imm12 at -O1+ when either operand is a small constant in [0,4095],
+ * exposing 'cmp reg, #0' directly for -fcompare-elim. */
+static int emit_int_cmp(C64 *c, const IRInst *s) {
+    A64Asm *a = c->as;
+    int is64 = (vw(c, s->a) == 8);
+    if (codegen_is_o1_mode()) {
+        const IRInst *db = def_inst(c, s->b);
+        if (db && db->op == IR_CONST && !db->is_float) {
+            int64_t v = is64 ? db->imm : (int64_t)(int32_t)db->imm;
+            if (v >= 0 && v <= 4095) {
+                int ra = load_op(c, s->a, -1);
+                if (ra != A64_SP) {
+                    a64_cmp_imm12(a, ra, (unsigned)v, 0, is64);
+                    return cmp_cond(s);
+                }
+            }
+        }
+        const IRInst *da = def_inst(c, s->a);
+        if (da && da->op == IR_CONST && !da->is_float) {
+            int64_t v = is64 ? da->imm : (int64_t)(int32_t)da->imm;
+            if (v >= 0 && v <= 4095) {
+                int rb = load_op(c, s->b, -1);
+                if (rb != A64_SP) {
+                    a64_cmp_imm12(a, rb, (unsigned)v, 0, is64);
+                    return cmp_cond_swapped(s);
+                }
+            }
+        }
+    }
+    int ra = load_op(c, s->a, -1);
+    int rb = load_op(c, s->b, ra);
+    a64_cmp_reg(a, ra, rb, is64);
+    return cmp_cond(s);
+}
+
 static int c64_eval_offset(C64 *c, int v, int64_t *out, int depth) {
     if (depth > 6 || v < 0 || !c->def || v >= c->fn->next_value_id) return 0;
     int di = c->def[v];
@@ -4631,14 +4698,38 @@ static void emit_binop_ex(C64 *c, const IRInst *s, int setflags) {
 
     if (s->op == IR_EQ || s->op == IR_NE || s->op == IR_LT ||
         s->op == IR_LE || s->op == IR_GT || s->op == IR_GE) {
-        int ra = load_op(c, s->a, -1);
-        int rb = load_op(c, s->b, ra);
         /* After CMP the operand registers are dead, so CSET may target the
          * home even if it aliases ra/rb. */
-        a64_cmp_reg(a, ra, rb, vw(c, s->a) == 8);
-        a64_cset(a, d, cmp_cond(s), 0);
+        int cond = emit_int_cmp(c, s);
+        a64_cset(a, d, cond, 0);
         commit(c, s->dst, d);
         return;
+    }
+
+    /* Fold bitmask-encodable immediates into AND imm at -O1+. */
+    if (codegen_is_o1_mode() && s->op == IR_BAND && !s->is_float && d != A64_SP) {
+        const IRInst *da = def_inst(c, s->a);
+        const IRInst *db = def_inst(c, s->b);
+        int base_v = -1;
+        uint64_t mask = 0;
+        if (db && db->op == IR_CONST && !db->is_float) {
+            base_v = s->a;
+            mask = is64 ? (uint64_t)db->imm : (uint32_t)db->imm;
+        } else if (da && da->op == IR_CONST && !da->is_float) {
+            base_v = s->b;
+            mask = is64 ? (uint64_t)da->imm : (uint32_t)da->imm;
+        }
+        if (base_v >= 0) {
+            int ra_imm = load_op(c, base_v, -1);
+            if (ra_imm != A64_SP) {
+                int rc = setflags ? a64_ands_imm(a, d, ra_imm, mask, is64)
+                                  : a64_and_imm(a, d, ra_imm, mask, is64);
+                if (rc == 0) {
+                    commit(c, s->dst, d);
+                    return;
+                }
+            }
+        }
     }
 
     /* Fold small integer immediates into ADD/SUB imm12 at -O1+ so
@@ -4786,6 +4877,15 @@ static void sub_sp_bytes(A64Asm *a, unsigned bytes) {
     }
     if (bytes)
         a64_sub_imm12(a, A64_SP, A64_SP, bytes, 0, 1, 0);
+}
+
+static void add_sp_bytes(A64Asm *a, unsigned bytes) {
+    while (bytes > 4095) {
+        a64_add_imm12(a, A64_SP, A64_SP, 4080, 0, 1, 0);
+        bytes -= 4080;
+    }
+    if (bytes)
+        a64_add_imm12(a, A64_SP, A64_SP, bytes, 0, 1, 0);
 }
 
 static void stp_q(A64Asm *a, int rt, int rt2, int rn, int byte_off) {
@@ -5571,9 +5671,42 @@ static void emit_function(C64 *c, int fi) {
     if (locals % 16) locals += 16 - (locals % 16);
     c->frame_locals = locals;
 
+    /* -fomit-frame-pointer eligibility on ARM64:
+     * Fixed-frame functions without dynamic alloca/VLA, variadic args,
+     * __builtin_apply*, debug frame info, inline asm, setjmp/longjmp, or
+     * __builtin_frame_address/__builtin_return_address omit x29 and address
+     * locals/spills/incoming-stack-args directly off SP.  Leaf functions
+     * also omit saving x30; pure leaves with no locals/spills/callee-saved
+     * regs emit zero prologue/epilogue and return via bare 'ret'. */
+    int has_call = 0;
+    int omit_fp_blocked = 0;
+    for (size_t ji = 0; ji < fn->insts.len; ji++) {
+        const IRInst *ci = &fn->insts.data[ji];
+        if (ci->op == IR_CALL) {
+            has_call = 1;
+            if (ci->call_name &&
+                (strcmp(ci->call_name, "setjmp") == 0 ||
+                 strcmp(ci->call_name, "_setjmp") == 0 ||
+                 strcmp(ci->call_name, "sigsetjmp") == 0))
+                omit_fp_blocked = 1;
+        } else if (ci->op == IR_FRAME_ADDR || ci->op == IR_RETURN_ADDR ||
+                   ci->op == IR_DYN_ALLOCA || ci->op == IR_STACK_SAVE ||
+                   ci->op == IR_STACK_RESTORE || ci->op == IR_LONGJMP ||
+                   ci->op == IR_ASM) {
+            omit_fp_blocked = 1;
+        }
+    }
+    int omit_fp = opt_omit_frame_pointer_enabled() && !fn->is_naked &&
+                  !fn->is_variadic && !fn->has_dyn_alloca &&
+                  c->dyn_sp_off == -1 && !fn->needs_apply &&
+                  !fn->needs_apply_args && !c->want_debug && !omit_fp_blocked;
+    c->omit_fp = omit_fp;
+
     /* Callee-saved registers actually used (native codes x19..x28;
-     * ra->reg[] holds hardware numbers, not palette colors). */
-    int cs[10], ncs = 0;
+     * ra->reg[] holds hardware numbers, not palette colors).
+     * Under -fomit-frame-pointer, non-leaf functions pack x30 (LR) into
+     * the same save list instead of reserving a dedicated x29/x30 slot. */
+    int cs[11], ncs = 0;
     if (ra)
         for (int v = 0; v < nv; v++)
             if (ra->reg[v] >= A64_X19 && ra->reg[v] <= A64_X28) {
@@ -5586,6 +5719,8 @@ static void emit_function(C64 *c, int fi) {
     for (int i = 0; i < ncs; i++)
         for (int j = i + 1; j < ncs; j++)
             if (cs[j] < cs[i]) { int t = cs[i]; cs[i] = cs[j]; cs[j] = t; }
+    if (omit_fp && has_call)
+        cs[ncs++] = A64_LR;
     int cs_pairs = (ncs + 1) / 2;
     int cs_area = cs_pairs * 16;
     /* v8..v15 are callee-saved (the full 128 bits). */
@@ -5604,7 +5739,8 @@ static void emit_function(C64 *c, int fi) {
     int vcs_pairs = (nvcs + 1) / 2;
     int vcs_area = vcs_pairs * 32;
     if (nvcs & 1) vcs_area -= 16; /* a lone Q is 16 bytes, not a 32-byte pair */
-    int save_total = 16 + cs_area + vcs_area;
+    int save_total = (omit_fp ? 0 : 16) + cs_area + vcs_area;
+    int total_frame = locals + save_total;
     c->save_total = save_total;
 
     /* IR label table. */
@@ -5750,36 +5886,62 @@ static void emit_function(C64 *c, int fi) {
     c->vararg_off = save_total + 8 * stack_arg_idx;
 
     A64SWPlan sw_plan;
-    a64_plan_shrink_wrap(&sw_plan, c, fn, mv, nparams, fin, nfin);
+    memset(&sw_plan, 0, sizeof(sw_plan));
+    sw_plan.prolog_block = -1;
+    sw_plan.prolog_inst = -1;
+    if (!(omit_fp && total_frame == 0))
+        a64_plan_shrink_wrap(&sw_plan, c, fn, mv, nparams, fin, nfin);
 
     #define A64_EMIT_PROLOGUE() do { \
-        a64_stp64(a, A64_FP, A64_LR, A64_SP, -save_total, A64_PAIR_PRE); \
-        size_t dbg_after_stp_pc = a->code.len; \
-        mov_sp_like(a, A64_FP, A64_SP); \
-        size_t dbg_after_mov_fp_pc = a->code.len; \
-        if (dbg_func_idx >= 0) \
-            emit_module_dbg_func_frame64(c->out, dbg_func_idx, dbg_after_stp_pc, \
-                                         dbg_after_mov_fp_pc, (size_t)save_total); \
-        for (int p2 = 0; p2 < ncs / 2; p2++) \
-            a64_stp64(a, cs[2*p2], cs[2*p2+1], A64_FP, 16 + 16*p2, A64_PAIR_OFFSET); \
-        if (ncs & 1) \
-            a64_str64(a, cs[ncs-1], A64_FP, 16 + 16*cs_pairs - 8); \
-        { \
-            int qbase = 16 + cs_area; \
-            for (int p2 = 0; p2 < nvcs / 2; p2++) \
-                stp_q(a, vcs[2 * p2], vcs[2 * p2 + 1], A64_FP, qbase + 32 * p2); \
-            if (nvcs & 1) \
-                str_q(a, vcs[nvcs - 1], A64_FP, qbase + 32 * (nvcs / 2)); \
+        if (omit_fp) { \
+            if (total_frame > 0) { \
+                sub_sp_bytes(a, (unsigned)total_frame); \
+                if (ncs > 0 || nvcs > 0) { \
+                    int _sb = (locals + save_total <= 504) ? A64_SP : SCR0; \
+                    int _so = (_sb == A64_SP) ? locals : 0; \
+                    if (_sb == SCR0) emit_fp_addr(c, SCR0, 0); \
+                    for (int p2 = 0; p2 < ncs / 2; p2++) \
+                        a64_stp64(a, cs[2*p2], cs[2*p2+1], _sb, _so + 16*p2, A64_PAIR_OFFSET); \
+                    if (ncs & 1) \
+                        a64_str64(a, cs[ncs-1], _sb, _so + 16*(ncs / 2)); \
+                    { \
+                        int qbase = _so + cs_area; \
+                        for (int p2 = 0; p2 < nvcs / 2; p2++) \
+                            stp_q(a, vcs[2 * p2], vcs[2 * p2 + 1], _sb, qbase + 32 * p2); \
+                        if (nvcs & 1) \
+                            str_q(a, vcs[nvcs - 1], _sb, qbase + 32 * (nvcs / 2)); \
+                    } \
+                } \
+            } \
+        } else { \
+            a64_stp64(a, A64_FP, A64_LR, A64_SP, -save_total, A64_PAIR_PRE); \
+            size_t dbg_after_stp_pc = a->code.len; \
+            mov_sp_like(a, A64_FP, A64_SP); \
+            size_t dbg_after_mov_fp_pc = a->code.len; \
+            if (dbg_func_idx >= 0) \
+                emit_module_dbg_func_frame64(c->out, dbg_func_idx, dbg_after_stp_pc, \
+                                             dbg_after_mov_fp_pc, (size_t)save_total); \
+            for (int p2 = 0; p2 < ncs / 2; p2++) \
+                a64_stp64(a, cs[2*p2], cs[2*p2+1], A64_FP, 16 + 16*p2, A64_PAIR_OFFSET); \
+            if (ncs & 1) \
+                a64_str64(a, cs[ncs-1], A64_FP, 16 + 16*cs_pairs - 8); \
+            { \
+                int qbase = 16 + cs_area; \
+                for (int p2 = 0; p2 < nvcs / 2; p2++) \
+                    stp_q(a, vcs[2 * p2], vcs[2 * p2 + 1], A64_FP, qbase + 32 * p2); \
+                if (nvcs & 1) \
+                    str_q(a, vcs[nvcs - 1], A64_FP, qbase + 32 * (nvcs / 2)); \
+            } \
+            if (locals) \
+                sub_sp_bytes(a, (unsigned)locals); \
         } \
-        if (locals) \
-            sub_sp_bytes(a, (unsigned)locals); \
     } while (0)
 
     #define PM_EMIT(p) do { \
         C64PMove *_m = &mv[(p)]; \
         if (_m->is_blob) { \
             int _addr = SCR1; \
-            a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); \
+            emit_fp_addr(c, _addr, _m->src_mem); \
             if (_m->dst_reg >= 0) { \
                 if (_m->dst_reg != _addr) \
                     a64_mov_reg(a, _m->dst_reg, _addr, 1); \
@@ -5978,11 +6140,11 @@ static void emit_function(C64 *c, int fi) {
         cbr_cmp_at[fi] = -1;
         cbr_sub_at[fi] = -1;
     }
-    /* -fbranch-count-reg / compare-branch fusion on ARM64:
-     * Fuse IR_EQ/IR_NE(x, 0) + IR_CBR into cbz/cbnz, and when x is
-     * produced in the same basic block by IR_SUB(cnt, imm12) with only
-     * flag-preserving ops (COPY/CONST/DBG) in between, emit subs + b.ne/b.eq. */
-    if (codegen_is_o1_mode() && opt_branch_count_reg_enabled()) {
+    /* -fbranch-count-reg / -fcompare-elim compare-branch fusion on ARM64:
+     * Fuse integer comparisons + IR_CBR in the same basic block directly into
+     * cmp + b.cond (or cbz/cbnz for eq/ne against 0 when not fed by an ALU
+     * producer that -fcompare-elim can upgrade to adds/subs/ands). */
+    if (codegen_is_o1_mode()) {
         for (size_t fi = nparams; fi < ninst_fn; fi++) {
             const IRInst *br = &fn->insts.data[fi];
             if (br->op != IR_CBR || br->a < 0 || br->a >= nv) continue;
@@ -5990,20 +6152,15 @@ static void emit_function(C64 *c, int fi) {
             int cmp_i = c->def[br->a];
             if (cmp_i < (int)nparams || cmp_i >= (int)fi) continue;
             const IRInst *cmp = &fn->insts.data[cmp_i];
-            if ((cmp->op != IR_EQ && cmp->op != IR_NE) || cmp->is_float) continue;
-            const IRInst *da = def_inst(c, cmp->a);
-            const IRInst *db = def_inst(c, cmp->b);
-            int val_v = -1;
-            if (db && db->op == IR_CONST && !db->is_float && db->imm == 0)
-                val_v = cmp->a;
-            else if (da && da->op == IR_CONST && !da->is_float && da->imm == 0)
-                val_v = cmp->b;
-            else
+            if (cmp->is_float) continue;
+            if (cmp->op != IR_EQ && cmp->op != IR_NE && cmp->op != IR_LT &&
+                cmp->op != IR_LE && cmp->op != IR_GT && cmp->op != IR_GE)
                 continue;
-            if (val_v < 0 || val_v >= nv) continue;
-            if (scalar_fp_val(c, val_v) || vec16_val(c, val_v)) continue;
-            int val_w = vw(c, val_v);
-            if (val_w != 4 && val_w != 8) continue;
+            if (cmp->a < 0 || cmp->a >= nv || cmp->b < 0 || cmp->b >= nv)
+                continue;
+            if (scalar_fp_val(c, cmp->a) || vec16_val(c, cmp->a) ||
+                scalar_fp_val(c, cmp->b) || vec16_val(c, cmp->b))
+                continue;
             int blocked = 0;
             for (int k = cmp_i + 1; k < (int)fi; k++) {
                 const IRInst *m = &fn->insts.data[k];
@@ -6013,7 +6170,8 @@ static void emit_function(C64 *c, int fi) {
                     || m->op == IR_LONGJMP) {
                     blocked = 1; break;
                 }
-                if (m->dst == val_v && m->op != IR_STORE && m->op != IR_STORE_PTR
+                if ((m->dst == cmp->a || m->dst == cmp->b)
+                    && m->op != IR_STORE && m->op != IR_STORE_PTR
                     && m->op != IR_DBG_VALUE) {
                     blocked = 1; break;
                 }
@@ -6022,34 +6180,46 @@ static void emit_function(C64 *c, int fi) {
             skip_inst[cmp_i] = 1;
             cbr_cmp_at[fi] = cmp_i;
 
-            /* Check if val_v comes directly (or via one COPY) from IR_SUB imm12. */
-            int sub_i = c->def[val_v];
-            if (sub_i >= (int)nparams && sub_i < (int)fi
-                && fn->insts.data[sub_i].op == IR_COPY) {
-                int src_v = fn->insts.data[sub_i].a;
-                if (src_v >= 0 && src_v < nv) sub_i = c->def[src_v];
-            }
-            if (sub_i >= (int)nparams && sub_i < (int)fi) {
-                const IRInst *sub_in = &fn->insts.data[sub_i];
-                if (sub_in->op == IR_SUB && !sub_in->is_float
-                    && sub_in->width == val_w && dst_reg(c, sub_in->dst) != A64_SP) {
-                    const IRInst *sb = def_inst(c, sub_in->b);
-                    int64_t simm = 0;
-                    if (sb && sb->op == IR_CONST && !sb->is_float) {
-                        simm = (val_w == 8) ? sb->imm : (int64_t)(int32_t)sb->imm;
-                        if (simm > 0 && simm <= 4095) {
-                            int fblk = 0;
-                            for (int k = sub_i + 1; k < (int)fi; k++) {
-                                if (k == cmp_i) continue;
-                                const IRInst *m = &fn->insts.data[k];
-                                if (m->op == IR_DBG_VALUE || m->op == IR_CONST
-                                    || m->op == IR_COPY)
-                                    continue;
-                                fblk = 1; break;
-                            }
-                            if (!fblk) {
-                                sub_setflags[sub_i] = 1;
-                                cbr_sub_at[fi] = sub_i;
+            /* -fbranch-count-reg: IR_SUB(cnt, imm12) + IR_EQ/NE(x, 0) + CBR */
+            if (opt_branch_count_reg_enabled() &&
+                (cmp->op == IR_EQ || cmp->op == IR_NE)) {
+                const IRInst *da = def_inst(c, cmp->a);
+                const IRInst *db = def_inst(c, cmp->b);
+                int val_v = -1;
+                if (db && db->op == IR_CONST && !db->is_float && db->imm == 0)
+                    val_v = cmp->a;
+                else if (da && da->op == IR_CONST && !da->is_float && da->imm == 0)
+                    val_v = cmp->b;
+                int val_w = (val_v >= 0 && val_v < nv) ? vw(c, val_v) : 0;
+                if (val_v >= 0 && (val_w == 4 || val_w == 8)) {
+                    int sub_i = c->def[val_v];
+                    if (sub_i >= (int)nparams && sub_i < (int)fi
+                        && fn->insts.data[sub_i].op == IR_COPY) {
+                        int src_v = fn->insts.data[sub_i].a;
+                        if (src_v >= 0 && src_v < nv) sub_i = c->def[src_v];
+                    }
+                    if (sub_i >= (int)nparams && sub_i < (int)fi) {
+                        const IRInst *sub_in = &fn->insts.data[sub_i];
+                        if (sub_in->op == IR_SUB && !sub_in->is_float
+                            && sub_in->width == val_w && dst_reg(c, sub_in->dst) != A64_SP) {
+                            const IRInst *sb = def_inst(c, sub_in->b);
+                            if (sb && sb->op == IR_CONST && !sb->is_float) {
+                                int64_t simm = (val_w == 8) ? sb->imm : (int64_t)(int32_t)sb->imm;
+                                if (simm > 0 && simm <= 4095) {
+                                    int fblk = 0;
+                                    for (int k = sub_i + 1; k < (int)fi; k++) {
+                                        if (k == cmp_i) continue;
+                                        const IRInst *m = &fn->insts.data[k];
+                                        if (m->op == IR_DBG_VALUE || m->op == IR_CONST
+                                            || m->op == IR_COPY)
+                                            continue;
+                                        fblk = 1; break;
+                                    }
+                                    if (!fblk) {
+                                        sub_setflags[sub_i] = 1;
+                                        cbr_sub_at[fi] = sub_i;
+                                    }
+                                }
                             }
                         }
                     }
@@ -6453,27 +6623,74 @@ static void emit_function(C64 *c, int fi) {
             }
             if (cbr_cmp_at[j] >= 0) {
                 const IRInst *cmp = &fn->insts.data[cbr_cmp_at[j]];
-                const IRInst *db = def_inst(c, cmp->b);
-                int val_v = (db && db->op == IR_CONST && !db->is_float && db->imm == 0)
-                            ? cmp->a : cmp->b;
-                int is64 = (vw(c, val_v) == 8);
-                int r = load_op(c, val_v, -1);
-                if (cmp->op == IR_NE) {
-                    if (flab == fall_lbl) {
-                        a64_cbnz(a, r, vlabels_get(c, tlab), is64);
-                    } else if (tlab == fall_lbl) {
-                        a64_cbz(a, r, vlabels_get(c, flab), is64);
+                int use_cbz = 0;
+                int cbz_v = -1;
+                if (cmp->op == IR_EQ || cmp->op == IR_NE) {
+                    const IRInst *da = def_inst(c, cmp->a);
+                    const IRInst *db = def_inst(c, cmp->b);
+                    if (db && db->op == IR_CONST && !db->is_float && db->imm == 0)
+                        cbz_v = cmp->a;
+                    else if (da && da->op == IR_CONST && !da->is_float && da->imm == 0)
+                        cbz_v = cmp->b;
+                    if (cbz_v >= 0 && (vw(c, cbz_v) == 4 || vw(c, cbz_v) == 8)) {
+                        use_cbz = 1;
+                        /* If -fcompare-elim is enabled and cbz_v comes from a
+                         * same-BB ADD/SUB/BAND, emit cmp #0 + b.eq/b.ne so
+                         * a64_compare_elim upgrades the ALU to adds/subs/ands
+                         * and deletes the cmp. */
+                        if (opt_compare_elim_enabled()) {
+                            int di = c->def[cbz_v];
+                            if (di >= (int)nparams && di < (int)j) {
+                                const IRInst *prod = &fn->insts.data[di];
+                                if ((prod->op == IR_ADD || prod->op == IR_SUB ||
+                                     prod->op == IR_BAND) && !prod->is_float &&
+                                    prod->width == vw(c, cbz_v)) {
+                                    int same_bb = 1;
+                                    for (int k = di + 1; k < (int)j; k++) {
+                                        IROpcode kop = fn->insts.data[k].op;
+                                        if (kop == IR_LABEL || kop == IR_BR ||
+                                            kop == IR_CBR || kop == IR_CALL ||
+                                            kop == IR_BR_TABLE || kop == IR_ASM) {
+                                            same_bb = 0;
+                                            break;
+                                        }
+                                    }
+                                    if (same_bb) use_cbz = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (use_cbz) {
+                    int is64 = (vw(c, cbz_v) == 8);
+                    int r = load_op(c, cbz_v, -1);
+                    if (cmp->op == IR_NE) {
+                        if (flab == fall_lbl) {
+                            a64_cbnz(a, r, vlabels_get(c, tlab), is64);
+                        } else if (tlab == fall_lbl) {
+                            a64_cbz(a, r, vlabels_get(c, flab), is64);
+                        } else {
+                            a64_cbnz(a, r, vlabels_get(c, tlab), is64);
+                            a64_b(a, vlabels_get(c, flab));
+                        }
                     } else {
-                        a64_cbnz(a, r, vlabels_get(c, tlab), is64);
-                        a64_b(a, vlabels_get(c, flab));
+                        if (flab == fall_lbl) {
+                            a64_cbz(a, r, vlabels_get(c, tlab), is64);
+                        } else if (tlab == fall_lbl) {
+                            a64_cbnz(a, r, vlabels_get(c, flab), is64);
+                        } else {
+                            a64_cbz(a, r, vlabels_get(c, tlab), is64);
+                            a64_b(a, vlabels_get(c, flab));
+                        }
                     }
                 } else {
+                    int cond = emit_int_cmp(c, cmp);
                     if (flab == fall_lbl) {
-                        a64_cbz(a, r, vlabels_get(c, tlab), is64);
+                        a64_bcond(a, cond, vlabels_get(c, tlab));
                     } else if (tlab == fall_lbl) {
-                        a64_cbnz(a, r, vlabels_get(c, flab), is64);
+                        a64_bcond(a, cond ^ 1, vlabels_get(c, flab));
                     } else {
-                        a64_cbz(a, r, vlabels_get(c, tlab), is64);
+                        a64_bcond(a, cond, vlabels_get(c, tlab));
                         a64_b(a, vlabels_get(c, flab));
                     }
                 }
@@ -6535,7 +6752,8 @@ static void emit_function(C64 *c, int fi) {
             break;
 
         case IR_RETURN: {
-            int sw_bare_ret = (sw_plan.active && !sw_cur_wrap);
+            int sw_bare_ret = (sw_plan.active && !sw_cur_wrap) ||
+                              (omit_fp && total_frame == 0);
             if (s->a >= 0 && vec16_val(c, s->a)) {
                 int r = load_q(c, s->a, -1);
                 fmov_q(a, A64_V0, r);
@@ -6953,83 +7171,118 @@ static void emit_function(C64 *c, int fi) {
 
     /* ---- Epilogue ---- */
     a64_bind(a, epilog);
-    mov_sp_like(a, A64_SP, A64_FP);
-    for (int p = 0; p < ncs / 2; p++)
-        a64_ldp64(a, cs[2*p], cs[2*p+1], A64_FP, 16 + 16*p, A64_PAIR_OFFSET);
-    if (ncs & 1)
-        a64_ldr64(a, cs[ncs-1], A64_FP, 16 + 16*cs_pairs - 8);
-    {
-        int qbase = 16 + cs_area;
-        for (int p = 0; p < nvcs / 2; p++)
-            ldp_q(a, vcs[2 * p], vcs[2 * p + 1], A64_FP, qbase + 32 * p);
-        if (nvcs & 1)
-            ldr_q(a, vcs[nvcs - 1], A64_FP, qbase + 32 * (nvcs / 2));
-    }
-    a64_ldp64(a, A64_FP, A64_LR, A64_SP, save_total, A64_PAIR_POST);
-    a64_ret(a, A64_LR);
-
-    /* Post-emission GCC -fauto-inc-dec pass on this function's A64 stream. */
-    if (codegen_auto_inc_dec_enabled() && a->code.len > fn_code_start) {
-        uint32_t fn_code_end = (uint32_t)a->code.len;
-        size_t nwords = (fn_code_end - fn_code_start) / 4u;
-        size_t ngf = c->ngfix - c->fn_gfix_start;
-        size_t nxc = c->nxcall - fn_xcall_start;
-        size_t npinned = ngf * 2u + nxc;
-        uint32_t *pinned = npinned ? xmalloc(npinned * sizeof(uint32_t)) : NULL;
-        size_t pi = 0;
-        for (size_t k = c->fn_gfix_start; k < c->ngfix; k++) {
-            pinned[pi++] = c->gfix[k].at;
-            pinned[pi++] = c->gfix[k].at + 4u;
-        }
-        for (size_t k = fn_xcall_start; k < c->nxcall; k++)
-            pinned[pi++] = c->xcall[k].at;
-
-        uint32_t *remap = xmalloc((nwords + 1) * sizeof(uint32_t));
-        int nmerged = a64_auto_inc_dec(a, fn_code_start, fn_code_end,
-                                       pinned, pi, remap);
-        if (nmerged > 0) {
-            for (size_t k = c->fn_gfix_start; k < c->ngfix; k++) {
-                if (c->gfix[k].at >= fn_code_start && c->gfix[k].at < fn_code_end)
-                    c->gfix[k].at = remap[(c->gfix[k].at - fn_code_start) / 4u];
-            }
-            for (size_t k = fn_xcall_start; k < c->nxcall; k++) {
-                if (c->xcall[k].at >= fn_code_start && c->xcall[k].at < fn_code_end)
-                    c->xcall[k].at = remap[(c->xcall[k].at - fn_code_start) / 4u];
-            }
-            if (dbg_prologue_end >= fn_code_start && dbg_prologue_end <= fn_code_end)
-                dbg_prologue_end = remap[(dbg_prologue_end - fn_code_start) / 4u];
-            for (size_t k = 0; k < num_dbg_obs; k++) {
-                if (dbg_obs[k].pc >= fn_code_start && dbg_obs[k].pc <= fn_code_end)
-                    dbg_obs[k].pc = remap[(dbg_obs[k].pc - fn_code_start) / 4u];
-            }
-            if (c->out) {
-                for (size_t k = fn_dbg_lines_start; k < c->out->num_dbg_lines; k++) {
-                    size_t pc = c->out->dbg_lines[k].pc_off;
-                    if (pc >= fn_code_start && pc <= fn_code_end)
-                        c->out->dbg_lines[k].pc_off = remap[(pc - fn_code_start) / 4u];
-                }
-                if (dbg_func_idx >= 0 && (size_t)dbg_func_idx < c->out->num_dbg_funcs) {
-                    DebugFunc *df = &c->out->dbg_funcs[dbg_func_idx];
-                    if (df->after_push_rbp_pc >= fn_code_start &&
-                        df->after_push_rbp_pc <= fn_code_end)
-                        df->after_push_rbp_pc = remap[(df->after_push_rbp_pc - fn_code_start) / 4u];
-                    if (df->after_mov_rbp_pc >= fn_code_start &&
-                        df->after_mov_rbp_pc <= fn_code_end)
-                        df->after_mov_rbp_pc = remap[(df->after_mov_rbp_pc - fn_code_start) / 4u];
-                    for (size_t k = 0; k < df->num_call_sites; k++) {
-                        size_t cpc = df->call_sites[k].call_pc;
-                        size_t rpc = df->call_sites[k].return_pc;
-                        if (cpc >= fn_code_start && cpc <= fn_code_end)
-                            df->call_sites[k].call_pc = remap[(cpc - fn_code_start) / 4u];
-                        if (rpc >= fn_code_start && rpc <= fn_code_end)
-                            df->call_sites[k].return_pc = remap[(rpc - fn_code_start) / 4u];
-                    }
+    if (omit_fp) {
+        if (total_frame > 0) {
+            if (ncs > 0 || nvcs > 0) {
+                int _sb = (locals + save_total <= 504) ? A64_SP : SCR0;
+                int _so = (_sb == A64_SP) ? locals : 0;
+                if (_sb == SCR0) emit_fp_addr(c, SCR0, 0);
+                for (int p = 0; p < ncs / 2; p++)
+                    a64_ldp64(a, cs[2*p], cs[2*p+1], _sb, _so + 16*p, A64_PAIR_OFFSET);
+                if (ncs & 1)
+                    a64_ldr64(a, cs[ncs-1], _sb, _so + 16*(ncs / 2));
+                {
+                    int qbase = _so + cs_area;
+                    for (int p = 0; p < nvcs / 2; p++)
+                        ldp_q(a, vcs[2 * p], vcs[2 * p + 1], _sb, qbase + 32 * p);
+                    if (nvcs & 1)
+                        ldr_q(a, vcs[nvcs - 1], _sb, qbase + 32 * (nvcs / 2));
                 }
             }
+            add_sp_bytes(a, (unsigned)total_frame);
         }
-        free(remap);
-        free(pinned);
+        a64_ret(a, A64_LR);
+    } else {
+        mov_sp_like(a, A64_SP, A64_FP);
+        for (int p = 0; p < ncs / 2; p++)
+            a64_ldp64(a, cs[2*p], cs[2*p+1], A64_FP, 16 + 16*p, A64_PAIR_OFFSET);
+        if (ncs & 1)
+            a64_ldr64(a, cs[ncs-1], A64_FP, 16 + 16*cs_pairs - 8);
+        {
+            int qbase = 16 + cs_area;
+            for (int p = 0; p < nvcs / 2; p++)
+                ldp_q(a, vcs[2 * p], vcs[2 * p + 1], A64_FP, qbase + 32 * p);
+            if (nvcs & 1)
+                ldr_q(a, vcs[nvcs - 1], A64_FP, qbase + 32 * (nvcs / 2));
+        }
+        a64_ldp64(a, A64_FP, A64_LR, A64_SP, save_total, A64_PAIR_POST);
+        a64_ret(a, A64_LR);
     }
+
+    /* Post-emission GCC -O1 machine-code passes on this function's A64 stream:
+     *   1. -fcprop-registers (basic-block GP & FP copy propagation)
+     *   2. -fcompare-elim    (upgrade ADD/SUB/AND to ADDS/SUBS/ANDS, drop CMP #0)
+     *   3. -fauto-inc-dec    (pre/post-indexed load/store folding) */
+    #define A64_RUN_POST_PASS(PASS_FN) do { \
+        if (a->code.len > fn_code_start) { \
+            uint32_t fn_code_end = (uint32_t)a->code.len; \
+            size_t nwords = (fn_code_end - fn_code_start) / 4u; \
+            size_t ngf = c->ngfix - c->fn_gfix_start; \
+            size_t nxc = c->nxcall - fn_xcall_start; \
+            size_t npinned = ngf * 2u + nxc; \
+            uint32_t *pinned = npinned ? xmalloc(npinned * sizeof(uint32_t)) : NULL; \
+            size_t pi = 0; \
+            for (size_t k = c->fn_gfix_start; k < c->ngfix; k++) { \
+                pinned[pi++] = c->gfix[k].at; \
+                pinned[pi++] = c->gfix[k].at + 4u; \
+            } \
+            for (size_t k = fn_xcall_start; k < c->nxcall; k++) \
+                pinned[pi++] = c->xcall[k].at; \
+            uint32_t *remap = xmalloc((nwords + 1) * sizeof(uint32_t)); \
+            int nchg = (PASS_FN)(a, fn_code_start, fn_code_end, \
+                                 pinned, pi, remap); \
+            if (nchg > 0 && a->code.len != fn_code_end) { \
+                for (size_t k = c->fn_gfix_start; k < c->ngfix; k++) { \
+                    if (c->gfix[k].at >= fn_code_start && c->gfix[k].at < fn_code_end) \
+                        c->gfix[k].at = remap[(c->gfix[k].at - fn_code_start) / 4u]; \
+                } \
+                for (size_t k = fn_xcall_start; k < c->nxcall; k++) { \
+                    if (c->xcall[k].at >= fn_code_start && c->xcall[k].at < fn_code_end) \
+                        c->xcall[k].at = remap[(c->xcall[k].at - fn_code_start) / 4u]; \
+                } \
+                if (dbg_prologue_end >= fn_code_start && dbg_prologue_end <= fn_code_end) \
+                    dbg_prologue_end = remap[(dbg_prologue_end - fn_code_start) / 4u]; \
+                for (size_t k = 0; k < num_dbg_obs; k++) { \
+                    if (dbg_obs[k].pc >= fn_code_start && dbg_obs[k].pc <= fn_code_end) \
+                        dbg_obs[k].pc = remap[(dbg_obs[k].pc - fn_code_start) / 4u]; \
+                } \
+                if (c->out) { \
+                    for (size_t k = fn_dbg_lines_start; k < c->out->num_dbg_lines; k++) { \
+                        size_t pc = c->out->dbg_lines[k].pc_off; \
+                        if (pc >= fn_code_start && pc <= fn_code_end) \
+                            c->out->dbg_lines[k].pc_off = remap[(pc - fn_code_start) / 4u]; \
+                    } \
+                    if (dbg_func_idx >= 0 && (size_t)dbg_func_idx < c->out->num_dbg_funcs) { \
+                        DebugFunc *df = &c->out->dbg_funcs[dbg_func_idx]; \
+                        if (df->after_push_rbp_pc >= fn_code_start && \
+                            df->after_push_rbp_pc <= fn_code_end) \
+                            df->after_push_rbp_pc = remap[(df->after_push_rbp_pc - fn_code_start) / 4u]; \
+                        if (df->after_mov_rbp_pc >= fn_code_start && \
+                            df->after_mov_rbp_pc <= fn_code_end) \
+                            df->after_mov_rbp_pc = remap[(df->after_mov_rbp_pc - fn_code_start) / 4u]; \
+                        for (size_t k = 0; k < df->num_call_sites; k++) { \
+                            size_t cpc = df->call_sites[k].call_pc; \
+                            size_t rpc = df->call_sites[k].return_pc; \
+                            if (cpc >= fn_code_start && cpc <= fn_code_end) \
+                                df->call_sites[k].call_pc = remap[(cpc - fn_code_start) / 4u]; \
+                            if (rpc >= fn_code_start && rpc <= fn_code_end) \
+                                df->call_sites[k].return_pc = remap[(rpc - fn_code_start) / 4u]; \
+                        } \
+                    } \
+                } \
+            } \
+            free(remap); \
+            free(pinned); \
+        } \
+    } while (0)
+
+    if (opt_cprop_registers_enabled())
+        A64_RUN_POST_PASS(a64_cprop_registers);
+    if (opt_compare_elim_enabled())
+        A64_RUN_POST_PASS(a64_compare_elim);
+    if (codegen_auto_inc_dec_enabled())
+        A64_RUN_POST_PASS(a64_auto_inc_dec);
+    #undef A64_RUN_POST_PASS
 
     if (dbg_func_idx >= 0) {
         size_t end_pc = a->code.len;

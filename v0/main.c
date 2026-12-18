@@ -1405,6 +1405,12 @@ void opt_set_ipa_profile(int mode);
 int opt_ipa_profile_enabled(void);
 void opt_set_shrink_wrap(int mode);
 int opt_shrink_wrap_enabled(void);
+void opt_set_compare_elim(int mode);
+int opt_compare_elim_enabled(void);
+void opt_set_cprop_registers(int mode);
+int opt_cprop_registers_enabled(void);
+void opt_set_omit_frame_pointer(int mode);
+int opt_omit_frame_pointer_enabled(void);
 int ipa_profile_is_cold(const char *name);
 int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
@@ -2319,6 +2325,18 @@ int main(int argc, char **argv) {
             opt_set_shrink_wrap(1);
         } else if (runtime.strcmp(argv[i], "-fno-shrink-wrap") == 0) {
             opt_set_shrink_wrap(0);
+        } else if (runtime.strcmp(argv[i], "-fcompare-elim") == 0) {
+            opt_set_compare_elim(1);
+        } else if (runtime.strcmp(argv[i], "-fno-compare-elim") == 0) {
+            opt_set_compare_elim(0);
+        } else if (runtime.strcmp(argv[i], "-fcprop-registers") == 0) {
+            opt_set_cprop_registers(1);
+        } else if (runtime.strcmp(argv[i], "-fno-cprop-registers") == 0) {
+            opt_set_cprop_registers(0);
+        } else if (runtime.strcmp(argv[i], "-fomit-frame-pointer") == 0) {
+            opt_set_omit_frame_pointer(1);
+        } else if (runtime.strcmp(argv[i], "-fno-omit-frame-pointer") == 0) {
+            opt_set_omit_frame_pointer(0);
         } else if (runtime.strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (runtime.strcmp(argv[i], "-fno-math-errno") == 0) {

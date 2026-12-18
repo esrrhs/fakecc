@@ -930,6 +930,18 @@ int main(int argc, char **argv) {
             opt_set_shrink_wrap(1);
         } else if (strcmp(argv[i], "-fno-shrink-wrap") == 0) {
             opt_set_shrink_wrap(0);
+        } else if (strcmp(argv[i], "-fcompare-elim") == 0) {
+            opt_set_compare_elim(1);
+        } else if (strcmp(argv[i], "-fno-compare-elim") == 0) {
+            opt_set_compare_elim(0);
+        } else if (strcmp(argv[i], "-fcprop-registers") == 0) {
+            opt_set_cprop_registers(1);
+        } else if (strcmp(argv[i], "-fno-cprop-registers") == 0) {
+            opt_set_cprop_registers(0);
+        } else if (strcmp(argv[i], "-fomit-frame-pointer") == 0) {
+            opt_set_omit_frame_pointer(1);
+        } else if (strcmp(argv[i], "-fno-omit-frame-pointer") == 0) {
+            opt_set_omit_frame_pointer(0);
         } else if (strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (strcmp(argv[i], "-fno-math-errno") == 0) {

@@ -3824,7 +3824,12 @@ static void sw_inspect_arm64_fn(const char *src, const char *fn_name,
     for (size_t i = 0; i < nw; i++) {
         uint32_t w;
         memcpy(&w, em.text.data + off + i * 4u, 4);
-        if ((w & 0xffc07fffu) == 0xa9807bfdu) {
+        /* Frame prologue: stp x29, x30, [sp, #-N]! OR sub sp, sp, #imm
+         * OR pre-indexed SP store (folded by -fauto-inc-dec under -fomit-frame-pointer). */
+        if ((w & 0xffc07fffu) == 0xa9807bfdu ||
+            (w & 0xff8003ffu) == 0xd10003ffu ||
+            (w & 0x7fc003e0u) == 0x298003e0u ||
+            (w & 0x3fe00fe0u) == 0x38000fe0u) {
             first_stp = i;
             *found_stp = 1;
             break;
@@ -3875,6 +3880,192 @@ static void test_opt_o1_shrink_wrap_arm64(void) {
     T_ASSERT_EQ_INT(bare_rets, 0);
 }
 
+
+
+/* ================================================================== */
+/* ARM64 -fcompare-elim, -fcprop-registers, -fomit-frame-pointer      */
+/* ================================================================== */
+
+typedef struct {
+    int n_words;
+    int n_adds_subs;
+    int n_ands;
+    int n_cmp_zero;
+    int n_gp_mov;
+    int n_fp_mov;
+    int n_stp_fp_lr;
+    int n_mov_fp_sp;
+    int n_sub_sp;
+    int n_ret;
+} A64FnStats;
+
+static void inspect_arm64_fn_stats(const char *src, const char *fn_name,
+                                   int opt_level, int cmp_elim, int cprop,
+                                   int omit_fp, A64FnStats *st) {
+    memset(st, 0, sizeof(*st));
+    const TargetDesc *saved = target_current();
+    target_set_current(target_arm64_macos());
+    emit_set_object_mode(1);
+    codegen_set_o1_mode(opt_level >= 1 ? 1 : 0);
+    opt_set_compare_elim(cmp_elim);
+    opt_set_cprop_registers(cprop);
+    opt_set_omit_frame_pointer(omit_fp);
+
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<arm64_o1_passes>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+
+    EmitModule em;
+    emit_module_init(&em);
+    codegen(&ir, &em, 0);
+
+    int sym_i = emit_module_find_symbol(&em, fn_name);
+    T_ASSERT(sym_i >= 0);
+    size_t off = em.syms[sym_i].value;
+    size_t sz = em.syms[sym_i].size;
+    T_ASSERT(sz >= 4 && (sz & 3u) == 0 && off + sz <= em.text.len);
+    size_t nw = sz / 4u;
+    st->n_words = (int)nw;
+
+    for (size_t i = 0; i < nw; i++) {
+        uint32_t w;
+        memcpy(&w, em.text.data + off + i * 4u, 4);
+        if ((w & 0x7FFFFC1Fu) == 0x7100001Fu) st->n_cmp_zero++;
+        else if (((w & 0x3F800000u) == 0x31000000u ||
+                  (w & 0x3F200000u) == 0x2B000000u) && (w & 31u) < 31u)
+            st->n_adds_subs++;
+        else if (((w & 0x7F800000u) == 0x72000000u ||
+                  (w & 0x7F200000u) == 0x6A000000u) && (w & 31u) < 31u)
+            st->n_ands++;
+        if ((w & 0x7FE0FFE0u) == 0x2A0003E0u && (w & 31u) < 31u && ((w >> 16) & 31u) < 31u)
+            st->n_gp_mov++;
+        if ((w & 0xFFFFFC00u) == 0x1E204000u || (w & 0xFFFFFC00u) == 0x1E604000u)
+            st->n_fp_mov++;
+        if ((w & 0xFFC07FFFu) == 0xA9807BFDu) st->n_stp_fp_lr++;
+        if (w == 0x910003FDu) st->n_mov_fp_sp++;
+        if ((w & 0xFF8003FFu) == 0xD10003FFu) st->n_sub_sp++;
+        if (w == 0xD65F03C0u) st->n_ret++;
+    }
+
+    emit_module_free(&em);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    opt_set_compare_elim(-1);
+    opt_set_cprop_registers(-1);
+    opt_set_omit_frame_pointer(-1);
+    codegen_set_o1_mode(0);
+    emit_set_object_mode(0);
+    target_set_current(saved);
+}
+
+static void test_opt_o1_compare_elim_arm64(void) {
+    const char *src =
+        "package main;\n"
+        "int add_neg(int a, int b) {\n"
+        "    int c = a + b;\n"
+        "    if (c < 0) return 1;\n"
+        "    return c;\n"
+        "}\n"
+        "int and_nz(int a, int b) {\n"
+        "    int c = a & b;\n"
+        "    if (c != 0) return c;\n"
+        "    return 42;\n"
+        "}\n"
+        "int add_le_safe(int a, int b) {\n"
+        "    int c = a + b;\n"
+        "    if (c <= 0) return 1;\n"
+        "    return c;\n"
+        "}\n";
+
+    A64FnStats on, off;
+    inspect_arm64_fn_stats(src, "add_neg", 1, 1, -1, -1, &on);
+    inspect_arm64_fn_stats(src, "add_neg", 1, 0, -1, -1, &off);
+    T_ASSERT(on.n_adds_subs >= 1);
+    T_ASSERT_EQ_INT(on.n_cmp_zero, 0);
+    T_ASSERT_EQ_INT(off.n_adds_subs, 0);
+    T_ASSERT(off.n_cmp_zero >= 1);
+
+    inspect_arm64_fn_stats(src, "and_nz", 1, 1, -1, -1, &on);
+    inspect_arm64_fn_stats(src, "and_nz", 1, 0, -1, -1, &off);
+    T_ASSERT(on.n_ands >= 1);
+    T_ASSERT_EQ_INT(on.n_cmp_zero, 0);
+    T_ASSERT_EQ_INT(off.n_ands, 0);
+
+    /* LE after ADD depends on V==0 -> must NOT eliminate cmp #0 */
+    inspect_arm64_fn_stats(src, "add_le_safe", 1, 1, -1, -1, &on);
+    T_ASSERT_EQ_INT(on.n_adds_subs, 0);
+    T_ASSERT(on.n_cmp_zero >= 1);
+}
+
+static void test_opt_o1_cprop_registers_arm64(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) int sink(int x) { return x + 1; }\n"
+        "int chain(int a, int b) {\n"
+        "    int x = a + b;\n"
+        "    int y = sink(x);\n"
+        "    return x + y;\n"
+        "}\n";
+
+    A64FnStats on, off;
+    inspect_arm64_fn_stats(src, "chain", 1, -1, 1, -1, &on);
+    inspect_arm64_fn_stats(src, "chain", 1, -1, 0, -1, &off);
+    T_ASSERT(on.n_gp_mov <= off.n_gp_mov);
+    T_ASSERT(on.n_words <= off.n_words);
+}
+
+static void test_opt_o1_omit_frame_pointer_arm64(void) {
+    const char *src =
+        "package main;\n"
+        "int leaf_add(int a, int b) { return a + b; }\n"
+        "__attribute__((noinline)) int callee(int x) { return x * 3; }\n"
+        "int nonleaf_sw(int a, int b) {\n"
+        "    if (a <= 0) return b;\n"
+        "    return callee(a) + b;\n"
+        "}\n"
+        "int with_vla(int n) {\n"
+        "    int arr[n];\n"
+        "    arr[0] = n;\n"
+        "    return arr[0];\n"
+        "}\n"
+        "int with_varargs(int n, ...) { return n; }\n";
+
+    A64FnStats on, off;
+    /* Pure leaf: zero prologue/epilogue when omit-fp is on */
+    inspect_arm64_fn_stats(src, "leaf_add", 1, -1, -1, 1, &on);
+    inspect_arm64_fn_stats(src, "leaf_add", 1, -1, -1, 0, &off);
+    T_ASSERT_EQ_INT(on.n_stp_fp_lr, 0);
+    T_ASSERT_EQ_INT(on.n_mov_fp_sp, 0);
+    T_ASSERT_EQ_INT(on.n_sub_sp, 0);
+    T_ASSERT(on.n_words + 4 <= off.n_words);
+    T_ASSERT(off.n_stp_fp_lr >= 1);
+    T_ASSERT(off.n_mov_fp_sp >= 1);
+
+    /* Non-leaf with shrink-wrap: omits x29, still saves LR and early-returns */
+    inspect_arm64_fn_stats(src, "nonleaf_sw", 1, -1, -1, 1, &on);
+    T_ASSERT_EQ_INT(on.n_stp_fp_lr, 0);
+    T_ASSERT_EQ_INT(on.n_mov_fp_sp, 0);
+    T_ASSERT(on.n_ret >= 2);
+
+    /* VLA / dynamic alloca: MUST retain x29 frame pointer */
+    inspect_arm64_fn_stats(src, "with_vla", 1, -1, -1, 1, &on);
+    T_ASSERT(on.n_stp_fp_lr >= 1);
+    T_ASSERT(on.n_mov_fp_sp >= 1);
+
+    /* Variadic function: MUST retain x29 frame pointer */
+    inspect_arm64_fn_stats(src, "with_varargs", 1, -1, -1, 1, &on);
+    T_ASSERT(on.n_stp_fp_lr >= 1);
+    T_ASSERT(on.n_mov_fp_sp >= 1);
+}
 
 int main(void) {
     test_opt_reduces_alloca();
@@ -3937,5 +4128,8 @@ int main(void) {
     test_opt_o1_shrink_wrap_multi_early_chain();
     test_opt_o1_shrink_wrap_loop_hoist();
     test_opt_o1_shrink_wrap_arm64();
+    test_opt_o1_compare_elim_arm64();
+    test_opt_o1_cprop_registers_arm64();
+    test_opt_o1_omit_frame_pointer_arm64();
     return t_finalize();
 }

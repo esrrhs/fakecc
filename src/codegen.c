@@ -419,6 +419,37 @@ int opt_shrink_wrap_enabled(void) {
     return 1;
 }
 
+static int g_opt_compare_elim_override = -1;
+static int g_opt_cprop_registers_override = -1;
+static int g_opt_omit_frame_pointer_override = -1;
+
+void opt_set_compare_elim(int mode) {
+    g_opt_compare_elim_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_compare_elim_enabled(void) {
+    if (g_opt_compare_elim_override >= 0) return g_opt_compare_elim_override;
+    return g_codegen_o1_mode;
+}
+
+void opt_set_cprop_registers(int mode) {
+    g_opt_cprop_registers_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_cprop_registers_enabled(void) {
+    if (g_opt_cprop_registers_override >= 0) return g_opt_cprop_registers_override;
+    return g_codegen_o1_mode;
+}
+
+void opt_set_omit_frame_pointer(int mode) {
+    g_opt_omit_frame_pointer_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_omit_frame_pointer_enabled(void) {
+    if (g_opt_omit_frame_pointer_override >= 0) return g_opt_omit_frame_pointer_override;
+    return g_codegen_o1_mode;
+}
+
 
 static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra);
 
@@ -11379,7 +11410,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             const IRInst *ai = &fn->insts.data[ai2];
             if (ai->op == IR_ALLOCA && ai->imm >= 16) has_align16_alloca = 1;
         }
-        if (g_codegen_o1_mode && !fn->is_naked
+        if (opt_omit_frame_pointer_enabled() && !fn->is_naked
             && !fn->has_dyn_alloca && !fn->is_variadic
             && !fn->needs_apply && !fn->needs_apply_args
             && ld_area == 0 && !has_align16_alloca

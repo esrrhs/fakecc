@@ -103,10 +103,13 @@ void a64_sub_reg(A64Asm *a, int rd, int rn, int rm,
 void a64_neg(A64Asm *a, int rd, int rm, int is64);
 /* Bitmask-immediate logical ops; return -1 if v is not encodable. */
 int  a64_and_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
+int  a64_ands_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
 int  a64_or_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
 int  a64_eor_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
 /* Logical register. */
 void a64_and_reg(A64Asm *a, int rd, int rn, int rm, int is64);
+void a64_ands_reg(A64Asm *a, int rd, int rn, int rm, int is64);
+void a64_tst_reg(A64Asm *a, int rn, int rm, int is64);
 void a64_or_reg(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_eor_reg(A64Asm *a, int rd, int rn, int rm, int is64);
 /* Shift by immediate (UBFM/SBFM aliases). */
@@ -250,5 +253,25 @@ void a64_ldr_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
 int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                      const uint32_t *pinned_offs, size_t npinned,
                      uint32_t *out_remap);
+
+/* Post-emission GCC -fcompare-elim pass on one function's A64 word range.
+ * Upgrades ALU ops (ADD/SUB/AND, 32/64-bit, imm/reg) to flag-setting forms
+ * (ADDS/SUBS/ANDS) when a following same-BB CMP reg, #0 or TST reg, reg has
+ * no intervening NZCV/reg clobbers and all flag consumers are semantically
+ * equivalent (rewriting LT->MI, GE->PL, HI->NE, LS->EQ where exact).
+ * Returns the number of eliminated compares and optionally fills out_remap. */
+int a64_compare_elim(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                     const uint32_t *pinned_offs, size_t npinned,
+                     uint32_t *out_remap);
+
+/* Post-emission GCC -fcprop-registers pass on one function's A64 word range.
+ * Performs basic-block register copy propagation for GP (x0..x30, 32/64-bit)
+ * and FP/SIMD (v0..v31, s/d/q), rewriting source operands to the oldest
+ * equivalent register and deleting redundant self/reverse copies while
+ * invalidating properly at defs, calls, barriers, and BB boundaries.
+ * Returns the number of rewrites + deletions and optionally fills out_remap. */
+int a64_cprop_registers(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                        const uint32_t *pinned_offs, size_t npinned,
+                        uint32_t *out_remap);
 
 #endif /* FAKECC_A64_H */

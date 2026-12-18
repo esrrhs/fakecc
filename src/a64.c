@@ -313,6 +313,12 @@ int a64_and_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64) {
     return ok ? 0 : -1;
 }
 
+int a64_ands_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64) {
+    int ok = 1;
+    logical_imm(a, 3, rd, rn, v, is64, &ok);
+    return ok ? 0 : -1;
+}
+
 int a64_or_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64) {
     int ok = 1;
     logical_imm(a, 1, rd, rn, v, is64, &ok);
@@ -336,6 +342,12 @@ static void logical_reg(A64Asm *a, int opc, int rd, int rn, int rm, int is64) {
 
 void a64_and_reg(A64Asm *a, int rd, int rn, int rm, int is64) {
     logical_reg(a, 0, rd, rn, rm, is64);
+}
+void a64_ands_reg(A64Asm *a, int rd, int rn, int rm, int is64) {
+    logical_reg(a, 3, rd, rn, rm, is64);
+}
+void a64_tst_reg(A64Asm *a, int rn, int rm, int is64) {
+    logical_reg(a, 3, 31, rn, rm, is64);
 }
 void a64_or_reg(A64Asm *a, int rd, int rn, int rm, int is64) {
     logical_reg(a, 1, rd, rn, rm, is64);
@@ -1767,4 +1779,908 @@ int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
     free(pinned);
     free(words);
     return merges;
+}
+
+/* ================================================================== */
+/* Shared post-emission helpers for A64 machine-code passes           */
+/* ================================================================== */
+
+static void a64_init_identity_remap(uint32_t fn_start, uint32_t fn_end,
+                                    uint32_t *out_remap) {
+    if (!out_remap || fn_end < fn_start || ((fn_end - fn_start) & 3u)) return;
+    size_t nw = (fn_end - fn_start) / 4u;
+    for (size_t i = 0; i <= nw; i++)
+        out_remap[i] = fn_start + (uint32_t)(i * 4u);
+}
+
+static void a64_mark_pinned_and_leaders(const A64Asm *a, uint32_t fn_start,
+                                        uint32_t fn_end, const uint32_t *words,
+                                        size_t nwords,
+                                        const uint32_t *pinned_offs,
+                                        size_t npinned, uint8_t *pinned,
+                                        uint8_t *leader) {
+    memset(pinned, 0, nwords);
+    memset(leader, 0, nwords);
+
+    for (size_t i = 0; i < a->nfixups; i++) {
+        uint32_t at = a->fixups[i].at;
+        if (at >= fn_start && at < fn_end) {
+            size_t wi = (at - fn_start) / 4u;
+            pinned[wi] = 1;
+            if (a->fixups[i].kind == A64_FIX_ADRP_ADD && wi + 1 < nwords)
+                pinned[wi + 1] = 1;
+        }
+    }
+    for (size_t i = 0; i < npinned; i++) {
+        uint32_t at = pinned_offs[i];
+        if (at >= fn_start && at < fn_end)
+            pinned[(at - fn_start) / 4u] = 1;
+    }
+
+    leader[0] = 1;
+    for (size_t i = 0; i < a->nlabels; i++) {
+        if (!a->labels[i].bound) continue;
+        uint32_t pos = a->labels[i].pos;
+        if (pos >= fn_start && pos < fn_end)
+            leader[(pos - fn_start) / 4u] = 1;
+    }
+    for (size_t i = 0; i < nwords; i++) {
+        A64InsnInfo inf = a64_decode_info(words[i]);
+        if ((inf.is_branch || inf.is_ret || inf.is_ind_br) && i + 1 < nwords)
+            leader[i + 1] = 1;
+    }
+}
+
+static void a64_compact_words(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                              const uint32_t *words, const uint8_t *deleted,
+                              size_t nwords, uint32_t *out_remap) {
+    uint32_t *remap = out_remap ? out_remap
+                                : xmalloc((nwords + 1) * sizeof(uint32_t));
+    uint32_t out_off = fn_start;
+    for (size_t i = 0; i < nwords; i++) {
+        remap[i] = out_off;
+        if (!deleted[i]) {
+            write_word_at(a, out_off, words[i]);
+            out_off += 4u;
+        }
+    }
+    remap[nwords] = out_off;
+
+    if (out_off < fn_end) {
+        size_t tail = a->code.len - fn_end;
+        if (tail > 0)
+            memmove(a->code.data + out_off, a->code.data + fn_end, tail);
+        a->code.len = out_off + tail;
+
+        uint32_t delta_bytes = fn_end - out_off;
+        for (size_t i = 0; i < a->nlabels; i++) {
+            if (!a->labels[i].bound) continue;
+            uint32_t p = a->labels[i].pos;
+            if (p >= fn_start && p <= fn_end)
+                a->labels[i].pos = remap[(p - fn_start) / 4u];
+            else if (p > fn_end)
+                a->labels[i].pos = p - delta_bytes;
+        }
+        for (size_t i = 0; i < a->nfixups; i++) {
+            uint32_t p = a->fixups[i].at;
+            if (p >= fn_start && p < fn_end)
+                a->fixups[i].at = remap[(p - fn_start) / 4u];
+            else if (p >= fn_end)
+                a->fixups[i].at = p - delta_bytes;
+        }
+    }
+
+    if (!out_remap) free(remap);
+}
+
+/* ================================================================== */
+/* Post-emission GCC -fcompare-elim pass (ARM64)                      */
+/* ================================================================== */
+
+static int a64_insn_reads_nzcv(uint32_t w, int *out_cond, int *out_kind) {
+    /* B.cond: [31:24]=01010100, bit 4=0 */
+    if ((w & 0xFF000010u) == 0x54000000u) {
+        if (out_cond) *out_cond = (int)(w & 15u);
+        if (out_kind) *out_kind = 1; /* B.cond */
+        return 1;
+    }
+    /* CSEL / CSINC / CSINV / CSNEG: [28:21]=11010100, bit 29=0 */
+    if ((w & 0x3FE00800u) == 0x1A800000u) {
+        if (out_cond) *out_cond = (int)((w >> 12) & 15u);
+        if (out_kind) *out_kind = 2; /* CSEL family */
+        return 1;
+    }
+    /* ADC / ADCS / SBC / SBCS */
+    if ((w & 0x1FE0FC00u) == 0x1A000000u) {
+        if (out_kind) *out_kind = 3; /* unsupported consumer */
+        return 1;
+    }
+    /* CCMP / CCMN */
+    if ((w & 0x1FE00410u) == 0x1A400000u) {
+        if (out_kind) *out_kind = 3;
+        return 1;
+    }
+    return 0;
+}
+
+static int a64_insn_writes_nzcv(uint32_t w) {
+    /* ADDS / SUBS (immediate, shifted reg, extended reg): bit 29 == 1 */
+    if ((w & 0x3F800000u) == 0x31000000u) return 1;
+    if ((w & 0x3F000000u) == 0x2B000000u) return 1;
+    /* ANDS (immediate, shifted reg): opc == 3 */
+    if ((w & 0x7F800000u) == 0x72000000u) return 1;
+    if ((w & 0x7F000000u) == 0x6A000000u) return 1;
+    /* ADCS / SBCS */
+    if ((w & 0x3FE0FC00u) == 0x3A000000u) return 1;
+    /* CCMP / CCMN */
+    if ((w & 0x1FE00410u) == 0x1A400000u) return 1;
+    /* FCMP */
+    if ((w & 0x5F203C00u) == 0x1E202000u) return 1;
+    /* BL / BLR */
+    if ((w & 0xFC000000u) == 0x94000000u) return 1;
+    if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) return 1;
+    return 0;
+}
+
+/* Parse CMP Rn, #0 (SUBS ZR, Rn, #0) or TST Rn, Rn (ANDS ZR, Rn, Rn).
+ * Returns 1 if matched, setting *out_rn and *out_is64. */
+static int a64_parse_cmp_zero(uint32_t w, int *out_rn, int *out_is64) {
+    /* SUBS WZR/XZR, Rn, #0, LSL #0 */
+    if ((w & 0x7FFFFC1Fu) == 0x7100001Fu) {
+        int rn = (int)((w >> 5) & 31u);
+        if (rn < 31) {
+            *out_rn = rn;
+            *out_is64 = (int)((w >> 31) & 1u);
+            return 1;
+        }
+    }
+    /* ANDS WZR/XZR, Rn, Rn, LSL #0 */
+    if ((w & 0x7FE0FC1Fu) == 0x6A00001Fu) {
+        int rm = (int)((w >> 16) & 31u);
+        int rn = (int)((w >> 5) & 31u);
+        if (rn == rm && rn < 31) {
+            *out_rn = rn;
+            *out_is64 = (int)((w >> 31) & 1u);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Parse a non-flag-setting ALU producer (ADD/SUB/AND, imm or shifted-reg)
+ * writing rd < 31.  Returns:
+ *   1 = ADD/SUB (ADDS/SUBS sets N, Z, C, V where V may be 1 on signed ovf)
+ *   2 = AND     (ANDS sets N, Z, C=0, V=0)
+ *   0 = not a candidate. */
+static int a64_parse_alu_producer(uint32_t w, int *out_rd, int *out_is64,
+                                  uint32_t *out_flag_word) {
+    int rd = (int)(w & 31u);
+    if (rd >= 31) return 0;
+    int is64 = (int)((w >> 31) & 1u);
+    /* ADD / SUB immediate (S == 0) */
+    if ((w & 0x3F800000u) == 0x11000000u) {
+        *out_rd = rd;
+        *out_is64 = is64;
+        *out_flag_word = w | (1u << 29);
+        return 1;
+    }
+    /* ADD / SUB shifted register (S == 0, bit 21 == 0) */
+    if ((w & 0x3F200000u) == 0x0B000000u) {
+        *out_rd = rd;
+        *out_is64 = is64;
+        *out_flag_word = w | (1u << 29);
+        return 1;
+    }
+    /* AND immediate (opc == 0) */
+    if ((w & 0x7F800000u) == 0x12000000u) {
+        *out_rd = rd;
+        *out_is64 = is64;
+        *out_flag_word = w | (3u << 29);
+        return 2;
+    }
+    /* AND shifted register (opc == 0, N == 0) */
+    if ((w & 0x7F200000u) == 0x0A000000u) {
+        *out_rd = rd;
+        *out_is64 = is64;
+        *out_flag_word = w | (3u << 29);
+        return 2;
+    }
+    return 0;
+}
+
+/* Map a condition code that was valid after 'CMP r, #0' (N=sign, Z=zero,
+ * C=1, V=0) to the exact equivalent condition code after ADDS/SUBS (kind=1)
+ * or ANDS (kind=2).  Returns -1 if no exact single-cond equivalent exists.
+ * Note: this mapping commutes with 'cond ^ 1', so it is exact for both
+ * B.cond / CSEL (direct cond) and CSET (CSINC with inverted cond). */
+static int a64_remap_cond_for_alu(int cond, int alu_kind) {
+    switch (cond) {
+    case A64_EQ: return A64_EQ;
+    case A64_NE: return A64_NE;
+    case A64_MI: return A64_MI;
+    case A64_PL: return A64_PL;
+    case A64_HI: return A64_NE; /* cmp r,#0 has C=1, so HI (C&&!Z) == NE */
+    case A64_LS: return A64_EQ; /* cmp r,#0 has C=1, so LS (!C||Z) == EQ */
+    case A64_LT: return (alu_kind == 1) ? A64_MI : A64_LT;
+    case A64_GE: return (alu_kind == 1) ? A64_PL : A64_GE;
+    case A64_LE: return (alu_kind == 2) ? A64_LE : -1; /* needs V==0 */
+    case A64_GT: return (alu_kind == 2) ? A64_GT : -1; /* needs V==0 */
+    default:     return -1; /* CS/CC/VS/VC/AL: C/V differ */
+    }
+}
+
+static uint32_t a64_rewrite_cond_word(uint32_t w, int kind, int new_cond) {
+    if (kind == 1) /* B.cond */
+        return (w & ~0xFu) | ((uint32_t)new_cond & 0xFu);
+    /* CSEL / CSINC / CSINV / CSNEG */
+    return (w & ~(0xFu << 12)) | (((uint32_t)new_cond & 0xFu) << 12);
+}
+
+int a64_compare_elim(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                     const uint32_t *pinned_offs, size_t npinned,
+                     uint32_t *out_remap) {
+    if (!a || fn_end <= fn_start || ((fn_end - fn_start) & 3u) ||
+        fn_end > a->code.len) {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+        return 0;
+    }
+
+    size_t nwords = (fn_end - fn_start) / 4u;
+    uint32_t *words   = xmalloc(nwords * sizeof(uint32_t));
+    uint8_t  *pinned  = xmalloc(nwords);
+    uint8_t  *deleted = xmalloc(nwords);
+    uint8_t  *leader  = xmalloc(nwords);
+    memcpy(words, a->code.data + fn_start, nwords * 4u);
+    memset(deleted, 0, nwords);
+    a64_mark_pinned_and_leaders(a, fn_start, fn_end, words, nwords,
+                                pinned_offs, npinned, pinned, leader);
+
+    int eliminated = 0;
+    size_t bs = 0;
+    while (bs < nwords) {
+        size_t be = bs + 1;
+        while (be < nwords && !leader[be]) be++;
+
+        for (size_t i = bs; i < be; i++) {
+            if (deleted[i] || pinned[i]) continue;
+            int cmp_rn = -1, cmp_is64 = 0;
+            if (!a64_parse_cmp_zero(words[i], &cmp_rn, &cmp_is64)) continue;
+
+            /* 1. Scan forward in this BB to collect all NZCV consumers. */
+            size_t cons_idx[16];
+            int cons_kind[16];
+            int cons_cond[16];
+            int ncons = 0;
+            int fwd_ok = 1;
+            for (size_t k = i + 1; k < be; k++) {
+                if (deleted[k]) continue;
+                uint32_t wk = words[k];
+                int ccond = 0, ckind = 0;
+                if (a64_insn_reads_nzcv(wk, &ccond, &ckind)) {
+                    if (ckind == 3 || ncons >= 16) { fwd_ok = 0; break; }
+                    cons_idx[ncons] = k;
+                    cons_kind[ncons] = ckind;
+                    cons_cond[ncons] = ccond;
+                    ncons++;
+                }
+                if (a64_insn_writes_nzcv(wk)) break;
+                A64InsnInfo kinf = a64_decode_info(wk);
+                if (kinf.is_barrier) { fwd_ok = 0; break; }
+                if (kinf.is_branch || kinf.is_ret || kinf.is_ind_br) break;
+            }
+            if (!fwd_ok || ncons == 0) continue;
+
+            /* 2. Scan backward in this BB for the defining ALU op of cmp_rn. */
+            uint32_t rmask = 1u << (unsigned)cmp_rn;
+            for (size_t jj = i; jj > bs; jj--) {
+                size_t j = jj - 1;
+                if (deleted[j]) continue;
+                uint32_t wj = words[j];
+
+                int alu_rd = -1, alu_is64 = 0;
+                uint32_t flag_word = 0;
+                int alu_kind = a64_parse_alu_producer(wj, &alu_rd, &alu_is64,
+                                                      &flag_word);
+                if (alu_kind && alu_rd == cmp_rn) {
+                    if (!pinned[j] && alu_is64 == cmp_is64) {
+                        int all_ok = 1;
+                        int new_conds[16];
+                        for (int ci = 0; ci < ncons; ci++) {
+                            int nc = a64_remap_cond_for_alu(cons_cond[ci],
+                                                            alu_kind);
+                            if (nc < 0) { all_ok = 0; break; }
+                            new_conds[ci] = nc;
+                        }
+                        if (all_ok) {
+                            words[j] = flag_word;
+                            for (int ci = 0; ci < ncons; ci++) {
+                                words[cons_idx[ci]] = a64_rewrite_cond_word(
+                                    words[cons_idx[ci]], cons_kind[ci],
+                                    new_conds[ci]);
+                            }
+                            deleted[i] = 1;
+                            eliminated++;
+                        }
+                    }
+                    break;
+                }
+
+                /* Intervening instruction must not touch cmp_rn (def) or NZCV. */
+                if (a64_insn_writes_nzcv(wj) ||
+                    a64_insn_reads_nzcv(wj, NULL, NULL))
+                    break;
+                A64InsnInfo jinf = a64_decode_info(wj);
+                if (jinf.is_barrier || jinf.is_branch || jinf.is_ret ||
+                    jinf.is_ind_br || (jinf.def_gp & rmask))
+                    break;
+            }
+        }
+        bs = be;
+    }
+
+    if (eliminated > 0) {
+        a64_compact_words(a, fn_start, fn_end, words, deleted, nwords,
+                          out_remap);
+    } else {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+    }
+
+    free(leader);
+    free(deleted);
+    free(pinned);
+    free(words);
+    return eliminated;
+}
+
+/* ================================================================== */
+/* Post-emission GCC -fcprop-registers pass (ARM64)                   */
+/* ================================================================== */
+
+typedef struct {
+    int     gp64[31];
+    int     gp32[31];
+    int     gp_age[31];
+    uint8_t gp_zext32[31];
+
+    int     fp32[32];
+    int     fp64[32];
+    int     fp128[32];
+    int     fp_age[32];
+    uint8_t fp_zwidth[32]; /* 32, 64, or 128 */
+
+    int     tick;
+} A64CpropState;
+
+static void a64_cp_reset(A64CpropState *st) {
+    for (int i = 0; i < 31; i++) {
+        st->gp64[i] = i;
+        st->gp32[i] = i;
+        st->gp_age[i] = i;
+        st->gp_zext32[i] = 0;
+    }
+    for (int i = 0; i < 32; i++) {
+        st->fp32[i] = i;
+        st->fp64[i] = i;
+        st->fp128[i] = i;
+        st->fp_age[i] = i;
+        st->fp_zwidth[i] = 128;
+    }
+    st->tick = 64;
+}
+
+static void a64_ring_unlink(int *ring, int n, int r) {
+    if (ring[r] == r) return;
+    int prev = r;
+    for (int k = 0; k < n; k++) {
+        if (ring[prev] == r) {
+            ring[prev] = ring[r];
+            ring[r] = r;
+            return;
+        }
+        prev = ring[prev];
+    }
+    ring[r] = r;
+}
+
+static void a64_ring_join(int *ring, int dst, int src) {
+    if (dst == src) return;
+    ring[dst] = ring[src];
+    ring[src] = dst;
+}
+
+static int a64_ring_contains(const int *ring, int n, int a, int b) {
+    if (a == b) return 1;
+    int cur = ring[a];
+    for (int k = 0; k < n && cur != a; k++) {
+        if (cur == b) return 1;
+        cur = ring[cur];
+    }
+    return 0;
+}
+
+static int a64_ring_oldest(const int *ring, const int *age, int n, int r) {
+    int best = r;
+    int cur = ring[r];
+    for (int k = 0; k < n && cur != r; k++) {
+        if (age[cur] < age[best]) best = cur;
+        cur = ring[cur];
+    }
+    return best;
+}
+
+static void a64_cp_kill_gp(A64CpropState *st, int r, int zext32) {
+    if (r < 0 || r >= 31) return;
+    a64_ring_unlink(st->gp64, 31, r);
+    a64_ring_unlink(st->gp32, 31, r);
+    st->gp_age[r] = ++st->tick;
+    st->gp_zext32[r] = (uint8_t)(zext32 ? 1 : 0);
+}
+
+static void a64_cp_kill_fp(A64CpropState *st, int v, uint8_t zwidth) {
+    if (v < 0 || v >= 32) return;
+    a64_ring_unlink(st->fp32, 32, v);
+    a64_ring_unlink(st->fp64, 32, v);
+    a64_ring_unlink(st->fp128, 32, v);
+    st->fp_age[v] = ++st->tick;
+    st->fp_zwidth[v] = zwidth;
+}
+
+static void a64_cp_kill_all_fp(A64CpropState *st) {
+    for (int v = 0; v < 32; v++) a64_cp_kill_fp(st, v, 128);
+}
+
+static int a64_cp_gp_oldest(const A64CpropState *st, int r, int is64) {
+    if (r < 0 || r >= 31) return r;
+    return a64_ring_oldest(is64 ? st->gp64 : st->gp32, st->gp_age, 31, r);
+}
+
+static int a64_cp_fp_oldest(const A64CpropState *st, int v, int width) {
+    if (v < 0 || v >= 32) return v;
+    const int *ring = (width == 32) ? st->fp32
+                    : (width == 64) ? st->fp64 : st->fp128;
+    return a64_ring_oldest(ring, st->fp_age, 32, v);
+}
+
+/* Parse GP MOV (ORR Rd, ZR, Rm): returns 1 if matched. */
+static int a64_parse_gp_mov(uint32_t w, int *out_rd, int *out_rm,
+                            int *out_is64) {
+    if ((w & 0x7FE0FFE0u) == 0x2A0003E0u) {
+        int rd = (int)(w & 31u);
+        int rm = (int)((w >> 16) & 31u);
+        if (rd < 31 && rm < 31) {
+            *out_rd = rd;
+            *out_rm = rm;
+            *out_is64 = (int)((w >> 31) & 1u);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Parse FP/SIMD register copy:
+ *   FMOV Sd, Sn -> width 32
+ *   FMOV Dd, Dn -> width 64
+ *   MOV Vd.16B, Vn.16B (ORR Vd.16B, Vn.16B, Vn.16B) -> width 128 */
+static int a64_parse_fp_mov(uint32_t w, int *out_vd, int *out_vn,
+                            int *out_width) {
+    if ((w & 0xFFFFFC00u) == 0x1E204000u) {
+        *out_vd = (int)(w & 31u);
+        *out_vn = (int)((w >> 5) & 31u);
+        *out_width = 32;
+        return 1;
+    }
+    if ((w & 0xFFFFFC00u) == 0x1E604000u) {
+        *out_vd = (int)(w & 31u);
+        *out_vn = (int)((w >> 5) & 31u);
+        *out_width = 64;
+        return 1;
+    }
+    if ((w & 0xFFE0FC00u) == 0x4EA01C00u) {
+        int rm = (int)((w >> 16) & 31u);
+        int rn = (int)((w >> 5) & 31u);
+        if (rm == rn) {
+            *out_vd = (int)(w & 31u);
+            *out_vn = rn;
+            *out_width = 128;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int a64_cprop_registers(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                        const uint32_t *pinned_offs, size_t npinned,
+                        uint32_t *out_remap) {
+    if (!a || fn_end <= fn_start || ((fn_end - fn_start) & 3u) ||
+        fn_end > a->code.len) {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+        return 0;
+    }
+
+    size_t nwords = (fn_end - fn_start) / 4u;
+    uint32_t *words   = xmalloc(nwords * sizeof(uint32_t));
+    uint8_t  *pinned  = xmalloc(nwords);
+    uint8_t  *deleted = xmalloc(nwords);
+    uint8_t  *leader  = xmalloc(nwords);
+    memcpy(words, a->code.data + fn_start, nwords * 4u);
+    memset(deleted, 0, nwords);
+    a64_mark_pinned_and_leaders(a, fn_start, fn_end, words, nwords,
+                                pinned_offs, npinned, pinned, leader);
+
+    int changes = 0;
+    int ndel = 0;
+    A64CpropState st;
+
+    size_t bs = 0;
+    while (bs < nwords) {
+        size_t be = bs + 1;
+        while (be < nwords && !leader[be]) be++;
+
+        a64_cp_reset(&st);
+
+        for (size_t i = bs; i < be; i++) {
+            uint32_t w = words[i];
+
+            /* 1. Handle GP MOV copy directly (may delete or rewrite). */
+            int mrd = 0, mrm = 0, mis64 = 0;
+            if (!pinned[i] && a64_parse_gp_mov(w, &mrd, &mrm, &mis64)) {
+                if (mis64) {
+                    if (a64_ring_contains(st.gp64, 31, mrd, mrm)) {
+                        deleted[i] = 1;
+                        ndel++;
+                        changes++;
+                        continue;
+                    }
+                    int best = a64_cp_gp_oldest(&st, mrm, 1);
+                    if (best != mrm) {
+                        w = (w & ~(31u << 16)) | ((uint32_t)best << 16);
+                        words[i] = w;
+                        mrm = best;
+                        changes++;
+                    }
+                    int src_z = st.gp_zext32[mrm];
+                    a64_cp_kill_gp(&st, mrd, src_z);
+                    a64_ring_join(st.gp64, mrd, mrm);
+                    a64_ring_join(st.gp32, mrd, mrm);
+                    continue;
+                } else {
+                    if (st.gp_zext32[mrd] &&
+                        a64_ring_contains(st.gp32, 31, mrd, mrm)) {
+                        deleted[i] = 1;
+                        ndel++;
+                        changes++;
+                        continue;
+                    }
+                    int best = a64_cp_gp_oldest(&st, mrm, 0);
+                    if (best != mrm) {
+                        w = (w & ~(31u << 16)) | ((uint32_t)best << 16);
+                        words[i] = w;
+                        mrm = best;
+                        changes++;
+                    }
+                    int src_z = st.gp_zext32[mrm];
+                    a64_cp_kill_gp(&st, mrd, 1);
+                    a64_ring_join(st.gp32, mrd, mrm);
+                    if (src_z)
+                        a64_ring_join(st.gp64, mrd, mrm);
+                    continue;
+                }
+            }
+
+            /* 2. Handle FP/SIMD MOV copy directly (may delete or rewrite). */
+            int fvd = 0, fvn = 0, fvw = 0;
+            if (!pinned[i] && a64_parse_fp_mov(w, &fvd, &fvn, &fvw)) {
+                int redundant = 0;
+                if (fvw == 32 && st.fp_zwidth[fvd] <= 32 &&
+                    a64_ring_contains(st.fp32, 32, fvd, fvn))
+                    redundant = 1;
+                else if (fvw == 64 && st.fp_zwidth[fvd] <= 64 &&
+                         a64_ring_contains(st.fp64, 32, fvd, fvn))
+                    redundant = 1;
+                else if (fvw == 128 &&
+                         a64_ring_contains(st.fp128, 32, fvd, fvn))
+                    redundant = 1;
+                if (redundant) {
+                    deleted[i] = 1;
+                    ndel++;
+                    changes++;
+                    continue;
+                }
+                int best = a64_cp_fp_oldest(&st, fvn, fvw);
+                if (best != fvn) {
+                    if (fvw == 128)
+                        w = (w & ~((31u << 16) | (31u << 5)))
+                          | ((uint32_t)best << 16) | ((uint32_t)best << 5);
+                    else
+                        w = (w & ~(31u << 5)) | ((uint32_t)best << 5);
+                    words[i] = w;
+                    fvn = best;
+                    changes++;
+                }
+                uint8_t src_zw = st.fp_zwidth[fvn];
+                a64_cp_kill_fp(&st, fvd, (uint8_t)fvw);
+                if (fvw == 32) {
+                    a64_ring_join(st.fp32, fvd, fvn);
+                    if (src_zw <= 32) {
+                        a64_ring_join(st.fp64, fvd, fvn);
+                        a64_ring_join(st.fp128, fvd, fvn);
+                    }
+                } else if (fvw == 64) {
+                    a64_ring_join(st.fp32, fvd, fvn);
+                    a64_ring_join(st.fp64, fvd, fvn);
+                    if (src_zw <= 64)
+                        a64_ring_join(st.fp128, fvd, fvn);
+                } else {
+                    a64_ring_join(st.fp32, fvd, fvn);
+                    a64_ring_join(st.fp64, fvd, fvn);
+                    a64_ring_join(st.fp128, fvd, fvn);
+                    st.fp_zwidth[fvd] = src_zw;
+                }
+                continue;
+            }
+
+            /* 3. Rewrite source operands of non-pinned recognized insns. */
+            if (!pinned[i]) {
+                uint32_t orig_w = w;
+                int sf = (int)((w >> 31) & 1u);
+
+                /* ADD/SUB immediate: rn [9:5] (31 == SP) */
+                if ((w & 0x1F800000u) == 0x11000000u) {
+                    int rn = (int)((w >> 5) & 31u);
+                    if (rn < 31) {
+                        int nr = a64_cp_gp_oldest(&st, rn, sf);
+                        w = (w & ~(31u << 5)) | ((uint32_t)nr << 5);
+                    }
+                }
+                /* ADD/SUB shifted reg, Logical shifted reg, CSEL family,
+                 * Data-processing 2-source (UDIV/SDIV/LSLV/LSRV/ASRV/RORV):
+                 * rn [9:5], rm [20:16] (31 == ZR) */
+                else if ((w & 0x1F200000u) == 0x0B000000u ||
+                         (w & 0x1F000000u) == 0x0A000000u ||
+                         (w & 0x3FE00800u) == 0x1A800000u ||
+                         (w & 0x5FE00000u) == 0x1AC00000u) {
+                    int rn = (int)((w >> 5) & 31u);
+                    int rm = (int)((w >> 16) & 31u);
+                    if (rn < 31) {
+                        int nr = a64_cp_gp_oldest(&st, rn, sf);
+                        w = (w & ~(31u << 5)) | ((uint32_t)nr << 5);
+                    }
+                    if (rm < 31) {
+                        int nr = a64_cp_gp_oldest(&st, rm, sf);
+                        w = (w & ~(31u << 16)) | ((uint32_t)nr << 16);
+                    }
+                }
+                /* Logical immediate, SBFM/UBFM (opc != 1), Data-proc 1-src */
+                else if ((w & 0x1F800000u) == 0x12000000u ||
+                         ((w & 0x1F800000u) == 0x13000000u &&
+                          (((w >> 29) & 3u) != 1u)) ||
+                         (w & 0x5FE00000u) == 0x5AC00000u) {
+                    int rn = (int)((w >> 5) & 31u);
+                    if (rn < 31) {
+                        int nr = a64_cp_gp_oldest(&st, rn, sf);
+                        w = (w & ~(31u << 5)) | ((uint32_t)nr << 5);
+                    }
+                }
+                /* MADD / MSUB / MUL (op31 == 0: all regs have width sf) */
+                else if ((w & 0x7FE00000u) == 0x1B000000u) {
+                    int rn = (int)((w >> 5) & 31u);
+                    int rm = (int)((w >> 16) & 31u);
+                    int ra = (int)((w >> 10) & 31u);
+                    if (rn < 31) {
+                        int nr = a64_cp_gp_oldest(&st, rn, sf);
+                        w = (w & ~(31u << 5)) | ((uint32_t)nr << 5);
+                    }
+                    if (rm < 31) {
+                        int nr = a64_cp_gp_oldest(&st, rm, sf);
+                        w = (w & ~(31u << 16)) | ((uint32_t)nr << 16);
+                    }
+                    if (ra < 31) {
+                        int nr = a64_cp_gp_oldest(&st, ra, sf);
+                        w = (w & ~(31u << 10)) | ((uint32_t)nr << 10);
+                    }
+                }
+                /* Single-reg Load/Store (unsigned imm or unscaled non-wb) */
+                else if ((w & 0x3B000000u) == 0x39000000u ||
+                         ((w & 0x3B200C00u) == 0x38000000u)) {
+                    int size = (int)((w >> 30) & 3u);
+                    int v    = (int)((w >> 26) & 1u);
+                    int opc  = (int)((w >> 22) & 3u);
+                    int rn   = (int)((w >> 5) & 31u);
+                    int rt   = (int)(w & 31u);
+                    if (rn < 31) {
+                        int nr = a64_cp_gp_oldest(&st, rn, 1);
+                        w = (w & ~(31u << 5)) | ((uint32_t)nr << 5);
+                    }
+                    if (!v && opc == 0 && rt < 31) {
+                        int nr = a64_cp_gp_oldest(&st, rt, size == 3);
+                        w = (w & ~31u) | (uint32_t)nr;
+                    } else if (v && opc == 0 && (size == 2 || size == 3)) {
+                        int nr = a64_cp_fp_oldest(&st, rt, size == 3 ? 64 : 32);
+                        w = (w & ~31u) | (uint32_t)nr;
+                    } else if (v && opc == 2 && size == 0) {
+                        int nr = a64_cp_fp_oldest(&st, rt, 128);
+                        w = (w & ~31u) | (uint32_t)nr;
+                    }
+                }
+                /* Pair Load/Store (offset mode only: amode == 2) */
+                else if ((w & 0x3B800000u) == 0x29000000u) {
+                    int opc  = (int)((w >> 30) & 3u);
+                    int v    = (int)((w >> 26) & 1u);
+                    int lbit = (int)((w >> 22) & 1u);
+                    int rn   = (int)((w >> 5) & 31u);
+                    if (rn < 31) {
+                        int nr = a64_cp_gp_oldest(&st, rn, 1);
+                        w = (w & ~(31u << 5)) | ((uint32_t)nr << 5);
+                    }
+                    if (!v && !lbit) {
+                        int rt  = (int)(w & 31u);
+                        int rt2 = (int)((w >> 10) & 31u);
+                        int is64p = (opc == 2);
+                        if (rt < 31) {
+                            int nr = a64_cp_gp_oldest(&st, rt, is64p);
+                            w = (w & ~31u) | (uint32_t)nr;
+                        }
+                        if (rt2 < 31) {
+                            int nr = a64_cp_gp_oldest(&st, rt2, is64p);
+                            w = (w & ~(31u << 10)) | ((uint32_t)nr << 10);
+                        }
+                    }
+                }
+                /* Scalar FP 2-source (FADD/FSUB/FMUL/FDIV) */
+                else if ((w & 0x5F200C00u) == 0x1E200800u) {
+                    int type = (int)((w >> 22) & 3u);
+                    if (type == 0 || type == 1) {
+                        int fw = type ? 64 : 32;
+                        int rn = (int)((w >> 5) & 31u);
+                        int rm = (int)((w >> 16) & 31u);
+                        int nrn = a64_cp_fp_oldest(&st, rn, fw);
+                        int nrm = a64_cp_fp_oldest(&st, rm, fw);
+                        w = (w & ~((31u << 16) | (31u << 5)))
+                          | ((uint32_t)nrm << 16) | ((uint32_t)nrn << 5);
+                    }
+                }
+                /* Scalar FP 1-source (FABS/FNEG/FSQRT/FCVT) */
+                else if ((w & 0x5F207C00u) == 0x1E204000u) {
+                    int type = (int)((w >> 22) & 3u);
+                    if (type == 0 || type == 1) {
+                        int fw = type ? 64 : 32;
+                        int rn = (int)((w >> 5) & 31u);
+                        int nrn = a64_cp_fp_oldest(&st, rn, fw);
+                        w = (w & ~(31u << 5)) | ((uint32_t)nrn << 5);
+                    }
+                }
+                /* Scalar FP compare (FCMP) */
+                else if ((w & 0x5F203C00u) == 0x1E202000u) {
+                    int type = (int)((w >> 22) & 3u);
+                    if (type == 0 || type == 1) {
+                        int fw = type ? 64 : 32;
+                        int rn = (int)((w >> 5) & 31u);
+                        int nrn = a64_cp_fp_oldest(&st, rn, fw);
+                        w = (w & ~(31u << 5)) | ((uint32_t)nrn << 5);
+                        if (((w >> 3) & 1u) == 0) {
+                            int rm = (int)((w >> 16) & 31u);
+                            int nrm = a64_cp_fp_oldest(&st, rm, fw);
+                            w = (w & ~(31u << 16)) | ((uint32_t)nrm << 16);
+                        }
+                    }
+                }
+                /* Scalar FP <-> GP conversion & FMOV */
+                else if ((w & 0x5F20FC00u) == 0x1E200000u) {
+                    int type   = (int)((w >> 22) & 3u);
+                    int opcode = (int)((w >> 16) & 7u);
+                    int rn     = (int)((w >> 5) & 31u);
+                    if (opcode == 2 || opcode == 3 || opcode == 7) {
+                        if (rn < 31) {
+                            int nrn = a64_cp_gp_oldest(&st, rn, sf);
+                            w = (w & ~(31u << 5)) | ((uint32_t)nrn << 5);
+                        }
+                    } else if (type == 0 || type == 1) {
+                        int fw = type ? 64 : 32;
+                        int nrn = a64_cp_fp_oldest(&st, rn, fw);
+                        w = (w & ~(31u << 5)) | ((uint32_t)nrn << 5);
+                    }
+                }
+
+                if (w != orig_w) {
+                    words[i] = w;
+                    changes++;
+                }
+            }
+
+            /* 4. Update equivalence state based on instruction defs / calls / barriers. */
+            if ((w & 0xFC000000u) == 0x94000000u ||
+                (w & 0xFFFFFC1Fu) == 0xD63F0000u) {
+                for (int r = 0; r <= 18; r++) a64_cp_kill_gp(&st, r, 0);
+                a64_cp_kill_gp(&st, 30, 0);
+                a64_cp_kill_all_fp(&st);
+                continue;
+            }
+
+            A64InsnInfo inf = a64_decode_info(w);
+            if (inf.is_barrier) {
+                a64_cp_reset(&st);
+                continue;
+            }
+
+            if (inf.def_gp) {
+                int writes_zext32 = 0;
+                int sf = (int)((w >> 31) & 1u);
+                if (!sf &&
+                    ((w & 0x1F800000u) == 0x11000000u ||
+                     (w & 0x1F000000u) == 0x0B000000u ||
+                     (w & 0x1F800000u) == 0x12800000u ||
+                     (w & 0x1F800000u) == 0x12000000u ||
+                     (w & 0x1F000000u) == 0x0A000000u ||
+                     (w & 0x1F800000u) == 0x13000000u ||
+                     (w & 0x1F800000u) == 0x13800000u ||
+                     (w & 0x1FE00000u) == 0x1A800000u ||
+                     (w & 0x5FE00000u) == 0x1AC00000u ||
+                     (w & 0x5FE00000u) == 0x5AC00000u ||
+                     (w & 0x1F000000u) == 0x1B000000u)) {
+                    writes_zext32 = 1;
+                }
+                for (int r = 0; r < 31; r++) {
+                    if (inf.def_gp & (1u << (unsigned)r))
+                        a64_cp_kill_gp(&st, r, writes_zext32);
+                }
+            }
+
+            /* Kill defined FP registers. */
+            if ((w & 0x3B000000u) == 0x39000000u ||
+                (w & 0x3B200000u) == 0x38000000u ||
+                (w & 0x3B200C00u) == 0x38200800u) {
+                int v = (int)((w >> 26) & 1u);
+                int opc = (int)((w >> 22) & 3u);
+                if (v && (opc == 1 || opc == 3)) {
+                    int size = (int)((w >> 30) & 3u);
+                    uint8_t zw = (opc == 3) ? 128 : (size == 2 ? 32 : size == 3 ? 64 : 128);
+                    a64_cp_kill_fp(&st, (int)(w & 31u), zw);
+                }
+            } else if ((w & 0x3A000000u) == 0x28000000u) {
+                int v = (int)((w >> 26) & 1u);
+                int lbit = (int)((w >> 22) & 1u);
+                if (v && lbit) {
+                    int opc = (int)((w >> 30) & 3u);
+                    uint8_t zw = (opc == 0) ? 32 : (opc == 1) ? 64 : 128;
+                    a64_cp_kill_fp(&st, (int)(w & 31u), zw);
+                    a64_cp_kill_fp(&st, (int)((w >> 10) & 31u), zw);
+                }
+            } else if ((w & 0x5F200C00u) == 0x1E200800u ||
+                       (w & 0x5F207C00u) == 0x1E204000u) {
+                int type = (int)((w >> 22) & 3u);
+                uint8_t zw = (type == 0) ? 32 : (type == 1) ? 64 : 128;
+                a64_cp_kill_fp(&st, (int)(w & 31u), zw);
+            } else if ((w & 0x5F20FC00u) == 0x1E200000u) {
+                int opcode = (int)((w >> 16) & 7u);
+                if (opcode == 2 || opcode == 3 || opcode == 7) {
+                    int type = (int)((w >> 22) & 3u);
+                    uint8_t zw = (type == 0) ? 32 : (type == 1) ? 64 : 128;
+                    a64_cp_kill_fp(&st, (int)(w & 31u), zw);
+                }
+            } else if ((w & 0x5F203C00u) == 0x1E202000u) {
+                /* FCMP: does not define any FP register. */
+            } else if (((w >> 25) & 0xFu) == 0x7u ||
+                       ((w >> 25) & 0xFu) == 0xFu) {
+                a64_cp_kill_all_fp(&st);
+            }
+        }
+        bs = be;
+    }
+
+    if (ndel > 0) {
+        a64_compact_words(a, fn_start, fn_end, words, deleted, nwords,
+                          out_remap);
+    } else if (changes > 0) {
+        for (size_t i = 0; i < nwords; i++)
+            write_word_at(a, fn_start + (uint32_t)(i * 4u), words[i]);
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+    } else {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+    }
+
+    free(leader);
+    free(deleted);
+    free(pinned);
+    free(words);
+    return changes;
 }

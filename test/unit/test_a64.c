@@ -658,6 +658,196 @@ static void test_auto_inc_dec_safety(void) {
     a64_free(&a);
 }
 
+
+static void test_compare_elim(void) {
+    A64Asm a;
+
+    /* 1. 32-bit ADD imm + CMP #0 + B.LT -> ADDS + B.MI (exact even on signed ovf) */
+    a64_init(&a);
+    int L1 = a64_new_label(&a);
+    a64_add_imm12(&a, A64_W0, A64_W1, 5, 0, 0, 0);
+    a64_cmp_imm12(&a, A64_W0, 0, 0, 0);
+    a64_bcond(&a, A64_LT, L1);
+    a64_movz(&a, A64_W0, 1, 0, 0);
+    a64_bind(&a, L1);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    T_ASSERT_EQ_INT(a.code.len, 16);
+    /* word 0: adds w0, w1, #5 (bit 29 set) */
+    T_ASSERT_EQ_INT((word_at(&a, 0) & (1u << 29)) != 0, 1);
+    /* word 1: b.mi (cond == A64_MI == 4) */
+    T_ASSERT_EQ_INT(word_at(&a, 1) & 0xFu, (uint32_t)A64_MI);
+    a64_free(&a);
+
+    /* 2. 64-bit SUB reg + CMP #0 + B.GE -> SUBS + B.PL */
+    a64_init(&a);
+    int L2 = a64_new_label(&a);
+    a64_sub_reg(&a, A64_X0, A64_X1, A64_X2, A64_LSL, 0, 1, 0);
+    a64_cmp_imm12(&a, A64_X0, 0, 0, 1);
+    a64_bcond(&a, A64_GE, L2);
+    a64_movz(&a, A64_X0, 0, 0, 1);
+    a64_bind(&a, L2);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    T_ASSERT_EQ_INT(a.code.len, 16);
+    T_ASSERT_EQ_INT((word_at(&a, 0) & (1u << 29)) != 0, 1);
+    T_ASSERT_EQ_INT(word_at(&a, 1) & 0xFu, (uint32_t)A64_PL);
+    a64_free(&a);
+
+    /* 3. AND reg + TST r, r + B.LE -> ANDS + B.LE (ANDS guarantees V==0) */
+    a64_init(&a);
+    int L3 = a64_new_label(&a);
+    a64_and_reg(&a, A64_X0, A64_X1, A64_X2, 1);
+    a64_tst_reg(&a, A64_X0, A64_X0, 1);
+    a64_bcond(&a, A64_LE, L3);
+    a64_movz(&a, A64_X0, 7, 0, 1);
+    a64_bind(&a, L3);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    T_ASSERT_EQ_INT(a.code.len, 16);
+    T_ASSERT_EQ_INT((word_at(&a, 0) >> 29) & 3u, 3u); /* ANDS */
+    T_ASSERT_EQ_INT(word_at(&a, 1) & 0xFu, (uint32_t)A64_LE);
+    a64_free(&a);
+
+    /* 4. AND imm + CMP #0 + CSET NE -> ANDS imm + CSET NE */
+    a64_init(&a);
+    T_ASSERT_EQ_INT(a64_and_imm(&a, A64_W0, A64_W1, 0xFFu, 0), 0);
+    a64_cmp_imm12(&a, A64_W0, 0, 0, 0);
+    a64_cset(&a, A64_W0, A64_NE, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    T_ASSERT_EQ_INT((word_at(&a, 0) >> 29) & 3u, 3u); /* ANDS imm */
+    a64_free(&a);
+
+    /* 5. ADD + CMP #0 + CSET LT -> ADDS + CSET MI (CSINC cond GE -> PL) */
+    a64_init(&a);
+    a64_add_reg(&a, A64_W0, A64_W1, A64_W2, A64_LSL, 0, 0, 0);
+    a64_cmp_imm12(&a, A64_W0, 0, 0, 0);
+    a64_cset(&a, A64_W0, A64_LT, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    T_ASSERT_EQ_INT((word_at(&a, 1) >> 12) & 0xFu, (uint32_t)A64_PL);
+    a64_free(&a);
+
+    /* 6. SAFETY: ADD + CMP #0 + B.LE MUST NOT eliminate (V may be 1 on ovf) */
+    a64_init(&a);
+    int L6 = a64_new_label(&a);
+    a64_add_reg(&a, A64_W0, A64_W1, A64_W2, A64_LSL, 0, 0, 0);
+    a64_cmp_imm12(&a, A64_W0, 0, 0, 0);
+    a64_bcond(&a, A64_LE, L6);
+    a64_bind(&a, L6);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 7. SAFETY: SUB + CMP #0 + B.CS (unsigned >=) MUST NOT eliminate */
+    a64_init(&a);
+    int L7 = a64_new_label(&a);
+    a64_sub_reg(&a, A64_W0, A64_W1, A64_W2, A64_LSL, 0, 0, 0);
+    a64_cmp_imm12(&a, A64_W0, 0, 0, 0);
+    a64_bcond(&a, A64_CS, L7);
+    a64_bind(&a, L7);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 8. SAFETY: Width mismatch (32-bit ADD + 64-bit CMP) MUST NOT eliminate */
+    a64_init(&a);
+    int L8 = a64_new_label(&a);
+    a64_add_imm12(&a, A64_W0, A64_W1, 1, 0, 0, 0);
+    a64_cmp_imm12(&a, A64_X0, 0, 0, 1);
+    a64_bcond(&a, A64_EQ, L8);
+    a64_bind(&a, L8);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 9. SAFETY: Intervening NZCV clobber MUST NOT eliminate */
+    a64_init(&a);
+    int L9 = a64_new_label(&a);
+    a64_add_imm12(&a, A64_W0, A64_W1, 1, 0, 0, 0);
+    a64_cmp_imm12(&a, A64_W2, 3, 0, 0);
+    a64_cmp_imm12(&a, A64_W0, 0, 0, 0);
+    a64_bcond(&a, A64_EQ, L9);
+    a64_bind(&a, L9);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+}
+
+static void test_cprop_registers(void) {
+    A64Asm a;
+
+    /* 1. GP 64-bit copy chain + reverse copy deletion + operand rewrite */
+    a64_init(&a);
+    a64_mov_reg(&a, A64_X1, A64_X0, 1);
+    a64_mov_reg(&a, A64_X2, A64_X1, 1); /* rewritten to mov x2, x0 */
+    a64_mov_reg(&a, A64_X0, A64_X2, 1); /* redundant reverse copy -> deleted */
+    a64_add_reg(&a, A64_X3, A64_X2, A64_X1, A64_LSL, 0, 1, 0); /* -> add x3, x0, x0 */
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_cprop_registers(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 3);
+    T_ASSERT_EQ_INT(a.code.len, 16);
+    /* word 2: add x3, x0, x0 */
+    T_ASSERT_EQ_INT((word_at(&a, 2) >> 5) & 31u, (uint32_t)A64_X0);
+    T_ASSERT_EQ_INT((word_at(&a, 2) >> 16) & 31u, (uint32_t)A64_X0);
+    a64_free(&a);
+
+    /* 2. Redef of oldest member keeps remaining class members linked */
+    a64_init(&a);
+    a64_mov_reg(&a, A64_X1, A64_X0, 1);
+    a64_mov_reg(&a, A64_X2, A64_X1, 1);
+    a64_movz(&a, A64_X0, 42, 0, 1);     /* kills x0; x1 and x2 still equal! */
+    a64_add_reg(&a, A64_X3, A64_X2, A64_X0, A64_LSL, 0, 1, 0); /* x2 -> x1 */
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_cprop_registers(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 1);
+    T_ASSERT_EQ_INT((word_at(&a, 3) >> 5) & 31u, (uint32_t)A64_X1);
+    T_ASSERT_EQ_INT((word_at(&a, 3) >> 16) & 31u, (uint32_t)A64_X0);
+    a64_free(&a);
+
+    /* 3. BL invalidates caller-saved x0..x18 but preserves callee-saved x19..x28 */
+    a64_init(&a);
+    int Lfn = a64_new_label(&a);
+    a64_mov_reg(&a, A64_X1, A64_X0, 1);
+    a64_mov_reg(&a, A64_X20, A64_X19, 1);
+    a64_bl(&a, Lfn);
+    a64_add_reg(&a, A64_X2, A64_X1, A64_X20, A64_LSL, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    a64_bind(&a, Lfn);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_cprop_registers(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    /* rn stays x1 (caller-saved killed by bl), rm becomes x19 (callee-saved survived) */
+    T_ASSERT_EQ_INT((word_at(&a, 3) >> 5) & 31u, (uint32_t)A64_X1);
+    T_ASSERT_EQ_INT((word_at(&a, 3) >> 16) & 31u, (uint32_t)A64_X19);
+    a64_free(&a);
+
+    /* 4. FP copy propagation & redundant fmov deletion */
+    a64_init(&a);
+    a64_fmov_reg(&a, A64_V1, A64_V0, 1);
+    a64_fmov_reg(&a, A64_V1, A64_V0, 1); /* redundant -> deleted */
+    a64_fadd(&a, A64_V2, A64_V1, A64_V1, 1); /* -> fadd d2, d0, d0 */
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_cprop_registers(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 2);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    T_ASSERT_EQ_INT((word_at(&a, 1) >> 5) & 31u, (uint32_t)A64_V0);
+    T_ASSERT_EQ_INT((word_at(&a, 1) >> 16) & 31u, (uint32_t)A64_V0);
+    a64_free(&a);
+
+    /* 5. SAFETY: 32-bit mov w1, w0 MUST NOT be deleted if x1 not known zext32,
+     *    and MUST NOT rewrite 64-bit use of x1 to x0. */
+    a64_init(&a);
+    a64_mov_reg(&a, A64_W1, A64_W0, 0);
+    a64_add_reg(&a, A64_X2, A64_X1, A64_X1, A64_LSL, 0, 1, 0); /* 64-bit use */
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_cprop_registers(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    T_ASSERT_EQ_INT((word_at(&a, 1) >> 5) & 31u, (uint32_t)A64_X1);
+    a64_free(&a);
+}
+
 int main(void) {
     test_golden_match();
     test_mov_imm64();
@@ -669,5 +859,7 @@ int main(void) {
     test_indexed_encoders();
     test_auto_inc_dec_modes();
     test_auto_inc_dec_safety();
+    test_compare_elim();
+    test_cprop_registers();
     return t_finalize();
 }

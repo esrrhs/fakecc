@@ -143,9 +143,12 @@ void a64_sub_reg(A64Asm *a, int rd, int rn, int rm,
                  int shift, unsigned amt, int is64, int setflags);
 void a64_neg(A64Asm *a, int rd, int rm, int is64);
 int a64_and_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
+int a64_ands_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
 int a64_or_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
 int a64_eor_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
 void a64_and_reg(A64Asm *a, int rd, int rn, int rm, int is64);
+void a64_ands_reg(A64Asm *a, int rd, int rn, int rm, int is64);
+void a64_tst_reg(A64Asm *a, int rn, int rm, int is64);
 void a64_or_reg(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_eor_reg(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_lsl_imm(A64Asm *a, int rd, int rn, unsigned amt, int is64);
@@ -254,6 +257,12 @@ void a64_ldr_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
 int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                      const uint32_t *pinned_offs, size_t npinned,
                      uint32_t *out_remap);
+int a64_compare_elim(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                     const uint32_t *pinned_offs, size_t npinned,
+                     uint32_t *out_remap);
+int a64_cprop_registers(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                        const uint32_t *pinned_offs, size_t npinned,
+                        uint32_t *out_remap);
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;
