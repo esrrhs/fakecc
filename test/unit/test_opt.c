@@ -1826,6 +1826,288 @@ static void test_opt_o1_printf_return_value_conservative_and_flags(void) {
     T_ASSERT_EQ_INT(const_ret, 0);
 }
 
+/* ================================================================ */
+/* -fstdarg-opt (GCC tree-stdarg.cc) unit tests                     */
+/* ================================================================ */
+
+static int text_has_xmm_va_save(const uint8_t *buf, size_t len) {
+    /* Prologue XMM save sequence starts with: test %al, %al (84 C0),
+     * followed by je rel32 (0F 84 xx xx xx xx), followed by movaps (0F 29). */
+    for (size_t i = 0; i + 8 <= len; i++) {
+        if (buf[i] == 0x84 && buf[i + 1] == 0xC0
+            && buf[i + 2] == 0x0F && buf[i + 3] == 0x84) {
+            size_t p = i + 8;
+            if (p < len && (buf[p] & 0xF0) == 0x40) p++;
+            if (p + 2 <= len && buf[p] == 0x0F && buf[p + 1] == 0x29)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static void inspect_stdarg_fn(const char *src, int opt_level, int stdarg_mode,
+                              int *out_done, int *out_gpr, int *out_fpr,
+                              int *out_need_area, int *out_has_xmm_save) {
+    opt_set_stdarg_opt(stdarg_mode);
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<stdarg_opt>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+    T_ASSERT(ir.functions.len >= 1);
+    IRFunction *fn = &ir.functions.data[0];
+
+    if (out_done) *out_done = fn->va_opt_done;
+    if (out_gpr) *out_gpr = fn->va_gpr_needed;
+    if (out_fpr) *out_fpr = fn->va_fpr_needed;
+    if (out_need_area) *out_need_area = fn->va_needs_save_area;
+
+    if (out_has_xmm_save) {
+        EmitModule em;
+        emit_module_init(&em);
+        codegen_set_o1_mode(opt_level >= 1);
+        codegen(&ir, &em, 0);
+        *out_has_xmm_save = text_has_xmm_va_save((const uint8_t *)em.text.data, em.text.len);
+        emit_module_free(&em);
+    }
+
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    opt_set_stdarg_opt(-1);
+}
+
+static void test_opt_o1_stdarg_no_va_start(void) {
+    int done = 0, gpr = -1, fpr = -1, area = -1, xmm = -1;
+    const char *src_none =
+        "package main;\n"
+        "int f(int a, ...) { return a + 1; }\n";
+    inspect_stdarg_fn(src_none, 1, -1, &done, &gpr, &fpr, &area, &xmm);
+    T_ASSERT_EQ_INT(done, 1);
+    T_ASSERT_EQ_INT(gpr, 0);
+    T_ASSERT_EQ_INT(fpr, 0);
+    T_ASSERT_EQ_INT(area, 0);
+    T_ASSERT_EQ_INT(xmm, 0);
+
+    /* Dead va_start eliminated by DCE/CCP should also yield 0/0. */
+    const char *src_dead =
+        "package main;\n"
+        "int f(int a, ...) {\n"
+        "  if (0) {\n"
+        "    va_list ap;\n"
+        "    va_start(ap, a);\n"
+        "    int x = va_arg(ap, int);\n"
+        "    va_end(ap);\n"
+        "    return x;\n"
+        "  }\n"
+        "  return a;\n"
+        "}\n";
+    inspect_stdarg_fn(src_dead, 1, -1, &done, &gpr, &fpr, &area, &xmm);
+    T_ASSERT_EQ_INT(done, 1);
+    T_ASSERT_EQ_INT(gpr, 0);
+    T_ASSERT_EQ_INT(fpr, 0);
+    T_ASSERT_EQ_INT(area, 0);
+    T_ASSERT_EQ_INT(xmm, 0);
+}
+
+static void test_opt_o1_stdarg_gp_and_fp_bounds(void) {
+    int done = 0, gpr = -1, fpr = -1, area = -1, xmm = -1;
+
+    /* Finite GP-only (2 va_args) outside loop -> gpr=2, fpr=0, no XMM save. */
+    const char *src_gp2 =
+        "package main;\n"
+        "long f(int n, ...) {\n"
+        "  va_list ap;\n"
+        "  va_start(ap, n);\n"
+        "  int a = va_arg(ap, int);\n"
+        "  long b = va_arg(ap, long);\n"
+        "  va_end(ap);\n"
+        "  return (long)a + b;\n"
+        "}\n";
+    inspect_stdarg_fn(src_gp2, 1, -1, &done, &gpr, &fpr, &area, &xmm);
+    T_ASSERT_EQ_INT(done, 1);
+    T_ASSERT_EQ_INT(gpr, 2);
+    T_ASSERT_EQ_INT(fpr, 0);
+    T_ASSERT_EQ_INT(area, 1);
+    T_ASSERT_EQ_INT(xmm, 0);
+
+    /* Mutually exclusive branches -> longest path = 1 GP, 0 FP. */
+    const char *src_branch =
+        "package main;\n"
+        "long f(int c, ...) {\n"
+        "  va_list ap;\n"
+        "  va_start(ap, c);\n"
+        "  long r;\n"
+        "  if (c) r = (long)va_arg(ap, int);\n"
+        "  else r = va_arg(ap, long);\n"
+        "  va_end(ap);\n"
+        "  return r;\n"
+        "}\n";
+    inspect_stdarg_fn(src_branch, 1, -1, &done, &gpr, &fpr, &area, &xmm);
+    T_ASSERT_EQ_INT(done, 1);
+    T_ASSERT_EQ_INT(gpr, 1);
+    T_ASSERT_EQ_INT(fpr, 0);
+    T_ASSERT_EQ_INT(area, 1);
+    T_ASSERT_EQ_INT(xmm, 0);
+
+    /* GP-only in loop -> gpr=6, fpr=0, no XMM save. */
+    const char *src_gp_loop =
+        "package main;\n"
+        "int f(int n, ...) {\n"
+        "  va_list ap;\n"
+        "  va_start(ap, n);\n"
+        "  int s = 0;\n"
+        "  for (int i = 0; i < n; i++) s += va_arg(ap, int);\n"
+        "  va_end(ap);\n"
+        "  return s;\n"
+        "}\n";
+    inspect_stdarg_fn(src_gp_loop, 1, -1, &done, &gpr, &fpr, &area, &xmm);
+    T_ASSERT_EQ_INT(done, 1);
+    T_ASSERT_EQ_INT(gpr, 6);
+    T_ASSERT_EQ_INT(fpr, 0);
+    T_ASSERT_EQ_INT(area, 1);
+    T_ASSERT_EQ_INT(xmm, 0);
+
+    /* FP-only (2 doubles) -> gpr=0, fpr=2, XMM save emitted. */
+    const char *src_fp2 =
+        "package main;\n"
+        "double f(int n, ...) {\n"
+        "  va_list ap;\n"
+        "  va_start(ap, n);\n"
+        "  double a = va_arg(ap, double);\n"
+        "  double b = va_arg(ap, double);\n"
+        "  va_end(ap);\n"
+        "  return a + b;\n"
+        "}\n";
+    inspect_stdarg_fn(src_fp2, 1, -1, &done, &gpr, &fpr, &area, &xmm);
+    T_ASSERT_EQ_INT(done, 1);
+    T_ASSERT_EQ_INT(gpr, 0);
+    T_ASSERT_EQ_INT(fpr, 2);
+    T_ASSERT_EQ_INT(area, 1);
+    T_ASSERT_EQ_INT(xmm, 1);
+
+    /* Mixed aggregate { double; long } -> gpr=1, fpr=1. */
+    const char *src_mixed =
+        "package main;\n"
+        "struct Pair { double d; long l; };\n"
+        "long f(int n, ...) {\n"
+        "  va_list ap;\n"
+        "  va_start(ap, n);\n"
+        "  struct Pair p = va_arg(ap, struct Pair);\n"
+        "  va_end(ap);\n"
+        "  return p.l + (long)p.d;\n"
+        "}\n";
+    inspect_stdarg_fn(src_mixed, 1, -1, &done, &gpr, &fpr, &area, &xmm);
+    T_ASSERT_EQ_INT(done, 1);
+    T_ASSERT_EQ_INT(gpr, 1);
+    T_ASSERT_EQ_INT(fpr, 1);
+    T_ASSERT_EQ_INT(area, 1);
+    T_ASSERT_EQ_INT(xmm, 1);
+
+    /* MEMORY-class aggregate (>16B) -> overflow stack only: gpr=0, fpr=0, area=0. */
+    const char *src_big =
+        "package main;\n"
+        "struct Big { long a[4]; };\n"
+        "long f(int n, ...) {\n"
+        "  va_list ap;\n"
+        "  va_start(ap, n);\n"
+        "  struct Big b = va_arg(ap, struct Big);\n"
+        "  va_end(ap);\n"
+        "  return b.a[0] + b.a[3];\n"
+        "}\n";
+    inspect_stdarg_fn(src_big, 1, -1, &done, &gpr, &fpr, &area, &xmm);
+    T_ASSERT_EQ_INT(done, 1);
+    T_ASSERT_EQ_INT(gpr, 0);
+    T_ASSERT_EQ_INT(fpr, 0);
+    T_ASSERT_EQ_INT(area, 0);
+    T_ASSERT_EQ_INT(xmm, 0);
+}
+
+static void test_opt_o1_stdarg_escape_va_copy_and_flags(void) {
+    int done = 0, gpr = -1, fpr = -1, area = -1, xmm = -1;
+
+    /* Non-escaping va_copy + GP va_arg -> gpr=1, fpr=0, no XMM save. */
+    const char *src_copy_ok =
+        "package main;\n"
+        "int f(int n, ...) {\n"
+        "  va_list ap, ap2;\n"
+        "  va_start(ap, n);\n"
+        "  va_copy(ap2, ap);\n"
+        "  int x = va_arg(ap2, int);\n"
+        "  va_end(ap2);\n"
+        "  va_end(ap);\n"
+        "  return x;\n"
+        "}\n";
+    inspect_stdarg_fn(src_copy_ok, 1, -1, &done, &gpr, &fpr, &area, &xmm);
+    T_ASSERT_EQ_INT(done, 1);
+    T_ASSERT_EQ_INT(gpr, 1);
+    T_ASSERT_EQ_INT(fpr, 0);
+    T_ASSERT_EQ_INT(area, 1);
+    T_ASSERT_EQ_INT(xmm, 0);
+
+    /* Direct escape to external function -> conservative full save (6/8). */
+    const char *src_escape =
+        "package main;\n"
+        "int vhelper(const char *fmt, va_list ap);\n"
+        "int f(const char *fmt, ...) {\n"
+        "  va_list ap;\n"
+        "  va_start(ap, fmt);\n"
+        "  int r = vhelper(fmt, ap);\n"
+        "  va_end(ap);\n"
+        "  return r;\n"
+        "}\n";
+    inspect_stdarg_fn(src_escape, 1, -1, &done, &gpr, &fpr, &area, &xmm);
+    T_ASSERT_EQ_INT(done, 1);
+    T_ASSERT_EQ_INT(gpr, 6);
+    T_ASSERT_EQ_INT(fpr, 8);
+    T_ASSERT_EQ_INT(area, 1);
+    T_ASSERT_EQ_INT(xmm, 1);
+
+    /* Escape through va_copy -> conservative full save (6/8). */
+    const char *src_copy_escape =
+        "package main;\n"
+        "int vhelper(const char *fmt, va_list ap);\n"
+        "int f(const char *fmt, ...) {\n"
+        "  va_list ap, ap2;\n"
+        "  va_start(ap, fmt);\n"
+        "  va_copy(ap2, ap);\n"
+        "  int r = vhelper(fmt, ap2);\n"
+        "  va_end(ap2);\n"
+        "  va_end(ap);\n"
+        "  return r;\n"
+        "}\n";
+    inspect_stdarg_fn(src_copy_escape, 1, -1, &done, &gpr, &fpr, &area, &xmm);
+    T_ASSERT_EQ_INT(done, 1);
+    T_ASSERT_EQ_INT(gpr, 6);
+    T_ASSERT_EQ_INT(fpr, 8);
+    T_ASSERT_EQ_INT(area, 1);
+    T_ASSERT_EQ_INT(xmm, 1);
+
+    /* -fno-stdarg-opt disables the pass at -O1 -> unanalyzed, full save. */
+    const char *src_simple =
+        "package main;\n"
+        "int f(int a, ...) { return a; }\n";
+    inspect_stdarg_fn(src_simple, 1, 0, &done, &gpr, &fpr, &area, &xmm);
+    T_ASSERT_EQ_INT(done, 0);
+    T_ASSERT_EQ_INT(gpr, -1);
+    T_ASSERT_EQ_INT(fpr, -1);
+    T_ASSERT_EQ_INT(xmm, 1);
+
+    /* -O0 keeps -fstdarg-opt disabled by default -> unanalyzed, full save. */
+    inspect_stdarg_fn(src_simple, 0, -1, &done, &gpr, &fpr, &area, &xmm);
+    T_ASSERT_EQ_INT(done, 0);
+    T_ASSERT_EQ_INT(gpr, -1);
+    T_ASSERT_EQ_INT(fpr, -1);
+    T_ASSERT_EQ_INT(xmm, 1);
+}
+
 /* ---- main ---- */
 
 int main(void) {
@@ -1862,5 +2144,8 @@ int main(void) {
     test_opt_o1_printf_return_value_snprintf_zero_and_trunc();
     test_opt_o1_printf_return_value_range();
     test_opt_o1_printf_return_value_conservative_and_flags();
+    test_opt_o1_stdarg_no_va_start();
+    test_opt_o1_stdarg_gp_and_fp_bounds();
+    test_opt_o1_stdarg_escape_va_copy_and_flags();
     return t_finalize();
 }

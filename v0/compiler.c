@@ -1168,6 +1168,10 @@ struct IRFunction {
     int ret_is_complex_ld;
     int ret_x87_bytes;
     int is_variadic;
+    int va_opt_done;
+    int va_gpr_needed;
+    int va_fpr_needed;
+    int va_needs_save_area;
     int is_static;
     int is_weak;
     int is_hidden;
@@ -1266,6 +1270,8 @@ int lex(const char *source, const char *filename, TokenArray *out);
 void opt(IRModule *ir, int opt_level, int want_debug);
 void opt_set_printf_return_value(int mode);
 int opt_printf_return_value_enabled(void);
+void opt_set_stdarg_opt(int mode);
+int opt_stdarg_opt_enabled(void);
 struct PkgContext;
 int parse(const TokenArray *tokens, TranslationUnit *tu);
 int parse_in_pkg(const TokenArray *tokens, TranslationUnit *tu,

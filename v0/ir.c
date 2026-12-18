@@ -226,6 +226,10 @@ struct IRFunction {
     int ret_is_complex_ld;
     int ret_x87_bytes;
     int is_variadic;
+    int va_opt_done;
+    int va_gpr_needed;
+    int va_fpr_needed;
+    int va_needs_save_area;
     int is_static;
     int is_weak;
     int is_hidden;
@@ -13099,6 +13103,10 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
         irfn.ret_is_complex_ld = type_is_complex_ldouble(fd->ret_type);
         irfn.ret_x87_bytes = 0;
         irfn.is_variadic = fd->is_variadic;
+        irfn.va_opt_done = 0;
+        irfn.va_gpr_needed = -1;
+        irfn.va_fpr_needed = -1;
+        irfn.va_needs_save_area = fd->is_variadic ? 1 : 0;
         irfn.is_static = fd->is_static;
         irfn.is_weak = fd->is_weak;
         irfn.is_hidden = fd->is_hidden;

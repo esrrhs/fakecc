@@ -894,6 +894,10 @@ int main(int argc, char **argv) {
             opt_set_printf_return_value(1);
         } else if (strcmp(argv[i], "-fno-fprintf-return-value") == 0) {
             opt_set_printf_return_value(0);
+        } else if (strcmp(argv[i], "-fstdarg-opt") == 0) {
+            opt_set_stdarg_opt(1);
+        } else if (strcmp(argv[i], "-fno-stdarg-opt") == 0) {
+            opt_set_stdarg_opt(0);
         } else if (strcmp(argv[i], "-fno-builtin") == 0) {
             g_no_builtin = 1;
         } else if (strncmp(argv[i], "-fno-builtin-", 13) == 0) {

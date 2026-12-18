@@ -21,4 +21,9 @@ void opt(IRModule *ir, int opt_level, int want_debug);
 void opt_set_printf_return_value(int mode);
 int opt_printf_return_value_enabled(void);
 
+/* -fstdarg-opt / -fno-stdarg-opt override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_stdarg_opt(int mode);
+int opt_stdarg_opt_enabled(void);
+
 #endif /* FAKECC_OPT_H */

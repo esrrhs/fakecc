@@ -226,6 +226,10 @@ struct IRFunction {
     int ret_is_complex_ld;
     int ret_x87_bytes;
     int is_variadic;
+    int va_opt_done;
+    int va_gpr_needed;
+    int va_fpr_needed;
+    int va_needs_save_area;
     int is_static;
     int is_weak;
     int is_hidden;
@@ -951,6 +955,8 @@ static inline int ir_op_with_overflow(IROpcode op) {
 void opt(IRModule *ir, int opt_level, int want_debug);
 void opt_set_printf_return_value(int mode);
 int opt_printf_return_value_enabled(void);
+void opt_set_stdarg_opt(int mode);
+int opt_stdarg_opt_enabled(void);
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;
@@ -1497,6 +1503,15 @@ void opt_set_printf_return_value(int mode) {
 int opt_printf_return_value_enabled(void) {
     if (g_opt_printf_return_value_override >= 0)
         return g_opt_printf_return_value_override;
+    return 1;
+}
+static int g_opt_stdarg_opt_override = -1;
+void opt_set_stdarg_opt(int mode) {
+    g_opt_stdarg_opt_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_stdarg_opt_enabled(void) {
+    if (g_opt_stdarg_opt_override >= 0)
+        return g_opt_stdarg_opt_override;
     return 1;
 }
 static void pin_scalar_allocas(IRFunction *fn) {
@@ -15337,6 +15352,499 @@ static int opt_strlen_idiom(IRFunction *fn) {
     }
     return changed;
 }
+static void *stdarg_zalloc(size_t bytes) {
+    void *p = xmalloc(bytes ? bytes : 1);
+    if (bytes) runtime.memset(p, 0, bytes);
+    return p;
+}
+static int stdarg_value_is_ld(const IRFunction *fn, IRValue v) {
+    if (v < 0 || !fn->value_is_float || !fn->value_width
+        || v >= fn->value_meta_cap)
+        return 0;
+    if (fn->value_is_float[v] == 0 || fn->value_is_float[v] == 4)
+        return 0;
+    return fn->value_width[v] == 16;
+}
+static void stdarg_classify_va_arg(const IRFunction *fn, const IRInst *in,
+                                   int is_win, int *out_gp, int *out_fp) {
+    *out_gp = 0;
+    *out_fp = 0;
+    if (is_win) {
+        *out_gp = 1;
+        return;
+    }
+    if (in->dst >= 0 && stdarg_value_is_ld(fn, in->dst)) {
+        return;
+    }
+    if (!in->is_float && in->imm > 0 && in->call_nargs >= 2
+        && in->call_args && in->call_args[1] >= 0) {
+        int nbytes = (int)in->imm;
+        int n8 = (nbytes + 7) / 8;
+        if (n8 < 1) n8 = 1;
+        if (!in->force_stack && (in->float_imm & 0x10)
+            && (nbytes == 32 || nbytes == 64)) {
+            return;
+        }
+        if (!in->force_stack && (in->float_imm & 0x10) && nbytes == 16) {
+            *out_fp = 1;
+            return;
+        }
+        if (!in->force_stack && n8 <= 2) {
+            for (int i = 0; i < n8; i++) {
+                if ((in->float_imm >> i) & 1) (*out_fp)++;
+                else (*out_gp)++;
+            }
+            return;
+        }
+        return;
+    }
+    if (in->is_float)
+        *out_fp = 1;
+    else
+        *out_gp = 1;
+}
+static int stdarg_inst_mentions_va(const IRInst *in, const uint8_t *va_kind,
+                                   int nv) {
+    if (in->op == IR_LABEL || in->op == IR_BR) return 0;
+    if (in->a >= 0 && in->a < nv && va_kind[in->a]) return 1;
+    if (in->op != IR_CBR && in->b >= 0 && in->b < nv && va_kind[in->b]) return 1;
+    if (in->c >= 0 && in->c < nv && va_kind[in->c]) return 1;
+    if (in->d >= 0 && in->d < nv && va_kind[in->d]) return 1;
+    if (opt_op_vec_store(in->op) && in->dst >= 0 && in->dst < nv
+        && va_kind[in->dst])
+        return 1;
+    if (in->call_callee >= 0 && in->call_callee < nv
+        && va_kind[in->call_callee])
+        return 1;
+    if (in->op != IR_BR_TABLE && in->call_args) {
+        for (int k = 0; k < in->call_nargs; k++) {
+            IRValue av = in->call_args[k];
+            if (av >= 0 && av < nv && va_kind[av]) return 1;
+        }
+    }
+    return 0;
+}
+static void opt_stdarg(IRFunction *fn) {
+    if (!opt_stdarg_opt_enabled() || !fn || !fn->is_variadic || fn->is_naked)
+        return;
+    int is_win = (target_current()->os == TOS_WINDOWS);
+    int is_a64 = (target_current()->arch == TARGET_ARCH_ARM64);
+    int max_gp = is_a64 ? 0 : (is_win ? 4 : 6);
+    int max_fp = (is_a64 || is_win) ? 0 : 8;
+    int va_sz = (is_win || is_a64) ? 8 : 24;
+    int has_va_start = 0;
+    int has_fcc_gp = 0, has_fcc_fp = 0, has_fcc_rs = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_CALL || !in->call_name) continue;
+        if (runtime.strcmp(in->call_name, "va_start") == 0) has_va_start = 1;
+        else if (runtime.strcmp(in->call_name, "__fcc_va_gp_base") == 0) has_fcc_gp = 1;
+        else if (runtime.strcmp(in->call_name, "__fcc_va_fp_base") == 0) has_fcc_fp = 1;
+        else if (runtime.strcmp(in->call_name, "__fcc_va_rs_ptr") == 0) has_fcc_rs = 1;
+    }
+    if (!has_va_start && !has_fcc_gp && !has_fcc_fp && !has_fcc_rs) {
+        fn->va_opt_done = 1;
+        fn->va_gpr_needed = 0;
+        fn->va_fpr_needed = 0;
+        fn->va_needs_save_area = 0;
+        return;
+    }
+    if (!has_va_start) {
+        int gpr = (has_fcc_rs || has_fcc_gp) ? max_gp : 0;
+        int fpr = has_fcc_fp ? max_fp : 0;
+        fn->va_opt_done = 1;
+        fn->va_gpr_needed = gpr;
+        fn->va_fpr_needed = fpr;
+        fn->va_needs_save_area = (gpr > 0 || fpr > 0) ? 1 : 0;
+        return;
+    }
+    if (is_a64) {
+        fn->va_opt_done = 1;
+        fn->va_gpr_needed = 0;
+        fn->va_fpr_needed = 0;
+        fn->va_needs_save_area = 0;
+        return;
+    }
+    int nv = fn->next_value_id;
+    if (nv <= 0) {
+        fn->va_opt_done = 1;
+        fn->va_gpr_needed = max_gp;
+        fn->va_fpr_needed = max_fp;
+        fn->va_needs_save_area = 1;
+        return;
+    }
+    uint8_t *is_alloca = stdarg_zalloc(((size_t)nv) * (sizeof(uint8_t)));
+    uint8_t *is_const = stdarg_zalloc(((size_t)nv) * (sizeof(uint8_t)));
+    int64_t *const_val = stdarg_zalloc(((size_t)nv) * (sizeof(int64_t)));
+    int *base_alloca = xmalloc((size_t)nv * sizeof(int));
+    int *base_off = stdarg_zalloc(((size_t)nv) * (sizeof(int)));
+    for (int v = 0; v < nv; v++) base_alloca[v] = -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv)
+            is_alloca[in->dst] = 1;
+    }
+    for (int iter = 0; iter < 32; iter++) {
+        int ch = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_DBG_VALUE || opt_op_vec_store(in->op)) continue;
+            IRValue d = in->dst;
+            if (d < 0 || d >= nv) continue;
+            if (in->op == IR_CONST) {
+                if (is_const[d] == 0) {
+                    is_const[d] = 1; const_val[d] = in->imm; ch = 1;
+                } else if (is_const[d] == 1 && const_val[d] != in->imm) {
+                    is_const[d] = 2; ch = 1;
+                }
+            } else if (in->op == IR_COPY && in->a >= 0 && in->a < nv) {
+                if (is_const[in->a] == 1) {
+                    if (is_const[d] == 0) {
+                        is_const[d] = 1; const_val[d] = const_val[in->a]; ch = 1;
+                    } else if (is_const[d] == 1 && const_val[d] != const_val[in->a]) {
+                        is_const[d] = 2; ch = 1;
+                    }
+                } else if (is_const[in->a] == 2 && is_const[d] != 2) {
+                    is_const[d] = 2; ch = 1;
+                }
+            } else if (is_const[d] != 2) {
+                is_const[d] = 2; ch = 1;
+            }
+            int na = -2, noff = 0;
+            if (in->op == IR_ADDR && in->a >= 0 && in->a < nv && is_alloca[in->a]) {
+                na = in->a; noff = 0;
+            } else if (in->op == IR_COPY && in->a >= 0 && in->a < nv) {
+                na = base_alloca[in->a];
+                noff = base_off[in->a];
+                if (na == -1) continue;
+            } else if (in->op == IR_ADD) {
+                if (in->a >= 0 && in->a < nv && base_alloca[in->a] >= 0
+                    && in->b >= 0 && in->b < nv && is_const[in->b] == 1
+                    && const_val[in->b] >= -4096 && const_val[in->b] <= 4096) {
+                    na = base_alloca[in->a];
+                    noff = base_off[in->a] + (int)const_val[in->b];
+                } else if (in->b >= 0 && in->b < nv && base_alloca[in->b] >= 0
+                           && in->a >= 0 && in->a < nv && is_const[in->a] == 1
+                           && const_val[in->a] >= -4096 && const_val[in->a] <= 4096) {
+                    na = base_alloca[in->b];
+                    noff = base_off[in->b] + (int)const_val[in->a];
+                }
+            }
+            if (na == -2) {
+                if (base_alloca[d] != -2) { base_alloca[d] = -2; ch = 1; }
+            } else if (base_alloca[d] == -1) {
+                base_alloca[d] = na; base_off[d] = noff; ch = 1;
+            } else if (base_alloca[d] >= 0
+                       && (base_alloca[d] != na || base_off[d] != noff)) {
+                base_alloca[d] = -2; ch = 1;
+            }
+        }
+        if (!ch) break;
+    }
+    uint8_t *va_kind = stdarg_zalloc(((size_t)nv) * (sizeof(uint8_t)));
+    int *va_off = stdarg_zalloc(((size_t)nv) * (sizeof(int)));
+    int escaped = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_CALL || !in->call_name
+            || runtime.strcmp(in->call_name, "va_start") != 0)
+            continue;
+        if (in->call_nargs < 1 || !in->call_args) { escaped = 1; break; }
+        IRValue ap = in->call_args[0];
+        if (ap >= 0 && ap < nv && base_alloca[ap] >= 0 && base_off[ap] == 0) {
+            va_kind[base_alloca[ap]] = 1;
+        } else {
+            escaped = 1;
+            break;
+        }
+    }
+    for (int iter = 0; iter < 64 && !escaped; iter++) {
+        int ch = 0;
+        for (size_t i = 0; i < fn->insts.len && !escaped; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_DBG_VALUE || in->op == IR_ALLOCA) continue;
+            if (in->op == IR_ADDR) {
+                if (in->a >= 0 && in->a < nv && va_kind[in->a] == 1) {
+                    if (in->dst >= 0 && in->dst < nv) {
+                        if (va_kind[in->dst] == 0) {
+                            va_kind[in->dst] = 2; va_off[in->dst] = 0; ch = 1;
+                        } else if (va_kind[in->dst] != 2 || va_off[in->dst] != 0) {
+                            escaped = 1;
+                        }
+                    }
+                } else if (in->a >= 0 && in->a < nv && va_kind[in->a] != 0) {
+                    escaped = 1;
+                }
+                continue;
+            }
+            if (in->op == IR_COPY) {
+                int ka = (in->a >= 0 && in->a < nv) ? va_kind[in->a] : 0;
+                if (ka == 0) continue;
+                if (ka == 1) { escaped = 1; continue; }
+                if (in->dst >= 0 && in->dst < nv) {
+                    if (va_kind[in->dst] == 0) {
+                        va_kind[in->dst] = (uint8_t)ka;
+                        va_off[in->dst] = va_off[in->a];
+                        ch = 1;
+                    } else if (va_kind[in->dst] != ka
+                               || va_off[in->dst] != va_off[in->a]) {
+                        escaped = 1;
+                    }
+                }
+                continue;
+            }
+            if (in->op == IR_SELECT) {
+                int kc = (in->c >= 0 && in->c < nv) ? va_kind[in->c] : 0;
+                int ka = (in->a >= 0 && in->a < nv) ? va_kind[in->a] : 0;
+                int kb = (in->b >= 0 && in->b < nv) ? va_kind[in->b] : 0;
+                if (kc != 0) { escaped = 1; continue; }
+                if (ka == 0 && kb == 0) continue;
+                if ((ka == 2 || ka == 0) && (kb == 2 || kb == 0)
+                    && in->dst >= 0 && in->dst < nv) {
+                    if (va_kind[in->dst] == 0) {
+                        va_kind[in->dst] = 2; va_off[in->dst] = 0; ch = 1;
+                    } else if (va_kind[in->dst] != 2 || va_off[in->dst] != 0) {
+                        escaped = 1;
+                    }
+                } else {
+                    escaped = 1;
+                }
+                continue;
+            }
+            if (in->op == IR_ADD) {
+                int ka = (in->a >= 0 && in->a < nv) ? va_kind[in->a] : 0;
+                int kb = (in->b >= 0 && in->b < nv) ? va_kind[in->b] : 0;
+                if (ka == 0 && kb == 0) continue;
+                int64_t off = -1;
+                if (ka == 2 && kb == 0 && in->b >= 0 && in->b < nv
+                    && is_const[in->b] == 1)
+                    off = const_val[in->b];
+                else if (kb == 2 && ka == 0 && in->a >= 0 && in->a < nv
+                         && is_const[in->a] == 1)
+                    off = const_val[in->a];
+                if (off >= 0 && off < va_sz && in->dst >= 0 && in->dst < nv) {
+                    uint8_t nk = (off == 0) ? 2 : 3;
+                    if (va_kind[in->dst] == 0) {
+                        va_kind[in->dst] = nk;
+                        va_off[in->dst] = (int)off;
+                        ch = 1;
+                    } else if (va_kind[in->dst] != nk
+                               || va_off[in->dst] != (int)off) {
+                        escaped = 1;
+                    }
+                } else {
+                    escaped = 1;
+                }
+                continue;
+            }
+            if (in->op == IR_LOAD_PTR) {
+                int ka = (in->a >= 0 && in->a < nv) ? va_kind[in->a] : 0;
+                if (ka == 0) continue;
+                if ((ka == 2 || ka == 3) && in->dst >= 0 && in->dst < nv) {
+                    if (va_kind[in->dst] == 0) {
+                        va_kind[in->dst] = 4;
+                        va_off[in->dst] = va_off[in->a];
+                        ch = 1;
+                    } else if (va_kind[in->dst] != 4
+                               || va_off[in->dst] != va_off[in->a]) {
+                        escaped = 1;
+                    }
+                } else {
+                    escaped = 1;
+                }
+                continue;
+            }
+            if (in->op == IR_STORE_PTR) {
+                int ka = (in->a >= 0 && in->a < nv) ? va_kind[in->a] : 0;
+                int kb = (in->b >= 0 && in->b < nv) ? va_kind[in->b] : 0;
+                if (ka == 0 && kb == 0) continue;
+                if (kb == 4) {
+                    if (in->a >= 0 && in->a < nv && base_alloca[in->a] >= 0
+                        && base_off[in->a] == va_off[in->b]) {
+                        int dslot = base_alloca[in->a];
+                        if (va_kind[dslot] == 0) {
+                            va_kind[dslot] = 1; ch = 1;
+                        } else if (va_kind[dslot] != 1) {
+                            escaped = 1;
+                        }
+                    } else {
+                        escaped = 1;
+                    }
+                } else {
+                    escaped = 1;
+                }
+                continue;
+            }
+            if (in->op == IR_CALL) {
+                int is_va_call = in->call_name
+                    && (runtime.strcmp(in->call_name, "va_start") == 0
+                        || runtime.strcmp(in->call_name, "va_arg") == 0
+                        || runtime.strcmp(in->call_name, "va_end") == 0);
+                if (in->call_callee >= 0 && in->call_callee < nv
+                    && va_kind[in->call_callee]) {
+                    escaped = 1;
+                    continue;
+                }
+                if (in->call_args) {
+                    for (int k = 0; k < in->call_nargs; k++) {
+                        IRValue av = in->call_args[k];
+                        if (av < 0 || av >= nv || !va_kind[av]) continue;
+                        if (is_va_call && k == 0 && va_kind[av] == 2) continue;
+                        escaped = 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (stdarg_inst_mentions_va(in, va_kind, nv))
+                escaped = 1;
+        }
+        if (!ch) break;
+    }
+    if (escaped) {
+        runtime.free(is_alloca); runtime.free(is_const); runtime.free(const_val);
+        runtime.free(base_alloca); runtime.free(base_off); runtime.free(va_kind); runtime.free(va_off);
+        fn->va_opt_done = 1;
+        fn->va_gpr_needed = max_gp;
+        fn->va_fpr_needed = max_fp;
+        fn->va_needs_save_area = (max_gp > 0 || max_fp > 0) ? 1 : 0;
+        return;
+    }
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int nb = (int)cfg.num;
+    int has_nonlocal = fn_has_nonlocal_cf(fn);
+    int *blk_gp = stdarg_zalloc(((size_t)(nb > 0 ? nb : 1)) * (sizeof(int)));
+    int *blk_fp = stdarg_zalloc(((size_t)(nb > 0 ? nb : 1)) * (sizeof(int)));
+    for (int b = 0; b < nb; b++) {
+        for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op != IR_CALL || !in->call_name
+                || runtime.strcmp(in->call_name, "va_arg") != 0)
+                continue;
+            if (in->call_nargs < 1 || !in->call_args) continue;
+            IRValue ap = in->call_args[0];
+            if (ap < 0 || ap >= nv || va_kind[ap] != 2) continue;
+            int g = 0, f = 0;
+            stdarg_classify_va_arg(fn, in, is_win, &g, &f);
+            blk_gp[b] += g;
+            blk_fp[b] += f;
+        }
+    }
+    int *dfn = xmalloc((size_t)(nb > 0 ? nb : 1) * sizeof(int));
+    int *low = xmalloc((size_t)(nb > 0 ? nb : 1) * sizeof(int));
+    int *scc_of = xmalloc((size_t)(nb > 0 ? nb : 1) * sizeof(int));
+    int *scc_size = stdarg_zalloc(((size_t)(nb > 0 ? nb : 1)) * (sizeof(int)));
+    uint8_t *on_stk = stdarg_zalloc(((size_t)(nb > 0 ? nb : 1)) * (sizeof(uint8_t)));
+    int *tarj_stk = xmalloc((size_t)(nb > 0 ? nb : 1) * sizeof(int));
+    int *dfs_blk = xmalloc((size_t)(nb > 0 ? nb : 1) * sizeof(int));
+    size_t *dfs_si = xmalloc((size_t)(nb > 0 ? nb : 1) * sizeof(size_t));
+    for (int b = 0; b < nb; b++) { dfn[b] = -1; low[b] = 0; scc_of[b] = -1; }
+    int timer = 0, tarj_top = 0, num_scc = 0, dfs_top = 0;
+    if (nb > 0) {
+        dfn[0] = low[0] = timer++;
+        tarj_stk[tarj_top++] = 0;
+        on_stk[0] = 1;
+        dfs_blk[dfs_top] = 0;
+        dfs_si[dfs_top] = 0;
+        dfs_top++;
+        while (dfs_top > 0) {
+            int u = dfs_blk[dfs_top - 1];
+            size_t si = dfs_si[dfs_top - 1];
+            if (si < cfg.blocks[u].num_succs) {
+                dfs_si[dfs_top - 1] = si + 1;
+                int v = cfg.blocks[u].succs[si];
+                if (v < 0 || v >= nb) continue;
+                if (dfn[v] < 0) {
+                    dfn[v] = low[v] = timer++;
+                    tarj_stk[tarj_top++] = v;
+                    on_stk[v] = 1;
+                    dfs_blk[dfs_top] = v;
+                    dfs_si[dfs_top] = 0;
+                    dfs_top++;
+                } else if (on_stk[v]) {
+                    if (dfn[v] < low[u]) low[u] = dfn[v];
+                }
+            } else {
+                dfs_top--;
+                if (dfs_top > 0) {
+                    int p = dfs_blk[dfs_top - 1];
+                    if (low[u] < low[p]) low[p] = low[u];
+                }
+                if (low[u] == dfn[u]) {
+                    int sid = num_scc++;
+                    while (tarj_top > 0) {
+                        int w = tarj_stk[--tarj_top];
+                        on_stk[w] = 0;
+                        scc_of[w] = sid;
+                        scc_size[sid]++;
+                        if (w == u) break;
+                    }
+                }
+            }
+        }
+    }
+    int *scc_gp = stdarg_zalloc(((size_t)(num_scc > 0 ? num_scc : 1)) * (sizeof(int)));
+    int *scc_fp = stdarg_zalloc(((size_t)(num_scc > 0 ? num_scc : 1)) * (sizeof(int)));
+    int *scc_head = xmalloc((size_t)(num_scc > 0 ? num_scc : 1) * sizeof(int));
+    int *scc_next = xmalloc((size_t)(nb > 0 ? nb : 1) * sizeof(int));
+    for (int s = 0; s < num_scc; s++) scc_head[s] = -1;
+    int gp_in_loop = 0, fp_in_loop = 0;
+    for (int b = 0; b < nb; b++) {
+        int s = scc_of[b];
+        if (s < 0) continue;
+        scc_next[b] = scc_head[s];
+        scc_head[s] = b;
+        scc_gp[s] += blk_gp[b];
+        scc_fp[s] += blk_fp[b];
+        int cyc = (scc_size[s] > 1) || has_nonlocal;
+        if (!cyc) {
+            for (size_t si = 0; si < cfg.blocks[b].num_succs; si++) {
+                if (cfg.blocks[b].succs[si] == b) { cyc = 1; break; }
+            }
+        }
+        if (cyc) {
+            if (blk_gp[b] > 0) gp_in_loop = 1;
+            if (blk_fp[b] > 0) fp_in_loop = 1;
+        }
+    }
+    int *dp_gp = stdarg_zalloc(((size_t)(num_scc > 0 ? num_scc : 1)) * (sizeof(int)));
+    int *dp_fp = stdarg_zalloc(((size_t)(num_scc > 0 ? num_scc : 1)) * (sizeof(int)));
+    for (int s = 0; s < num_scc; s++) {
+        int best_gp = 0, best_fp = 0;
+        for (int b = scc_head[s]; b >= 0; b = scc_next[b]) {
+            for (size_t si = 0; si < cfg.blocks[b].num_succs; si++) {
+                int nbk = cfg.blocks[b].succs[si];
+                if (nbk < 0 || nbk >= nb) continue;
+                int ts = scc_of[nbk];
+                if (ts >= 0 && ts != s) {
+                    if (dp_gp[ts] > best_gp) best_gp = dp_gp[ts];
+                    if (dp_fp[ts] > best_fp) best_fp = dp_fp[ts];
+                }
+            }
+        }
+        dp_gp[s] = scc_gp[s] + best_gp;
+        dp_fp[s] = scc_fp[s] + best_fp;
+    }
+    int entry_scc = (nb > 0) ? scc_of[0] : -1;
+    int gpr_need = gp_in_loop ? max_gp : (entry_scc >= 0 ? dp_gp[entry_scc] : 0);
+    int fpr_need = fp_in_loop ? max_fp : (entry_scc >= 0 ? dp_fp[entry_scc] : 0);
+    if (gpr_need > max_gp) gpr_need = max_gp;
+    if (fpr_need > max_fp) fpr_need = max_fp;
+    if (gpr_need < 0) gpr_need = 0;
+    if (fpr_need < 0) fpr_need = 0;
+    fn->va_opt_done = 1;
+    fn->va_gpr_needed = gpr_need;
+    fn->va_fpr_needed = fpr_need;
+    fn->va_needs_save_area = (gpr_need > 0 || fpr_need > 0) ? 1 : 0;
+    runtime.free(dp_gp); runtime.free(dp_fp); runtime.free(scc_head); runtime.free(scc_next);
+    runtime.free(scc_gp); runtime.free(scc_fp); runtime.free(dfn); runtime.free(low); runtime.free(scc_of);
+    runtime.free(scc_size); runtime.free(on_stk); runtime.free(tarj_stk); runtime.free(dfs_blk); runtime.free(dfs_si);
+    runtime.free(blk_gp); runtime.free(blk_fp);
+    cfg_free(&cfg);
+    runtime.free(is_alloca); runtime.free(is_const); runtime.free(const_val);
+    runtime.free(base_alloca); runtime.free(base_off); runtime.free(va_kind); runtime.free(va_off);
+}
 static int opt_lower_scalar_va(IRFunction *fn) {
     if (!g_opt_o2_mode || !fn || !fn->is_variadic || fn->insts.len == 0)
         return 0;
@@ -27247,6 +27755,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     }
     opt_remove_unref_static(ir);
     opt_toplevel_reorder(ir);
+    for (size_t i = 0; i < ir->functions.len; i++) {
+        IRFunction *fn = &ir->functions.data[i];
+        if (fn->is_variadic)
+            opt_stdarg(fn);
+    }
     ra_set_module(ir);
     ra_set_reserve_va_scratch(1);
     ra_set_callee_clobbers(((void*)0), ((void*)0), ((void*)0), 0);

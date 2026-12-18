@@ -325,6 +325,14 @@ typedef struct {
     /* Variadic: 1 if the function was defined with a `...` tail.  The prologue
      * emits a register-save area and the va_* builtins read/write it. */
     int   is_variadic;
+    /* -fstdarg-opt (GCC tree-stdarg.cc): when va_opt_done != 0, codegen only
+     * saves up to va_gpr_needed anonymous GP regs and va_fpr_needed anonymous
+     * FP regs, and omits the register-save area when va_needs_save_area == 0.
+     * -1 means unanalyzed / conservative full save. */
+    int   va_opt_done;
+    int   va_gpr_needed;
+    int   va_fpr_needed;
+    int   va_needs_save_area;
     int   is_static;  /* 1 = `static` function — LOCAL linkage */
     int   is_weak;    /* 1 = __attribute__((weak)); a strong def wins at link */
     int   is_hidden;  /* 1 = Mach-O private-external (hidden) */

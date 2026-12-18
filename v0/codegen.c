@@ -499,6 +499,10 @@ struct IRFunction {
     int ret_is_complex_ld;
     int ret_x87_bytes;
     int is_variadic;
+    int va_opt_done;
+    int va_gpr_needed;
+    int va_fpr_needed;
+    int va_needs_save_area;
     int is_static;
     int is_weak;
     int is_hidden;
@@ -10341,8 +10345,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         int apply_args_rsp_off = -1, apply_result_rsp_off = -1, apply_saved_sp_rsp_off = -1;
         int aligned_call_saved_sp_rsp_off = -1;
         int bottom_extra = 0;
-        if (fn->is_variadic && target_current()->os != TOS_WINDOWS)
-            bottom_extra = 176;
+        if (fn->is_variadic && target_current()->os != TOS_WINDOWS) {
+            if (!fn->va_opt_done) {
+                bottom_extra = 176;
+            } else if (!fn->va_needs_save_area
+                       || (fn->va_gpr_needed == 0 && fn->va_fpr_needed == 0)) {
+                bottom_extra = 0;
+            } else if (fn->va_fpr_needed == 0) {
+                bottom_extra = 48;
+            } else {
+                bottom_extra = 176;
+            }
+        }
         if (fn->needs_apply_args) {
             apply_args_rsp_off = bottom_extra;
             bottom_extra += 192;
@@ -13851,28 +13865,47 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         size_t after_sub_rsp_pc = out->text.len;
         if (fn->is_variadic) {
             if (target_current()->os == TOS_WINDOWS) {
-                emit_store_base_off(&out->text, REG_RBP, REG_RCX, 16);
-                emit_store_base_off(&out->text, REG_RBP, REG_RDX, 24);
-                emit_store_base_off(&out->text, REG_RBP, REG_R8, 32);
-                emit_store_base_off(&out->text, REG_RBP, REG_R9, 40);
+                static const int win_va_regs[4] = {
+                    REG_RCX, REG_RDX, REG_R8, REG_R9
+                };
+                int start_slot = fn->va_opt_done ? win_arg_slot : 0;
+                int end_slot = 4;
+                if (fn->va_opt_done) {
+                    int gpr_need = (fn->va_gpr_needed < 0 || fn->va_gpr_needed > 4)
+                                   ? 4 : fn->va_gpr_needed;
+                    end_slot = start_slot + gpr_need;
+                    if (end_slot > 4) end_slot = 4;
+                }
+                for (int ws = start_slot; ws < end_slot; ws++)
+                    emit_store_base_off(&out->text, REG_RBP, win_va_regs[ws], 16 + 8 * ws);
             } else {
                 static const int va_gp_regs[6] = {
                     REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9
                 };
-                for (int vr = gp_reg_idx; vr < 6; vr++)
+                int gp_end = 6;
+                int fp_start = 0;
+                int fp_end = 8;
+                if (fn->va_opt_done) {
+                    int gpr_need = (fn->va_gpr_needed < 0 || fn->va_gpr_needed > 6)
+                                   ? 6 : fn->va_gpr_needed;
+                    int fpr_need = (fn->va_fpr_needed < 0 || fn->va_fpr_needed > 8)
+                                   ? 8 : fn->va_fpr_needed;
+                    gp_end = gp_reg_idx + gpr_need;
+                    if (gp_end > 6) gp_end = 6;
+                    fp_start = xmm_reg_idx;
+                    fp_end = xmm_reg_idx + fpr_need;
+                    if (fp_end > 8) fp_end = 8;
+                }
+                for (int vr = gp_reg_idx; vr < gp_end; vr++)
                     emit_store_rsp_off(&out->text, va_gp_regs[vr], vr * 8);
-                emit_byte(&out->text, 0x84);
-                emit_byte(&out->text, 0xC0);
-                size_t skip_xmm = emit_jcc_rel32(&out->text, 0x84);
-                emit_sse_store_rsp_off(&out->text, 0, 48);
-                emit_sse_store_rsp_off(&out->text, 1, 64);
-                emit_sse_store_rsp_off(&out->text, 2, 80);
-                emit_sse_store_rsp_off(&out->text, 3, 96);
-                emit_sse_store_rsp_off(&out->text, 4, 112);
-                emit_sse_store_rsp_off(&out->text, 5, 128);
-                emit_sse_store_rsp_off(&out->text, 6, 144);
-                emit_sse_store_rsp_off(&out->text, 7, 160);
-                patch_rel32(&out->text, skip_xmm, out->text.len);
+                if (fp_end > fp_start) {
+                    emit_byte(&out->text, 0x84);
+                    emit_byte(&out->text, 0xC0);
+                    size_t skip_xmm = emit_jcc_rel32(&out->text, 0x84);
+                    for (int xr = fp_start; xr < fp_end; xr++)
+                        emit_sse_store_rsp_off(&out->text, xr, 48 + xr * 16);
+                    patch_rel32(&out->text, skip_xmm, out->text.len);
+                }
             }
         }
         if (fn->needs_apply_args)
