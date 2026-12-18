@@ -1041,6 +1041,12 @@ int ipa_profile_is_cold(const char *name);
 int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
 int opt_math_errno(void);
+void opt_set_malloc_dce(int mode);
+int opt_malloc_dce_level(void);
+void opt_set_allocation_dce(int mode);
+int opt_allocation_dce_enabled(void);
+void opt_set_lifetime_dse(int mode);
+int opt_lifetime_dse_level(void);
 void opt_set_freestanding(int on);
 enum TargetArch {
     TARGET_ARCH_UNKNOWN = 0,
@@ -8364,6 +8370,7 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
         if (lv->kind == EX_VAR) {
             const IRSlot *entry = irsymtable_find(st, lv->u.var.name);
             if (!entry) return -1;
+            int lv_vol = lv->type.is_volatile || entry->ty.is_volatile;
             if (entry->is_global) {
                 IRValue addr = emit_gaddr(fn, slot_global_name(entry), e->loc, entry->is_tls);
                 emit_inst_w(fn, IR_STORE_PTR, -1, addr, coerced, 0, lw, lu, e->loc);
@@ -8373,10 +8380,12 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
             } else {
                 emit_inst_w(fn, IR_STORE, -1, entry->slot, coerced, 0, lw, lu, e->loc);
             }
+            mark_last_volatile(fn, lv_vol);
             return coerced;
         } else if (lv->kind == EX_DEREF) {
             IRValue ptr = lower_expr(fn, st, lv->u.deref.operand);
             emit_inst_w(fn, IR_STORE_PTR, -1, ptr, coerced, 0, lw, lu, e->loc);
+            mark_last_volatile(fn, lv->type.is_volatile);
             return coerced;
         } else if (lv->kind == EX_INDEX || lv->kind == EX_MEMBER) {
             IRValue addr = lower_lvalue_addr(fn, st, lv);
@@ -8411,6 +8420,7 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                 && lv->type.kind != TY_STRUCT && lv->type.kind != TY_ARRAY)
                 to_store = emit_bswap_val(fn, coerced, lw, e->loc);
             emit_inst_w(fn, IR_STORE_PTR, -1, addr, to_store, 0, lw, lu, e->loc);
+            mark_last_volatile(fn, lv->type.is_volatile);
             return coerced;
         }
         return coerced;

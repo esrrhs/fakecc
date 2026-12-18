@@ -5616,6 +5616,220 @@ static void test_opt_o1_ipa_modref_indirect_and_extern_negative(void) {
                                   IR_LOAD_PTR, IR_LOAD_PTR), 2);
 }
 
+
+static int count_ir_ops_in_fn(const char *src, int opt_level,
+                              int mdce, int adce, int ldse,
+                              int no_bi, int freestanding,
+                              const char *fn_name, IROpcode op,
+                              const char *call_filter) {
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<opt_mdce_ldse>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+    IRModule ir;
+    ir_module_init(&ir);
+    int saved_no_bi = g_no_builtin;
+    g_no_builtin = no_bi;
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, 0), FAKECC_OK);
+    opt_set_malloc_dce(mdce);
+    opt_set_allocation_dce(adce);
+    opt_set_lifetime_dse(ldse);
+    opt_set_freestanding(freestanding);
+    opt(&ir, opt_level, 0);
+    opt_set_malloc_dce(-1);
+    opt_set_allocation_dce(-1);
+    opt_set_lifetime_dse(-1);
+    opt_set_freestanding(0);
+    g_no_builtin = saved_no_bi;
+    int cnt = 0;
+    for (size_t fi = 0; fi < ir.functions.len; fi++) {
+        IRFunction *f = &ir.functions.data[fi];
+        if (!f->name || strcmp(f->name, fn_name) != 0) continue;
+        for (size_t i = 0; i < f->insts.len; i++) {
+            const IRInst *in = &f->insts.data[i];
+            if (in->op != op) continue;
+            if (call_filter) {
+                if (!in->call_name || strcmp(in->call_name, call_filter) != 0)
+                    continue;
+            }
+            cnt++;
+        }
+        break;
+    }
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    return cnt;
+}
+
+static void test_opt_o1_malloc_dce_and_allocation_dce(void) {
+    const char *src =
+        "package main;\n"
+        "extern void *malloc(unsigned long n);\n"
+        "extern void *calloc(unsigned long nmemb, unsigned long sz);\n"
+        "extern void *realloc(void *p, unsigned long n);\n"
+        "extern void *memset(void *s, int c, unsigned long n);\n"
+        "extern void free(void *p);\n"
+        "void dead_unused_malloc(unsigned long n) {\n"
+        "    (void)malloc(n);\n"
+        "    (void)calloc(n, 4);\n"
+        "    (void)realloc((void *)0, n);\n"
+        "}\n"
+        "void dead_write_and_free(unsigned long n, int v) {\n"
+        "    int *p = (int *)malloc(n);\n"
+        "    memset(p, 0, n);\n"
+        "    p[0] = v;\n"
+        "    p[1] = v + 1;\n"
+        "    free(p);\n"
+        "}\n"
+        "void dead_free_null(void) {\n"
+        "    free((void *)0);\n"
+        "}\n"
+        "void dead_null_guarded_free(unsigned long n) {\n"
+        "    int *p = (int *)malloc(n);\n"
+        "    if (p) {\n"
+        "        *p = 1;\n"
+        "        free(p);\n"
+        "    }\n"
+        "}\n"
+        "int live_null_check_return(unsigned long n) {\n"
+        "    int *p = (int *)malloc(n);\n"
+        "    if (!p) return -1;\n"
+        "    *p = 1;\n"
+        "    free(p);\n"
+        "    return 0;\n"
+        "}\n"
+        "int *live_escape_return(unsigned long n) {\n"
+        "    int *p = (int *)malloc(n);\n"
+        "    return p;\n"
+        "}\n"
+        "int live_loaded_malloc(unsigned long n, int i, int j, int v) {\n"
+        "    int *p = (int *)malloc(n);\n"
+        "    p[i] = v;\n"
+        "    int r = p[j];\n"
+        "    free(p);\n"
+        "    return r;\n"
+        "}\n";
+
+    /* Unused malloc/calloc/realloc(NULL, n): eliminated at -O1, kept at -fno-malloc-dce / -fno-allocation-dce. */
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, -1, 0, 0, "dead_unused_malloc", IR_CALL, NULL), 0);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, 0, -1, -1, 0, 0, "dead_unused_malloc", IR_CALL, NULL), 3);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, 0, -1, 0, 0, "dead_unused_malloc", IR_CALL, NULL), 3);
+
+    /* Write-only + memset + free: eliminated at -O1, kept at -fno-malloc-dce / -fno-builtin / -ffreestanding. */
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, -1, 0, 0, "dead_write_and_free", IR_CALL, NULL), 0);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, -1, 0, 0, "dead_write_and_free", IR_STORE_PTR, NULL), 0);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, 0, -1, -1, 0, 0, "dead_write_and_free", IR_CALL, "malloc"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, -1, 1, 0, "dead_write_and_free", IR_CALL, "malloc"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, -1, 0, 1, "dead_write_and_free", IR_CALL, "malloc"), 1);
+
+    /* free(NULL): eliminated at -O1, kept at -fno-builtin / -ffreestanding. */
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, -1, 0, 0, "dead_free_null", IR_CALL, "free"), 0);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, -1, 1, 0, "dead_free_null", IR_CALL, "free"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, -1, 0, 1, "dead_free_null", IR_CALL, "free"), 1);
+
+    /* if (p) { *p = 1; free(p); }: eliminated at -fmalloc-dce=2 (default), kept at =1 and =0. */
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, 2, -1, -1, 0, 0, "dead_null_guarded_free", IR_CALL, NULL), 0);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, 1, -1, -1, 0, 0, "dead_null_guarded_free", IR_CALL, "malloc"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, 0, -1, -1, 0, 0, "dead_null_guarded_free", IR_CALL, "malloc"), 1);
+
+    /* Negative: observable NULL check return, escape via return, and live load must stay. */
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, 2, -1, -1, 0, 0, "live_null_check_return", IR_CALL, "malloc"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, 2, -1, -1, 0, 0, "live_escape_return", IR_CALL, "malloc"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, 2, -1, -1, 0, 0, "live_loaded_malloc", IR_CALL, "malloc"), 1);
+}
+
+static void test_opt_o1_malloc_dce_same_tu_redef(void) {
+    const char *src =
+        "package main;\n"
+        "int g_alloc_cnt;\n"
+        "__attribute__((noinline)) void *malloc(unsigned long n) {\n"
+        "    g_alloc_cnt += (int)n;\n"
+        "    return (void *)&g_alloc_cnt;\n"
+        "}\n"
+        "__attribute__((noinline)) void free(void *p) {\n"
+        "    if (p) g_alloc_cnt -= 1;\n"
+        "}\n"
+        "void call_custom(unsigned long n) {\n"
+        "    int *p = (int *)malloc(n);\n"
+        "    free(p);\n"
+        "}\n";
+    /* Same-TU user definitions of malloc/free must NOT be eliminated. */
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, 2, 1, 2, 0, 0, "call_custom", IR_CALL, "malloc"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, 2, 1, 2, 0, 0, "call_custom", IR_CALL, "free"), 1);
+}
+
+static void test_opt_o1_lifetime_dse_alloca_free_and_memset(void) {
+    const char *src =
+        "package main;\n"
+        "extern void free(void *p);\n"
+        "extern void *memset(void *s, int c, unsigned long n);\n"
+        "extern void ext_escape(int *p);\n"
+        "int dead_alloca_cross_block(int c, int x, int idx) {\n"
+        "    int buf[4];\n"
+        "    if (c) {\n"
+        "        buf[idx] = x;\n"
+        "        buf[1] = x + 1;\n"
+        "    } else {\n"
+        "        buf[idx] = x + 2;\n"
+        "    }\n"
+        "    return c;\n"
+        "}\n"
+        "int partial_live_alloca(int c, int x) {\n"
+        "    int buf[4];\n"
+        "    if (c) {\n"
+        "        buf[0] = x;\n"
+        "        return 0;\n"
+        "    }\n"
+        "    buf[0] = x + 1;\n"
+        "    buf[1] = x + 2;\n"
+        "    return buf[0];\n"
+        "}\n"
+        "void dead_store_before_free(int *p, int v) {\n"
+        "    p[0] = v;\n"
+        "    p[1] = v + 1;\n"
+        "    free(p);\n"
+        "}\n"
+        "void dead_overwritten_memset(char *p) {\n"
+        "    memset(p, 0, 16);\n"
+        "    memset(p, 1, 32);\n"
+        "}\n"
+        "void live_volatile_before_free(volatile int *p) {\n"
+        "    *p = 42;\n"
+        "    free((void *)p);\n"
+        "}\n"
+        "void live_escaped_alloca(int x) {\n"
+        "    int buf[4];\n"
+        "    ext_escape(buf);\n"
+        "    buf[0] = x;\n"
+        "}\n";
+
+    /* Non-escaping alloca dead across blocks before return: 0 stores under -flifetime-dse, >0 under -fno. */
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, 2, 0, 0, "dead_alloca_cross_block", IR_STORE_PTR, NULL), 0);
+    T_ASSERT(count_ir_ops_in_fn(src, 1, -1, -1, 0, 0, 0, "dead_alloca_cross_block", IR_STORE_PTR, NULL) >= 3);
+
+    /* Partial-path: buf[0]=x in c branch is dead before return 0; buf[0]=x+1 is forwarded/dead too. */
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, 2, 0, 0, "partial_live_alloca", IR_STORE_PTR, NULL), 0);
+
+    /* Dead stores before free(p): 0 stores at -flifetime-dse=2, 2 at =1 or =0 or -fno-builtin. */
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, 2, 0, 0, "dead_store_before_free", IR_STORE_PTR, NULL), 0);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, 1, 0, 0, "dead_store_before_free", IR_STORE_PTR, NULL), 2);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, 0, 0, 0, "dead_store_before_free", IR_STORE_PTR, NULL), 2);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, 2, 1, 0, "dead_store_before_free", IR_STORE_PTR, NULL), 2);
+
+    /* Overwritten memset(p, 0, 16) killed by memset(p, 1, 32): 1 call under -flifetime-dse, 2 under -fno. */
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, 2, 0, 0, "dead_overwritten_memset", IR_CALL, "memset"), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, 0, 0, 0, "dead_overwritten_memset", IR_CALL, "memset"), 2);
+
+    /* Negative: volatile store before free and store to escaped alloca MUST be preserved. */
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, 2, 0, 0, "live_volatile_before_free", IR_STORE_PTR, NULL), 1);
+    T_ASSERT_EQ_INT(count_ir_ops_in_fn(src, 1, -1, -1, 2, 0, 0, "live_escaped_alloca", IR_STORE_PTR, NULL), 1);
+}
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -5703,5 +5917,8 @@ int main(void) {
     test_opt_o1_ipa_modref_store_fwd_and_ptr_inc();
     test_opt_o1_ipa_reference_and_addressable_toggles();
     test_opt_o1_ipa_modref_indirect_and_extern_negative();
+    test_opt_o1_malloc_dce_and_allocation_dce();
+    test_opt_o1_malloc_dce_same_tu_redef();
+    test_opt_o1_lifetime_dse_alloca_free_and_memset();
     return t_finalize();
 }

@@ -1041,6 +1041,12 @@ int ipa_profile_is_cold(const char *name);
 int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
 int opt_math_errno(void);
+void opt_set_malloc_dce(int mode);
+int opt_malloc_dce_level(void);
+void opt_set_allocation_dce(int mode);
+int opt_allocation_dce_enabled(void);
+void opt_set_lifetime_dse(int mode);
+int opt_lifetime_dse_level(void);
 void opt_set_freestanding(int on);
 struct EmitRebase {
     uint64_t slot;
@@ -1677,6 +1683,37 @@ int opt_ivopts_enabled(void) {
     if (g_opt_ivopts_override >= 0)
         return g_opt_ivopts_override;
     return g_opt_level_cur > 0 ? 1 : 0;
+}
+static int g_opt_malloc_dce_override = -1;
+void opt_set_malloc_dce(int mode) {
+    if (mode < 0) g_opt_malloc_dce_override = -1;
+    else if (mode > 2) g_opt_malloc_dce_override = 2;
+    else g_opt_malloc_dce_override = mode;
+}
+int opt_malloc_dce_level(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_malloc_dce_override >= 0) return g_opt_malloc_dce_override;
+    return 2;
+}
+static int g_opt_allocation_dce_override = -1;
+void opt_set_allocation_dce(int mode) {
+    g_opt_allocation_dce_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_allocation_dce_enabled(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_allocation_dce_override >= 0) return g_opt_allocation_dce_override;
+    return 1;
+}
+static int g_opt_lifetime_dse_override = -1;
+void opt_set_lifetime_dse(int mode) {
+    if (mode < 0) g_opt_lifetime_dse_override = -1;
+    else if (mode > 2) g_opt_lifetime_dse_override = 2;
+    else g_opt_lifetime_dse_override = mode;
+}
+int opt_lifetime_dse_level(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_lifetime_dse_override >= 0) return g_opt_lifetime_dse_override;
+    return 2;
 }
 static void pin_scalar_allocas(IRFunction *fn) {
     for (size_t i = 0; i < fn->insts.len; i++) {
@@ -23541,6 +23578,75 @@ static int bcdce_tu_defines(const IRModule *ir, const char *name) {
     }
     return 0;
 }
+static int opt_stdlib_fn_trusted(const char *call_name, const char *base_name) {
+    if (!call_name || !base_name) return 0;
+    int is_bi = (runtime.strncmp(call_name, "__builtin_", 10) == 0);
+    const char *n = is_bi ? call_name + 10 : call_name;
+    if (runtime.strcmp(n, base_name) != 0) return 0;
+    if (!is_bi) {
+        if (g_no_builtin || g_opt_freestanding) return 0;
+        if (ir_builtin_disabled(base_name)) return 0;
+        if (bcdce_tu_defines(g_bcdce_module, base_name)) return 0;
+    }
+    return 1;
+}
+static int opt_is_trusted_alloc(const IRInst *in, const char *is_const,
+                                const int64_t *cval, int nv,
+                                int *is_calloc_out) {
+    if (is_calloc_out) *is_calloc_out = 0;
+    if (!in || in->op != IR_CALL || in->is_volatile || !in->call_name
+        || in->call_callee >= 0)
+        return 0;
+    if (opt_stdlib_fn_trusted(in->call_name, "malloc")
+        && in->call_args && in->call_nargs >= 1)
+        return 1;
+    if (opt_stdlib_fn_trusted(in->call_name, "calloc")
+        && in->call_args && in->call_nargs >= 2) {
+        if (is_calloc_out) *is_calloc_out = 1;
+        return 1;
+    }
+    if (opt_stdlib_fn_trusted(in->call_name, "aligned_alloc")
+        && in->call_args && in->call_nargs >= 2)
+        return 1;
+    if (opt_stdlib_fn_trusted(in->call_name, "valloc")
+        && in->call_args && in->call_nargs >= 1)
+        return 1;
+    if (opt_stdlib_fn_trusted(in->call_name, "realloc")
+        && in->call_args && in->call_nargs >= 2 && is_const && cval) {
+        IRValue p0 = in->call_args[0];
+        if (p0 >= 0 && p0 < nv && is_const[p0] && cval[p0] == 0)
+            return 1;
+    }
+    return 0;
+}
+static int opt_is_trusted_free(const IRInst *in) {
+    if (!in || in->op != IR_CALL || in->is_volatile || !in->call_name
+        || in->call_callee >= 0 || !in->call_args || in->call_nargs < 1)
+        return 0;
+    return opt_stdlib_fn_trusted(in->call_name, "free");
+}
+static int opt_is_trusted_mem_init(const IRInst *in, int *size_arg_out) {
+    if (size_arg_out) *size_arg_out = -1;
+    if (!in || in->op != IR_CALL || in->is_volatile || !in->call_name
+        || in->call_callee >= 0 || !in->call_args)
+        return 0;
+    if (opt_stdlib_fn_trusted(in->call_name, "memset") && in->call_nargs >= 3) {
+        if (size_arg_out) *size_arg_out = 2;
+        return 1;
+    }
+    if (opt_stdlib_fn_trusted(in->call_name, "bzero") && in->call_nargs >= 2) {
+        if (size_arg_out) *size_arg_out = 1;
+        return 1;
+    }
+    return 0;
+}
+static int opt_is_trusted_mem_copy(const IRInst *in) {
+    if (!in || in->op != IR_CALL || in->is_volatile || !in->call_name
+        || in->call_callee >= 0 || !in->call_args || in->call_nargs < 3)
+        return 0;
+    return opt_stdlib_fn_trusted(in->call_name, "memcpy")
+        || opt_stdlib_fn_trusted(in->call_name, "memmove");
+}
 static int bcdce_name_in(char **arr, size_t n, const char *name) {
     for (size_t i = 0; i < n; i++)
         if (arr[i] && runtime.strcmp(arr[i], name) == 0) return 1;
@@ -24670,6 +24776,7 @@ static int md_derived(const IRFunction *fn, const int *udef,
     }
 }
 static int opt_malloc_dce(IRFunction *fn) {
+    if (opt_malloc_dce_level() <= 0) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len < 4
         || fn_has_nonlocal_cf(fn))
         return 0;
@@ -24692,7 +24799,8 @@ static int opt_malloc_dce(IRFunction *fn) {
         for (size_t mi = 0; mi < fn->insts.len && !did; mi++) {
             IRInst *mc = &fn->insts.data[mi];
             if (mc->op != IR_CALL || mc->is_volatile || !mc->call_name
-                || mc->call_callee >= 0 || runtime.strcmp(mc->call_name, "malloc") != 0
+                || mc->call_callee >= 0
+                || !opt_stdlib_fn_trusted(mc->call_name, "malloc")
                 || !mc->call_args || mc->call_nargs < 1
                 || mc->dst < 0 || mc->dst >= nv || def_cnt[mc->dst] != 1
                 || mc->width != 8)
@@ -24714,10 +24822,7 @@ static int opt_malloc_dce(IRFunction *fn) {
                     continue;
                 IRValue ops[4];
                 int nops = 0;
-                int is_free_call = (in->op == IR_CALL && in->call_name
-                                    && in->call_callee < 0
-                                    && runtime.strcmp(in->call_name, "free") == 0
-                                    && in->call_args && in->call_nargs >= 1
+                int is_free_call = (opt_is_trusted_free(in)
                                     && md_derived(fn, udef, def_cnt, nv,
                                                   in->call_args[0], mdst, 4));
                 if (in->op != IR_ADDR && in->a >= 0 && in->a < nv)
@@ -30846,35 +30951,631 @@ static int opt_empty_loop_countdown(IRFunction *fn) {
     domtree_free(&dt); cfg_free(&cfg);
     return changed;
 }
+static int ldse_key_same_base(const MemKey *a, const MemKey *b) {
+    if (a->obj_kind != b->obj_kind) return 0;
+    if (a->idx_v != b->idx_v || a->idx_scale != b->idx_scale) return 0;
+    if (a->obj_kind == 1) {
+        return a->gname && b->gname && runtime.strcmp(a->gname, b->gname) == 0;
+    }
+    return a->base_v >= 0 && a->base_v == b->base_v;
+}
+static int ldse_keys_disjoint(const MemKey *a, int64_t len_a,
+                              const MemKey *b, int64_t len_b,
+                              const char *alloca_escaped,
+                              const int *alloca_id_of_val, int nv) {
+    if (ldse_key_same_base(a, b) && len_a > 0 && len_b > 0) {
+        if (a->off + len_a <= b->off || b->off + len_b <= a->off)
+            return 1;
+        return 0;
+    }
+    if (a->obj_kind == 2 && b->obj_kind == 2
+        && a->base_v >= 0 && b->base_v >= 0 && a->base_v != b->base_v)
+        return 1;
+    if (a->obj_kind == 2 && b->obj_kind != 2
+        && a->base_v >= 0 && a->base_v < nv
+        && alloca_id_of_val && alloca_escaped) {
+        int aid = alloca_id_of_val[a->base_v];
+        if (aid >= 0 && !alloca_escaped[aid]) return 1;
+    }
+    if (b->obj_kind == 2 && a->obj_kind != 2
+        && b->base_v >= 0 && b->base_v < nv
+        && alloca_id_of_val && alloca_escaped) {
+        int aid = alloca_id_of_val[b->base_v];
+        if (aid >= 0 && !alloca_escaped[aid]) return 1;
+    }
+    if (a->obj_kind == 3 && b->obj_kind == 3
+        && a->base_v >= 0 && b->base_v >= 0 && a->base_v != b->base_v)
+        return 1;
+    if ((a->obj_kind == 3 && (b->obj_kind == 1 || b->obj_kind == 2))
+        || (b->obj_kind == 3 && (a->obj_kind == 1 || a->obj_kind == 2)))
+        return 1;
+    if (a->obj_kind == 1 && b->obj_kind == 1
+        && a->gname && b->gname && runtime.strcmp(a->gname, b->gname) != 0
+        && mem_global_distinct_ok(g_bcdce_module, a->gname)
+        && mem_global_distinct_ok(g_bcdce_module, b->gname))
+        return 1;
+    if ((a->obj_kind == 1 && b->obj_kind == 2)
+        || (b->obj_kind == 1 && a->obj_kind == 2))
+        return 1;
+    if (a->obj_kind == 4 && b->obj_kind == 4
+        && a->base_v >= 0 && b->base_v >= 0 && a->base_v != b->base_v)
+        return 1;
+    return 0;
+}
+static int ldse_decompose_write(const IRFunction *fn, const int *udef,
+                                const char *is_const, const int64_t *cval,
+                                int nv, const IRInst *in,
+                                MemKey *mk_out, int64_t *len_out) {
+    if (!in || in->is_volatile) return 0;
+    if (in->op == IR_STORE && in->a >= 0 && in->a < nv && in->width > 0) {
+        runtime.memset(mk_out, 0, sizeof(*mk_out));
+        mk_out->obj_kind = 2;
+        mk_out->base_v = in->a;
+        mk_out->ptr_v = in->a;
+        mk_out->idx_v = -1;
+        *len_out = in->width;
+        return 1;
+    }
+    if (in->op == IR_STORE_PTR && in->a >= 0 && in->a < nv && in->width > 0) {
+        mem_decompose_ptr(fn, udef, is_const, cval, in->a, mk_out);
+        *len_out = in->width;
+        return 1;
+    }
+    int sz_arg = -1;
+    if (opt_is_trusted_mem_init(in, &sz_arg)) {
+        IRValue dv = in->call_args[0];
+        IRValue sv = in->call_args[sz_arg];
+        if (dv >= 0 && dv < nv && sv >= 0 && sv < nv && is_const[sv]
+            && cval[sv] > 0) {
+            mem_decompose_ptr(fn, udef, is_const, cval, dv, mk_out);
+            *len_out = cval[sv];
+            return 1;
+        }
+    }
+    if (opt_is_trusted_mem_copy(in)) {
+        IRValue dv = in->call_args[0];
+        IRValue sv = in->call_args[2];
+        if (dv >= 0 && dv < nv && sv >= 0 && sv < nv && is_const[sv]
+            && cval[sv] > 0) {
+            mem_decompose_ptr(fn, udef, is_const, cval, dv, mk_out);
+            *len_out = cval[sv];
+            return 1;
+        }
+    }
+    return 0;
+}
+static void ldse_mark_val_used(const IRFunction *fn, int nv, char *val_used) {
+    runtime.memset(val_used, 0, (size_t)nv);
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ALLOCA || in->op == IR_LABEL || in->op == IR_BR
+            || in->op == IR_DBG_VALUE)
+            continue;
+        if (in->op == IR_VNARROW) {
+            if (in->dst >= 0 && in->dst < nv) val_used[in->dst] = 1;
+            if (in->a >= 0 && in->a < nv) val_used[in->a] = 1;
+            if (in->b >= 0 && in->b < nv) val_used[in->b] = 1;
+            if (in->c >= 0 && in->c < nv) val_used[in->c] = 1;
+            if (in->d >= 0 && in->d < nv) val_used[in->d] = 1;
+            if (in->call_args)
+                for (int k = 0; k < in->call_nargs; k++)
+                    if (in->call_args[k] >= 0 && in->call_args[k] < nv)
+                        val_used[in->call_args[k]] = 1;
+            continue;
+        }
+        if (in->op >= IR_VADD && in->op <= IR_VBXOR) {
+            if (in->dst >= 0 && in->dst < nv) val_used[in->dst] = 1;
+            if (in->a >= 0 && in->a < nv) val_used[in->a] = 1;
+            if (in->b >= 0 && in->b < nv) val_used[in->b] = 1;
+            continue;
+        }
+        if (in->a >= 0 && in->a < nv) val_used[in->a] = 1;
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+            && in->op != IR_BR_TABLE && in->b >= 0 && in->b < nv)
+            val_used[in->b] = 1;
+        if ((in->op == IR_RETURN || in->op == IR_SELECT)
+            && in->c >= 0 && in->c < nv)
+            val_used[in->c] = 1;
+        if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
+            val_used[in->d] = 1;
+        if (in->op == IR_CALL || in->op == IR_ASM) {
+            if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv)
+                val_used[in->call_callee] = 1;
+            if (in->call_args)
+                for (int k = 0; k < in->call_nargs; k++)
+                    if (in->call_args[k] >= 0 && in->call_args[k] < nv)
+                        val_used[in->call_args[k]] = 1;
+        }
+    }
+}
 static int opt_lifetime_dse(IRFunction *fn) {
+    int lvl = opt_lifetime_dse_level();
+    if (lvl <= 0 || !fn || fn->next_value_id <= 0 || fn->insts.len < 2)
+        return 0;
     int nv = fn->next_value_id;
-    if (nv <= 0 || fn->insts.len < 2) return 0;
     int *udef = xmalloc((size_t)nv * sizeof(int));
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
-    opt_build_def_counts(fn, def_cnt, udef, ((void*)0), ((void*)0));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    char *val_used = xmalloc((size_t)nv);
+    ldse_mark_val_used(fn, nv, val_used);
     char *dead = xmalloc(fn->insts.len);
     runtime.memset(dead, 0, fn->insts.len);
     int changed = 0;
+    int n_allocas = 0;
+    int alloca_bytes_arr[64];
+    char alloca_escaped[64];
+    runtime.memset(alloca_escaped, 0, sizeof(alloca_escaped));
+    int *alloca_id_of_val = xmalloc((size_t)nv * sizeof(int));
+    int *alloca_owner = xmalloc((size_t)nv * sizeof(int));
+    for (int v = 0; v < nv; v++) {
+        alloca_id_of_val[v] = -1;
+        alloca_owner[v] = -1;
+    }
     for (size_t i = 0; i < fn->insts.len; i++) {
-        IRInst *s0 = &fn->insts.data[i];
-        if (s0->op != IR_STORE && s0->op != IR_STORE_PTR) continue;
-        if (s0->is_volatile || s0->a < 0) continue;
-        for (size_t j = i + 1; j < fn->insts.len; j++) {
-            IRInst *s1 = &fn->insts.data[j];
-            if (s1->op == IR_LABEL || s1->op == IR_BR || s1->op == IR_CBR
-                || s1->op == IR_RETURN || s1->op == IR_CALL || s1->op == IR_ASM)
-                break;
-            if ((s1->op == IR_LOAD || s1->op == IR_LOAD_PTR) && s1->a == s0->a)
-                break;
-            if ((s1->op == IR_STORE || s1->op == IR_STORE_PTR)
-                && s1->a == s0->a && !s1->is_volatile
-                && s1->width == s0->width) {
-                dead[i] = 1;
-                changed = 1;
-                break;
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv
+            && def_cnt[in->dst] == 1 && n_allocas < 64) {
+            int aid = n_allocas++;
+            alloca_id_of_val[in->dst] = aid;
+            alloca_owner[in->dst] = aid;
+            alloca_bytes_arr[aid] = in->alloca_bytes > 0 ? in->alloca_bytes
+                                                         : (in->width > 0 ? in->width : 8);
+        }
+    }
+    if (n_allocas > 0) {
+        int grow = 1;
+        for (int pass = 0; grow && pass < 8; pass++) {
+            grow = 0;
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->dst < 0 || in->dst >= nv) continue;
+                int src_aid = -1;
+                if (in->op == IR_ADDR && in->a >= 0 && in->a < nv) {
+                    src_aid = alloca_owner[in->a];
+                } else if ((in->op == IR_COPY || in->op == IR_SEXT
+                            || in->op == IR_ZEXT || in->op == IR_TRUNC)
+                           && in->a >= 0 && in->a < nv) {
+                    src_aid = alloca_owner[in->a];
+                } else if (in->op == IR_ADD && !in->is_float) {
+                    int oa = (in->a >= 0 && in->a < nv) ? alloca_owner[in->a] : -1;
+                    int ob = (in->b >= 0 && in->b < nv) ? alloca_owner[in->b] : -1;
+                    if (oa >= 0 && ob >= 0) {
+                        alloca_escaped[oa] = 1;
+                        alloca_escaped[ob] = 1;
+                    } else if (oa >= 0) {
+                        src_aid = oa;
+                    } else if (ob >= 0) {
+                        src_aid = ob;
+                    }
+                } else if (in->op == IR_SUB && !in->is_float) {
+                    int oa = (in->a >= 0 && in->a < nv) ? alloca_owner[in->a] : -1;
+                    int ob = (in->b >= 0 && in->b < nv) ? alloca_owner[in->b] : -1;
+                    if (ob >= 0) alloca_escaped[ob] = 1;
+                    if (oa >= 0 && ob >= 0) alloca_escaped[oa] = 1;
+                    else if (oa >= 0) src_aid = oa;
+                } else if (in->op == IR_CALL && in->call_args && in->call_nargs >= 3
+                           && (opt_stdlib_fn_trusted(in->call_name, "memset")
+                               || opt_is_trusted_mem_copy(in))) {
+                    IRValue d0 = in->call_args[0];
+                    if (d0 >= 0 && d0 < nv) src_aid = alloca_owner[d0];
+                }
+                if (src_aid < 0) continue;
+                if (def_cnt[in->dst] != 1) {
+                    alloca_escaped[src_aid] = 1;
+                    continue;
+                }
+                if (alloca_owner[in->dst] == -1) {
+                    alloca_owner[in->dst] = src_aid;
+                    grow = 1;
+                } else if (alloca_owner[in->dst] != src_aid) {
+                    alloca_escaped[src_aid] = 1;
+                    if (alloca_owner[in->dst] >= 0)
+                        alloca_escaped[alloca_owner[in->dst]] = 1;
+                }
+            }
+        }
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_ALLOCA || in->op == IR_ADDR || in->op == IR_LABEL
+                || in->op == IR_BR || in->op == IR_DBG_VALUE)
+                continue;
+            if (in->op == IR_LOAD || in->op == IR_LOAD_PTR)
+                continue;
+            if (in->op == IR_STORE || in->op == IR_STORE_PTR) {
+                if (in->b >= 0 && in->b < nv && alloca_owner[in->b] >= 0)
+                    alloca_escaped[alloca_owner[in->b]] = 1;
+                continue;
+            }
+            if ((in->op == IR_COPY || in->op == IR_ADD || in->op == IR_SUB
+                 || in->op == IR_SEXT || in->op == IR_ZEXT || in->op == IR_TRUNC)
+                && !in->is_float && in->dst >= 0 && in->dst < nv
+                && def_cnt[in->dst] == 1 && alloca_owner[in->dst] >= 0)
+                continue;
+            int sz_arg = -1;
+            if (opt_is_trusted_mem_init(in, &sz_arg)) {
+                for (int k = 1; k < in->call_nargs; k++) {
+                    IRValue av = in->call_args[k];
+                    if (av >= 0 && av < nv && alloca_owner[av] >= 0)
+                        alloca_escaped[alloca_owner[av]] = 1;
+                }
+                continue;
+            }
+            if (opt_is_trusted_mem_copy(in)) {
+                for (int k = 2; k < in->call_nargs; k++) {
+                    IRValue av = in->call_args[k];
+                    if (av >= 0 && av < nv && alloca_owner[av] >= 0)
+                        alloca_escaped[alloca_owner[av]] = 1;
+                }
+                continue;
+            }
+            if (in->op == IR_VNARROW || (in->op >= IR_VADD && in->op <= IR_VBXOR)) {
+                if (in->dst >= 0 && in->dst < nv && alloca_owner[in->dst] >= 0)
+                    alloca_escaped[alloca_owner[in->dst]] = 1;
+            }
+            if (in->a >= 0 && in->a < nv && alloca_owner[in->a] >= 0)
+                alloca_escaped[alloca_owner[in->a]] = 1;
+            if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                && in->op != IR_BR_TABLE && in->b >= 0 && in->b < nv
+                && alloca_owner[in->b] >= 0)
+                alloca_escaped[alloca_owner[in->b]] = 1;
+            if ((in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VNARROW)
+                && in->c >= 0 && in->c < nv && alloca_owner[in->c] >= 0)
+                alloca_escaped[alloca_owner[in->c]] = 1;
+            if ((in->op == IR_RETURN || in->op == IR_VNARROW)
+                && in->d >= 0 && in->d < nv && alloca_owner[in->d] >= 0)
+                alloca_escaped[alloca_owner[in->d]] = 1;
+            if (in->op == IR_CALL || in->op == IR_ASM || in->op == IR_VNARROW) {
+                if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv
+                    && alloca_owner[in->call_callee] >= 0)
+                    alloca_escaped[alloca_owner[in->call_callee]] = 1;
+                if (in->call_args)
+                    for (int k = 0; k < in->call_nargs; k++) {
+                        IRValue av = in->call_args[k];
+                        if (av >= 0 && av < nv && alloca_owner[av] >= 0)
+                            alloca_escaped[alloca_owner[av]] = 1;
+                    }
             }
         }
     }
+    uint64_t track_mask = 0;
+    for (int k = 0; k < n_allocas; k++)
+        if (!alloca_escaped[k])
+            track_mask |= (1ULL << k);
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    if (track_mask != 0 && cfg.num > 0 && !fn_has_nonlocal_cf(fn)) {
+        size_t nb = cfg.num;
+        uint64_t *live_in = xmalloc(nb * sizeof(uint64_t));
+        uint64_t *live_out = xmalloc(nb * sizeof(uint64_t));
+        runtime.memset(live_in, 0, nb * sizeof(uint64_t));
+        runtime.memset(live_out, 0, nb * sizeof(uint64_t));
+        int iter_changed = 1;
+        for (int it = 0; iter_changed && it < 64; it++) {
+            iter_changed = 0;
+            for (size_t bi = nb; bi-- > 0; ) {
+                const CFGBlock *blk = &cfg.blocks[bi];
+                uint64_t out = 0;
+                for (size_t si = 0; si < blk->num_succs; si++) {
+                    int s = blk->succs[si];
+                    if (s >= 0 && (size_t)s < nb) out |= live_in[s];
+                }
+                live_out[bi] = out;
+                uint64_t cur = out;
+                for (size_t i = blk->end; i-- > blk->start; ) {
+                    const IRInst *in = &fn->insts.data[i];
+                    if (in->op == IR_LOAD || in->op == IR_LOAD_PTR) {
+                        if (in->a >= 0 && in->a < nv) {
+                            int aid = alloca_owner[in->a];
+                            if (aid >= 0 && (track_mask & (1ULL << aid)))
+                                cur |= (1ULL << aid);
+                        }
+                    } else if (opt_is_trusted_mem_copy(in)) {
+                        IRValue src = in->call_args[1];
+                        if (src >= 0 && src < nv) {
+                            int aid = alloca_owner[src];
+                            if (aid >= 0 && (track_mask & (1ULL << aid)))
+                                cur |= (1ULL << aid);
+                        }
+                        IRValue dst = in->call_args[0];
+                        IRValue szv = in->call_args[2];
+                        if (!in->is_volatile && dst >= 0 && dst < nv
+                            && szv >= 0 && szv < nv && is_const[szv]) {
+                            int aid = alloca_owner[dst];
+                            if (aid >= 0 && (track_mask & (1ULL << aid))) {
+                                MemKey dmk;
+                                mem_decompose_ptr(fn, udef, is_const, cval, dst, &dmk);
+                                if (dmk.obj_kind == 2 && dmk.idx_v < 0 && dmk.off == 0
+                                    && cval[szv] >= alloca_bytes_arr[aid]) {
+                                    int said = (src >= 0 && src < nv) ? alloca_owner[src] : -1;
+                                    if (said != aid) cur &= ~(1ULL << aid);
+                                }
+                            }
+                        }
+                    } else if (!in->is_volatile && in->op == IR_STORE
+                               && in->a >= 0 && in->a < nv) {
+                        int aid = alloca_owner[in->a];
+                        if (aid >= 0 && (track_mask & (1ULL << aid))
+                            && in->width >= alloca_bytes_arr[aid])
+                            cur &= ~(1ULL << aid);
+                    } else if (!in->is_volatile && in->op == IR_STORE_PTR
+                               && in->a >= 0 && in->a < nv) {
+                        int aid = alloca_owner[in->a];
+                        if (aid >= 0 && (track_mask & (1ULL << aid))) {
+                            MemKey dmk;
+                            mem_decompose_ptr(fn, udef, is_const, cval, in->a, &dmk);
+                            if (dmk.obj_kind == 2 && dmk.idx_v < 0 && dmk.off == 0
+                                && in->width >= alloca_bytes_arr[aid])
+                                cur &= ~(1ULL << aid);
+                        }
+                    } else {
+                        int sz_arg = -1;
+                        if (!in->is_volatile && opt_is_trusted_mem_init(in, &sz_arg)) {
+                            IRValue dst = in->call_args[0];
+                            IRValue szv = in->call_args[sz_arg];
+                            if (dst >= 0 && dst < nv && szv >= 0 && szv < nv
+                                && is_const[szv]) {
+                                int aid = alloca_owner[dst];
+                                if (aid >= 0 && (track_mask & (1ULL << aid))) {
+                                    MemKey dmk;
+                                    mem_decompose_ptr(fn, udef, is_const, cval, dst, &dmk);
+                                    if (dmk.obj_kind == 2 && dmk.idx_v < 0 && dmk.off == 0
+                                        && cval[szv] >= alloca_bytes_arr[aid])
+                                        cur &= ~(1ULL << aid);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (cur != live_in[bi]) {
+                    live_in[bi] = cur;
+                    iter_changed = 1;
+                }
+            }
+        }
+        for (size_t bi = 0; bi < nb; bi++) {
+            const CFGBlock *blk = &cfg.blocks[bi];
+            uint64_t cur = live_out[bi];
+            for (size_t i = blk->end; i-- > blk->start; ) {
+                IRInst *in = &fn->insts.data[i];
+                if (in->op == IR_LOAD || in->op == IR_LOAD_PTR) {
+                    if (in->a >= 0 && in->a < nv) {
+                        int aid = alloca_owner[in->a];
+                        if (aid >= 0 && (track_mask & (1ULL << aid)))
+                            cur |= (1ULL << aid);
+                    }
+                } else if (!in->is_volatile
+                           && (in->op == IR_STORE || in->op == IR_STORE_PTR)
+                           && in->a >= 0 && in->a < nv) {
+                    int aid = alloca_owner[in->a];
+                    if (aid >= 0 && (track_mask & (1ULL << aid))) {
+                        if ((cur & (1ULL << aid)) == 0) {
+                            dead[i] = 1;
+                            changed = 1;
+                        } else if (in->op == IR_STORE
+                                   && in->width >= alloca_bytes_arr[aid]) {
+                            cur &= ~(1ULL << aid);
+                        } else if (in->op == IR_STORE_PTR) {
+                            MemKey dmk;
+                            mem_decompose_ptr(fn, udef, is_const, cval, in->a, &dmk);
+                            if (dmk.obj_kind == 2 && dmk.idx_v < 0 && dmk.off == 0
+                                && in->width >= alloca_bytes_arr[aid])
+                                cur &= ~(1ULL << aid);
+                        }
+                    }
+                } else {
+                    int sz_arg = -1;
+                    int is_init = (!in->is_volatile && opt_is_trusted_mem_init(in, &sz_arg));
+                    int is_copy = (!in->is_volatile && opt_is_trusted_mem_copy(in));
+                    if (is_init || is_copy) {
+                        IRValue dst = in->call_args[0];
+                        int aid = (dst >= 0 && dst < nv) ? alloca_owner[dst] : -1;
+                        if (aid >= 0 && (track_mask & (1ULL << aid))
+                            && (cur & (1ULL << aid)) == 0) {
+                            if (in->dst >= 0 && in->dst < nv && val_used[in->dst]) {
+                                IRValue dv = in->call_args[0];
+                                IRValue ret = in->dst;
+                                SourceLoc loc = in->loc;
+                                opt_free_inst_aux(in);
+                                *in = opt_make_inst(IR_COPY, ret, dv, -1, 0, 8, 1, 0, loc);
+                                changed = 1;
+                            } else {
+                                dead[i] = 1;
+                                changed = 1;
+                            }
+                        } else if (is_copy) {
+                            IRValue src = in->call_args[1];
+                            if (src >= 0 && src < nv) {
+                                int said = alloca_owner[src];
+                                if (said >= 0 && (track_mask & (1ULL << said)))
+                                    cur |= (1ULL << said);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        runtime.free(live_in);
+        runtime.free(live_out);
+    }
+    if (lvl >= 2 && !fn_has_nonlocal_cf(fn)) {
+        for (size_t bi = 0; bi < cfg.num; bi++) {
+            const CFGBlock *blk = &cfg.blocks[bi];
+            for (size_t fi = blk->start; fi < blk->end; fi++) {
+                const IRInst *fc = &fn->insts.data[fi];
+                if (dead[fi] || !opt_is_trusted_free(fc)) continue;
+                IRValue fp = fc->call_args[0];
+                if (fp < 0 || fp >= nv) continue;
+                MemKey fmk;
+                mem_decompose_ptr(fn, udef, is_const, cval, fp, &fmk);
+                if (fmk.off != 0 || fmk.idx_v >= 0 || fmk.base_v < 0) continue;
+                if (fmk.obj_kind == 1 || fmk.obj_kind == 2) continue;
+                IRValue fbase = fmk.base_v;
+                int steps = 0;
+                for (size_t j = fi; j-- > blk->start && steps < 64; steps++) {
+                    if (dead[j]) continue;
+                    IRInst *in = &fn->insts.data[j];
+                    if (in->op == IR_LABEL || in->op == IR_DBG_VALUE) continue;
+                    if (in->dst == fbase) break;
+                    if (in->op == IR_ASM || in->op == IR_VNARROW
+                        || (in->op >= IR_VADD && in->op <= IR_VBXOR))
+                        break;
+                    if (in->op == IR_LOAD || in->op == IR_LOAD_PTR) {
+                        MemKey lmk;
+                        if (in->op == IR_LOAD) {
+                            runtime.memset(&lmk, 0, sizeof(lmk));
+                            lmk.obj_kind = 2;
+                            lmk.base_v = in->a;
+                            lmk.idx_v = -1;
+                        } else {
+                            mem_decompose_ptr(fn, udef, is_const, cval, in->a, &lmk);
+                        }
+                        if (!ldse_keys_disjoint(&lmk, in->width > 0 ? in->width : 8,
+                                                &fmk, 1, alloca_escaped,
+                                                alloca_id_of_val, nv))
+                            break;
+                        continue;
+                    }
+                    if (in->op == IR_STORE_PTR) {
+                        if (in->is_volatile) break;
+                        MemKey smk;
+                        mem_decompose_ptr(fn, udef, is_const, cval, in->a, &smk);
+                        if (smk.obj_kind == fmk.obj_kind && smk.base_v == fbase) {
+                            dead[j] = 1;
+                            changed = 1;
+                        }
+                        continue;
+                    }
+                    if (in->op == IR_CALL) {
+                        int sz_arg = -1;
+                        if (!in->is_volatile && opt_is_trusted_mem_init(in, &sz_arg)) {
+                            MemKey smk;
+                            mem_decompose_ptr(fn, udef, is_const, cval,
+                                              in->call_args[0], &smk);
+                            if (smk.obj_kind == fmk.obj_kind && smk.base_v == fbase) {
+                                if (in->dst >= 0 && in->dst < nv && val_used[in->dst]) {
+                                    IRValue dv = in->call_args[0];
+                                    IRValue ret = in->dst;
+                                    SourceLoc loc = in->loc;
+                                    opt_free_inst_aux(in);
+                                    *in = opt_make_inst(IR_COPY, ret, dv, -1, 0, 8, 1, 0, loc);
+                                    changed = 1;
+                                } else {
+                                    dead[j] = 1;
+                                    changed = 1;
+                                }
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for (size_t bi = 0; bi < cfg.num; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        for (size_t i = blk->start; i < blk->end; i++) {
+            if (dead[i]) continue;
+            IRInst *s0 = &fn->insts.data[i];
+            MemKey mk0;
+            int64_t len0 = 0;
+            if (!ldse_decompose_write(fn, udef, is_const, cval, nv, s0, &mk0, &len0))
+                continue;
+            int is_call0 = (s0->op == IR_CALL);
+            int steps = 0;
+            for (size_t j = i + 1; j < blk->end && steps < 64; j++, steps++) {
+                if (dead[j]) continue;
+                const IRInst *s1 = &fn->insts.data[j];
+                if (s1->op == IR_LABEL || s1->op == IR_DBG_VALUE) continue;
+                if (s1->op == IR_BR || s1->op == IR_CBR || s1->op == IR_BR_TABLE
+                    || s1->op == IR_RETURN || s1->op == IR_ASM
+                    || s1->op == IR_JMP_PTR || s1->op == IR_LONGJMP
+                    || s1->op == IR_VNARROW
+                    || (s1->op >= IR_VADD && s1->op <= IR_VBXOR))
+                    break;
+                if (s1->op == IR_LOAD || s1->op == IR_LOAD_PTR) {
+                    MemKey lmk;
+                    if (s1->op == IR_LOAD) {
+                        runtime.memset(&lmk, 0, sizeof(lmk));
+                        lmk.obj_kind = 2;
+                        lmk.base_v = s1->a;
+                        lmk.idx_v = -1;
+                    } else {
+                        mem_decompose_ptr(fn, udef, is_const, cval, s1->a, &lmk);
+                    }
+                    if (!ldse_keys_disjoint(&mk0, len0, &lmk,
+                                            s1->width > 0 ? s1->width : 8,
+                                            alloca_escaped, alloca_id_of_val, nv))
+                        break;
+                    continue;
+                }
+                if (s1->op == IR_STORE || s1->op == IR_STORE_PTR) {
+                    if (s1->is_volatile) break;
+                    MemKey mk1;
+                    int64_t len1 = 0;
+                    if (ldse_decompose_write(fn, udef, is_const, cval, nv, s1,
+                                             &mk1, &len1)
+                        && ldse_key_same_base(&mk0, &mk1)
+                        && mk1.off <= mk0.off
+                        && mk1.off + len1 >= mk0.off + len0) {
+                        if (is_call0 && s0->dst >= 0 && s0->dst < nv
+                            && val_used[s0->dst]) {
+                            IRValue dv = s0->call_args[0];
+                            IRValue ret = s0->dst;
+                            SourceLoc loc = s0->loc;
+                            opt_free_inst_aux(s0);
+                            *s0 = opt_make_inst(IR_COPY, ret, dv, -1, 0, 8, 1, 0, loc);
+                        } else {
+                            dead[i] = 1;
+                        }
+                        changed = 1;
+                        break;
+                    }
+                    continue;
+                }
+                if (s1->op == IR_CALL) {
+                    MemKey mk1;
+                    int64_t len1 = 0;
+                    if (ldse_decompose_write(fn, udef, is_const, cval, nv, s1,
+                                             &mk1, &len1)) {
+                        if (opt_is_trusted_mem_copy(s1)) {
+                            MemKey src1;
+                            mem_decompose_ptr(fn, udef, is_const, cval,
+                                              s1->call_args[1], &src1);
+                            if (!ldse_keys_disjoint(&mk0, len0, &src1, len1,
+                                                    alloca_escaped,
+                                                    alloca_id_of_val, nv))
+                                break;
+                        }
+                        if (ldse_key_same_base(&mk0, &mk1)
+                            && mk1.off <= mk0.off
+                            && mk1.off + len1 >= mk0.off + len0) {
+                            if (is_call0 && s0->dst >= 0 && s0->dst < nv
+                                && val_used[s0->dst]) {
+                                IRValue dv = s0->call_args[0];
+                                IRValue ret = s0->dst;
+                                SourceLoc loc = s0->loc;
+                                opt_free_inst_aux(s0);
+                                *s0 = opt_make_inst(IR_COPY, ret, dv, -1, 0, 8, 1, 0, loc);
+                            } else {
+                                dead[i] = 1;
+                            }
+                            changed = 1;
+                            break;
+                        }
+                        if (ldse_keys_disjoint(&mk0, len0, &mk1, len1,
+                                               alloca_escaped,
+                                               alloca_id_of_val, nv))
+                            continue;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    cfg_free(&cfg);
     if (changed) {
         size_t w = 0;
         for (size_t i = 0; i < fn->insts.len; i++) {
@@ -30887,7 +31588,14 @@ static int opt_lifetime_dse(IRFunction *fn) {
         }
         fn->insts.len = w;
     }
-    runtime.free(dead); runtime.free(udef); runtime.free(def_cnt);
+    runtime.free(alloca_owner);
+    runtime.free(alloca_id_of_val);
+    runtime.free(val_used);
+    runtime.free(dead);
+    runtime.free(udef);
+    runtime.free(def_cnt);
+    runtime.free(is_const);
+    runtime.free(cval);
     return changed;
 }
 static int opt_gaddr_only_store_chain(const IRFunction *fn, const int *udef,
@@ -31220,54 +31928,231 @@ static int opt_remove_unref_static(IRModule *ir) {
     return any;
 }
 static int opt_allocation_dce(IRFunction *fn) {
+    if (!opt_allocation_dce_enabled()) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
     char *used = xmalloc((size_t)nv);
-    runtime.memset(used, 0, (size_t)nv);
-    for (size_t i = 0; i < fn->insts.len; i++) {
-        IRInst *in = &fn->insts.data[i];
-        if (in->op == IR_ALLOCA) continue;
-        if (in->a >= 0 && in->a < nv) used[in->a] = 1;
-        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
-            && in->b >= 0 && in->b < nv) used[in->b] = 1;
-        if ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c >= 0 && in->c < nv)
-            used[in->c] = 1;
-        if (in->op == IR_CALL || in->op == IR_ASM) {
-            if (in->call_callee >= 0 && in->call_callee < nv) used[in->call_callee] = 1;
-            for (int k = 0; k < in->call_nargs; k++)
-                if (in->call_args[k] >= 0 && in->call_args[k] < nv)
-                    used[in->call_args[k]] = 1;
-        }
+    ldse_mark_val_used(fn, nv, used);
+    int mdce_lvl = opt_malloc_dce_level();
+    int *def_cnt = ((void*)0), *udef = ((void*)0);
+    char *is_const = ((void*)0);
+    int64_t *cval = ((void*)0);
+    if (mdce_lvl > 0) {
+        def_cnt = xmalloc((size_t)nv * sizeof(int));
+        udef = xmalloc((size_t)nv * sizeof(int));
+        is_const = xmalloc((size_t)nv);
+        cval = xmalloc((size_t)nv * sizeof(int64_t));
+        opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
     }
     int changed = 0;
     size_t w = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *in = &fn->insts.data[i];
         if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv && !used[in->dst]) {
+            opt_free_inst_aux(in);
             changed = 1;
             continue;
         }
-        if (in->op == IR_CALL && in->call_name && in->call_callee < 0
-            && in->dst >= 0 && in->dst < nv && !used[in->dst]
-            && (runtime.strcmp(in->call_name, "malloc") == 0
-                || runtime.strcmp(in->call_name, "calloc") == 0
-                || runtime.strcmp(in->call_name, "strdup") == 0
-                || runtime.strcmp(in->call_name, "strndup") == 0
-                || runtime.strcmp(in->call_name, "aligned_alloc") == 0
-                || runtime.strcmp(in->call_name, "memalign") == 0
-                || runtime.strcmp(in->call_name, "valloc") == 0
-                || runtime.strcmp(in->call_name, "pvalloc") == 0)) {
-            changed = 1;
-            continue;
+        if (mdce_lvl > 0 && in->op == IR_CALL && !in->is_volatile
+            && in->call_name && in->call_callee < 0
+            && (in->dst < 0 || (in->dst < nv && !used[in->dst]))) {
+            int is_calloc = 0;
+            if (opt_is_trusted_alloc(in, is_const, cval, nv, &is_calloc)
+                || opt_stdlib_fn_trusted(in->call_name, "memalign")
+                || opt_stdlib_fn_trusted(in->call_name, "pvalloc")) {
+                opt_free_inst_aux(in);
+                changed = 1;
+                continue;
+            }
         }
         if (w != i) fn->insts.data[w] = *in;
         w++;
     }
     fn->insts.len = w;
     runtime.free(used);
+    runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
     return changed;
 }
+static int mdce_op_is_pure(IROpcode op) {
+    switch (op) {
+    case IR_CONST: case IR_COPY:
+    case IR_ADD: case IR_SUB: case IR_MUL:
+    case IR_SHL: case IR_SHR: case IR_BAND: case IR_BOR: case IR_BXOR:
+    case IR_NEG: case IR_BNOT:
+    case IR_ZEXT: case IR_SEXT: case IR_TRUNC:
+    case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+    case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: case IR_FCMP:
+    case IR_SITOFP: case IR_FPTOSI: case IR_FPEXT: case IR_FPTRUNC:
+    case IR_SELECT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static int mdce_nonnull_region_is_noop(const IRFunction *fn, const CFG *cfg,
+                                       const int *def_cnt,
+                                       const char *is_const, const int64_t *cval,
+                                       const char *derived, int nv,
+                                       int cbr_blk, int nonnull_blk, int null_blk) {
+    if (nonnull_blk < 0 || null_blk < 0 || nonnull_blk == null_blk) return 0;
+    size_t nb = cfg->num;
+    if ((size_t)nonnull_blk >= nb || (size_t)null_blk >= nb) return 0;
+    int queue[16];
+    int qh = 0, qt = 0;
+    char *in_reg = xmalloc(nb);
+    runtime.memset(in_reg, 0, nb);
+    in_reg[nonnull_blk] = 1;
+    queue[qt++] = nonnull_blk;
+    int region_ok = 1;
+    int saw_return = 0;
+    int ret_has_val = 0;
+    int64_t ret_const = 0;
+    while (qh < qt && region_ok) {
+        int b = queue[qh++];
+        const CFGBlock *blk = &cfg->blocks[b];
+        for (size_t pi = 0; pi < blk->num_preds; pi++) {
+            int p = blk->preds[pi];
+            if (p == cbr_blk && b == nonnull_blk) continue;
+            if (p >= 0 && (size_t)p < nb && in_reg[p]) continue;
+            region_ok = 0;
+            break;
+        }
+        if (!region_ok) break;
+        for (size_t i = blk->start; i < blk->end; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_CBR
+                || in->op == IR_DBG_VALUE)
+                continue;
+            if (in->op == IR_RETURN) {
+                saw_return = 1;
+                if (in->a < 0) {
+                    ret_has_val = 0;
+                } else if (in->a < nv && is_const[in->a] && in->b < 0
+                           && in->c < 0 && in->d < 0) {
+                    ret_has_val = 1;
+                    ret_const = cval[in->a];
+                } else {
+                    region_ok = 0;
+                    break;
+                }
+                continue;
+            }
+            if ((in->op == IR_STORE || in->op == IR_STORE_PTR)
+                && !in->is_volatile && in->a >= 0 && in->a < nv && derived[in->a])
+                continue;
+            if (opt_is_trusted_free(in) && in->call_args[0] >= 0
+                && in->call_args[0] < nv && derived[in->call_args[0]])
+                continue;
+            int sz_arg = -1;
+            if (opt_is_trusted_mem_init(in, &sz_arg) && in->call_args[0] >= 0
+                && in->call_args[0] < nv && derived[in->call_args[0]])
+                continue;
+            if (mdce_op_is_pure(in->op)) {
+                if (in->dst >= 0 && in->dst < nv && def_cnt[in->dst] != 1) {
+                    region_ok = 0;
+                    break;
+                }
+                continue;
+            }
+            region_ok = 0;
+            break;
+        }
+        if (!region_ok) break;
+        for (size_t si = 0; si < blk->num_succs; si++) {
+            int s = blk->succs[si];
+            if (s == null_blk) continue;
+            if (s < 0 || (size_t)s >= nb || in_reg[s]) {
+                region_ok = 0;
+                break;
+            }
+            if (qt >= 16) {
+                region_ok = 0;
+                break;
+            }
+            in_reg[s] = 1;
+            queue[qt++] = s;
+        }
+    }
+    if (region_ok && saw_return) {
+        if (qt != 1) {
+            region_ok = 0;
+        } else {
+            const CFGBlock *nblk = &cfg->blocks[null_blk];
+            int matched_ret = 0;
+            for (size_t i = nblk->start; i < nblk->end; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op == IR_LABEL || in->op == IR_DBG_VALUE
+                    || in->op == IR_CONST)
+                    continue;
+                if (in->op == IR_RETURN) {
+                    if (!ret_has_val && in->a < 0) matched_ret = 1;
+                    else if (ret_has_val && in->a >= 0 && in->a < nv
+                             && is_const[in->a] && cval[in->a] == ret_const
+                             && in->b < 0 && in->c < 0 && in->d < 0)
+                        matched_ret = 1;
+                    break;
+                }
+                break;
+            }
+            if (!matched_ret) region_ok = 0;
+        }
+    }
+    if (region_ok) {
+        char *def_in_reg = xmalloc((size_t)nv);
+        runtime.memset(def_in_reg, 0, (size_t)nv);
+        int any_def = 0;
+        for (int qi = 0; qi < qt; qi++) {
+            const CFGBlock *blk = &cfg->blocks[queue[qi]];
+            for (size_t i = blk->start; i < blk->end; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->dst >= 0 && in->dst < nv) {
+                    def_in_reg[in->dst] = 1;
+                    any_def = 1;
+                }
+            }
+        }
+        if (any_def) {
+            for (size_t bi = 0; bi < nb && region_ok; bi++) {
+                if (in_reg[bi]) continue;
+                const CFGBlock *blk = &cfg->blocks[bi];
+                for (size_t i = blk->start; i < blk->end; i++) {
+                    const IRInst *in = &fn->insts.data[i];
+                    if (in->op == IR_LABEL || in->op == IR_BR
+                        || in->op == IR_DBG_VALUE)
+                        continue;
+                    if (in->a >= 0 && in->a < nv && def_in_reg[in->a])
+                        { region_ok = 0; break; }
+                    if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                        && in->op != IR_BR_TABLE
+                        && in->b >= 0 && in->b < nv && def_in_reg[in->b])
+                        { region_ok = 0; break; }
+                    if ((in->op == IR_RETURN || in->op == IR_SELECT)
+                        && in->c >= 0 && in->c < nv && def_in_reg[in->c])
+                        { region_ok = 0; break; }
+                    if (in->op == IR_RETURN && in->d >= 0 && in->d < nv
+                        && def_in_reg[in->d])
+                        { region_ok = 0; break; }
+                    if (in->op == IR_CALL || in->op == IR_ASM) {
+                        if (in->op == IR_CALL && in->call_callee >= 0
+                            && in->call_callee < nv && def_in_reg[in->call_callee])
+                            { region_ok = 0; break; }
+                        if (in->call_args)
+                            for (int k = 0; k < in->call_nargs; k++)
+                                if (in->call_args[k] >= 0 && in->call_args[k] < nv
+                                    && def_in_reg[in->call_args[k]])
+                                    { region_ok = 0; break; }
+                    }
+                }
+            }
+        }
+        runtime.free(def_in_reg);
+    }
+    runtime.free(in_reg);
+    return region_ok;
+}
 static int opt_dead_alloc_stores(IRFunction *fn) {
+    int mdce_lvl = opt_malloc_dce_level();
+    if (mdce_lvl <= 0 && !opt_allocation_dce_enabled()) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
@@ -31275,107 +32160,376 @@ static int opt_dead_alloc_stores(IRFunction *fn) {
     char *is_const = xmalloc((size_t)nv);
     int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
     opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
-    const IRModule *nomod = ((void*)0);
+    char *val_used = xmalloc((size_t)nv);
+    ldse_mark_val_used(fn, nv, val_used);
     int changed = 0;
     char *drop = xmalloc(fn->insts.len);
     runtime.memset(drop, 0, fn->insts.len);
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (!opt_is_trusted_free(in)) continue;
+        IRValue p0 = in->call_args[0];
+        if (p0 >= 0 && p0 < nv && is_const[p0] && cval[p0] == 0
+            && (in->dst < 0 || (in->dst < nv && !val_used[in->dst]))) {
+            drop[i] = 1;
+            changed = 1;
+        }
+    }
+    if (mdce_lvl <= 0 || !opt_allocation_dce_enabled()) {
+        if (changed) {
+            size_t w = 0;
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                if (drop[i]) { opt_free_inst_aux(&fn->insts.data[i]); continue; }
+                if (w != i) fn->insts.data[w] = fn->insts.data[i];
+                w++;
+            }
+            fn->insts.len = w;
+        }
+        runtime.free(drop); runtime.free(val_used);
+        runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+        return changed;
+    }
+    CFG cfg;
+    int cfg_ready = 0;
+    int *inst_blk = ((void*)0);
     char *derived = xmalloc((size_t)nv);
+    char *derived_base = xmalloc((size_t)nv);
     for (size_t mi = 0; mi < fn->insts.len; mi++) {
+        if (drop[mi]) continue;
         IRInst *mc = &fn->insts.data[mi];
-        if (mc->op != IR_CALL || !mc->call_name || mc->call_callee >= 0
-            || mc->dst < 0 || mc->dst >= nv || def_cnt[mc->dst] != 1)
+        int is_calloc = 0;
+        if (!opt_is_trusted_alloc(mc, is_const, cval, nv, &is_calloc))
             continue;
-        if (runtime.strcmp(mc->call_name, "malloc") != 0
-            && runtime.strcmp(mc->call_name, "calloc") != 0)
+        if (mc->dst < 0 || mc->dst >= nv || def_cnt[mc->dst] != 1)
             continue;
         runtime.memset(derived, 0, (size_t)nv);
+        runtime.memset(derived_base, 0, (size_t)nv);
         derived[mc->dst] = 1;
+        derived_base[mc->dst] = 1;
         int grow = 1;
-        while (grow) {
+        for (int pass = 0; grow && pass < 12; pass++) {
             grow = 0;
             for (size_t i = 0; i < fn->insts.len; i++) {
+                if (drop[i]) continue;
                 IRInst *in = &fn->insts.data[i];
                 if (in->dst < 0 || in->dst >= nv || derived[in->dst]) continue;
-                if (in->op == IR_COPY && in->a >= 0 && in->a < nv && derived[in->a]) {
-                    derived[in->dst] = 1;
-                    grow = 1;
-                } else if ((in->op == IR_ADD || in->op == IR_SUB) && !in->is_float) {
-                    if ((in->a >= 0 && in->a < nv && derived[in->a])
-                        || (in->b >= 0 && in->b < nv && derived[in->b])) {
+                if (def_cnt[in->dst] != 1) continue;
+                if (in->op == IR_COPY || in->op == IR_ZEXT
+                    || in->op == IR_SEXT || in->op == IR_TRUNC) {
+                    if (in->a >= 0 && in->a < nv && derived[in->a]) {
+                        derived[in->dst] = 1;
+                        if (derived_base[in->a]) derived_base[in->dst] = 1;
+                        grow = 1;
+                    }
+                } else if (in->op == IR_ADD && !in->is_float) {
+                    int da = (in->a >= 0 && in->a < nv && derived[in->a]);
+                    int db = (in->b >= 0 && in->b < nv && derived[in->b]);
+                    if ((da && !db) || (!da && db)) {
                         derived[in->dst] = 1;
                         grow = 1;
                     }
+                } else if (in->op == IR_SUB && !in->is_float) {
+                    int da = (in->a >= 0 && in->a < nv && derived[in->a]);
+                    int db = (in->b >= 0 && in->b < nv && derived[in->b]);
+                    if (da && !db) {
+                        derived[in->dst] = 1;
+                        grow = 1;
+                    }
+                } else if (in->op == IR_CALL && in->call_args && in->call_nargs >= 3
+                           && opt_stdlib_fn_trusted(in->call_name, "memset")
+                           && in->call_args[0] >= 0 && in->call_args[0] < nv
+                           && derived[in->call_args[0]]) {
+                    derived[in->dst] = 1;
+                    if (derived_base[in->call_args[0]]) derived_base[in->dst] = 1;
+                    grow = 1;
                 }
             }
         }
-        int ok = 1, nload = 0;
+        int ok = 1;
+        size_t null_cmps[16];
+        int n_null_cmps = 0;
+        size_t direct_cbrs[16];
+        int n_direct_cbrs = 0;
         for (size_t i = 0; i < fn->insts.len && ok; i++) {
-            IRInst *in = &fn->insts.data[i];
+            if (i == mi || drop[i]) continue;
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+                continue;
             if (in->op == IR_LOAD || in->op == IR_LOAD_PTR) {
-                if (in->a >= 0 && in->a < nv && derived[in->a]) nload++;
+                if (in->a >= 0 && in->a < nv && derived[in->a]) ok = 0;
                 continue;
             }
             if (in->op == IR_STORE || in->op == IR_STORE_PTR) {
-                if (in->b >= 0 && in->b < nv && derived[in->b]) ok = 0;
+                int da = (in->a >= 0 && in->a < nv && derived[in->a]);
+                int db = (in->b >= 0 && in->b < nv && derived[in->b]);
+                if (db) { ok = 0; break; }
+                if (da && in->is_volatile) { ok = 0; break; }
                 continue;
             }
-            if (in->op == IR_CALL && in->call_name
-                && runtime.strcmp(in->call_name, "free") == 0 && in->call_callee < 0) {
+            if ((in->op == IR_COPY || in->op == IR_ZEXT
+                 || in->op == IR_SEXT || in->op == IR_TRUNC)
+                && in->a >= 0 && in->a < nv && derived[in->a]) {
+                if (in->dst < 0 || in->dst >= nv || !derived[in->dst]) ok = 0;
                 continue;
             }
-            if (in->op == IR_COPY || in->op == IR_ADD || in->op == IR_SUB)
+            if ((in->op == IR_ADD || in->op == IR_SUB) && !in->is_float) {
+                int da = (in->a >= 0 && in->a < nv && derived[in->a]);
+                int db = (in->b >= 0 && in->b < nv && derived[in->b]);
+                if (da || db) {
+                    if (in->dst < 0 || in->dst >= nv || !derived[in->dst]) ok = 0;
+                }
                 continue;
-            if (in->op == IR_CALL || in->op == IR_ASM) {
-                if (in->call_callee >= 0 && in->call_callee < nv && derived[in->call_callee])
+            }
+            if (opt_is_trusted_free(in)) {
+                if (in->call_callee >= 0 && in->call_callee < nv
+                    && derived[in->call_callee])
+                    { ok = 0; break; }
+                for (int k = 1; k < in->call_nargs; k++) {
+                    if (in->call_args[k] >= 0 && in->call_args[k] < nv
+                        && derived[in->call_args[k]])
+                        { ok = 0; break; }
+                }
+                if (ok && in->call_args[0] >= 0 && in->call_args[0] < nv
+                    && derived[in->call_args[0]]
+                    && in->dst >= 0 && in->dst < nv && val_used[in->dst])
                     ok = 0;
-                if (ok && in->call_args)
+                continue;
+            }
+            int sz_arg = -1;
+            if (opt_is_trusted_mem_init(in, &sz_arg)) {
+                int d0 = (in->call_args[0] >= 0 && in->call_args[0] < nv
+                          && derived[in->call_args[0]]);
+                for (int k = 1; k < in->call_nargs; k++) {
+                    if (in->call_args[k] >= 0 && in->call_args[k] < nv
+                        && derived[in->call_args[k]])
+                        { ok = 0; break; }
+                }
+                if (ok && d0 && in->dst >= 0 && in->dst < nv && !derived[in->dst]
+                    && val_used[in->dst])
+                    ok = 0;
+                continue;
+            }
+            if ((in->op == IR_EQ || in->op == IR_NE) && !in->is_float) {
+                int da = (in->a >= 0 && in->a < nv && derived[in->a]);
+                int db = (in->b >= 0 && in->b < nv && derived[in->b]);
+                if (da || db) {
+                    if (mdce_lvl < 2 || (da && db)
+                        || in->dst < 0 || in->dst >= nv || def_cnt[in->dst] != 1) {
+                        ok = 0;
+                        break;
+                    }
+                    IRValue pv = da ? in->a : in->b;
+                    IRValue zv = da ? in->b : in->a;
+                    if (!derived_base[pv] || zv < 0 || zv >= nv
+                        || !is_const[zv] || cval[zv] != 0 || n_null_cmps >= 16) {
+                        ok = 0;
+                        break;
+                    }
+                    null_cmps[n_null_cmps++] = i;
+                }
+                continue;
+            }
+            if (in->op == IR_CBR) {
+                if (in->a >= 0 && in->a < nv && derived[in->a]) {
+                    if (mdce_lvl < 2 || !derived_base[in->a]
+                        || n_direct_cbrs >= 16) {
+                        ok = 0;
+                        break;
+                    }
+                    direct_cbrs[n_direct_cbrs++] = i;
+                }
+                continue;
+            }
+            if (in->op == IR_VNARROW || (in->op >= IR_VADD && in->op <= IR_VBXOR)) {
+                if (in->dst >= 0 && in->dst < nv && derived[in->dst])
+                    { ok = 0; break; }
+            }
+            if (in->a >= 0 && in->a < nv && derived[in->a]) { ok = 0; break; }
+            if (in->op != IR_CALL && in->op != IR_ASM && in->op != IR_BR_TABLE
+                && in->b >= 0 && in->b < nv && derived[in->b])
+                { ok = 0; break; }
+            if ((in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VNARROW)
+                && in->c >= 0 && in->c < nv && derived[in->c])
+                { ok = 0; break; }
+            if ((in->op == IR_RETURN || in->op == IR_VNARROW)
+                && in->d >= 0 && in->d < nv && derived[in->d])
+                { ok = 0; break; }
+            if (in->op == IR_CALL || in->op == IR_ASM || in->op == IR_VNARROW) {
+                if (in->op == IR_CALL && in->call_callee >= 0
+                    && in->call_callee < nv && derived[in->call_callee])
+                    { ok = 0; break; }
+                if (in->call_args)
                     for (int k = 0; k < in->call_nargs; k++)
                         if (in->call_args[k] >= 0 && in->call_args[k] < nv
                             && derived[in->call_args[k]])
-                            ok = 0;
-                continue;
+                            { ok = 0; break; }
             }
-            if (in->op == IR_RETURN || in->op == IR_CBR || in->op == IR_SELECT
-                || in->op == IR_BR_TABLE) {
-                if ((in->a >= 0 && in->a < nv && derived[in->a])
-                    || (in->b >= 0 && in->b < nv && derived[in->b])
-                    || (in->c >= 0 && in->c < nv && derived[in->c])
-                    || (in->d >= 0 && in->d < nv && derived[in->d]))
-                    ok = 0;
-                continue;
-            }
-            if ((in->a >= 0 && in->a < nv && derived[in->a] && in->dst != mc->dst)
-                || (in->b >= 0 && in->b < nv && derived[in->b]))
-                ok = 0;
         }
-        (void)nomod;
-        if (!ok || nload > 0) continue;
+        if (!ok) continue;
+        size_t rewrite_cbr_idx[32];
+        int rewrite_null_lbl[32];
+        int n_rewrite_cbr = 0;
+        if (n_null_cmps > 0 || n_direct_cbrs > 0) {
+            if (fn_has_nonlocal_cf(fn)) continue;
+            if (!cfg_ready) {
+                cfg_build(&cfg, &fn->insts);
+                inst_blk = xmalloc(fn->insts.len * sizeof(int));
+                for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
+                for (size_t b = 0; b < cfg.num; b++)
+                    for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++)
+                        inst_blk[i] = (int)b;
+                cfg_ready = 1;
+            }
+            for (int c = 0; c < n_direct_cbrs && ok; c++) {
+                size_t ci = direct_cbrs[c];
+                const IRInst *cbr = &fn->insts.data[ci];
+                int nonnull_lbl = (int)cbr->imm;
+                int null_lbl = (int)cbr->b;
+                int nb_id = cfg_find_label(&cfg, nonnull_lbl);
+                int zb_id = cfg_find_label(&cfg, null_lbl);
+                if (!mdce_nonnull_region_is_noop(fn, &cfg, def_cnt, is_const, cval,
+                                                 derived, nv, inst_blk[ci],
+                                                 nb_id, zb_id)
+                    || n_rewrite_cbr >= 32) {
+                    ok = 0;
+                    break;
+                }
+                rewrite_cbr_idx[n_rewrite_cbr] = ci;
+                rewrite_null_lbl[n_rewrite_cbr] = null_lbl;
+                n_rewrite_cbr++;
+            }
+            for (int c = 0; c < n_null_cmps && ok; c++) {
+                const IRInst *cmp = &fn->insts.data[null_cmps[c]];
+                IRValue work_v[16];
+                int work_eq0[16];
+                int wh = 0, wt = 0;
+                work_v[wt] = cmp->dst;
+                work_eq0[wt] = (cmp->op == IR_EQ) ? 1 : 0;
+                wt++;
+                while (wh < wt && ok) {
+                    IRValue cv = work_v[wh];
+                    int eq0 = work_eq0[wh];
+                    wh++;
+                    for (size_t i = 0; i < fn->insts.len && ok; i++) {
+                        if (drop[i]) continue;
+                        const IRInst *in = &fn->insts.data[i];
+                        if (in->op == IR_LABEL || in->op == IR_BR
+                            || in->op == IR_DBG_VALUE)
+                            continue;
+                        int reads_cv = 0;
+                        if (in->a == cv) reads_cv = 1;
+                        if (in->op != IR_CBR && in->op != IR_CALL
+                            && in->op != IR_ASM && in->op != IR_BR_TABLE
+                            && in->b == cv)
+                            reads_cv = 1;
+                        if ((in->op == IR_RETURN || in->op == IR_SELECT)
+                            && in->c == cv)
+                            reads_cv = 1;
+                        if (in->op == IR_RETURN && in->d == cv) reads_cv = 1;
+                        if (in->op == IR_CALL || in->op == IR_ASM) {
+                            if (in->op == IR_CALL && in->call_callee == cv)
+                                reads_cv = 1;
+                            if (in->call_args)
+                                for (int k = 0; k < in->call_nargs; k++)
+                                    if (in->call_args[k] == cv) reads_cv = 1;
+                        }
+                        if (!reads_cv) continue;
+                        if (in->op == IR_CBR && in->a == cv) {
+                            int nonnull_lbl = eq0 ? (int)in->b : (int)in->imm;
+                            int null_lbl = eq0 ? (int)in->imm : (int)in->b;
+                            int nb_id = cfg_find_label(&cfg, nonnull_lbl);
+                            int zb_id = cfg_find_label(&cfg, null_lbl);
+                            if (!mdce_nonnull_region_is_noop(fn, &cfg, def_cnt,
+                                                             is_const, cval,
+                                                             derived, nv,
+                                                             inst_blk[i],
+                                                             nb_id, zb_id)
+                                || n_rewrite_cbr >= 32) {
+                                ok = 0;
+                                break;
+                            }
+                            rewrite_cbr_idx[n_rewrite_cbr] = i;
+                            rewrite_null_lbl[n_rewrite_cbr] = null_lbl;
+                            n_rewrite_cbr++;
+                        } else if ((in->op == IR_COPY || in->op == IR_ZEXT
+                                    || in->op == IR_SEXT || in->op == IR_TRUNC)
+                                   && in->a == cv && in->dst >= 0 && in->dst < nv
+                                   && def_cnt[in->dst] == 1 && wt < 16) {
+                            work_v[wt] = in->dst;
+                            work_eq0[wt] = eq0;
+                            wt++;
+                        } else if ((in->op == IR_EQ || in->op == IR_NE)
+                                   && !in->is_float && in->dst >= 0
+                                   && in->dst < nv && def_cnt[in->dst] == 1
+                                   && wt < 16) {
+                            IRValue ov = (in->a == cv) ? in->b : in->a;
+                            if (ov >= 0 && ov < nv && is_const[ov] && cval[ov] == 0) {
+                                work_v[wt] = in->dst;
+                                work_eq0[wt] = (in->op == IR_EQ) ? !eq0 : eq0;
+                                wt++;
+                            } else {
+                                ok = 0;
+                            }
+                        } else {
+                            ok = 0;
+                        }
+                    }
+                }
+            }
+            if (!ok) continue;
+            for (int r = 0; r < n_rewrite_cbr; r++) {
+                IRInst *cbr = &fn->insts.data[rewrite_cbr_idx[r]];
+                cbr->op = IR_BR;
+                cbr->imm = rewrite_null_lbl[r];
+                cbr->a = -1;
+                cbr->b = -1;
+            }
+        }
         drop[mi] = 1;
         changed = 1;
         for (size_t i = 0; i < fn->insts.len; i++) {
+            if (drop[i]) continue;
             IRInst *in = &fn->insts.data[i];
             if ((in->op == IR_STORE || in->op == IR_STORE_PTR)
                 && in->a >= 0 && in->a < nv && derived[in->a])
                 drop[i] = 1;
-            if (in->op == IR_CALL && in->call_name
-                && runtime.strcmp(in->call_name, "free") == 0 && in->call_callee < 0
-                && in->call_args && in->call_nargs >= 1
-                && in->call_args[0] >= 0 && in->call_args[0] < nv
-                && derived[in->call_args[0]])
+            else if (opt_is_trusted_free(in) && in->call_args[0] >= 0
+                     && in->call_args[0] < nv && derived[in->call_args[0]])
                 drop[i] = 1;
+            else {
+                int sz_arg = -1;
+                if (opt_is_trusted_mem_init(in, &sz_arg)
+                    && in->call_args[0] >= 0 && in->call_args[0] < nv
+                    && derived[in->call_args[0]])
+                    drop[i] = 1;
+            }
+        }
+        if (n_rewrite_cbr > 0 && cfg_ready) {
+            runtime.free(inst_blk); inst_blk = ((void*)0);
+            cfg_free(&cfg);
+            cfg_ready = 0;
         }
     }
+    if (cfg_ready) {
+        runtime.free(inst_blk);
+        cfg_free(&cfg);
+    }
     runtime.free(derived);
+    runtime.free(derived_base);
     if (changed) {
         size_t w = 0;
         for (size_t i = 0; i < fn->insts.len; i++) {
-            if (drop[i]) continue;
+            if (drop[i]) {
+                opt_free_inst_aux(&fn->insts.data[i]);
+                continue;
+            }
             if (w != i) fn->insts.data[w] = fn->insts.data[i];
             w++;
         }
         fn->insts.len = w;
     }
     runtime.free(drop);
+    runtime.free(val_used);
     runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
     return changed;
 }
@@ -33812,12 +34966,22 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
         if (has_loop && opt_scev_exit_store(fn))
             scalar_opt_o1(fn);
-        if (opt_lifetime_dse(fn))
-            scalar_opt_o1(fn);
-        if (opt_dead_alloc_stores(fn))
-            scalar_opt_o1(fn);
-        if (opt_allocation_dce(fn))
-            scalar_opt_o1(fn);
+        for (int ld = 0; ld < 4; ld++) {
+            int lch = 0;
+            if (opt_lifetime_dse(fn)) {
+                scalar_opt_o1(fn);
+                lch = 1;
+            }
+            if (opt_dead_alloc_stores(fn)) {
+                scalar_opt_o1(fn);
+                lch = 1;
+            }
+            if (opt_allocation_dce(fn)) {
+                scalar_opt_o1(fn);
+                lch = 1;
+            }
+            if (!lch) break;
+        }
         if (opt_combine_acc_adds(fn)) {
             opt_slsr(fn);
             scalar_opt_o1(fn);

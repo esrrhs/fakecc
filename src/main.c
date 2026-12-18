@@ -998,6 +998,26 @@ int main(int argc, char **argv) {
             opt_set_split_wide_types(1);
         } else if (strcmp(argv[i], "-fno-split-wide-types") == 0) {
             opt_set_split_wide_types(0);
+        } else if (strcmp(argv[i], "-fmalloc-dce") == 0 ||
+                   strcmp(argv[i], "-fmalloc-dce=2") == 0) {
+            opt_set_malloc_dce(2);
+        } else if (strcmp(argv[i], "-fmalloc-dce=1") == 0) {
+            opt_set_malloc_dce(1);
+        } else if (strcmp(argv[i], "-fmalloc-dce=0") == 0 ||
+                   strcmp(argv[i], "-fno-malloc-dce") == 0) {
+            opt_set_malloc_dce(0);
+        } else if (strcmp(argv[i], "-fallocation-dce") == 0) {
+            opt_set_allocation_dce(1);
+        } else if (strcmp(argv[i], "-fno-allocation-dce") == 0) {
+            opt_set_allocation_dce(0);
+        } else if (strcmp(argv[i], "-flifetime-dse") == 0 ||
+                   strcmp(argv[i], "-flifetime-dse=2") == 0) {
+            opt_set_lifetime_dse(2);
+        } else if (strcmp(argv[i], "-flifetime-dse=1") == 0) {
+            opt_set_lifetime_dse(1);
+        } else if (strcmp(argv[i], "-flifetime-dse=0") == 0 ||
+                   strcmp(argv[i], "-fno-lifetime-dse") == 0) {
+            opt_set_lifetime_dse(0);
         } else if (strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (strcmp(argv[i], "-fno-math-errno") == 0) {

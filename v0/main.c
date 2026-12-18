@@ -1443,6 +1443,12 @@ int ipa_profile_is_cold(const char *name);
 int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
 int opt_math_errno(void);
+void opt_set_malloc_dce(int mode);
+int opt_malloc_dce_level(void);
+void opt_set_allocation_dce(int mode);
+int opt_allocation_dce_enabled(void);
+void opt_set_lifetime_dse(int mode);
+int opt_lifetime_dse_level(void);
 void opt_set_freestanding(int on);
 struct PkgContext;
 int parse(const TokenArray *tokens, TranslationUnit *tu);
@@ -2421,6 +2427,26 @@ int main(int argc, char **argv) {
             opt_set_split_wide_types(1);
         } else if (runtime.strcmp(argv[i], "-fno-split-wide-types") == 0) {
             opt_set_split_wide_types(0);
+        } else if (runtime.strcmp(argv[i], "-fmalloc-dce") == 0 ||
+                   runtime.strcmp(argv[i], "-fmalloc-dce=2") == 0) {
+            opt_set_malloc_dce(2);
+        } else if (runtime.strcmp(argv[i], "-fmalloc-dce=1") == 0) {
+            opt_set_malloc_dce(1);
+        } else if (runtime.strcmp(argv[i], "-fmalloc-dce=0") == 0 ||
+                   runtime.strcmp(argv[i], "-fno-malloc-dce") == 0) {
+            opt_set_malloc_dce(0);
+        } else if (runtime.strcmp(argv[i], "-fallocation-dce") == 0) {
+            opt_set_allocation_dce(1);
+        } else if (runtime.strcmp(argv[i], "-fno-allocation-dce") == 0) {
+            opt_set_allocation_dce(0);
+        } else if (runtime.strcmp(argv[i], "-flifetime-dse") == 0 ||
+                   runtime.strcmp(argv[i], "-flifetime-dse=2") == 0) {
+            opt_set_lifetime_dse(2);
+        } else if (runtime.strcmp(argv[i], "-flifetime-dse=1") == 0) {
+            opt_set_lifetime_dse(1);
+        } else if (runtime.strcmp(argv[i], "-flifetime-dse=0") == 0 ||
+                   runtime.strcmp(argv[i], "-fno-lifetime-dse") == 0) {
+            opt_set_lifetime_dse(0);
         } else if (runtime.strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (runtime.strcmp(argv[i], "-fno-math-errno") == 0) {

@@ -510,8 +510,9 @@ static void test_o0_locals_are_stack_slots(void) {
 static void test_address_taken_stays_in_memory(void) {
     EmitModule em;
     compile_module("package main;\n"
+                   "extern void sink(int *);\n"
                    "int main(void) { int x; int *p; x = 1; p = &x; *p = 41;\n"
-                   "                 return x + 1; }\n",
+                   "                 sink(p); return x + 1; }\n",
                    1, 1, &em);
     const DebugVar *x = find_var(find_func(&em, "main"), "x");
     T_ASSERT(x != NULL);
@@ -529,7 +530,8 @@ static void test_address_taken_stays_in_memory(void) {
 static void test_pointer_to_local_location(void) {
     const char *src =
         "package main;\n"
-        "int main(void) { int v; int *p; v = 42; p = &v; return *p; }\n";
+        "extern void sink(int *);\n"
+        "int main(void) { int v; int *p; v = 42; p = &v; sink(p); return *p; }\n";
 
     {
         EmitModule em;
@@ -579,8 +581,9 @@ static void test_pointer_to_struct_local_location(void) {
     const char *src =
         "package main;\n"
         "struct S { int x; int y; };\n"
+        "extern void sink(struct S *);\n"
         "int main(void) { struct S s; struct S *q; s.x = 8; s.y = 34; q = &s;\n"
-        "                 return q->x + q->y; }\n";
+        "                 sink(q); return q->x + q->y; }\n";
 
     {
         EmitModule em;
@@ -619,7 +622,8 @@ static void test_pointer_to_struct_local_location(void) {
 static void test_array_local_shape(void) {
     EmitModule em;
     compile_module("package main;\n"
-                   "int main(void) { int a[4]; a[0] = 1; a[3] = 2; return a[0] + a[3]; }\n",
+                   "extern void sink(int *);\n"
+                   "int main(void) { int a[4]; a[0] = 1; a[3] = 2; sink(a); return a[0] + a[3]; }\n",
                    1, 1, &em);
     const DebugVar *a = find_var(find_func(&em, "main"), "a");
     T_ASSERT(a != NULL);

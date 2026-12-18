@@ -167,6 +167,22 @@ int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
 int opt_math_errno(void);
 
+/* -fmalloc-dce[=0|1|2] / -fno-malloc-dce override:
+ * -1 = default (2 at -O1+, 0 at -O0), 0 = off, 1 = no-NULL-check DCE,
+ * 2 = allow safe NULL-comparison DCE (GCC 16 -O1 default). */
+void opt_set_malloc_dce(int mode);
+int opt_malloc_dce_level(void);
+
+/* -fallocation-dce / -fno-allocation-dce override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_allocation_dce(int mode);
+int opt_allocation_dce_enabled(void);
+
+/* -flifetime-dse[=0|1|2] / -fno-lifetime-dse override:
+ * -1 = default (2 at -O1+, 0 at -O0), 0 = off, 1 = basic, 2 = full. */
+void opt_set_lifetime_dse(int mode);
+int opt_lifetime_dse_level(void);
+
 /* -ffreestanding / -fhosted: freestanding implies -fno-builtin. */
 void opt_set_freestanding(int on);
 
