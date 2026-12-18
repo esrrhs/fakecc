@@ -31,4 +31,9 @@ int opt_stdarg_opt_enabled(void);
 void opt_set_branch_count_reg(int mode);
 int opt_branch_count_reg_enabled(void);
 
+/* -fbit-tests / -fno-bit-tests override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_bit_tests(int mode);
+int opt_bit_tests_enabled(void);
+
 #endif /* FAKECC_OPT_H */

@@ -54,6 +54,18 @@ int opt_branch_count_reg_enabled(void) {
     return 1;
 }
 
+static int g_opt_bit_tests_override = -1;
+
+void opt_set_bit_tests(int mode) {
+    g_opt_bit_tests_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_bit_tests_enabled(void) {
+    if (g_opt_bit_tests_override >= 0)
+        return g_opt_bit_tests_override;
+    return 1;
+}
+
 /* Optimization pipeline (per function):                                */
 /*   [opt_mem2reg]  →  scalar_cleanup  →  reg_alloc                     */
 /*                                                                      */
@@ -22486,6 +22498,7 @@ static int opt_slsr(IRFunction *fn) {
  * instead of materializing 1<<k and ANDing.  One pass rewrites all
  * candidates in decreasing index order (insertions stay valid). */
 static int opt_bit_test_var(IRFunction *fn) {
+    if (!opt_bit_tests_enabled()) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));

@@ -2508,6 +2508,13 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                     if (av >= 0 && av < nv &&
                         value_in_class(fn, av, float_class, cls->exclude_16byte_ld))
                         bs_set(&live, av);
+                    if (ra_o1_mode && unique_def) {
+                        IRValue pb = ra_add_imm_param_base(fn, ssa_def, unique_def, av);
+                        if (pb >= 0 && pb < nv
+                            && value_in_class(fn, pb, float_class,
+                                              cls->exclude_16byte_ld))
+                            bs_set(&live, pb);
+                    }
                 }
             } else if (inst->op == IR_VNARROW) {
                 IRValue extra[2] = { inst->c, inst->d };
@@ -2701,6 +2708,13 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                     if (av >= 0 && av < nv &&
                         value_in_class(fn, av, float_class, cls->exclude_16byte_ld))
                         bs_set(&live, av);
+                    if (ra_o1_mode && unique_def) {
+                        IRValue pb = ra_add_imm_param_base(fn, ssa_def, unique_def, av);
+                        if (pb >= 0 && pb < nv
+                            && value_in_class(fn, pb, float_class,
+                                              cls->exclude_16byte_ld))
+                            bs_set(&live, pb);
+                    }
                 }
             }
             if (inst->op == IR_LOAD_PTR || inst->op == IR_STORE_PTR) {

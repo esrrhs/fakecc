@@ -902,6 +902,10 @@ int main(int argc, char **argv) {
             opt_set_branch_count_reg(1);
         } else if (strcmp(argv[i], "-fno-branch-count-reg") == 0) {
             opt_set_branch_count_reg(0);
+        } else if (strcmp(argv[i], "-fbit-tests") == 0) {
+            opt_set_bit_tests(1);
+        } else if (strcmp(argv[i], "-fno-bit-tests") == 0) {
+            opt_set_bit_tests(0);
         } else if (strcmp(argv[i], "-fno-builtin") == 0) {
             g_no_builtin = 1;
         } else if (strncmp(argv[i], "-fno-builtin-", 13) == 0) {

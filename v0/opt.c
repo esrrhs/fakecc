@@ -959,6 +959,8 @@ void opt_set_stdarg_opt(int mode);
 int opt_stdarg_opt_enabled(void);
 void opt_set_branch_count_reg(int mode);
 int opt_branch_count_reg_enabled(void);
+void opt_set_bit_tests(int mode);
+int opt_bit_tests_enabled(void);
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;
@@ -1523,6 +1525,15 @@ void opt_set_branch_count_reg(int mode) {
 int opt_branch_count_reg_enabled(void) {
     if (g_opt_branch_count_reg_override >= 0)
         return g_opt_branch_count_reg_override;
+    return 1;
+}
+static int g_opt_bit_tests_override = -1;
+void opt_set_bit_tests(int mode) {
+    g_opt_bit_tests_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_bit_tests_enabled(void) {
+    if (g_opt_bit_tests_override >= 0)
+        return g_opt_bit_tests_override;
     return 1;
 }
 static void pin_scalar_allocas(IRFunction *fn) {
@@ -21409,6 +21420,7 @@ static int opt_slsr(IRFunction *fn) {
     return total_changed;
 }
 static int opt_bit_test_var(IRFunction *fn) {
+    if (!opt_bit_tests_enabled()) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4 || fn_has_nonlocal_cf(fn)) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));

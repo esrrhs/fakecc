@@ -2366,6 +2366,201 @@ static void test_opt_o1_branch_count_reg_safety_and_flags(void) {
     T_ASSERT_EQ_INT(x64, 0);
 }
 
+
+/* ======================================================================== */
+/* -fbit-tests (GCC tree-switch-conversion.cc bit_test_cluster)             */
+/* ======================================================================== */
+
+static void inspect_bit_tests_fn(const char *src, int opt_level, int bt_override,
+                                 int *out_shl, int *out_shr, int *out_band,
+                                 int *out_eq, int *out_br_table) {
+    opt_set_bit_tests(bt_override);
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<bt>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+    T_ASSERT(ir.functions.len >= 1);
+    IRFunction *fn = &ir.functions.data[0];
+
+    if (out_shl) *out_shl = count_op(&fn->insts, IR_SHL);
+    if (out_shr) *out_shr = count_op(&fn->insts, IR_SHR);
+    if (out_band) *out_band = count_op(&fn->insts, IR_BAND);
+    if (out_eq) *out_eq = count_op(&fn->insts, IR_EQ);
+    if (out_br_table) *out_br_table = count_op(&fn->insts, IR_BR_TABLE);
+
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    opt_set_bit_tests(-1);
+}
+
+static void test_opt_o1_bit_tests_single_target(void) {
+    int n_shl = 0, n_shr = 0, n_band = 0, n_eq = 0, n_jt = 0;
+
+    /* 1. Vowel switch (span 20 < 32, 5 cases -> 1 target). */
+    const char *src_vowels =
+        "package main;\n"
+        "int is_vowel(int c) {\n"
+        "  switch (c) {\n"
+        "  case 'a': case 'e': case 'i': case 'o': case 'u':\n"
+        "    return 1;\n"
+        "  default:\n"
+        "    return 0;\n"
+        "  }\n"
+        "}\n";
+    inspect_bit_tests_fn(src_vowels, 1, -1, &n_shl, &n_shr, &n_band, &n_eq, &n_jt);
+    T_ASSERT(n_shr >= 1 || n_shl >= 1);
+    T_ASSERT(n_band >= 1);
+    T_ASSERT_EQ_INT(n_eq, 0);
+    T_ASSERT_EQ_INT(n_jt, 0);
+
+    /* 2. 64-bit span single target (1..60, span 59 <= 63). */
+    const char *src_span59 =
+        "package main;\n"
+        "int f(int x) {\n"
+        "  switch (x) {\n"
+        "  case 1: case 5: case 17: case 42: case 60:\n"
+        "    return 7;\n"
+        "  default:\n"
+        "    return 0;\n"
+        "  }\n"
+        "}\n";
+    inspect_bit_tests_fn(src_span59, 1, -1, &n_shl, &n_shr, &n_band, &n_eq, &n_jt);
+    T_ASSERT(n_shr >= 1 || n_shl >= 1);
+    T_ASSERT(n_band >= 1);
+    T_ASSERT_EQ_INT(n_eq, 0);
+
+    /* 3. Negative cases and INT_MIN boundary (overflow-safe unsigned diff). */
+    const char *src_neg =
+        "package main;\n"
+        "int f(int x) {\n"
+        "  switch (x) {\n"
+        "  case -30: case -10: case 0: case 15: case 25:\n"
+        "    return 3;\n"
+        "  default:\n"
+        "    return -1;\n"
+        "  }\n"
+        "}\n";
+    inspect_bit_tests_fn(src_neg, 1, -1, &n_shl, &n_shr, &n_band, &n_eq, &n_jt);
+    T_ASSERT(n_shr >= 1 || n_shl >= 1);
+    T_ASSERT(n_band >= 1);
+    T_ASSERT_EQ_INT(n_eq, 0);
+
+    const char *src_intmin =
+        "package main;\n"
+        "int f(int x) {\n"
+        "  switch (x) {\n"
+        "  case -2147483647 - 1: case -2147483645: case -2147483638: case -2147483628:\n"
+        "    return 9;\n"
+        "  default:\n"
+        "    return 0;\n"
+        "  }\n"
+        "}\n";
+    inspect_bit_tests_fn(src_intmin, 1, -1, &n_shl, &n_shr, &n_band, &n_eq, &n_jt);
+    T_ASSERT(n_shr >= 1 || n_shl >= 1);
+    T_ASSERT(n_band >= 1);
+    T_ASSERT_EQ_INT(n_eq, 0);
+}
+
+static void test_opt_o1_bit_tests_multi_target_and_flags(void) {
+    int n_shl = 0, n_shr = 0, n_band = 0, n_eq = 0, n_jt = 0;
+
+    /* 1. Two targets, 5 cases, span <= 63 -> 1 shift + 2 bitmask BANDs. */
+    const char *src_2tgt =
+        "package main;\n"
+        "int f(int x) {\n"
+        "  switch (x) {\n"
+        "  case 1: case 5: case 20: return 11;\n"
+        "  case 2: case 50: return 22;\n"
+        "  default: return 0;\n"
+        "  }\n"
+        "}\n";
+    inspect_bit_tests_fn(src_2tgt, 1, -1, &n_shl, &n_shr, &n_band, &n_eq, &n_jt);
+    T_ASSERT(n_shl >= 1);
+    T_ASSERT(n_band >= 2);
+    T_ASSERT_EQ_INT(n_eq, 0);
+
+    /* 2. Three targets, 6 cases, span <= 63 -> 1 shift + 3 bitmask BANDs. */
+    const char *src_3tgt =
+        "package main;\n"
+        "int f(int x) {\n"
+        "  switch (x) {\n"
+        "  case 0: case 10: return 1;\n"
+        "  case 20: case 30: return 2;\n"
+        "  case 40: case 60: return 3;\n"
+        "  default: return 0;\n"
+        "  }\n"
+        "}\n";
+    inspect_bit_tests_fn(src_3tgt, 1, -1, &n_shl, &n_shr, &n_band, &n_eq, &n_jt);
+    T_ASSERT(n_shl >= 1);
+    T_ASSERT(n_band >= 3);
+    T_ASSERT_EQ_INT(n_eq, 0);
+
+    /* 3a. Pairwise span >= 64 (no cluster fits in 64 bits) -> NO bit-test. */
+    const char *src_wide =
+        "package main;\n"
+        "int f(int x) {\n"
+        "  switch (x) {\n"
+        "  case 0: case 64: case 128: case 192: return 1;\n"
+        "  default: return 0;\n"
+        "  }\n"
+        "}\n";
+    inspect_bit_tests_fn(src_wide, 1, -1, &n_shl, &n_shr, &n_band, &n_eq, &n_jt);
+    T_ASSERT_EQ_INT(n_shl, 0);
+    T_ASSERT_EQ_INT(n_shr, 0);
+    T_ASSERT_EQ_INT(n_band, 0);
+
+    /* 3b. Mixed switch: sub-cluster [0, 20, 40] uses bit-test + outlier [64] uses simple. */
+    const char *src_sub =
+        "package main;\n"
+        "int f(int x) {\n"
+        "  switch (x) {\n"
+        "  case 0: case 20: case 40: case 64: return 1;\n"
+        "  default: return 0;\n"
+        "  }\n"
+        "}\n";
+    inspect_bit_tests_fn(src_sub, 1, -1, &n_shl, &n_shr, &n_band, &n_eq, &n_jt);
+    T_ASSERT(n_shr >= 1 || n_shl >= 1);
+    T_ASSERT(n_band >= 1);
+    T_ASSERT_EQ_INT(n_eq, 1);
+
+    /* 4. Contiguous single-target range -> unsigned range check, NOT bit-test. */
+    const char *src_contig =
+        "package main;\n"
+        "int f(int x) {\n"
+        "  switch (x) {\n"
+        "  case 10: case 11: case 12: case 13: case 14: return 1;\n"
+        "  default: return 0;\n"
+        "  }\n"
+        "}\n";
+    inspect_bit_tests_fn(src_contig, 1, -1, &n_shl, &n_shr, &n_band, &n_eq, &n_jt);
+    T_ASSERT_EQ_INT(n_shl, 0);
+    T_ASSERT_EQ_INT(n_shr, 0);
+    T_ASSERT_EQ_INT(n_band, 0);
+    T_ASSERT_EQ_INT(n_eq, 0);
+
+    /* 5. -fno-bit-tests disables bit-test at -O1. */
+    inspect_bit_tests_fn(src_2tgt, 1, 0, &n_shl, &n_shr, &n_band, &n_eq, &n_jt);
+    T_ASSERT_EQ_INT(n_shl, 0);
+    T_ASSERT_EQ_INT(n_shr, 0);
+    T_ASSERT_EQ_INT(n_band, 0);
+
+    /* 6. -O0 disables bit-test. */
+    inspect_bit_tests_fn(src_2tgt, 0, -1, &n_shl, &n_shr, &n_band, &n_eq, &n_jt);
+    T_ASSERT_EQ_INT(n_shl, 0);
+    T_ASSERT_EQ_INT(n_shr, 0);
+    T_ASSERT_EQ_INT(n_band, 0);
+}
+
 /* ---- main ---- */
 
 int main(void) {
@@ -2408,5 +2603,7 @@ int main(void) {
     test_opt_o1_branch_count_reg_basic();
     test_opt_o1_branch_count_reg_64bit_and_down();
     test_opt_o1_branch_count_reg_safety_and_flags();
+    test_opt_o1_bit_tests_single_target();
+    test_opt_o1_bit_tests_multi_target_and_flags();
     return t_finalize();
 }

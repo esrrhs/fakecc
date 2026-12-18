@@ -1274,6 +1274,8 @@ void opt_set_stdarg_opt(int mode);
 int opt_stdarg_opt_enabled(void);
 void opt_set_branch_count_reg(int mode);
 int opt_branch_count_reg_enabled(void);
+void opt_set_bit_tests(int mode);
+int opt_bit_tests_enabled(void);
 struct PkgContext;
 int parse(const TokenArray *tokens, TranslationUnit *tu);
 int parse_in_pkg(const TokenArray *tokens, TranslationUnit *tu,

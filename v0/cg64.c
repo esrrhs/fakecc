@@ -1408,6 +1408,8 @@ void opt_set_stdarg_opt(int mode);
 int opt_stdarg_opt_enabled(void);
 void opt_set_branch_count_reg(int mode);
 int opt_branch_count_reg_enabled(void);
+void opt_set_bit_tests(int mode);
+int opt_bit_tests_enabled(void);
 DebugTypeTag ir_type_tag(int type_kind, int is_bool);
 void debug_emit_dwarf(const EmitModule *m, uint64_t text_base_vaddr,
                       Buffer *debug_abbrev, Buffer *debug_info,
