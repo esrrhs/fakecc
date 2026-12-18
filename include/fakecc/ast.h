@@ -463,6 +463,8 @@ typedef struct {
     int    is_noinline;    /* 1 = __attribute__((noinline)): never inline */
     int    is_inline;      /* 1 = declared `inline` (here or on another decl) */
     int    is_always_inline; /* 1 = __attribute__((always_inline)) */
+    int    is_pure_attr;  /* 1 = __attribute__((pure)) on this declaration */
+    int    is_const_attr; /* 1 = __attribute__((const)) on this declaration */
 } FunctionDecl;
 
 typedef struct {

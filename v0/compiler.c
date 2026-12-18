@@ -599,6 +599,8 @@ struct FunctionDecl {
     int is_noinline;
     int is_inline;
     int is_always_inline;
+    int is_pure_attr;
+    int is_const_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -1247,6 +1249,12 @@ struct IRModule {
     char **weak_refs;
     size_t n_weak_refs;
     size_t cap_weak_refs;
+    char **pure_attr_names;
+    size_t n_pure_attr_names;
+    size_t cap_pure_attr_names;
+    char **const_attr_names;
+    size_t n_const_attr_names;
+    size_t cap_const_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -1285,6 +1293,11 @@ void opt_set_ira_share_spill_slots(int mode);
 int opt_ira_share_spill_slots_enabled(void);
 void opt_set_inline(int mode);
 int opt_inline_enabled(void);
+void opt_set_tree_builtin_call_dce(int mode);
+int opt_tree_builtin_call_dce_enabled(void);
+void opt_set_math_errno(int on);
+int opt_math_errno(void);
+void opt_set_freestanding(int on);
 struct PkgContext;
 int parse(const TokenArray *tokens, TranslationUnit *tu);
 int parse_in_pkg(const TokenArray *tokens, TranslationUnit *tu,

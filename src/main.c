@@ -914,6 +914,20 @@ int main(int argc, char **argv) {
             opt_set_inline(1);
         } else if (strcmp(argv[i], "-fno-inline") == 0) {
             opt_set_inline(0);
+        } else if (strcmp(argv[i], "-ftree-builtin-call-dce") == 0) {
+            opt_set_tree_builtin_call_dce(1);
+        } else if (strcmp(argv[i], "-fno-tree-builtin-call-dce") == 0) {
+            opt_set_tree_builtin_call_dce(0);
+        } else if (strcmp(argv[i], "-fmath-errno") == 0) {
+            opt_set_math_errno(1);
+        } else if (strcmp(argv[i], "-fno-math-errno") == 0) {
+            opt_set_math_errno(0);
+        } else if (strcmp(argv[i], "-ffreestanding") == 0) {
+            opt_set_freestanding(1);
+        } else if (strcmp(argv[i], "-fhosted") == 0) {
+            opt_set_freestanding(0);
+        } else if (strcmp(argv[i], "-fbuiltin") == 0) {
+            g_no_builtin = 0;
         } else if (strcmp(argv[i], "-fno-builtin") == 0) {
             g_no_builtin = 1;
         } else if (strncmp(argv[i], "-fno-builtin-", 13) == 0) {

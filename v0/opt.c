@@ -303,6 +303,12 @@ struct IRModule {
     char **weak_refs;
     size_t n_weak_refs;
     size_t cap_weak_refs;
+    char **pure_attr_names;
+    size_t n_pure_attr_names;
+    size_t cap_pure_attr_names;
+    char **const_attr_names;
+    size_t n_const_attr_names;
+    size_t cap_const_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -820,6 +826,8 @@ struct FunctionDecl {
     int is_noinline;
     int is_inline;
     int is_always_inline;
+    int is_pure_attr;
+    int is_const_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -970,6 +978,11 @@ void opt_set_ira_share_spill_slots(int mode);
 int opt_ira_share_spill_slots_enabled(void);
 void opt_set_inline(int mode);
 int opt_inline_enabled(void);
+void opt_set_tree_builtin_call_dce(int mode);
+int opt_tree_builtin_call_dce_enabled(void);
+void opt_set_math_errno(int on);
+int opt_math_errno(void);
+void opt_set_freestanding(int on);
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;
@@ -20739,6 +20752,258 @@ static int o1_range_clobbers_mem(const IRModule *ir, const IRFunction *fn,
     }
     return 0;
 }
+static int g_opt_bcdce_override = -1;
+static int g_opt_math_errno = 1;
+static int g_opt_freestanding = 0;
+static const IRModule *g_bcdce_module = ((void*)0);
+void opt_set_tree_builtin_call_dce(int mode) {
+    g_opt_bcdce_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_tree_builtin_call_dce_enabled(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_bcdce_override >= 0) return g_opt_bcdce_override;
+    return 1;
+}
+void opt_set_math_errno(int on) { g_opt_math_errno = on ? 1 : 0; }
+int opt_math_errno(void) { return g_opt_math_errno; }
+void opt_set_freestanding(int on) { g_opt_freestanding = on ? 1 : 0; }
+static int bcdce_tu_defines(const IRModule *ir, const char *name) {
+    if (!ir || !name) return 0;
+    for (size_t i = 0; i < ir->functions.len; i++) {
+        const IRFunction *f = &ir->functions.data[i];
+        if (f->name && runtime.strcmp(f->name, name) == 0) return 1;
+    }
+    for (size_t i = 0; i < ir->aliases.len; i++) {
+        if (ir->aliases.data[i].name && runtime.strcmp(ir->aliases.data[i].name, name) == 0)
+            return 1;
+    }
+    return 0;
+}
+static int bcdce_name_in(char **arr, size_t n, const char *name) {
+    for (size_t i = 0; i < n; i++)
+        if (arr[i] && runtime.strcmp(arr[i], name) == 0) return 1;
+    return 0;
+}
+static int bcdce_list_has(const char * *list, const char *n) {
+    for (int i = 0; list[i]; i++)
+        if (runtime.strcmp(list[i], n) == 0) return 1;
+    return 0;
+}
+static int bcdce_list_has_fl(const char * *list, const char *n) {
+    size_t ln = runtime.strlen(n);
+    if (bcdce_list_has(list, n)) return 1;
+    if (ln > 1 && (n[ln - 1] == 'f' || n[ln - 1] == 'l')) {
+        for (int i = 0; list[i]; i++) {
+            size_t lb = runtime.strlen(list[i]);
+            if (lb + 1 == ln && runtime.strncmp(list[i], n, lb) == 0) return 1;
+        }
+    }
+    return 0;
+}
+static const char * bcdce_pure_lib[] = {
+    "strlen", "strnlen", "strcmp", "strncmp", "memcmp", "bcmp",
+    "strchr", "strrchr", "memchr", "strstr", "strcasestr", "strspn",
+    "strcspn", "strpbrk", "strcasecmp", "strncasecmp",
+    "abs", "labs", "llabs", "imaxabs", "ffs", "ffsl", "ffsll",
+    "isalpha", "isdigit", "isalnum", "isspace", "isupper", "islower",
+    "isxdigit", "isprint", "isgraph", "ispunct", "iscntrl", "isblank",
+    "isascii", "tolower", "toupper", "toascii",
+    "expect", "constant_p", "signbit", "isfinite",
+    ((void*)0)
+};
+static const char * bcdce_math_noerrno[] = {
+    "fabs", "ceil", "floor", "trunc", "round", "nearbyint", "rint",
+    "copysign", "fmin", "fmax", "fma", "cbrt", "erf", "erfc",
+    "atan", "sin", "cos", "tan", "tanh", "asinh", "atan2",
+    "nan", "frexp", "modf", "ilogb", "nextafter", "nexttoward",
+    "fdim", "roundeven",
+    ((void*)0)
+};
+enum {
+    BCDCE_ER_SQRT, BCDCE_ER_LOG, BCDCE_ER_LOG1P, BCDCE_ER_ASINCOS,
+    BCDCE_ER_ACOSH, BCDCE_ER_ATANH, BCDCE_ER_FMOD, BCDCE_ER_POW,
+    BCDCE_ER_EXP, BCDCE_ER_EXP10, BCDCE_ER_EXP2, BCDCE_ER_SINHCOSH,
+    BCDCE_ER_UNKNOWN
+};
+static int bcdce_errno_math_kind(const char *n) {
+    static const struct { const char *name; int kind; } tab[] = {
+        { "sqrt", BCDCE_ER_SQRT },
+        { "log", BCDCE_ER_LOG }, { "log2", BCDCE_ER_LOG }, { "log10", BCDCE_ER_LOG },
+        { "log1p", BCDCE_ER_LOG1P },
+        { "asin", BCDCE_ER_ASINCOS }, { "acos", BCDCE_ER_ASINCOS },
+        { "acosh", BCDCE_ER_ACOSH }, { "atanh", BCDCE_ER_ATANH },
+        { "fmod", BCDCE_ER_FMOD }, { "remainder", BCDCE_ER_FMOD },
+        { "pow", BCDCE_ER_POW },
+        { "exp", BCDCE_ER_EXP }, { "expm1", BCDCE_ER_EXP },
+        { "exp10", BCDCE_ER_EXP10 }, { "exp2", BCDCE_ER_EXP2 },
+        { "sinh", BCDCE_ER_SINHCOSH }, { "cosh", BCDCE_ER_SINHCOSH },
+        { "hypot", BCDCE_ER_UNKNOWN }, { "lgamma", BCDCE_ER_UNKNOWN },
+        { "tgamma", BCDCE_ER_UNKNOWN }, { "gamma", BCDCE_ER_UNKNOWN },
+        { "j0", BCDCE_ER_UNKNOWN }, { "j1", BCDCE_ER_UNKNOWN },
+        { "y0", BCDCE_ER_UNKNOWN }, { "y1", BCDCE_ER_UNKNOWN },
+        { "jn", BCDCE_ER_UNKNOWN }, { "yn", BCDCE_ER_UNKNOWN },
+        { "scalbn", BCDCE_ER_UNKNOWN }, { "scalbln", BCDCE_ER_UNKNOWN },
+        { "ldexp", BCDCE_ER_UNKNOWN }, { "pow10", BCDCE_ER_EXP10 },
+        { ((void*)0), 0 }
+    };
+    size_t ln = runtime.strlen(n);
+    for (int i = 0; tab[i].name; i++) {
+        size_t lb = runtime.strlen(tab[i].name);
+        if (runtime.strcmp(tab[i].name, n) == 0) return tab[i].kind;
+        if (lb + 1 == ln && runtime.strncmp(tab[i].name, n, lb) == 0
+            && (n[lb] == 'f' || n[lb] == 'l')) {
+            return tab[i].kind;
+        }
+    }
+    return -1;
+}
+static const IRInst *bcdce_unique_def(const IRFunction *fn, IRValue v) {
+    const IRInst *def = ((void*)0);
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *d = &fn->insts.data[i];
+        if (d->op == IR_DBG_VALUE) continue;
+        int hit = 0;
+        if (d->dst == v && d->op != IR_CALL) hit = 1;
+        if (d->op == IR_CALL && (d->b == v || d->c == v || d->d == v)) return ((void*)0);
+        if (!hit) continue;
+        if (!def) { def = d; continue; }
+        if (def->op == IR_CONST && d->op == IR_CONST
+            && def->imm == d->imm && def->float_imm == d->float_imm
+            && def->is_float == d->is_float && def->width == d->width
+            && def->is_unsigned == d->is_unsigned)
+            continue;
+        return ((void*)0);
+    }
+    return def;
+}
+static int bcdce_const_arg(const IRFunction *fn, const IRInst *in, int k,
+                          double *out) {
+    if (!in->call_args || k >= in->call_nargs) return 0;
+    IRValue v = in->call_args[k];
+    if (v < 0) return 0;
+    const IRInst *def = bcdce_unique_def(fn, v);
+    int hops = 0;
+    while (def && def->op == IR_COPY && hops++ < 8)
+        def = bcdce_unique_def(fn, def->a);
+    if (!def || def->op != IR_CONST) return 0;
+    if (!def->is_float) {
+        *out = def->is_unsigned ? (double)(uint64_t)def->imm : (double)def->imm;
+        return 1;
+    }
+    if (def->width == 4) {
+        uint32_t b = (uint32_t)def->float_imm;
+        float f;
+        runtime.memcpy(&f, &b, sizeof f);
+        *out = (double)f;
+        return 1;
+    }
+    if (def->width == 8 || def->width == 0) {
+        uint64_t b = (uint64_t)def->float_imm;
+        double d;
+        runtime.memcpy(&d, &b, sizeof d);
+        *out = d;
+        return 1;
+    }
+    return 0;
+}
+static int bcdce_is_nan(double x) { return x != x; }
+static int bcdce_errno_const_safe(const IRFunction *fn, const IRInst *in,
+                                 int kind) {
+double x;
+double y;
+    switch (kind) {
+    case BCDCE_ER_SQRT:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return bcdce_is_nan(x) || x >= 0.0;
+    case BCDCE_ER_LOG:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return bcdce_is_nan(x) || x > 0.0;
+    case BCDCE_ER_LOG1P:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return bcdce_is_nan(x) || x > -1.0;
+    case BCDCE_ER_ASINCOS:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return bcdce_is_nan(x) || (x >= -1.0 && x <= 1.0);
+    case BCDCE_ER_ACOSH:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return bcdce_is_nan(x) || x >= 1.0;
+    case BCDCE_ER_ATANH:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return bcdce_is_nan(x) || (x > -1.0 && x < 1.0);
+    case BCDCE_ER_FMOD:
+        if (!bcdce_const_arg(fn, in, 1, &y)) return 0;
+        return bcdce_is_nan(y) || y != 0.0;
+    case BCDCE_ER_POW:
+        if (!bcdce_const_arg(fn, in, 0, &x) || !bcdce_const_arg(fn, in, 1, &y))
+            return 0;
+        if (bcdce_is_nan(x) || bcdce_is_nan(y)) return 1;
+        if (!(x > 0.0)) return 0;
+        if (x > 1.0e100 || x < 1.0e-100) return 0;
+        if (!(y >= -100.0 && y <= 100.0)) return 0;
+        return 1;
+    case BCDCE_ER_EXP:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return x >= -700.0 && x <= 700.0;
+    case BCDCE_ER_EXP10:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return x >= -300.0 && x <= 300.0;
+    case BCDCE_ER_EXP2:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return x >= -1000.0 && x <= 1000.0;
+    case BCDCE_ER_SINHCOSH:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return x >= -700.0 && x <= 700.0;
+    default:
+        return 0;
+    }
+}
+static int bcdce_bit_builtin(const char *n) {
+    if (runtime.strncmp(n, "__builtin_", 10) != 0) return 0;
+    return runtime.strstr(n, "clz") || runtime.strstr(n, "ctz") || runtime.strstr(n, "ffs")
+        || runtime.strstr(n, "popcount") || runtime.strstr(n, "parity")
+        || runtime.strstr(n, "clrsb") || runtime.strstr(n, "bswap");
+}
+static int bcdce_call_removable(const IRFunction *fn, const IRInst *in) {
+    const IRModule *ir = g_bcdce_module;
+    if (!opt_tree_builtin_call_dce_enabled()) return 0;
+    if (!in || in->op != IR_CALL || in->is_volatile) return 0;
+    if (!in->call_name || in->call_callee >= 0) return 0;
+    const char *n = in->call_name;
+    int explicit_builtin = 0;
+    if (bcdce_bit_builtin(n)) return 1;
+    if (runtime.strncmp(n, "__builtin_", 10) == 0) {
+        explicit_builtin = 1;
+        n += 10;
+    }
+    if (ir && !explicit_builtin
+        && (bcdce_name_in(ir->pure_attr_names, ir->n_pure_attr_names, in->call_name)
+            || bcdce_name_in(ir->const_attr_names, ir->n_const_attr_names, in->call_name))) {
+        if (!bcdce_tu_defines(ir, in->call_name)) return 1;
+    }
+    if (ir && explicit_builtin
+        && (bcdce_name_in(ir->pure_attr_names, ir->n_pure_attr_names, in->call_name)
+            || bcdce_name_in(ir->const_attr_names, ir->n_const_attr_names, in->call_name)))
+        return 1;
+    if (!explicit_builtin) {
+        if (g_no_builtin || g_opt_freestanding) return 0;
+        if (ir_builtin_disabled(n)) return 0;
+    }
+    if (ir && bcdce_tu_defines(ir, n)) return 0;
+    if (bcdce_list_has(bcdce_pure_lib, n)) return 1;
+    if (runtime.strcmp(n, "isnan") == 0 || runtime.strcmp(n, "isnanf") == 0
+        || runtime.strcmp(n, "isnanl") == 0 || runtime.strcmp(n, "isinf") == 0
+        || runtime.strcmp(n, "isinff") == 0 || runtime.strcmp(n, "isinfl") == 0)
+        return 1;
+    if (bcdce_list_has_fl(bcdce_math_noerrno, n)) return 1;
+    {
+        int kind = bcdce_errno_math_kind(n);
+        if (kind >= 0) {
+            if (!g_opt_math_errno) return 1;
+            return bcdce_errno_const_safe(fn, in, kind);
+        }
+    }
+    return 0;
+}
 static int opt_dce_pure_const_calls(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
@@ -20778,7 +21043,8 @@ static int opt_dce_pure_const_calls(IRFunction *fn) {
     size_t w = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *in = &fn->insts.data[i];
-        if (in->op == IR_CALL && ipa_pc_call_dceable(in)
+        if (in->op == IR_CALL && (ipa_pc_call_dceable(in)
+                                 || bcdce_call_removable(fn, in))
             && !in->x87_pair && in->a < 0 && in->imm == 0) {
             int live = 0;
             if (in->dst >= 0 && in->dst < nv && used[in->dst]) live = 1;
@@ -28367,6 +28633,7 @@ static void opt_remove_inline_only(IRModule *ir) {
 void opt(IRModule *ir, int opt_level, int want_debug) {
     g_opt_o2_mode = opt_level >= 2;
     g_opt_level_cur = opt_level;
+    g_bcdce_module = ir;
     ra_set_o1_mode(opt_level > 0);
     ra_set_o2_mode(g_opt_o2_mode);
     codegen_set_o1_mode(opt_level > 0);

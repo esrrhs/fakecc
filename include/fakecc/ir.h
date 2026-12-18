@@ -432,6 +432,13 @@ typedef struct {
      * arm64 records them as N_WEAK_REF; x86 ignores the list. */
     char **weak_refs;
     size_t n_weak_refs, cap_weak_refs;
+    /* Names declared `__attribute__((pure))` / `__attribute__((const))`
+     * (declarations without a body included).  Consumed by
+     * -ftree-builtin-call-dce for external callees. */
+    char **pure_attr_names;
+    size_t n_pure_attr_names, cap_pure_attr_names;
+    char **const_attr_names;
+    size_t n_const_attr_names, cap_const_attr_names;
 } IRModule;
 
 void ir_module_init(IRModule *m);

@@ -2989,6 +2989,166 @@ static void test_opt_o1_finline_fnptr(void) {
 #endif
 }
 
+
+/* ---- -ftree-builtin-call-dce unit tests ---- */
+
+/* Count direct IR_CALL instructions naming `callee` inside `caller`. */
+static int count_bcdce_calls(const char *src, int opt_level, int bcdce_mode,
+                            int math_errno, const char *caller, const char *callee) {
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<bcdce>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt_set_tree_builtin_call_dce(bcdce_mode);
+    opt_set_math_errno(math_errno);
+    opt(&ir, opt_level, 0);
+    opt_set_tree_builtin_call_dce(-1);
+    opt_set_math_errno(1);
+
+    int calls = 0;
+    for (size_t i = 0; i < ir.functions.len; i++) {
+        const IRFunction *fn = &ir.functions.data[i];
+        if (!fn->name || strcmp(fn->name, caller) != 0) continue;
+        for (size_t k = 0; k < fn->insts.len; k++) {
+            const IRInst *in = &fn->insts.data[k];
+            if (in->op == IR_CALL && in->call_name && strcmp(in->call_name, callee) == 0)
+                calls++;
+        }
+    }
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    return calls;
+}
+
+#if defined(__x86_64__) && defined(__linux__)
+static int compile_and_run_bcdce(const char *src, int opt_level) {
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<bcdce_run>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+
+    ra_set_o1_mode(opt_level >= 1 ? 1 : 0);
+    codegen_set_o1_mode(opt_level >= 1 ? 1 : 0);
+    emit_set_object_mode(0);
+
+    EmitModule em;
+    emit_module_init(&em);
+    codegen(&ir, &em, 0);
+    const char *path = "/tmp/fakecc_test_bcdce";
+    emit_elf(&em, path);
+    emit_module_free(&em);
+
+    ra_set_o1_mode(0);
+    codegen_set_o1_mode(0);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+
+    int rc = system("/tmp/fakecc_test_bcdce");
+    remove(path);
+    return rc;
+}
+#endif
+
+static void test_opt_o1_builtin_call_dce_library(void) {
+    const char *src =
+        "package main;\n"
+        "typedef unsigned long size_t;\n"
+        "size_t strlen(const char *);\n"
+        "int memcmp(const void *, const void *, size_t);\n"
+        "int abs(int);\n"
+        "double fabs(double);\n"
+        "double floor(double);\n"
+        "int use_lib(const char *p, const char *q, int x, double d) {\n"
+        "    strlen(p); memcmp(p, q, 3); abs(x); fabs(d); floor(d);\n"
+        "    return 1;\n"
+        "}\n";
+    static const char *const callees[] = { "strlen", "memcmp", "fabs", "floor", NULL };
+    for (int i = 0; callees[i]; i++) {
+        T_ASSERT_EQ_INT(count_bcdce_calls(src, 1, -1, 1, "use_lib", callees[i]), 0);
+        T_ASSERT_EQ_INT(count_bcdce_calls(src, 1, 0, 1, "use_lib", callees[i]), 1);
+        T_ASSERT_EQ_INT(count_bcdce_calls(src, 0, -1, 1, "use_lib", callees[i]), 1);
+    }
+    /* abs is expanded inline as a builtin; either way no call remains at -O1. */
+    T_ASSERT_EQ_INT(count_bcdce_calls(src, 1, -1, 1, "use_lib", "abs"), 0);
+}
+
+static void test_opt_o1_builtin_call_dce_errno_and_attrs(void) {
+    const char *src =
+        "package main;\n"
+        "double sqrt(double);\n"
+        "extern int ext_pure(int) __attribute__((pure));\n"
+        "extern int ext_const(int) __attribute__((const));\n"
+        "extern int ext_impure(int);\n"
+        "int use_errno(double x, int c) {\n"
+        "    sqrt(x); ext_pure(c); ext_const(c); ext_impure(c);\n"
+        "    return 1;\n"
+        "}\n"
+        "int use_ksqrt(int c) { sqrt(4.0); sqrt(-1.0); return c; }\n";
+    /* sqrt may set errno: kept for a variable argument under -fmath-errno. */
+    T_ASSERT_EQ_INT(count_bcdce_calls(src, 1, -1, 1, "use_errno", "sqrt"), 1);
+    T_ASSERT_EQ_INT(count_bcdce_calls(src, 1, -1, 0, "use_errno", "sqrt"), 0);
+    /* constant argument in domain: no errno possible. */
+    T_ASSERT_EQ_INT(count_bcdce_calls(src, 1, -1, 1, "use_ksqrt", "sqrt"), 1);
+    T_ASSERT_EQ_INT(count_bcdce_calls(src, 1, -1, 1, "use_errno", "ext_pure"), 0);
+    T_ASSERT_EQ_INT(count_bcdce_calls(src, 1, -1, 1, "use_errno", "ext_const"), 0);
+    T_ASSERT_EQ_INT(count_bcdce_calls(src, 1, -1, 1, "use_errno", "ext_impure"), 1);
+    T_ASSERT_EQ_INT(count_bcdce_calls(src, 1, 0, 1, "use_errno", "ext_pure"), 1);
+    T_ASSERT_EQ_INT(count_bcdce_calls(src, 0, -1, 1, "use_errno", "ext_pure"), 1);
+}
+
+static void test_opt_o1_builtin_call_dce_same_tu(void) {
+    /* Same-TU definition of strlen with side effects must not be treated
+     * as the library builtin, and the side effect must actually happen. */
+    const char *src =
+        "package main;\n"
+        "typedef unsigned long size_t;\n"
+        "int side;\n"
+        "int abs(int x) { side = side + 1; return x < 0 ? -x : x; }\n"
+        "size_t strlen(const char *p) { side = side + 10; return 0; }\n"
+        "int main(void) {\n"
+        "    strlen(\"abc\");\n"
+        "    return side == 10 ? 0 : 1;\n"
+        "}\n";
+    const char *calls =
+        "package main;\n"
+        "typedef unsigned long size_t;\n"
+        "int side;\n"
+        "int abs(int x) { side = side + 1; return x < 0 ? -x : x; }\n"
+        "size_t strlen(const char *p) { side = side + 10; return 0; }\n"
+        "int use_user(const char *p, int x) { abs(x); strlen(p); return side; }\n";
+    T_ASSERT_EQ_INT(count_bcdce_calls(calls, 1, -1, 1, "use_user", "strlen"), 1);
+    /* abs/labs/llabs are expanded inline by fakecc even when the TU defines
+     * them (pre-existing behaviour, relied on by gcc_torture 20021127-1),
+     * so a user abs leaves no call; a user abs kept as a call must stay. */
+    T_ASSERT(count_bcdce_calls(calls, 1, -1, 1, "use_user", "abs")
+             == count_bcdce_calls(calls, 0, -1, 1, "use_user", "abs"));
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 0), 0);
+#else
+    (void)src;
+#endif
+}
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -3037,5 +3197,8 @@ int main(void) {
     test_opt_o1_finline_always_inline();
     test_opt_o1_finline_noinline();
     test_opt_o1_finline_fnptr();
+    test_opt_o1_builtin_call_dce_library();
+    test_opt_o1_builtin_call_dce_errno_and_attrs();
+    test_opt_o1_builtin_call_dce_same_tu();
     return t_finalize();
 }

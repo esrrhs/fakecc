@@ -169,6 +169,12 @@ void ir_module_init(IRModule *m) {
     m->weak_refs = NULL;
     m->n_weak_refs = 0;
     m->cap_weak_refs = 0;
+    m->pure_attr_names = NULL;
+    m->n_pure_attr_names = 0;
+    m->cap_pure_attr_names = 0;
+    m->const_attr_names = NULL;
+    m->n_const_attr_names = 0;
+    m->cap_const_attr_names = 0;
 }
 
 void ir_module_free(IRModule *m) {
@@ -229,6 +235,14 @@ void ir_module_free(IRModule *m) {
     m->weak_refs = NULL;
     m->n_weak_refs = 0;
     m->cap_weak_refs = 0;
+    for (size_t i = 0; i < m->n_pure_attr_names; i++) free(m->pure_attr_names[i]);
+    free(m->pure_attr_names);
+    m->pure_attr_names = NULL;
+    m->n_pure_attr_names = 0;
+    for (size_t i = 0; i < m->n_const_attr_names; i++) free(m->const_attr_names[i]);
+    free(m->const_attr_names);
+    m->const_attr_names = NULL;
+    m->n_const_attr_names = 0;
     m->functions.data = NULL;
     m->functions.len = 0;
     m->functions.cap = 0;
@@ -267,6 +281,19 @@ static void ir_add_weak_ref(IRModule *m, const char *name) {
         m->cap_weak_refs = nc;
     }
     m->weak_refs[m->n_weak_refs++] = xstrdup(name);
+}
+
+static void ir_add_attr_name(char ***arr, size_t *n, size_t *cap, const char *name) {
+    if (!name) return;
+    for (size_t i = 0; i < *n; i++)
+        if (strcmp((*arr)[i], name) == 0) return;
+    if (*n >= *cap) {
+        size_t nc = *cap ? *cap * 2 : 4;
+        *arr = realloc(*arr, nc * sizeof(char *));
+        if (!*arr) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
+        *cap = nc;
+    }
+    (*arr)[(*n)++] = xstrdup(name);
 }
 
 static IRGlobal *ir_module_push_global(IRModule *m, const char *name,
@@ -13984,6 +14011,17 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
     g_ir_structs = &tu->structs;
     g_ir_tu = tu;
     g_ir_pin_locals = pin_locals;
+
+    /* Record pure/const attributes from every declaration (prototypes too). */
+    for (size_t i = 0; i < tu->functions.len; i++) {
+        const FunctionDecl *afd = &tu->functions.data[i];
+        if (afd->is_pure_attr)
+            ir_add_attr_name(&ir->pure_attr_names, &ir->n_pure_attr_names,
+                             &ir->cap_pure_attr_names, afd->name);
+        if (afd->is_const_attr)
+            ir_add_attr_name(&ir->const_attr_names, &ir->n_const_attr_names,
+                             &ir->cap_const_attr_names, afd->name);
+    }
 
     irsymtable_init(&g_ir_globals_st);
     for (size_t g = 0; g < tu->globals.len; g++) {

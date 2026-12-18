@@ -303,6 +303,12 @@ struct IRModule {
     char **weak_refs;
     size_t n_weak_refs;
     size_t cap_weak_refs;
+    char **pure_attr_names;
+    size_t n_pure_attr_names;
+    size_t cap_pure_attr_names;
+    char **const_attr_names;
+    size_t n_const_attr_names;
+    size_t cap_const_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -820,6 +826,8 @@ struct FunctionDecl {
     int is_noinline;
     int is_inline;
     int is_always_inline;
+    int is_pure_attr;
+    int is_const_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -970,6 +978,11 @@ void opt_set_ira_share_spill_slots(int mode);
 int opt_ira_share_spill_slots_enabled(void);
 void opt_set_inline(int mode);
 int opt_inline_enabled(void);
+void opt_set_tree_builtin_call_dce(int mode);
+int opt_tree_builtin_call_dce_enabled(void);
+void opt_set_math_errno(int on);
+int opt_math_errno(void);
+void opt_set_freestanding(int on);
 enum TargetArch {
     TARGET_ARCH_UNKNOWN = 0,
     TARGET_ARCH_X86_64 = 1,
@@ -1136,6 +1149,12 @@ void ir_module_init(IRModule *m) {
     m->weak_refs = ((void*)0);
     m->n_weak_refs = 0;
     m->cap_weak_refs = 0;
+    m->pure_attr_names = ((void*)0);
+    m->n_pure_attr_names = 0;
+    m->cap_pure_attr_names = 0;
+    m->const_attr_names = ((void*)0);
+    m->n_const_attr_names = 0;
+    m->cap_const_attr_names = 0;
 }
 void ir_module_free(IRModule *m) {
     for (size_t i = 0; i < m->functions.len; i++) {
@@ -1193,6 +1212,14 @@ void ir_module_free(IRModule *m) {
     m->weak_refs = ((void*)0);
     m->n_weak_refs = 0;
     m->cap_weak_refs = 0;
+    for (size_t i = 0; i < m->n_pure_attr_names; i++) runtime.free(m->pure_attr_names[i]);
+    runtime.free(m->pure_attr_names);
+    m->pure_attr_names = ((void*)0);
+    m->n_pure_attr_names = 0;
+    for (size_t i = 0; i < m->n_const_attr_names; i++) runtime.free(m->const_attr_names[i]);
+    runtime.free(m->const_attr_names);
+    m->const_attr_names = ((void*)0);
+    m->n_const_attr_names = 0;
     m->functions.data = ((void*)0);
     m->functions.len = 0;
     m->functions.cap = 0;
@@ -1229,6 +1256,18 @@ static void ir_add_weak_ref(IRModule *m, const char *name) {
         m->cap_weak_refs = nc;
     }
     m->weak_refs[m->n_weak_refs++] = xstrdup(name);
+}
+static void ir_add_attr_name(char ***arr, size_t *n, size_t *cap, const char *name) {
+    if (!name) return;
+    for (size_t i = 0; i < *n; i++)
+        if (runtime.strcmp((*arr)[i], name) == 0) return;
+    if (*n >= *cap) {
+        size_t nc = *cap ? *cap * 2 : 4;
+        *arr = runtime.realloc(*arr, nc * sizeof(char *));
+        if (!*arr) { runtime.fprintf(runtime.stderr, "fakecc: OOM\n"); runtime.exit(1); }
+        *cap = nc;
+    }
+    (*arr)[(*n)++] = xstrdup(name);
 }
 static IRGlobal *ir_module_push_global(IRModule *m, const char *name,
                                        int size, char *init_bytes,
@@ -13507,6 +13546,15 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
     g_ir_structs = &tu->structs;
     g_ir_tu = tu;
     g_ir_pin_locals = pin_locals;
+    for (size_t i = 0; i < tu->functions.len; i++) {
+        const FunctionDecl *afd = &tu->functions.data[i];
+        if (afd->is_pure_attr)
+            ir_add_attr_name(&ir->pure_attr_names, &ir->n_pure_attr_names,
+                             &ir->cap_pure_attr_names, afd->name);
+        if (afd->is_const_attr)
+            ir_add_attr_name(&ir->const_attr_names, &ir->n_const_attr_names,
+                             &ir->cap_const_attr_names, afd->name);
+    }
     irsymtable_init(&g_ir_globals_st);
     for (size_t g = 0; g < tu->globals.len; g++) {
         const Stmt *gs = &tu->globals.data[g];

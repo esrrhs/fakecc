@@ -49,4 +49,17 @@ int opt_ira_share_spill_slots_enabled(void);
 void opt_set_inline(int mode);
 int opt_inline_enabled(void);
 
+/* -ftree-builtin-call-dce / -fno-tree-builtin-call-dce override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_tree_builtin_call_dce(int mode);
+int opt_tree_builtin_call_dce_enabled(void);
+
+/* -fmath-errno (default) / -fno-math-errno: may errno-setting math
+ * builtins be assumed not to set errno? */
+void opt_set_math_errno(int on);
+int opt_math_errno(void);
+
+/* -ffreestanding / -fhosted: freestanding implies -fno-builtin. */
+void opt_set_freestanding(int on);
+
 #endif /* FAKECC_OPT_H */

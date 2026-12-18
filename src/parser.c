@@ -145,6 +145,8 @@ static int g_parsed_no_instrument = 0;
 static int g_parsed_naked = 0;
 static int g_parsed_noinline = 0;
 static int g_parsed_always_inline = 0;
+static int g_parsed_pure_attr = 0;   /* __attribute__((pure)) */
+static int g_parsed_const_attr = 0;  /* __attribute__((const)) */
 static int g_parsed_constructor = 0;
 static int g_parsed_destructor = 0;
 static int g_parsed_ctor_prio = 65535;
@@ -225,8 +227,19 @@ static int parse_attribute(Parser *p, int *align, int *packed, int *sso, int *ve
     advance(p);  /* consume inner `(` */
     int depth = 2;
     while (!fakecc_had_error() && depth > 1 && peek(p)->kind != TK_EOF) {
+        /* `const` / `__const__` lex as the const keyword, not an identifier. */
+        if (peek(p)->kind == TK_KW_CONST) {
+            g_parsed_const_attr = 1;
+            advance(p);
+            continue;
+        }
         if (peek(p)->kind == TK_IDENT) {
             const char *name = peek(p)->text;
+            if (strcmp(name, "pure") == 0 || strcmp(name, "__pure__") == 0) {
+                g_parsed_pure_attr = 1;
+                advance(p);
+                continue;
+            }
             if (strcmp(name, "aligned") == 0 || strcmp(name, "__aligned__") == 0) {
                 advance(p);
                 if (peek(p)->kind == TK_LPAREN) {
@@ -5482,6 +5495,10 @@ static FunctionDecl parse_function_decl(Parser *p) {
     g_parsed_noinline = 0;
     fn.is_always_inline = g_parsed_always_inline;
     g_parsed_always_inline = 0;
+    fn.is_pure_attr = g_parsed_pure_attr;
+    g_parsed_pure_attr = 0;
+    fn.is_const_attr = g_parsed_const_attr;
+    g_parsed_const_attr = 0;
     fn.is_inline = is_inline;
     fn.is_constructor = g_parsed_constructor;
     fn.is_destructor = g_parsed_destructor;
@@ -5690,6 +5707,14 @@ static FunctionDecl parse_function_decl(Parser *p) {
     if (g_parsed_always_inline) {
         fn.is_always_inline = 1;
         g_parsed_always_inline = 0;
+    }
+    if (g_parsed_pure_attr) {
+        fn.is_pure_attr = 1;
+        g_parsed_pure_attr = 0;
+    }
+    if (g_parsed_const_attr) {
+        fn.is_const_attr = 1;
+        g_parsed_const_attr = 0;
     }
     if (g_parsed_inline) {
         fn.is_inline = 1;

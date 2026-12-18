@@ -21735,6 +21735,315 @@ static int o1_range_clobbers_mem(const IRModule *ir, const IRFunction *fn,
     return 0;
 }
 
+/* ================================================================== */
+/* gcc -ftree-builtin-call-dce                                          */
+/*                                                                    */
+/* Remove a call whose results are unused when the callee is known to  */
+/* have no observable side effect other than its result:               */
+/*  - built-in / standard library functions that only read their       */
+/*    arguments (bit builtins, read-only string/memory functions,      */
+/*    abs/ctype, errno-free math), and errno-setting math functions     */
+/*    only under -fno-math-errno or when constant arguments prove no    */
+/*    domain/pole/range error can set errno (the conditional errno-path */
+/*    form of GCC is conservatively kept otherwise);                    */
+/*  - external callees declared __attribute__((pure)) / ((const)).      */
+/* Library names are only trusted when the library meaning applies:    */
+/* not with -fno-builtin / -ffreestanding / -fno-builtin-NAME, and      */
+/* never when this TU defines a function of that name (the call then    */
+/* binds to the user's definition, which only -fipa-pure-const body     */
+/* analysis may classify).  Explicit __builtin_* spellings keep the    */
+/* builtin meaning regardless of -fno-builtin.                         */
+/* ================================================================== */
+
+static int g_opt_bcdce_override = -1;
+static int g_opt_math_errno = 1;
+static int g_opt_freestanding = 0;
+static const IRModule *g_bcdce_module = NULL;
+
+void opt_set_tree_builtin_call_dce(int mode) {
+    g_opt_bcdce_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_tree_builtin_call_dce_enabled(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_bcdce_override >= 0) return g_opt_bcdce_override;
+    return 1;
+}
+void opt_set_math_errno(int on) { g_opt_math_errno = on ? 1 : 0; }
+int opt_math_errno(void) { return g_opt_math_errno; }
+void opt_set_freestanding(int on) { g_opt_freestanding = on ? 1 : 0; }
+
+static int bcdce_tu_defines(const IRModule *ir, const char *name) {
+    if (!ir || !name) return 0;
+    for (size_t i = 0; i < ir->functions.len; i++) {
+        const IRFunction *f = &ir->functions.data[i];
+        if (f->name && strcmp(f->name, name) == 0) return 1;
+    }
+    for (size_t i = 0; i < ir->aliases.len; i++) {
+        if (ir->aliases.data[i].name && strcmp(ir->aliases.data[i].name, name) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int bcdce_name_in(char **arr, size_t n, const char *name) {
+    for (size_t i = 0; i < n; i++)
+        if (arr[i] && strcmp(arr[i], name) == 0) return 1;
+    return 0;
+}
+
+static int bcdce_list_has(const char *const *list, const char *n) {
+    for (int i = 0; list[i]; i++)
+        if (strcmp(list[i], n) == 0) return 1;
+    return 0;
+}
+
+/* Match `base`, `basef`, `basel` (and __builtin_ forms already stripped). */
+static int bcdce_list_has_fl(const char *const *list, const char *n) {
+    size_t ln = strlen(n);
+    if (bcdce_list_has(list, n)) return 1;
+    if (ln > 1 && (n[ln - 1] == 'f' || n[ln - 1] == 'l')) {
+        for (int i = 0; list[i]; i++) {
+            size_t lb = strlen(list[i]);
+            if (lb + 1 == ln && strncmp(list[i], n, lb) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
+static const char *const bcdce_pure_lib[] = {
+    /* read-only string / memory */
+    "strlen", "strnlen", "strcmp", "strncmp", "memcmp", "bcmp",
+    "strchr", "strrchr", "memchr", "strstr", "strcasestr", "strspn",
+    "strcspn", "strpbrk", "strcasecmp", "strncasecmp",
+    /* integer / character */
+    "abs", "labs", "llabs", "imaxabs", "ffs", "ffsl", "ffsll",
+    "isalpha", "isdigit", "isalnum", "isspace", "isupper", "islower",
+    "isxdigit", "isprint", "isgraph", "ispunct", "iscntrl", "isblank",
+    "isascii", "tolower", "toupper", "toascii",
+    /* misc builtins */
+    "expect", "constant_p", "signbit", "isfinite",
+    NULL
+};
+
+/* errno-free math (never set errno). */
+static const char *const bcdce_math_noerrno[] = {
+    "fabs", "ceil", "floor", "trunc", "round", "nearbyint", "rint",
+    "copysign", "fmin", "fmax", "fma", "cbrt", "erf", "erfc",
+    "atan", "sin", "cos", "tan", "tanh", "asinh", "atan2",
+    "nan", "frexp", "modf", "ilogb", "nextafter", "nexttoward",
+    "fdim", "roundeven",
+    NULL
+};
+
+/* Math that may set errno on domain / pole / range errors. */
+enum {
+    BCDCE_ER_SQRT, BCDCE_ER_LOG, BCDCE_ER_LOG1P, BCDCE_ER_ASINCOS,
+    BCDCE_ER_ACOSH, BCDCE_ER_ATANH, BCDCE_ER_FMOD, BCDCE_ER_POW,
+    BCDCE_ER_EXP, BCDCE_ER_EXP10, BCDCE_ER_EXP2, BCDCE_ER_SINHCOSH,
+    BCDCE_ER_UNKNOWN
+};
+
+static int bcdce_errno_math_kind(const char *n) {
+    static const struct { const char *name; int kind; } tab[] = {
+        { "sqrt", BCDCE_ER_SQRT },
+        { "log", BCDCE_ER_LOG }, { "log2", BCDCE_ER_LOG }, { "log10", BCDCE_ER_LOG },
+        { "log1p", BCDCE_ER_LOG1P },
+        { "asin", BCDCE_ER_ASINCOS }, { "acos", BCDCE_ER_ASINCOS },
+        { "acosh", BCDCE_ER_ACOSH }, { "atanh", BCDCE_ER_ATANH },
+        { "fmod", BCDCE_ER_FMOD }, { "remainder", BCDCE_ER_FMOD },
+        { "pow", BCDCE_ER_POW },
+        { "exp", BCDCE_ER_EXP }, { "expm1", BCDCE_ER_EXP },
+        { "exp10", BCDCE_ER_EXP10 }, { "exp2", BCDCE_ER_EXP2 },
+        { "sinh", BCDCE_ER_SINHCOSH }, { "cosh", BCDCE_ER_SINHCOSH },
+        { "hypot", BCDCE_ER_UNKNOWN }, { "lgamma", BCDCE_ER_UNKNOWN },
+        { "tgamma", BCDCE_ER_UNKNOWN }, { "gamma", BCDCE_ER_UNKNOWN },
+        { "j0", BCDCE_ER_UNKNOWN }, { "j1", BCDCE_ER_UNKNOWN },
+        { "y0", BCDCE_ER_UNKNOWN }, { "y1", BCDCE_ER_UNKNOWN },
+        { "jn", BCDCE_ER_UNKNOWN }, { "yn", BCDCE_ER_UNKNOWN },
+        { "scalbn", BCDCE_ER_UNKNOWN }, { "scalbln", BCDCE_ER_UNKNOWN },
+        { "ldexp", BCDCE_ER_UNKNOWN }, { "pow10", BCDCE_ER_EXP10 },
+        { NULL, 0 }
+    };
+    size_t ln = strlen(n);
+    for (int i = 0; tab[i].name; i++) {
+        size_t lb = strlen(tab[i].name);
+        if (strcmp(tab[i].name, n) == 0) return tab[i].kind;
+        if (lb + 1 == ln && strncmp(tab[i].name, n, lb) == 0
+            && (n[lb] == 'f' || n[lb] == 'l')) {
+            /* exclude e.g. "expf" matching "exp" only; "log1pf" ok */
+            return tab[i].kind;
+        }
+    }
+    return -1;
+}
+
+/* Constant floating argument of a call -> value as double.
+ * Returns 1 if argument k is a compile-time float/int constant. */
+/* Single definition of v, allowing several identical IR_CONST definitions
+ * (constants duplicated per use).  Returns NULL otherwise. */
+static const IRInst *bcdce_unique_def(const IRFunction *fn, IRValue v) {
+    const IRInst *def = NULL;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *d = &fn->insts.data[i];
+        if (d->op == IR_DBG_VALUE) continue;
+        int hit = 0;
+        if (d->dst == v && d->op != IR_CALL) hit = 1;
+        if (d->op == IR_CALL && (d->b == v || d->c == v || d->d == v)) return NULL;
+        if (!hit) continue;
+        if (!def) { def = d; continue; }
+        if (def->op == IR_CONST && d->op == IR_CONST
+            && def->imm == d->imm && def->float_imm == d->float_imm
+            && def->is_float == d->is_float && def->width == d->width
+            && def->is_unsigned == d->is_unsigned)
+            continue;
+        return NULL;
+    }
+    return def;
+}
+
+/* Constant floating argument of a call -> value as double.
+ * Returns 1 if argument k is a compile-time float/int constant. */
+static int bcdce_const_arg(const IRFunction *fn, const IRInst *in, int k,
+                          double *out) {
+    if (!in->call_args || k >= in->call_nargs) return 0;
+    IRValue v = in->call_args[k];
+    if (v < 0) return 0;
+    const IRInst *def = bcdce_unique_def(fn, v);
+    int hops = 0;
+    while (def && def->op == IR_COPY && hops++ < 8)
+        def = bcdce_unique_def(fn, def->a);
+    if (!def || def->op != IR_CONST) return 0;
+    if (!def->is_float) {
+        *out = def->is_unsigned ? (double)(uint64_t)def->imm : (double)def->imm;
+        return 1;
+    }
+    if (def->width == 4) {
+        uint32_t b = (uint32_t)def->float_imm;
+        float f;
+        memcpy(&f, &b, sizeof f);
+        *out = (double)f;
+        return 1;
+    }
+    if (def->width == 8 || def->width == 0) {
+        uint64_t b = (uint64_t)def->float_imm;
+        double d;
+        memcpy(&d, &b, sizeof d);
+        *out = d;
+        return 1;
+    }
+    return 0;
+}
+
+static int bcdce_is_nan(double x) { return x != x; }
+
+/* 1 if constant arguments prove the call cannot set errno. */
+static int bcdce_errno_const_safe(const IRFunction *fn, const IRInst *in,
+                                 int kind) {
+    double x, y;
+    switch (kind) {
+    case BCDCE_ER_SQRT:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return bcdce_is_nan(x) || x >= 0.0;
+    case BCDCE_ER_LOG:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        /* pole at 0, domain error for x < 0 */
+        return bcdce_is_nan(x) || x > 0.0;
+    case BCDCE_ER_LOG1P:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return bcdce_is_nan(x) || x > -1.0;
+    case BCDCE_ER_ASINCOS:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return bcdce_is_nan(x) || (x >= -1.0 && x <= 1.0);
+    case BCDCE_ER_ACOSH:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return bcdce_is_nan(x) || x >= 1.0;
+    case BCDCE_ER_ATANH:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return bcdce_is_nan(x) || (x > -1.0 && x < 1.0);
+    case BCDCE_ER_FMOD:
+        if (!bcdce_const_arg(fn, in, 1, &y)) return 0;
+        return bcdce_is_nan(y) || y != 0.0;
+    case BCDCE_ER_POW:
+        if (!bcdce_const_arg(fn, in, 0, &x) || !bcdce_const_arg(fn, in, 1, &y))
+            return 0;
+        if (bcdce_is_nan(x) || bcdce_is_nan(y)) return 1;
+        /* Conservative: positive finite base, moderate exponent. */
+        if (!(x > 0.0)) return 0;
+        if (x > 1.0e100 || x < 1.0e-100) return 0;
+        if (!(y >= -100.0 && y <= 100.0)) return 0;
+        return 1;
+    case BCDCE_ER_EXP:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return x >= -700.0 && x <= 700.0;
+    case BCDCE_ER_EXP10:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return x >= -300.0 && x <= 300.0;
+    case BCDCE_ER_EXP2:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return x >= -1000.0 && x <= 1000.0;
+    case BCDCE_ER_SINHCOSH:
+        if (!bcdce_const_arg(fn, in, 0, &x)) return 0;
+        return x >= -700.0 && x <= 700.0;
+    default:
+        return 0;
+    }
+}
+
+static int bcdce_bit_builtin(const char *n) {
+    if (strncmp(n, "__builtin_", 10) != 0) return 0;
+    return strstr(n, "clz") || strstr(n, "ctz") || strstr(n, "ffs")
+        || strstr(n, "popcount") || strstr(n, "parity")
+        || strstr(n, "clrsb") || strstr(n, "bswap");
+}
+
+/* Is this direct call removable by -ftree-builtin-call-dce? */
+static int bcdce_call_removable(const IRFunction *fn, const IRInst *in) {
+    const IRModule *ir = g_bcdce_module;
+    if (!opt_tree_builtin_call_dce_enabled()) return 0;
+    if (!in || in->op != IR_CALL || in->is_volatile) return 0;
+    if (!in->call_name || in->call_callee >= 0) return 0;
+    const char *n = in->call_name;
+    int explicit_builtin = 0;
+    if (bcdce_bit_builtin(n)) return 1;
+    if (strncmp(n, "__builtin_", 10) == 0) {
+        explicit_builtin = 1;
+        n += 10;
+        /* __builtin_isnan / __builtin_isinf: pure classification. */
+    }
+    /* External pure/const attributes apply to the declared function. */
+    if (ir && !explicit_builtin
+        && (bcdce_name_in(ir->pure_attr_names, ir->n_pure_attr_names, in->call_name)
+            || bcdce_name_in(ir->const_attr_names, ir->n_const_attr_names, in->call_name))) {
+        /* If the TU defines it, only body analysis (ipa pure-const) decides. */
+        if (!bcdce_tu_defines(ir, in->call_name)) return 1;
+    }
+    if (ir && explicit_builtin
+        && (bcdce_name_in(ir->pure_attr_names, ir->n_pure_attr_names, in->call_name)
+            || bcdce_name_in(ir->const_attr_names, ir->n_const_attr_names, in->call_name)))
+        return 1;
+
+    if (!explicit_builtin) {
+        if (g_no_builtin || g_opt_freestanding) return 0;
+        if (ir_builtin_disabled(n)) return 0;
+    }
+    if (ir && bcdce_tu_defines(ir, n)) return 0;
+
+    if (bcdce_list_has(bcdce_pure_lib, n)) return 1;
+    if (strcmp(n, "isnan") == 0 || strcmp(n, "isnanf") == 0
+        || strcmp(n, "isnanl") == 0 || strcmp(n, "isinf") == 0
+        || strcmp(n, "isinff") == 0 || strcmp(n, "isinfl") == 0)
+        return 1;
+    if (bcdce_list_has_fl(bcdce_math_noerrno, n)) return 1;
+    {
+        int kind = bcdce_errno_math_kind(n);
+        if (kind >= 0) {
+            if (!g_opt_math_errno) return 1;
+            return bcdce_errno_const_safe(fn, in, kind);
+        }
+    }
+    return 0;
+}
+
 /* -fipa-pure-const call DCE (gcc -fdce on ECF_CONST/ECF_PURE):
  * remove a direct call whose result is unused when the callee is
  * proven IPA_CONST or IPA_PURE, IPA_FINITE, and !MAY_TRAP.  Non-finite
@@ -21780,7 +22089,8 @@ static int opt_dce_pure_const_calls(IRFunction *fn) {
     size_t w = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *in = &fn->insts.data[i];
-        if (in->op == IR_CALL && ipa_pc_call_dceable(in)
+        if (in->op == IR_CALL && (ipa_pc_call_dceable(in)
+                                 || bcdce_call_removable(fn, in))
             /* Conservatively keep sret / x87-pair / memory-blob forms. */
             && !in->x87_pair && in->a < 0 && in->imm == 0) {
             /* IR_CALL may define dst plus b/c/d (multi-reg / struct ret). */
@@ -30458,6 +30768,7 @@ static void opt_remove_inline_only(IRModule *ir) {
 void opt(IRModule *ir, int opt_level, int want_debug) {
     g_opt_o2_mode = opt_level >= 2;
     g_opt_level_cur = opt_level;
+    g_bcdce_module = ir;
     ra_set_o1_mode(opt_level > 0);
     ra_set_o2_mode(g_opt_o2_mode);
     codegen_set_o1_mode(opt_level > 0);
