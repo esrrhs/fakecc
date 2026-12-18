@@ -2,6 +2,12 @@
 #include "fakecc/cfg.h"
 #include "fakecc/domtree.h"
 #include "fakecc/common.h"
+#include "fakecc/codegen.h"
+#include "fakecc/emit.h"
+#include "fakecc/lexer.h"
+#include "fakecc/parser.h"
+#include "fakecc/sema.h"
+#include "fakecc/target.h"
 #include "test_framework.h"
 
 #include <stdio.h>
@@ -1316,6 +1322,101 @@ static void test_opt_o1_tree_ch_skip_budget_and_forbidden(void) {
     }
 }
 
+
+static int count_arm64_wb_insns(const EmitModule *em, int *n_pre, int *n_post) {
+    int pre = 0, post = 0;
+    for (size_t off = 0; off + 4 <= em->text.len; off += 4) {
+        uint32_t w;
+        memcpy(&w, em->text.data + off, 4);
+        /* Single-reg pre/post-index load/store: [29:27]=111, [25:24]=00, bit21=0 */
+        if ((w & 0x3B200000u) == 0x38000000u) {
+            int mode = (int)((w >> 10) & 3u);
+            if (mode == 3) pre++;
+            else if (mode == 1) post++;
+        }
+    }
+    if (n_pre) *n_pre = pre;
+    if (n_post) *n_post = post;
+    return pre + post;
+}
+
+static void compile_arm64_snippet(const char *src, int opt_level, int aid_mode,
+                                  int *n_pre, int *n_post) {
+    const TargetDesc *saved = target_current();
+    target_set_current(target_arm64_macos());
+    emit_set_object_mode(1);
+    codegen_set_auto_inc_dec(aid_mode);
+
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<auto_inc_dec>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+
+    EmitModule em;
+    emit_module_init(&em);
+    codegen(&ir, &em, 0);
+    count_arm64_wb_insns(&em, n_pre, n_post);
+
+    emit_module_free(&em);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    codegen_set_auto_inc_dec(-1);
+    emit_set_object_mode(0);
+    target_set_current(saved);
+}
+
+static void test_opt_o1_auto_inc_dec_arm64(void) {
+    const char *src =
+        "package main;\n"
+        "long sum_post(long *p, int n) {\n"
+        "    long s = 0;\n"
+        "    for (int i = 0; i < n; i++) s += *p++;\n"
+        "    return s;\n"
+        "}\n"
+        "long sum_pre_inc(long *p, int n) {\n"
+        "    long s = 0;\n"
+        "    for (int i = 0; i < n; i++) s += *++p;\n"
+        "    return s;\n"
+        "}\n"
+        "long sum_pre_dec(long *p, int n) {\n"
+        "    long s = 0;\n"
+        "    for (int i = 0; i < n; i++) s += *--p;\n"
+        "    return s;\n"
+        "}\n"
+        "double sum_fp(double *p, int n) {\n"
+        "    double s = 0.0;\n"
+        "    for (int i = 0; i < n; i++) s += *p++;\n"
+        "    return s;\n"
+        "}\n";
+
+    int pre = 0, post = 0;
+    compile_arm64_snippet(src, 1, -1, &pre, &post);
+    T_ASSERT(pre >= 2);   /* sum_pre_inc + sum_pre_dec */
+    T_ASSERT(post >= 2);  /* sum_post + sum_fp */
+
+    /* -fno-auto-inc-dec disables single-reg writeback emission */
+    int pre_off = 0, post_off = 0;
+    compile_arm64_snippet(src, 1, 0, &pre_off, &post_off);
+    T_ASSERT_EQ_INT(pre_off, 0);
+    T_ASSERT_EQ_INT(post_off, 0);
+
+    /* -O0 keeps auto-inc-dec disabled by default */
+    int pre_o0 = 0, post_o0 = 0;
+    compile_arm64_snippet(src, 0, -1, &pre_o0, &post_o0);
+    T_ASSERT_EQ_INT(pre_o0, 0);
+    T_ASSERT_EQ_INT(post_o0, 0);
+}
+
 /* ---- main ---- */
 
 int main(void) {
@@ -1345,5 +1446,6 @@ int main(void) {
     test_opt_o1_tree_ch_enables_licm_load();
     test_opt_o1_tree_ch_skip_dowhile();
     test_opt_o1_tree_ch_skip_budget_and_forbidden();
+    test_opt_o1_auto_inc_dec_arm64();
     return t_finalize();
 }

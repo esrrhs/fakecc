@@ -1225,6 +1225,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug);
 void codegen_set_code_model(int kernel);
 int codegen_code_model_is_kernel(void);
 void codegen_set_o1_mode(int on);
+int codegen_is_o1_mode(void);
+void codegen_set_auto_inc_dec(int mode);
+int codegen_auto_inc_dec_enabled(void);
 struct IAsmOperand {
     int kind;
     int reg;
@@ -2173,6 +2176,10 @@ int main(int argc, char **argv) {
             nodefaultlibs = 1;
         } else if (runtime.strcmp(argv[i], "-finstrument-functions") == 0) {
             g_instrument_functions = 1;
+        } else if (runtime.strcmp(argv[i], "-fauto-inc-dec") == 0) {
+            codegen_set_auto_inc_dec(1);
+        } else if (runtime.strcmp(argv[i], "-fno-auto-inc-dec") == 0) {
+            codegen_set_auto_inc_dec(0);
         } else if (runtime.strcmp(argv[i], "-fno-builtin") == 0) {
             g_no_builtin = 1;
         } else if (runtime.strncmp(argv[i], "-fno-builtin-", 13) == 0) {

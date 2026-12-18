@@ -1325,6 +1325,21 @@ void a64_ldr8(A64Asm *a, int rt, int rn, int off);
 void a64_ldrsw(A64Asm *a, int rt, int rn, int off);
 void a64_ldrsb64(A64Asm *a, int rt, int rn, int off);
 void a64_ldrsh64(A64Asm *a, int rt, int rn, int off);
+enum A64IndexMode {
+    A64_IDX_POST = 1,
+    A64_IDX_PRE = 3,
+};typedef enum A64IndexMode A64IndexMode;
+void a64_str64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str32_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr32_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str16_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr16_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str8_idx (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr8_idx (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsw_idx (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsb64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsh64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
 void a64_ldr64_reg(A64Asm *a, int rt, int rn, int rm);
 void a64_str64_reg(A64Asm *a, int rt, int rn, int rm);
 void a64_ldr16_reg(A64Asm *a, int rt, int rn, int rm);
@@ -1366,6 +1381,22 @@ void a64_str_d(A64Asm *a, int rt, int rn, int off);
 void a64_ldr_d(A64Asm *a, int rt, int rn, int off);
 void a64_str_s(A64Asm *a, int rt, int rn, int off);
 void a64_ldr_s(A64Asm *a, int rt, int rn, int off);
+void a64_str_d_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_d_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str_s_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_s_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                     const uint32_t *pinned_offs, size_t npinned,
+                     uint32_t *out_remap);
+void codegen(const IRModule *ir, EmitModule *out, int want_debug);
+void codegen_set_code_model(int kernel);
+int codegen_code_model_is_kernel(void);
+void codegen_set_o1_mode(int on);
+int codegen_is_o1_mode(void);
+void codegen_set_auto_inc_dec(int mode);
+int codegen_auto_inc_dec_enabled(void);
 DebugTypeTag ir_type_tag(int type_kind, int is_bool);
 void debug_emit_dwarf(const EmitModule *m, uint64_t text_base_vaddr,
                       Buffer *debug_abbrev, Buffer *debug_info,
@@ -5447,6 +5478,40 @@ static void emit_binop(C64 *c, const IRInst *s) {
         commit(c, s->dst, d);
         return;
     }
+    if (codegen_is_o1_mode() && (s->op == IR_ADD || s->op == IR_SUB) &&
+        !s->is_float && d != A64_SP) {
+        const IRInst *da = def_inst(c, s->a);
+        const IRInst *db = def_inst(c, s->b);
+        int base_v = -1;
+        int64_t imm = 0;
+        int have_imm = 0;
+        if (db && db->op == IR_CONST && !db->is_float) {
+            int64_t v = is64 ? db->imm : (int64_t)(int32_t)db->imm;
+            if (v >= -4095 && v <= 4095) {
+                base_v = s->a;
+                imm = (s->op == IR_SUB) ? -v : v;
+                have_imm = 1;
+            }
+        } else if (s->op == IR_ADD && da && da->op == IR_CONST && !da->is_float) {
+            int64_t v = is64 ? da->imm : (int64_t)(int32_t)da->imm;
+            if (v >= -4095 && v <= 4095) {
+                base_v = s->b;
+                imm = v;
+                have_imm = 1;
+            }
+        }
+        if (have_imm) {
+            int ra_imm = load_op(c, base_v, -1);
+            if (ra_imm != A64_SP) {
+                if (imm >= 0)
+                    a64_add_imm12(a, d, ra_imm, (unsigned)imm, 0, is64, 0);
+                else
+                    a64_sub_imm12(a, d, ra_imm, (unsigned)(-imm), 0, is64, 0);
+                commit(c, s->dst, d);
+                return;
+            }
+        }
+    }
     int ra = load_op(c, s->a, -1);
     int rb = load_op(c, s->b, ra);
     switch (s->op) {
@@ -5658,7 +5723,10 @@ static void emit_function(C64 *c, int fi) {
     const IRFunction *fn = c->fn;
     A64Asm *a = c->as;
     a64_bind(a, c->fn_label[fi]);
+    uint32_t fn_code_start = (uint32_t)a->code.len;
     c->fn_gfix_start = c->ngfix;
+    size_t fn_xcall_start = c->nxcall;
+    size_t fn_dbg_lines_start = c->out ? c->out->num_dbg_lines : 0;
     if (c64_ir_dump_on())
         runtime.fprintf(runtime.stderr, "== fn %s (fi=%d)\n", fn->name ? fn->name : "?", fi);
     const RAResult *ra = (const RAResult *)fn->ra;
@@ -6821,6 +6889,66 @@ static void emit_function(C64 *c, int fi) {
     }
     a64_ldp64(a, A64_FP, A64_LR, A64_SP, save_total, A64_PAIR_POST);
     a64_ret(a, A64_LR);
+    if (codegen_auto_inc_dec_enabled() && a->code.len > fn_code_start) {
+        uint32_t fn_code_end = (uint32_t)a->code.len;
+        size_t nwords = (fn_code_end - fn_code_start) / 4u;
+        size_t ngf = c->ngfix - c->fn_gfix_start;
+        size_t nxc = c->nxcall - fn_xcall_start;
+        size_t npinned = ngf * 2u + nxc;
+        uint32_t *pinned = npinned ? xmalloc(npinned * sizeof(uint32_t)) : ((void*)0);
+        size_t pi = 0;
+        for (size_t k = c->fn_gfix_start; k < c->ngfix; k++) {
+            pinned[pi++] = c->gfix[k].at;
+            pinned[pi++] = c->gfix[k].at + 4u;
+        }
+        for (size_t k = fn_xcall_start; k < c->nxcall; k++)
+            pinned[pi++] = c->xcall[k].at;
+        uint32_t *remap = xmalloc((nwords + 1) * sizeof(uint32_t));
+        int nmerged = a64_auto_inc_dec(a, fn_code_start, fn_code_end,
+                                       pinned, pi, remap);
+        if (nmerged > 0) {
+            for (size_t k = c->fn_gfix_start; k < c->ngfix; k++) {
+                if (c->gfix[k].at >= fn_code_start && c->gfix[k].at < fn_code_end)
+                    c->gfix[k].at = remap[(c->gfix[k].at - fn_code_start) / 4u];
+            }
+            for (size_t k = fn_xcall_start; k < c->nxcall; k++) {
+                if (c->xcall[k].at >= fn_code_start && c->xcall[k].at < fn_code_end)
+                    c->xcall[k].at = remap[(c->xcall[k].at - fn_code_start) / 4u];
+            }
+            if (dbg_prologue_end >= fn_code_start && dbg_prologue_end <= fn_code_end)
+                dbg_prologue_end = remap[(dbg_prologue_end - fn_code_start) / 4u];
+            for (size_t k = 0; k < num_dbg_obs; k++) {
+                if (dbg_obs[k].pc >= fn_code_start && dbg_obs[k].pc <= fn_code_end)
+                    dbg_obs[k].pc = remap[(dbg_obs[k].pc - fn_code_start) / 4u];
+            }
+            if (c->out) {
+                for (size_t k = fn_dbg_lines_start; k < c->out->num_dbg_lines; k++) {
+                    size_t pc = c->out->dbg_lines[k].pc_off;
+                    if (pc >= fn_code_start && pc <= fn_code_end)
+                        c->out->dbg_lines[k].pc_off = remap[(pc - fn_code_start) / 4u];
+                }
+                if (dbg_func_idx >= 0 && (size_t)dbg_func_idx < c->out->num_dbg_funcs) {
+                    DebugFunc *df = &c->out->dbg_funcs[dbg_func_idx];
+                    if (df->after_push_rbp_pc >= fn_code_start &&
+                        df->after_push_rbp_pc <= fn_code_end)
+                        df->after_push_rbp_pc = remap[(df->after_push_rbp_pc - fn_code_start) / 4u];
+                    if (df->after_mov_rbp_pc >= fn_code_start &&
+                        df->after_mov_rbp_pc <= fn_code_end)
+                        df->after_mov_rbp_pc = remap[(df->after_mov_rbp_pc - fn_code_start) / 4u];
+                    for (size_t k = 0; k < df->num_call_sites; k++) {
+                        size_t cpc = df->call_sites[k].call_pc;
+                        size_t rpc = df->call_sites[k].return_pc;
+                        if (cpc >= fn_code_start && cpc <= fn_code_end)
+                            df->call_sites[k].call_pc = remap[(cpc - fn_code_start) / 4u];
+                        if (rpc >= fn_code_start && rpc <= fn_code_end)
+                            df->call_sites[k].return_pc = remap[(rpc - fn_code_start) / 4u];
+                    }
+                }
+            }
+        }
+        runtime.free(remap);
+        runtime.free(pinned);
+    }
     if (dbg_func_idx >= 0) {
         size_t end_pc = a->code.len;
         emit_module_dbg_func_end(c->out, dbg_func_idx, end_pc,

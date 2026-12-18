@@ -1,5 +1,6 @@
 #include "fakecc/cg64.h"
 #include "fakecc/a64.h"
+#include "fakecc/codegen.h"
 #include "fakecc/debug.h"
 #include "fakecc/macho.h"
 #include "fakecc/reg_arm64.h"
@@ -4639,6 +4640,44 @@ static void emit_binop(C64 *c, const IRInst *s) {
         return;
     }
 
+    /* Fold small integer immediates into ADD/SUB imm12 at -O1+ so
+     * pointer/index updates emit a single add/sub #imm12 and feed
+     * directly into the auto-inc-dec pass. */
+    if (codegen_is_o1_mode() && (s->op == IR_ADD || s->op == IR_SUB) &&
+        !s->is_float && d != A64_SP) {
+        const IRInst *da = def_inst(c, s->a);
+        const IRInst *db = def_inst(c, s->b);
+        int base_v = -1;
+        int64_t imm = 0;
+        int have_imm = 0;
+        if (db && db->op == IR_CONST && !db->is_float) {
+            int64_t v = is64 ? db->imm : (int64_t)(int32_t)db->imm;
+            if (v >= -4095 && v <= 4095) {
+                base_v = s->a;
+                imm = (s->op == IR_SUB) ? -v : v;
+                have_imm = 1;
+            }
+        } else if (s->op == IR_ADD && da && da->op == IR_CONST && !da->is_float) {
+            int64_t v = is64 ? da->imm : (int64_t)(int32_t)da->imm;
+            if (v >= -4095 && v <= 4095) {
+                base_v = s->b;
+                imm = v;
+                have_imm = 1;
+            }
+        }
+        if (have_imm) {
+            int ra_imm = load_op(c, base_v, -1);
+            if (ra_imm != A64_SP) {
+                if (imm >= 0)
+                    a64_add_imm12(a, d, ra_imm, (unsigned)imm, 0, is64, 0);
+                else
+                    a64_sub_imm12(a, d, ra_imm, (unsigned)(-imm), 0, is64, 0);
+                commit(c, s->dst, d);
+                return;
+            }
+        }
+    }
+
     int ra = load_op(c, s->a, -1);
     int rb = load_op(c, s->b, ra);
     switch (s->op) {
@@ -4901,7 +4940,10 @@ static void emit_function(C64 *c, int fi) {
     const IRFunction *fn = c->fn;
     A64Asm *a = c->as;
     a64_bind(a, c->fn_label[fi]);
+    uint32_t fn_code_start = (uint32_t)a->code.len;
     c->fn_gfix_start = c->ngfix;
+    size_t fn_xcall_start = c->nxcall;
+    size_t fn_dbg_lines_start = c->out ? c->out->num_dbg_lines : 0;
     if (c64_ir_dump_on())
         fprintf(stderr, "== fn %s (fi=%d)\n", fn->name ? fn->name : "?", fi);
 
@@ -6306,6 +6348,69 @@ static void emit_function(C64 *c, int fi) {
     }
     a64_ldp64(a, A64_FP, A64_LR, A64_SP, save_total, A64_PAIR_POST);
     a64_ret(a, A64_LR);
+
+    /* Post-emission GCC -fauto-inc-dec pass on this function's A64 stream. */
+    if (codegen_auto_inc_dec_enabled() && a->code.len > fn_code_start) {
+        uint32_t fn_code_end = (uint32_t)a->code.len;
+        size_t nwords = (fn_code_end - fn_code_start) / 4u;
+        size_t ngf = c->ngfix - c->fn_gfix_start;
+        size_t nxc = c->nxcall - fn_xcall_start;
+        size_t npinned = ngf * 2u + nxc;
+        uint32_t *pinned = npinned ? xmalloc(npinned * sizeof(uint32_t)) : NULL;
+        size_t pi = 0;
+        for (size_t k = c->fn_gfix_start; k < c->ngfix; k++) {
+            pinned[pi++] = c->gfix[k].at;
+            pinned[pi++] = c->gfix[k].at + 4u;
+        }
+        for (size_t k = fn_xcall_start; k < c->nxcall; k++)
+            pinned[pi++] = c->xcall[k].at;
+
+        uint32_t *remap = xmalloc((nwords + 1) * sizeof(uint32_t));
+        int nmerged = a64_auto_inc_dec(a, fn_code_start, fn_code_end,
+                                       pinned, pi, remap);
+        if (nmerged > 0) {
+            for (size_t k = c->fn_gfix_start; k < c->ngfix; k++) {
+                if (c->gfix[k].at >= fn_code_start && c->gfix[k].at < fn_code_end)
+                    c->gfix[k].at = remap[(c->gfix[k].at - fn_code_start) / 4u];
+            }
+            for (size_t k = fn_xcall_start; k < c->nxcall; k++) {
+                if (c->xcall[k].at >= fn_code_start && c->xcall[k].at < fn_code_end)
+                    c->xcall[k].at = remap[(c->xcall[k].at - fn_code_start) / 4u];
+            }
+            if (dbg_prologue_end >= fn_code_start && dbg_prologue_end <= fn_code_end)
+                dbg_prologue_end = remap[(dbg_prologue_end - fn_code_start) / 4u];
+            for (size_t k = 0; k < num_dbg_obs; k++) {
+                if (dbg_obs[k].pc >= fn_code_start && dbg_obs[k].pc <= fn_code_end)
+                    dbg_obs[k].pc = remap[(dbg_obs[k].pc - fn_code_start) / 4u];
+            }
+            if (c->out) {
+                for (size_t k = fn_dbg_lines_start; k < c->out->num_dbg_lines; k++) {
+                    size_t pc = c->out->dbg_lines[k].pc_off;
+                    if (pc >= fn_code_start && pc <= fn_code_end)
+                        c->out->dbg_lines[k].pc_off = remap[(pc - fn_code_start) / 4u];
+                }
+                if (dbg_func_idx >= 0 && (size_t)dbg_func_idx < c->out->num_dbg_funcs) {
+                    DebugFunc *df = &c->out->dbg_funcs[dbg_func_idx];
+                    if (df->after_push_rbp_pc >= fn_code_start &&
+                        df->after_push_rbp_pc <= fn_code_end)
+                        df->after_push_rbp_pc = remap[(df->after_push_rbp_pc - fn_code_start) / 4u];
+                    if (df->after_mov_rbp_pc >= fn_code_start &&
+                        df->after_mov_rbp_pc <= fn_code_end)
+                        df->after_mov_rbp_pc = remap[(df->after_mov_rbp_pc - fn_code_start) / 4u];
+                    for (size_t k = 0; k < df->num_call_sites; k++) {
+                        size_t cpc = df->call_sites[k].call_pc;
+                        size_t rpc = df->call_sites[k].return_pc;
+                        if (cpc >= fn_code_start && cpc <= fn_code_end)
+                            df->call_sites[k].call_pc = remap[(cpc - fn_code_start) / 4u];
+                        if (rpc >= fn_code_start && rpc <= fn_code_end)
+                            df->call_sites[k].return_pc = remap[(rpc - fn_code_start) / 4u];
+                    }
+                }
+            }
+        }
+        free(remap);
+        free(pinned);
+    }
 
     if (dbg_func_idx >= 0) {
         size_t end_pc = a->code.len;

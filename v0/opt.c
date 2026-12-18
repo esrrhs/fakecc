@@ -1226,6 +1226,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug);
 void codegen_set_code_model(int kernel);
 int codegen_code_model_is_kernel(void);
 void codegen_set_o1_mode(int on);
+int codegen_is_o1_mode(void);
+void codegen_set_auto_inc_dec(int mode);
+int codegen_auto_inc_dec_enabled(void);
 struct CFGBlock {
     int id;
     int label;

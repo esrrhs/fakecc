@@ -31,6 +31,7 @@ static int last_mov_dst = -1, last_mov_src = -1, last_mov_hold = 0;
 static size_t last_mov_at = 0;
 static int trunc_fwd_v = -1, trunc_fwd_reg = -1;
 static int g_codegen_o1_mode = 0;
+static int g_auto_inc_dec_override = -1;
 
 /* ================================================================== */
 /* gcc -O1 -fcprop-registers (regcprop.cc):                           */
@@ -389,6 +390,19 @@ int codegen_code_model_is_kernel(void) {
 
 void codegen_set_o1_mode(int on) {
     g_codegen_o1_mode = on ? 1 : 0;
+}
+
+int codegen_is_o1_mode(void) {
+    return g_codegen_o1_mode;
+}
+
+void codegen_set_auto_inc_dec(int mode) {
+    g_auto_inc_dec_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int codegen_auto_inc_dec_enabled(void) {
+    if (g_auto_inc_dec_override >= 0) return g_auto_inc_dec_override;
+    return g_codegen_o1_mode;
 }
 
 

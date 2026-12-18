@@ -189,6 +189,21 @@ void a64_ldr8(A64Asm *a, int rt, int rn, int off);
 void a64_ldrsw(A64Asm *a, int rt, int rn, int off);
 void a64_ldrsb64(A64Asm *a, int rt, int rn, int off);
 void a64_ldrsh64(A64Asm *a, int rt, int rn, int off);
+enum A64IndexMode {
+    A64_IDX_POST = 1,
+    A64_IDX_PRE = 3,
+};typedef enum A64IndexMode A64IndexMode;
+void a64_str64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str32_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr32_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str16_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr16_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str8_idx (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr8_idx (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsw_idx (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsb64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsh64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
 void a64_ldr64_reg(A64Asm *a, int rt, int rn, int rm);
 void a64_str64_reg(A64Asm *a, int rt, int rn, int rm);
 void a64_ldr16_reg(A64Asm *a, int rt, int rn, int rm);
@@ -230,6 +245,15 @@ void a64_str_d(A64Asm *a, int rt, int rn, int off);
 void a64_ldr_d(A64Asm *a, int rt, int rn, int off);
 void a64_str_s(A64Asm *a, int rt, int rn, int off);
 void a64_ldr_s(A64Asm *a, int rt, int rn, int off);
+void a64_str_d_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_d_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str_s_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_s_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                     const uint32_t *pinned_offs, size_t npinned,
+                     uint32_t *out_remap);
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;

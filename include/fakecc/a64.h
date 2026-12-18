@@ -160,6 +160,23 @@ void a64_ldr8(A64Asm *a, int rt, int rn, int off);
 void a64_ldrsw(A64Asm *a, int rt, int rn, int off);   /* 32-bit -> 64-bit */
 void a64_ldrsb64(A64Asm *a, int rt, int rn, int off); /* signed byte -> X */
 void a64_ldrsh64(A64Asm *a, int rt, int rn, int off); /* signed half -> X */
+/* Pre/post-indexed loads & stores: off in -256..255 (simm9). */
+typedef enum {
+    A64_IDX_POST = 1,     /* [rn], #off      — writeback AFTER transfer  */
+    A64_IDX_PRE  = 3,     /* [rn, #off]!     — writeback BEFORE transfer */
+} A64IndexMode;
+void a64_str64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str32_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr32_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str16_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr16_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str8_idx (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr8_idx (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsw_idx  (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsb64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsh64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+
 /* Register-offset variants (offset register shifted LSL by access size). */
 void a64_ldr64_reg(A64Asm *a, int rt, int rn, int rm);
 void a64_str64_reg(A64Asm *a, int rt, int rn, int rm);
@@ -215,5 +232,23 @@ void a64_str_d(A64Asm *a, int rt, int rn, int off);     /* D, off % 8 == 0 */
 void a64_ldr_d(A64Asm *a, int rt, int rn, int off);
 void a64_str_s(A64Asm *a, int rt, int rn, int off);     /* S, off % 4 == 0 */
 void a64_ldr_s(A64Asm *a, int rt, int rn, int off);
+void a64_str_d_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_d_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str_s_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_s_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+
+/* ── Auto-increment / auto-decrement addressing pass (-fauto-inc-dec) ── */
+/* Combine add/sub base updates with loads/stores in [fn_start, fn_end) into
+ * A64 pre-indexed ([Xn, #simm9]!) and post-indexed ([Xn], #simm9) forms
+ * (and pair LDP/STP pre/post-index).  Remaps local labels and fixups inside
+ * [fn_start, fn_end].  pinned_offs lists byte offsets that must not be
+ * modified or deleted (e.g. ADRP+ADD relocation pairs).  If out_remap is
+ * non-NULL, it must have (fn_end - fn_start)/4 + 1 slots receiving the new
+ * byte offset of each old word (and fn_end).  Returns the merge count. */
+int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                     const uint32_t *pinned_offs, size_t npinned,
+                     uint32_t *out_remap);
 
 #endif /* FAKECC_A64_H */

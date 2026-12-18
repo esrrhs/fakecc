@@ -886,6 +886,10 @@ int main(int argc, char **argv) {
             nodefaultlibs = 1;
         } else if (strcmp(argv[i], "-finstrument-functions") == 0) {
             g_instrument_functions = 1;
+        } else if (strcmp(argv[i], "-fauto-inc-dec") == 0) {
+            codegen_set_auto_inc_dec(1);
+        } else if (strcmp(argv[i], "-fno-auto-inc-dec") == 0) {
+            codegen_set_auto_inc_dec(0);
         } else if (strcmp(argv[i], "-fno-builtin") == 0) {
             g_no_builtin = 1;
         } else if (strncmp(argv[i], "-fno-builtin-", 13) == 0) {
