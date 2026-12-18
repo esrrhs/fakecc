@@ -1107,10 +1107,11 @@ static void emit_setcc_r(Buffer *b, uint8_t cc_opcode, int r) {
  *   <=0/>0  → jle/jg only when OF is known 0 (and/or/xor/test)
  * mov/lea preserve flags; xor-zeroing and any other flag write kill them. */
 typedef struct {
-    IRValue val; /* SSA whose magnitude the flags describe, or -1 */
-    int width;   /* 1/2/4/8 */
-    int zf_sf;   /* ZF and SF valid for val */
-    int of_zero; /* OF known cleared */
+    IRValue val;   /* SSA whose magnitude the flags describe, or -1 */
+    IRValue alias; /* Secondary SSA holding the same value via IR_COPY, or -1 */
+    int width;     /* 1/2/4/8 */
+    int zf_sf;     /* ZF and SF valid for val / alias */
+    int of_zero;   /* OF known cleared */
 } CcState;
 
 static CcState *g_emit_cc;
@@ -1118,6 +1119,7 @@ static CcState *g_emit_cc;
 static void cc_kill(CcState *cc) {
     if (!cc) return;
     cc->val = -1;
+    cc->alias = -1;
     cc->width = 0;
     cc->zf_sf = 0;
     cc->of_zero = 0;
@@ -1126,16 +1128,20 @@ static void cc_kill(CcState *cc) {
 static void cc_set_alu(CcState *cc, IRValue v, int width, int of_zero) {
     if (!cc || v < 0) return;
     cc->val = v;
+    cc->alias = -1;
     cc->width = width > 0 ? width : 8;
     cc->zf_sf = 1;
     cc->of_zero = of_zero ? 1 : 0;
 }
 
-/* Exact SSA match only.  ssa_def[] is last-def and must not be used to
- * peel COPYs (post-decrement: later sword=new would wrongly alias old).
- * IR_COPY emit updates cc.val when moving the flagged value. */
+/* Exact SSA match only (including a direct COPY alias).  ssa_def[] is
+ * last-def and must not be used to peel COPYs (post-decrement: later
+ * sword=new would wrongly alias old).  IR_COPY emit updates cc.alias
+ * while keeping cc.val live so latch nxt=sub cnt,1; cnt=copy nxt; cbr(nxt!=0)
+ * matches both nxt and cnt. */
 static int cc_matches_val(const CcState *cc, IRValue v) {
-    return cc && cc->zf_sf && cc->val >= 0 && v >= 0 && v == cc->val;
+    return cc && cc->zf_sf && v >= 0
+           && (v == cc->val || (cc->alias >= 0 && v == cc->alias));
 }
 
 /* Near jcc opcode (0x84..0x8f), or 0 if the live flags cannot replace
@@ -17247,11 +17253,22 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 break;
 
             case IR_COPY: {
-                /* compare-elim: mov preserves flags; rename tracked value. */
-                if (cc_st.val >= 0 && inst->a == cc_st.val && inst->dst >= 0)
-                    cc_st.val = inst->dst;
-                else if (cc_st.val >= 0 && inst->dst == cc_st.val)
-                    cc_kill(&cc_st);
+                /* compare-elim: mov preserves flags; keep both src and dst
+                 * tracked so a latch nxt=sub cnt,1; cnt=copy nxt; cbr(nxt!=0)
+                 * matches nxt as well as cnt. */
+                if (cc_st.zf_sf && inst->dst >= 0 && inst->a >= 0) {
+                    if (inst->a == cc_st.val
+                        || (cc_st.alias >= 0 && inst->a == cc_st.alias)) {
+                        if (inst->dst != cc_st.val)
+                            cc_st.alias = inst->dst;
+                    } else if (inst->dst == cc_st.val) {
+                        cc_st.val = cc_st.alias;
+                        cc_st.alias = -1;
+                        if (cc_st.val < 0) cc_kill(&cc_st);
+                    } else if (cc_st.alias >= 0 && inst->dst == cc_st.alias) {
+                        cc_st.alias = -1;
+                    }
+                }
                 if (value_is_ld(fn, inst->dst) || (inst->a >= 0 && value_is_ld(fn, inst->a))) {
                     int src = inst->a;
                     int idx = x87_find(&x87, src);
@@ -20240,30 +20257,33 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         a_rm = 1;
                         a_rm_off = fused_cmp_mem_off[j];
                     }
-                    int ah = gp_home(ra, cmp->a);
-                    int ar = (ah >= 0) ? ah : REG_RAX;
-                    int bh = gp_home(ra, cmp->b);
-                    int br = (bh >= 0) ? bh : REG_RCX;
-                    if (!a_mem && !a_rm) {
-                        ensure_reg(&out->text, cmp->a, ar, ra);
-                        if (!cfb && !b_mem)
-                            ensure_reg(&out->text, cmp->b, br, ra);
-                    } else if (a_rm) {
-                        ensure_reg(&out->text, cmp->b, br, ra);
-                    }
-                    /* ir_cmp_to_setcc yields the SETcc opcode (0x90+cc);
-                     * jcc rel32 wants the near-branch opcode (0x80+cc). */
-                    cc = (uint8_t)(0x80 | (ir_cmp_to_setcc(cmp->op, cmp->is_unsigned)
-                                            & 0x0F));
-                    if (fused_inv_at[j])
-                        cc ^= 1;
-                    /* -fcompare-elim: reuse live ALU flags for cmp-vs-0. */
+                    /* -fcompare-elim / -fbranch-count-reg: check live ALU flags
+                     * before reloading operands so a reused flag skips ensure_reg. */
                     {
                         uint8_t reuse = 0;
                         if (!a_mem && !b_mem && !a_rm && cfb && cimmv == 0)
                             reuse = cc_jcc_vs0(&cc_st, cmp->a,
                                                cwidth, cmp->op, cmp->is_unsigned,
                                                fused_inv_at[j]);
+                        int ah = gp_home(ra, cmp->a);
+                        int ar = (ah >= 0) ? ah : REG_RAX;
+                        int bh = gp_home(ra, cmp->b);
+                        int br = (bh >= 0) ? bh : REG_RCX;
+                        if (!reuse) {
+                            if (!a_mem && !a_rm) {
+                                ensure_reg(&out->text, cmp->a, ar, ra);
+                                if (!cfb && !b_mem)
+                                    ensure_reg(&out->text, cmp->b, br, ra);
+                            } else if (a_rm) {
+                                ensure_reg(&out->text, cmp->b, br, ra);
+                            }
+                        }
+                        /* ir_cmp_to_setcc yields the SETcc opcode (0x90+cc);
+                         * jcc rel32 wants the near-branch opcode (0x80+cc). */
+                        cc = (uint8_t)(0x80 | (ir_cmp_to_setcc(cmp->op, cmp->is_unsigned)
+                                                & 0x0F));
+                        if (fused_inv_at[j])
+                            cc ^= 1;
                         if (reuse) {
                             cc = reuse;
                         } else if (a_mem)

@@ -898,6 +898,10 @@ int main(int argc, char **argv) {
             opt_set_stdarg_opt(1);
         } else if (strcmp(argv[i], "-fno-stdarg-opt") == 0) {
             opt_set_stdarg_opt(0);
+        } else if (strcmp(argv[i], "-fbranch-count-reg") == 0) {
+            opt_set_branch_count_reg(1);
+        } else if (strcmp(argv[i], "-fno-branch-count-reg") == 0) {
+            opt_set_branch_count_reg(0);
         } else if (strcmp(argv[i], "-fno-builtin") == 0) {
             g_no_builtin = 1;
         } else if (strncmp(argv[i], "-fno-builtin-", 13) == 0) {

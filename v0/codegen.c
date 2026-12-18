@@ -2263,6 +2263,7 @@ static void emit_setcc_r(Buffer *b, uint8_t cc_opcode, int r) {
 }
 struct CcState {
     IRValue val;
+    IRValue alias;
     int width;
     int zf_sf;
     int of_zero;
@@ -2271,6 +2272,7 @@ static CcState *g_emit_cc;
 static void cc_kill(CcState *cc) {
     if (!cc) return;
     cc->val = -1;
+    cc->alias = -1;
     cc->width = 0;
     cc->zf_sf = 0;
     cc->of_zero = 0;
@@ -2278,12 +2280,14 @@ static void cc_kill(CcState *cc) {
 static void cc_set_alu(CcState *cc, IRValue v, int width, int of_zero) {
     if (!cc || v < 0) return;
     cc->val = v;
+    cc->alias = -1;
     cc->width = width > 0 ? width : 8;
     cc->zf_sf = 1;
     cc->of_zero = of_zero ? 1 : 0;
 }
 static int cc_matches_val(const CcState *cc, IRValue v) {
-    return cc && cc->zf_sf && cc->val >= 0 && v >= 0 && v == cc->val;
+    return cc && cc->zf_sf && v >= 0
+           && (v == cc->val || (cc->alias >= 0 && v == cc->alias));
 }
 static uint8_t cc_jcc_vs0(const CcState *cc, IRValue v, int width,
                           int cmp_op, int is_unsigned, int invert) {
@@ -15993,10 +15997,19 @@ int add_r;
             case IR_ALLOCA:
                 break;
             case IR_COPY: {
-                if (cc_st.val >= 0 && inst->a == cc_st.val && inst->dst >= 0)
-                    cc_st.val = inst->dst;
-                else if (cc_st.val >= 0 && inst->dst == cc_st.val)
-                    cc_kill(&cc_st);
+                if (cc_st.zf_sf && inst->dst >= 0 && inst->a >= 0) {
+                    if (inst->a == cc_st.val
+                        || (cc_st.alias >= 0 && inst->a == cc_st.alias)) {
+                        if (inst->dst != cc_st.val)
+                            cc_st.alias = inst->dst;
+                    } else if (inst->dst == cc_st.val) {
+                        cc_st.val = cc_st.alias;
+                        cc_st.alias = -1;
+                        if (cc_st.val < 0) cc_kill(&cc_st);
+                    } else if (cc_st.alias >= 0 && inst->dst == cc_st.alias) {
+                        cc_st.alias = -1;
+                    }
+                }
                 if (value_is_ld(fn, inst->dst) || (inst->a >= 0 && value_is_ld(fn, inst->a))) {
                     int src = inst->a;
                     int idx = x87_find(&x87, src);
@@ -18691,27 +18704,29 @@ int add_r;
                         a_rm = 1;
                         a_rm_off = fused_cmp_mem_off[j];
                     }
-                    int ah = gp_home(ra, cmp->a);
-                    int ar = (ah >= 0) ? ah : REG_RAX;
-                    int bh = gp_home(ra, cmp->b);
-                    int br = (bh >= 0) ? bh : REG_RCX;
-                    if (!a_mem && !a_rm) {
-                        ensure_reg(&out->text, cmp->a, ar, ra);
-                        if (!cfb && !b_mem)
-                            ensure_reg(&out->text, cmp->b, br, ra);
-                    } else if (a_rm) {
-                        ensure_reg(&out->text, cmp->b, br, ra);
-                    }
-                    cc = (uint8_t)(0x80 | (ir_cmp_to_setcc(cmp->op, cmp->is_unsigned)
-                                            & 0x0F));
-                    if (fused_inv_at[j])
-                        cc ^= 1;
                     {
                         uint8_t reuse = 0;
                         if (!a_mem && !b_mem && !a_rm && cfb && cimmv == 0)
                             reuse = cc_jcc_vs0(&cc_st, cmp->a,
                                                cwidth, cmp->op, cmp->is_unsigned,
                                                fused_inv_at[j]);
+                        int ah = gp_home(ra, cmp->a);
+                        int ar = (ah >= 0) ? ah : REG_RAX;
+                        int bh = gp_home(ra, cmp->b);
+                        int br = (bh >= 0) ? bh : REG_RCX;
+                        if (!reuse) {
+                            if (!a_mem && !a_rm) {
+                                ensure_reg(&out->text, cmp->a, ar, ra);
+                                if (!cfb && !b_mem)
+                                    ensure_reg(&out->text, cmp->b, br, ra);
+                            } else if (a_rm) {
+                                ensure_reg(&out->text, cmp->b, br, ra);
+                            }
+                        }
+                        cc = (uint8_t)(0x80 | (ir_cmp_to_setcc(cmp->op, cmp->is_unsigned)
+                                                & 0x0F));
+                        if (fused_inv_at[j])
+                            cc ^= 1;
                         if (reuse) {
                             cc = reuse;
                         } else if (a_mem)

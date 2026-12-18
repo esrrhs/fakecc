@@ -1319,6 +1319,8 @@ void opt_set_printf_return_value(int mode);
 int opt_printf_return_value_enabled(void);
 void opt_set_stdarg_opt(int mode);
 int opt_stdarg_opt_enabled(void);
+void opt_set_branch_count_reg(int mode);
+int opt_branch_count_reg_enabled(void);
 struct PkgContext;
 int parse(const TokenArray *tokens, TranslationUnit *tu);
 int parse_in_pkg(const TokenArray *tokens, TranslationUnit *tu,
@@ -2196,6 +2198,10 @@ int main(int argc, char **argv) {
             opt_set_stdarg_opt(1);
         } else if (runtime.strcmp(argv[i], "-fno-stdarg-opt") == 0) {
             opt_set_stdarg_opt(0);
+        } else if (runtime.strcmp(argv[i], "-fbranch-count-reg") == 0) {
+            opt_set_branch_count_reg(1);
+        } else if (runtime.strcmp(argv[i], "-fno-branch-count-reg") == 0) {
+            opt_set_branch_count_reg(0);
         } else if (runtime.strcmp(argv[i], "-fno-builtin") == 0) {
             g_no_builtin = 1;
         } else if (runtime.strncmp(argv[i], "-fno-builtin-", 13) == 0) {

@@ -2108,6 +2108,264 @@ static void test_opt_o1_stdarg_escape_va_copy_and_flags(void) {
     T_ASSERT_EQ_INT(xmm, 1);
 }
 
+/* ---- -fbranch-count-reg (GCC loop-doloop.cc) tests ---- */
+
+/* Check whether x86-64 machine code contains sub $1, %r followed directly by
+ * short jne (0x75) with no intervening cmp/test:
+ *   83 e8..ef 01 75     (32-bit sub $1, r32; jne)
+ *   41 83 e8..ef 01 75  (32-bit sub $1, r8d..r15d; jne)
+ *   48/49 83 e8..ef 01 75 (64-bit sub $1, r64; jne) */
+static int text_has_x64_sub1_jne(const uint8_t *buf, size_t len) {
+    for (size_t i = 0; i + 4 <= len; i++) {
+        if (buf[i] == 0x83 && buf[i + 1] >= 0xE8 && buf[i + 1] <= 0xEF
+            && buf[i + 2] == 0x01 && buf[i + 3] == 0x75)
+            return 1;
+    }
+    return 0;
+}
+
+static void inspect_bcr_fn(const char *src, int opt_level, int bcr_override,
+                           int *out_has_countdown, int *out_sub_width,
+                           int *out_has_x64_sub_jne) {
+    opt_set_branch_count_reg(bcr_override);
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<bcr>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+    T_ASSERT(ir.functions.len >= 1);
+    IRFunction *fn = &ir.functions.data[0];
+
+    int has_cd = 0, sw = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_SUB || in->is_float || in->b < 0) continue;
+        int b_is_one = 0;
+        for (size_t j = 0; j < fn->insts.len; j++) {
+            if (fn->insts.data[j].op == IR_CONST && fn->insts.data[j].dst == in->b
+                && !fn->insts.data[j].is_float && fn->insts.data[j].imm == 1) {
+                b_is_one = 1;
+                break;
+            }
+        }
+        if (!b_is_one) continue;
+        for (size_t j = i + 1; j < fn->insts.len; j++) {
+            const IRInst *c = &fn->insts.data[j];
+            if (c->op != IR_NE || c->is_float) continue;
+            if (c->a != in->dst && c->b != in->dst) continue;
+            IRValue zv = (c->a == in->dst) ? c->b : c->a;
+            int z_is_zero = 0;
+            for (size_t k = 0; k < fn->insts.len; k++) {
+                if (fn->insts.data[k].op == IR_CONST && fn->insts.data[k].dst == zv
+                    && !fn->insts.data[k].is_float && fn->insts.data[k].imm == 0) {
+                    z_is_zero = 1;
+                    break;
+                }
+            }
+            if (z_is_zero) {
+                has_cd = 1;
+                sw = in->width;
+                break;
+            }
+        }
+        if (has_cd) break;
+    }
+    if (out_has_countdown) *out_has_countdown = has_cd;
+    if (out_sub_width) *out_sub_width = sw;
+
+    if (out_has_x64_sub_jne) {
+        EmitModule em;
+        emit_module_init(&em);
+        codegen_set_o1_mode(opt_level >= 1);
+        codegen(&ir, &em, 0);
+        *out_has_x64_sub_jne = text_has_x64_sub1_jne((const uint8_t *)em.text.data, em.text.len);
+        emit_module_free(&em);
+    }
+
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    opt_set_branch_count_reg(-1);
+}
+
+static void test_opt_o1_branch_count_reg_basic(void) {
+    int cd = 0, sw = 0, x64 = 0;
+
+    /* 1. Variable bound: for (int i = 0; i < n; i++) */
+    const char *src_var =
+        "package main;\n"
+        "int f(int n, int x) {\n"
+        "  for (int i = 0; i < n; i++) x = x * 3 + 1;\n"
+        "  return x;\n"
+        "}\n";
+    inspect_bcr_fn(src_var, 1, -1, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 1);
+    T_ASSERT_EQ_INT(sw, 4);
+    T_ASSERT_EQ_INT(x64, 1);
+
+    /* 2. Constant bound: for (int i = 0; i < 100; i++) */
+    const char *src_const =
+        "package main;\n"
+        "int f(int x) {\n"
+        "  for (int i = 0; i < 100; i++) x = x * 3 + 1;\n"
+        "  return x;\n"
+        "}\n";
+    inspect_bcr_fn(src_const, 1, -1, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 1);
+    T_ASSERT_EQ_INT(sw, 4);
+    T_ASSERT_EQ_INT(x64, 1);
+
+    /* 3. Non-zero init, <=, step > 1: for (int i = 3; i <= 20; i += 2) */
+    const char *src_le_step =
+        "package main;\n"
+        "int f(int x) {\n"
+        "  for (int i = 3; i <= 20; i += 2) x = x * 3 + 1;\n"
+        "  return x;\n"
+        "}\n";
+    inspect_bcr_fn(src_le_step, 1, -1, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 1);
+    T_ASSERT_EQ_INT(sw, 4);
+    T_ASSERT_EQ_INT(x64, 1);
+
+    /* 4. != bound with variable n: for (int i = 0; i != n; i++) */
+    const char *src_ne =
+        "package main;\n"
+        "int f(int n, int x) {\n"
+        "  for (int i = 0; i != n; i++) x = x * 3 + 1;\n"
+        "  return x;\n"
+        "}\n";
+    inspect_bcr_fn(src_ne, 1, -1, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 1);
+    T_ASSERT_EQ_INT(sw, 4);
+    T_ASSERT_EQ_INT(x64, 1);
+
+    /* 5. Non-power-of-2 step with variable bound: for (int i = 0; i < n; i += 3) */
+    const char *src_step3 =
+        "package main;\n"
+        "int f(int n, int x) {\n"
+        "  for (int i = 0; i < n; i += 3) x = x * 3 + 1;\n"
+        "  return x;\n"
+        "}\n";
+    inspect_bcr_fn(src_step3, 1, -1, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 1);
+    T_ASSERT_EQ_INT(sw, 4);
+    T_ASSERT_EQ_INT(x64, 1);
+}
+
+static void test_opt_o1_branch_count_reg_64bit_and_down(void) {
+    int cd = 0, sw = 0, x64 = 0;
+
+    /* 1. 64-bit unsigned upward loop. */
+    const char *src_u64 =
+        "package main;\n"
+        "unsigned long f(unsigned long n, unsigned long x) {\n"
+        "  for (unsigned long i = 0; i < n; i++) x = x * 3 + 1;\n"
+        "  return x;\n"
+        "}\n";
+    inspect_bcr_fn(src_u64, 1, -1, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 1);
+    T_ASSERT_EQ_INT(sw, 8);
+    T_ASSERT_EQ_INT(x64, 1);
+
+    /* 2. 64-bit signed with non-zero init and step=4. */
+    const char *src_i64 =
+        "package main;\n"
+        "long f(long n, long x) {\n"
+        "  for (long i = 5; i < n; i += 4) x = x * 3 + 1;\n"
+        "  return x;\n"
+        "}\n";
+    inspect_bcr_fn(src_i64, 1, -1, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 1);
+    T_ASSERT_EQ_INT(sw, 8);
+    T_ASSERT_EQ_INT(x64, 1);
+
+    /* 3. Downward loop with bound != 0: for (int i = n; i > 2; i--) */
+    const char *src_down =
+        "package main;\n"
+        "int f(int n, int x) {\n"
+        "  for (int i = n; i > 2; i--) x = x * 3 + 1;\n"
+        "  return x;\n"
+        "}\n";
+    inspect_bcr_fn(src_down, 1, -1, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 1);
+    T_ASSERT_EQ_INT(sw, 4);
+    T_ASSERT_EQ_INT(x64, 1);
+
+    /* 4. Downward >= with step=2: for (int i = n; i >= 1; i -= 2) */
+    const char *src_down_ge =
+        "package main;\n"
+        "int f(int n, int x) {\n"
+        "  for (int i = n; i >= 1; i -= 2) x = x * 3 + 1;\n"
+        "  return x;\n"
+        "}\n";
+    inspect_bcr_fn(src_down_ge, 1, -1, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 1);
+    T_ASSERT_EQ_INT(sw, 4);
+    T_ASSERT_EQ_INT(x64, 1);
+}
+
+static void test_opt_o1_branch_count_reg_safety_and_flags(void) {
+    int cd = 0, sw = 0, x64 = 0;
+
+    /* 1. IV used in body -> must NOT rewrite to countdown. */
+    const char *src_iv_used =
+        "package main;\n"
+        "int f(int n, int x) {\n"
+        "  for (int i = 0; i < n; i++) x = (x ^ i) * 3 + 1;\n"
+        "  return x;\n"
+        "}\n";
+    inspect_bcr_fn(src_iv_used, 1, -1, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 0);
+
+    /* 2. Unguarded do-while -> must NOT rewrite (n <= 0 still runs 1 iter). */
+    const char *src_dowhile =
+        "package main;\n"
+        "int f(int n, int x) {\n"
+        "  int i = 0;\n"
+        "  do { x = x * 3 + 1; i++; } while (i < n);\n"
+        "  return x;\n"
+        "}\n";
+    inspect_bcr_fn(src_dowhile, 1, -1, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 0);
+
+    /* 3. INT_MAX inclusive bound (<= 2147483647) -> must NOT rewrite. */
+    const char *src_intmax =
+        "package main;\n"
+        "int f(int x) {\n"
+        "  for (int i = 0; i <= 2147483647; i++) {\n"
+        "    x = x * 3 + 1;\n"
+        "    if (x == 0) break;\n"
+        "  }\n"
+        "  return x;\n"
+        "}\n";
+    inspect_bcr_fn(src_intmax, 1, -1, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 0);
+
+    /* 4. -fno-branch-count-reg disables rewrite at -O1. */
+    const char *src_var =
+        "package main;\n"
+        "int f(int n, int x) {\n"
+        "  for (int i = 0; i < n; i++) x = x * 3 + 1;\n"
+        "  return x;\n"
+        "}\n";
+    inspect_bcr_fn(src_var, 1, 0, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 0);
+    T_ASSERT_EQ_INT(x64, 0);
+
+    /* 5. -O0 does NOT trigger -fbranch-count-reg. */
+    inspect_bcr_fn(src_var, 0, -1, &cd, &sw, &x64);
+    T_ASSERT_EQ_INT(cd, 0);
+    T_ASSERT_EQ_INT(x64, 0);
+}
+
 /* ---- main ---- */
 
 int main(void) {
@@ -2147,5 +2405,8 @@ int main(void) {
     test_opt_o1_stdarg_no_va_start();
     test_opt_o1_stdarg_gp_and_fp_bounds();
     test_opt_o1_stdarg_escape_va_copy_and_flags();
+    test_opt_o1_branch_count_reg_basic();
+    test_opt_o1_branch_count_reg_64bit_and_down();
+    test_opt_o1_branch_count_reg_safety_and_flags();
     return t_finalize();
 }

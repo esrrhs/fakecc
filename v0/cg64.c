@@ -1401,6 +1401,13 @@ void codegen_set_o1_mode(int on);
 int codegen_is_o1_mode(void);
 void codegen_set_auto_inc_dec(int mode);
 int codegen_auto_inc_dec_enabled(void);
+void opt(IRModule *ir, int opt_level, int want_debug);
+void opt_set_printf_return_value(int mode);
+int opt_printf_return_value_enabled(void);
+void opt_set_stdarg_opt(int mode);
+int opt_stdarg_opt_enabled(void);
+void opt_set_branch_count_reg(int mode);
+int opt_branch_count_reg_enabled(void);
 DebugTypeTag ir_type_tag(int type_kind, int is_bool);
 void debug_emit_dwarf(const EmitModule *m, uint64_t text_base_vaddr,
                       Buffer *debug_abbrev, Buffer *debug_info,
@@ -5468,8 +5475,8 @@ static void emit_ovf(C64 *c, const IRInst *s) {
     commit(c, s->dst, d);
     commit(c, s->c, ov);
 }
-static void emit_binop(C64 *c, const IRInst *s) {
-    if (fold_page_addend(c, s)) return;
+static void emit_binop_ex(C64 *c, const IRInst *s, int setflags) {
+    if (!setflags && fold_page_addend(c, s)) return;
     A64Asm *a = c->as;
     int d = dst_reg(c, s->dst);
     int is64 = s->width == 8;
@@ -5508,9 +5515,9 @@ static void emit_binop(C64 *c, const IRInst *s) {
             int ra_imm = load_op(c, base_v, -1);
             if (ra_imm != A64_SP) {
                 if (imm >= 0)
-                    a64_add_imm12(a, d, ra_imm, (unsigned)imm, 0, is64, 0);
+                    a64_add_imm12(a, d, ra_imm, (unsigned)imm, 0, is64, setflags);
                 else
-                    a64_sub_imm12(a, d, ra_imm, (unsigned)(-imm), 0, is64, 0);
+                    a64_sub_imm12(a, d, ra_imm, (unsigned)(-imm), 0, is64, setflags);
                 commit(c, s->dst, d);
                 return;
             }
@@ -5570,6 +5577,9 @@ static void emit_binop(C64 *c, const IRInst *s) {
         return;
     }
     commit(c, s->dst, d);
+}
+static void emit_binop(C64 *c, const IRInst *s) {
+    emit_binop_ex(c, s, 0);
 }
 static int vlabels_get(C64 *c, int id) {
     if (c->vlabels[id] < 0)
@@ -6169,6 +6179,90 @@ static void emit_function(C64 *c, int fi) {
     int epilog = a64_new_label(a);
     c->epilog_label = epilog;
     int *val_uses = c64_count_uses(fn);
+    size_t ninst_fn = fn->insts.len;
+    char *skip_inst = xmalloc(ninst_fn ? ninst_fn : 1);
+    char *sub_setflags = xmalloc(ninst_fn ? ninst_fn : 1);
+    int *cbr_cmp_at = xmalloc((ninst_fn ? ninst_fn : 1) * sizeof(int));
+    int *cbr_sub_at = xmalloc((ninst_fn ? ninst_fn : 1) * sizeof(int));
+    runtime.memset(skip_inst, 0, ninst_fn ? ninst_fn : 1);
+    runtime.memset(sub_setflags, 0, ninst_fn ? ninst_fn : 1);
+    for (size_t fi = 0; fi < ninst_fn; fi++) {
+        cbr_cmp_at[fi] = -1;
+        cbr_sub_at[fi] = -1;
+    }
+    if (codegen_is_o1_mode() && opt_branch_count_reg_enabled()) {
+        for (size_t fi = nparams; fi < ninst_fn; fi++) {
+            const IRInst *br = &fn->insts.data[fi];
+            if (br->op != IR_CBR || br->a < 0 || br->a >= nv) continue;
+            if (val_uses[br->a] != 1) continue;
+            int cmp_i = c->def[br->a];
+            if (cmp_i < (int)nparams || cmp_i >= (int)fi) continue;
+            const IRInst *cmp = &fn->insts.data[cmp_i];
+            if ((cmp->op != IR_EQ && cmp->op != IR_NE) || cmp->is_float) continue;
+            const IRInst *da = def_inst(c, cmp->a);
+            const IRInst *db = def_inst(c, cmp->b);
+            int val_v = -1;
+            if (db && db->op == IR_CONST && !db->is_float && db->imm == 0)
+                val_v = cmp->a;
+            else if (da && da->op == IR_CONST && !da->is_float && da->imm == 0)
+                val_v = cmp->b;
+            else
+                continue;
+            if (val_v < 0 || val_v >= nv) continue;
+            if (scalar_fp_val(c, val_v) || vec16_val(c, val_v)) continue;
+            int val_w = vw(c, val_v);
+            if (val_w != 4 && val_w != 8) continue;
+            int blocked = 0;
+            for (int k = cmp_i + 1; k < (int)fi; k++) {
+                const IRInst *m = &fn->insts.data[k];
+                if (m->op == IR_LABEL || m->op == IR_BR || m->op == IR_CBR
+                    || m->op == IR_BR_TABLE || m->op == IR_CALL || m->op == IR_ASM
+                    || m->op == IR_RETURN || m->op == IR_JMP_PTR
+                    || m->op == IR_LONGJMP) {
+                    blocked = 1; break;
+                }
+                if (m->dst == val_v && m->op != IR_STORE && m->op != IR_STORE_PTR
+                    && m->op != IR_DBG_VALUE) {
+                    blocked = 1; break;
+                }
+            }
+            if (blocked) continue;
+            skip_inst[cmp_i] = 1;
+            cbr_cmp_at[fi] = cmp_i;
+            int sub_i = c->def[val_v];
+            if (sub_i >= (int)nparams && sub_i < (int)fi
+                && fn->insts.data[sub_i].op == IR_COPY) {
+                int src_v = fn->insts.data[sub_i].a;
+                if (src_v >= 0 && src_v < nv) sub_i = c->def[src_v];
+            }
+            if (sub_i >= (int)nparams && sub_i < (int)fi) {
+                const IRInst *sub_in = &fn->insts.data[sub_i];
+                if (sub_in->op == IR_SUB && !sub_in->is_float
+                    && sub_in->width == val_w && dst_reg(c, sub_in->dst) != A64_SP) {
+                    const IRInst *sb = def_inst(c, sub_in->b);
+                    int64_t simm = 0;
+                    if (sb && sb->op == IR_CONST && !sb->is_float) {
+                        simm = (val_w == 8) ? sb->imm : (int64_t)(int32_t)sb->imm;
+                        if (simm > 0 && simm <= 4095) {
+                            int fblk = 0;
+                            for (int k = sub_i + 1; k < (int)fi; k++) {
+                                if (k == cmp_i) continue;
+                                const IRInst *m = &fn->insts.data[k];
+                                if (m->op == IR_DBG_VALUE || m->op == IR_CONST
+                                    || m->op == IR_COPY)
+                                    continue;
+                                fblk = 1; break;
+                            }
+                            if (!fblk) {
+                                sub_setflags[sub_i] = 1;
+                                cbr_sub_at[fi] = sub_i;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for (size_t j = nparams; j < fn->insts.len; j++) {
         const IRInst *s = &fn->insts.data[j];
         if (c64_ir_dump_on())
@@ -6203,6 +6297,7 @@ static void emit_function(C64 *c, int fi) {
             emit_module_add_dbg_line(c->out, s->loc.file, s->loc.line,
                                      s->loc.col, a->code.len);
         }
+        if (skip_inst[j]) continue;
         switch (s->op) {
         case IR_CONST: {
             if (!s->is_float && !scalar_fp_val(c, s->dst)
@@ -6347,7 +6442,10 @@ static void emit_function(C64 *c, int fi) {
         case IR_ADDO: case IR_SUBO: case IR_MULO:
             emit_ovf(c, s);
             break;
-        case IR_ADD: case IR_SUB: case IR_MUL: case IR_UMULH:
+        case IR_SUB:
+            emit_binop_ex(c, s, sub_setflags[j]);
+            break;
+        case IR_ADD: case IR_MUL: case IR_UMULH:
         case IR_DIV: case IR_MOD:
         case IR_BAND: case IR_BOR: case IR_BXOR: case IR_SHL: case IR_SHR:
         case IR_ROL:
@@ -6474,9 +6572,58 @@ static void emit_function(C64 *c, int fi) {
             a64_b(a, vlabels_get(c, (int)s->imm));
             break;
         case IR_CBR: {
+            int tlab = (int)s->imm;
+            int flab = (int)s->b;
+            int fall_lbl = -1;
+            size_t nj = j + 1;
+            while (nj < ninst_fn && fn->insts.data[nj].op == IR_DBG_VALUE) nj++;
+            if (nj < ninst_fn && fn->insts.data[nj].op == IR_LABEL)
+                fall_lbl = (int)fn->insts.data[nj].imm;
+            if (cbr_sub_at[j] >= 0 && cbr_cmp_at[j] >= 0) {
+                const IRInst *cmp = &fn->insts.data[cbr_cmp_at[j]];
+                int cond = (cmp->op == IR_NE) ? A64_NE : A64_EQ;
+                if (flab == fall_lbl) {
+                    a64_bcond(a, cond, vlabels_get(c, tlab));
+                } else if (tlab == fall_lbl) {
+                    a64_bcond(a, cond ^ 1, vlabels_get(c, flab));
+                } else {
+                    a64_bcond(a, cond, vlabels_get(c, tlab));
+                    a64_b(a, vlabels_get(c, flab));
+                }
+                break;
+            }
+            if (cbr_cmp_at[j] >= 0) {
+                const IRInst *cmp = &fn->insts.data[cbr_cmp_at[j]];
+                const IRInst *db = def_inst(c, cmp->b);
+                int val_v = (db && db->op == IR_CONST && !db->is_float && db->imm == 0)
+                            ? cmp->a : cmp->b;
+                int is64 = (vw(c, val_v) == 8);
+                int r = load_op(c, val_v, -1);
+                if (cmp->op == IR_NE) {
+                    if (flab == fall_lbl) {
+                        a64_cbnz(a, r, vlabels_get(c, tlab), is64);
+                    } else if (tlab == fall_lbl) {
+                        a64_cbz(a, r, vlabels_get(c, flab), is64);
+                    } else {
+                        a64_cbnz(a, r, vlabels_get(c, tlab), is64);
+                        a64_b(a, vlabels_get(c, flab));
+                    }
+                } else {
+                    if (flab == fall_lbl) {
+                        a64_cbz(a, r, vlabels_get(c, tlab), is64);
+                    } else if (tlab == fall_lbl) {
+                        a64_cbnz(a, r, vlabels_get(c, flab), is64);
+                    } else {
+                        a64_cbz(a, r, vlabels_get(c, tlab), is64);
+                        a64_b(a, vlabels_get(c, flab));
+                    }
+                }
+                break;
+            }
             int r = load_op(c, s->a, -1);
-            a64_cbz(a, r, vlabels_get(c, (int)s->b), 1);
-            a64_b(a, vlabels_get(c, (int)s->imm));
+            a64_cbz(a, r, vlabels_get(c, flab), 1);
+            if (tlab != fall_lbl)
+                a64_b(a, vlabels_get(c, tlab));
             break;
         }
         case IR_JMP_PTR: {
@@ -6877,6 +7024,10 @@ static void emit_function(C64 *c, int fi) {
             break;
         }
     }
+    runtime.free(skip_inst);
+    runtime.free(sub_setflags);
+    runtime.free(cbr_cmp_at);
+    runtime.free(cbr_sub_at);
     runtime.free(val_uses);
     a64_bind(a, epilog);
     mov_sp_like(a, A64_SP, A64_FP);
