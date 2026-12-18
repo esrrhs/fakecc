@@ -240,6 +240,9 @@ struct IRFunction {
     int dtor_prio;
     int is_naked;
     int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -815,6 +818,8 @@ struct FunctionDecl {
     int dtor_prio;
     int is_naked;
     int is_noinline;
+    int is_inline;
+    int is_always_inline;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -1022,6 +1027,8 @@ void opt_set_bit_tests(int mode);
 int opt_bit_tests_enabled(void);
 void opt_set_ira_share_spill_slots(int mode);
 int opt_ira_share_spill_slots_enabled(void);
+void opt_set_inline(int mode);
+int opt_inline_enabled(void);
 enum A64GpReg {
     A64_X0 = 0, A64_X1 = 1, A64_X2 = 2, A64_X3 = 3,
     A64_X4 = 4, A64_X5 = 5, A64_X6 = 6, A64_X7 = 7,

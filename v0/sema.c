@@ -563,6 +563,8 @@ struct FunctionDecl {
     int dtor_prio;
     int is_naked;
     int is_noinline;
+    int is_inline;
+    int is_always_inline;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;

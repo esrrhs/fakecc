@@ -597,6 +597,8 @@ struct FunctionDecl {
     int dtor_prio;
     int is_naked;
     int is_noinline;
+    int is_inline;
+    int is_always_inline;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -1182,6 +1184,9 @@ struct IRFunction {
     int dtor_prio;
     int is_naked;
     int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -1278,6 +1283,8 @@ void opt_set_bit_tests(int mode);
 int opt_bit_tests_enabled(void);
 void opt_set_ira_share_spill_slots(int mode);
 int opt_ira_share_spill_slots_enabled(void);
+void opt_set_inline(int mode);
+int opt_inline_enabled(void);
 struct PkgContext;
 int parse(const TokenArray *tokens, TranslationUnit *tu);
 int parse_in_pkg(const TokenArray *tokens, TranslationUnit *tu,

@@ -2786,6 +2786,209 @@ static void test_opt_o1_ira_share_spill_slots_overlap_and_loop(void) {
 
 /* ---- main ---- */
 
+
+/* ---- -finline unit tests ---- */
+
+/* Count direct IR_CALL instructions naming `callee` across the module,
+ * and report whether a function named `fn_name` still exists. */
+static void inspect_inline_calls(const char *src, int opt_level, int inl_mode,
+                                const char *caller_name, const char *callee,
+                                int *out_calls, int *out_callee_exists) {
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<finline>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt_set_inline(inl_mode);
+    opt(&ir, opt_level, 0);
+    opt_set_inline(-1);
+
+    int calls = 0, exists = 0;
+    for (size_t i = 0; i < ir.functions.len; i++) {
+        const IRFunction *fn = &ir.functions.data[i];
+        if (fn->name && strcmp(fn->name, callee) == 0) exists = 1;
+        if (!fn->name || strcmp(fn->name, caller_name) != 0) continue;
+        for (size_t k = 0; k < fn->insts.len; k++) {
+            const IRInst *in = &fn->insts.data[k];
+            if (in->op == IR_CALL && in->call_name && strcmp(in->call_name, callee) == 0)
+                calls++;
+        }
+    }
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    if (out_calls) *out_calls = calls;
+    if (out_callee_exists) *out_callee_exists = exists;
+}
+
+#if defined(__x86_64__) && defined(__linux__)
+static int compile_and_run_inline(const char *src, int opt_level, int inl_mode) {
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<finline_run>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt_set_inline(inl_mode);
+    opt(&ir, opt_level, 0);
+    opt_set_inline(-1);
+
+    ra_set_o1_mode(opt_level >= 1 ? 1 : 0);
+    codegen_set_o1_mode(opt_level >= 1 ? 1 : 0);
+    emit_set_object_mode(0);
+
+    EmitModule em;
+    emit_module_init(&em);
+    codegen(&ir, &em, 0);
+    const char *path = "/tmp/fakecc_test_finline";
+    emit_elf(&em, path);
+    emit_module_free(&em);
+
+    ra_set_o1_mode(0);
+    codegen_set_o1_mode(0);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+
+    int rc = system("/tmp/fakecc_test_finline");
+    remove(path);
+    return rc;
+}
+#endif
+
+static void test_opt_o1_finline_extern_inline(void) {
+    /* Non-static `inline` function: inlined at -O1 (gcc -finline), the
+     * external definition is kept; -O1 -fno-inline keeps the calls. */
+    const char *src =
+        "package main;\n"
+        "inline int add_mul(int a, int b) { return a * b + a; }\n"
+        "int use_add_mul(int a, int b) { return add_mul(a, b) + add_mul(b, a); }\n"
+        "int main(void) { return use_add_mul(3, 4) == 31 ? 0 : 1; }\n";
+    int calls = -1, exists = -1;
+    inspect_inline_calls(src, 1, -1, "use_add_mul", "add_mul", &calls, &exists);
+    T_ASSERT_EQ_INT(calls, 0);
+    T_ASSERT_EQ_INT(exists, 1);
+    inspect_inline_calls(src, 1, 0, "use_add_mul", "add_mul", &calls, &exists);
+    T_ASSERT_EQ_INT(calls, 2);
+    inspect_inline_calls(src, 0, -1, "use_add_mul", "add_mul", &calls, &exists);
+    T_ASSERT_EQ_INT(calls, 2);
+    /* explicit -finline at -O1 */
+    inspect_inline_calls(src, 1, 1, "use_add_mul", "add_mul", &calls, &exists);
+    T_ASSERT_EQ_INT(calls, 0);
+
+    /* Non-static non-inline function called several times is not a -O1
+     * -finline candidate. */
+    const char *src2 =
+        "package main;\n"
+        "int plain_mul(int a, int b) { return a * b + a; }\n"
+        "int use_plain(int a, int b) { return plain_mul(a, b) + plain_mul(b, a); }\n"
+        "int main(void) { return use_plain(3, 4) == 31 ? 0 : 1; }\n";
+    inspect_inline_calls(src2, 1, -1, "use_plain", "plain_mul", &calls, &exists);
+    T_ASSERT(calls >= 1);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_inline(src, 1, -1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_inline(src, 1, 0), 0);
+    T_ASSERT_EQ_INT(compile_and_run_inline(src, 0, -1), 0);
+#endif
+}
+
+static void test_opt_o1_finline_always_inline(void) {
+    /* always_inline: inlined regardless of body size, at -O0 and with
+     * -fno-inline; nested always_inline callees are expanded too. */
+    const char *src =
+        "package main;\n"
+        "volatile int gv_ai = 0;\n"
+        "__attribute__((always_inline)) static inline int ai_inner(int x) {\n"
+        "  int s = x;\n"
+        "  for (int i = 0; i < 40; i++) { s += i * x; s ^= (s << 3); s -= i; }\n"
+        "  gv_ai = s;\n"
+        "  return s;\n"
+        "}\n"
+        "inline int ai_outer(int x) __attribute__((__always_inline__));\n"
+        "inline int ai_outer(int x) {\n"
+        "  int s = ai_inner(x) + ai_inner(x + 1);\n"
+        "  for (int i = 0; i < 40; i++) { s += i ^ x; s ^= (s >> 2); s += 3 * i; }\n"
+        "  return s;\n"
+        "}\n"
+        "int use_ai(int x) { return ai_outer(x) + ai_outer(x + 2); }\n"
+        "int main(void) {\n"
+        "  int a = use_ai(5);\n"
+        "  int b = ai_outer(5) + ai_outer(7);\n"
+        "  return (a == b && gv_ai != 0) ? 0 : 1;\n"
+        "}\n";
+    int calls = -1, exists = -1;
+    inspect_inline_calls(src, 1, -1, "use_ai", "ai_outer", &calls, &exists);
+    T_ASSERT_EQ_INT(calls, 0);
+    inspect_inline_calls(src, 1, 0, "use_ai", "ai_outer", &calls, &exists);
+    T_ASSERT_EQ_INT(calls, 0);
+    inspect_inline_calls(src, 0, -1, "use_ai", "ai_outer", &calls, &exists);
+    T_ASSERT_EQ_INT(calls, 0);
+    inspect_inline_calls(src, 0, 0, "use_ai", "ai_outer", &calls, &exists);
+    T_ASSERT_EQ_INT(calls, 0);
+    inspect_inline_calls(src, 0, -1, "ai_outer", "ai_inner", &calls, &exists);
+    T_ASSERT_EQ_INT(calls, 0);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_inline(src, 0, -1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_inline(src, 1, 0), 0);
+    T_ASSERT_EQ_INT(compile_and_run_inline(src, 1, -1), 0);
+#endif
+}
+
+static void test_opt_o1_finline_noinline(void) {
+    /* noinline wins over static + single call site (called-once) and over
+     * `inline`; also when spelled __noinline__ after the declarator. */
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) static int once_ni(int x) { return x * 3 + 1; }\n"
+        "static inline int inl_ni(int x) __attribute__((__noinline__));\n"
+        "static inline int inl_ni(int x) { return x * 5 + 2; }\n"
+        "int use_ni(int x) { return once_ni(x) + inl_ni(x) + inl_ni(x + 1); }\n"
+        "int main(void) { return use_ni(4) == 13 + 22 + 27 ? 0 : 1; }\n";
+    int calls = -1, exists = -1;
+    inspect_inline_calls(src, 1, -1, "use_ni", "once_ni", &calls, &exists);
+    T_ASSERT_EQ_INT(calls, 1);
+    inspect_inline_calls(src, 1, -1, "use_ni", "inl_ni", &calls, &exists);
+    T_ASSERT_EQ_INT(calls, 2);
+    inspect_inline_calls(src, 2, -1, "use_ni", "once_ni", &calls, &exists);
+    T_ASSERT_EQ_INT(calls, 1);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_inline(src, 1, -1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_inline(src, 0, -1), 0);
+#endif
+}
+
+static void test_opt_o1_finline_fnptr(void) {
+    /* Non-static inline function whose address is taken: the direct call is
+     * inlined, the definition stays for the indirect call. */
+    const char *src =
+        "package main;\n"
+        "inline int fp_add_mul(int a, int b) { return a * b + a; }\n"
+        "int (*fp_am)(int, int) = fp_add_mul;\n"
+        "int use_fp(int a, int b) { return fp_add_mul(a, b) + fp_am(b, a); }\n"
+        "int main(void) { return use_fp(3, 4) == 31 ? 0 : 1; }\n";
+    int calls = -1, exists = -1;
+    inspect_inline_calls(src, 1, -1, "use_fp", "fp_add_mul", &calls, &exists);
+    T_ASSERT_EQ_INT(calls, 0);
+    T_ASSERT_EQ_INT(exists, 1);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_inline(src, 1, -1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_inline(src, 0, -1), 0);
+#endif
+}
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -2830,5 +3033,9 @@ int main(void) {
     test_opt_o1_bit_tests_multi_target_and_flags();
     test_opt_o1_ira_share_spill_slots_disjoint();
     test_opt_o1_ira_share_spill_slots_overlap_and_loop();
+    test_opt_o1_finline_extern_inline();
+    test_opt_o1_finline_always_inline();
+    test_opt_o1_finline_noinline();
+    test_opt_o1_finline_fnptr();
     return t_finalize();
 }

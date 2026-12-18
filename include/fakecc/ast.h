@@ -461,6 +461,8 @@ typedef struct {
     int    dtor_prio;
     int    is_naked;       /* 1 = __attribute__((naked)): no prologue/epilogue */
     int    is_noinline;    /* 1 = __attribute__((noinline)): never inline */
+    int    is_inline;      /* 1 = declared `inline` (here or on another decl) */
+    int    is_always_inline; /* 1 = __attribute__((always_inline)) */
 } FunctionDecl;
 
 typedef struct {

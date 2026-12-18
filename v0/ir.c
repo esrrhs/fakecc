@@ -240,6 +240,9 @@ struct IRFunction {
     int dtor_prio;
     int is_naked;
     int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -815,6 +818,8 @@ struct FunctionDecl {
     int dtor_prio;
     int is_naked;
     int is_noinline;
+    int is_inline;
+    int is_always_inline;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -963,6 +968,8 @@ void opt_set_bit_tests(int mode);
 int opt_bit_tests_enabled(void);
 void opt_set_ira_share_spill_slots(int mode);
 int opt_ira_share_spill_slots_enabled(void);
+void opt_set_inline(int mode);
+int opt_inline_enabled(void);
 enum TargetArch {
     TARGET_ARCH_UNKNOWN = 0,
     TARGET_ARCH_X86_64 = 1,
@@ -13582,9 +13589,22 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
             ir->aliases.data[ir->aliases.len - 1].is_weak = fd->is_weak;
             continue;
         }
+        int inline_only = 0;
         if (fd->is_extern) {
-            if (fd->is_weak) ir_add_weak_ref(ir, fd->name);
-            continue;
+            if (fd->body.len == 0) {
+                if (fd->is_weak) ir_add_weak_ref(ir, fd->name);
+                continue;
+            }
+            int has_external_def = 0;
+            for (size_t j = 0; j < tu->functions.len; j++) {
+                const FunctionDecl *od = &tu->functions.data[j];
+                if (j != i && od->name && fd->name && runtime.strcmp(od->name, fd->name) == 0
+                    && !od->is_extern && !od->alias_target)
+                    has_external_def = 1;
+            }
+            if (has_external_def) continue;
+            if (fn_uses_va_arg_pack(fd)) continue;
+            inline_only = 1;
         }
         IRFunction irfn;
         runtime.memset(&irfn, 0, sizeof(irfn));
@@ -13622,6 +13642,22 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
         irfn.is_destructor = fd->is_destructor;
         irfn.is_naked = fd->is_naked;
         irfn.is_noinline = fd->is_noinline;
+        irfn.is_inline_only = inline_only;
+        {
+            int m_inline = fd->is_inline || inline_only;
+            int m_always = fd->is_always_inline;
+            int m_noinline = fd->is_noinline;
+            for (size_t j = 0; j < tu->functions.len && fd->name; j++) {
+                const FunctionDecl *od = &tu->functions.data[j];
+                if (!od->name || runtime.strcmp(od->name, fd->name) != 0) continue;
+                if (od->is_inline) m_inline = 1;
+                if (od->is_always_inline) m_always = 1;
+                if (od->is_noinline) m_noinline = 1;
+            }
+            irfn.is_inline = m_inline;
+            irfn.is_always_inline = m_always;
+            irfn.is_noinline = m_noinline;
+        }
         irfn.ctor_prio = fd->ctor_prio ? fd->ctor_prio : 65535;
         irfn.dtor_prio = fd->dtor_prio ? fd->dtor_prio : 65535;
         irfn.sret_value = -1;

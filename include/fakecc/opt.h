@@ -41,4 +41,12 @@ int opt_bit_tests_enabled(void);
 void opt_set_ira_share_spill_slots(int mode);
 int opt_ira_share_spill_slots_enabled(void);
 
+/* -finline / -fno-inline override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on.
+ * Like GCC, non-always_inline inlining never happens at -O0; -fno-inline
+ * disables ordinary inline, static-heuristic and called-once inlining,
+ * leaving only __attribute__((always_inline)) expansion. */
+void opt_set_inline(int mode);
+int opt_inline_enabled(void);
+
 #endif /* FAKECC_OPT_H */

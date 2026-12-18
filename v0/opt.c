@@ -240,6 +240,9 @@ struct IRFunction {
     int dtor_prio;
     int is_naked;
     int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -815,6 +818,8 @@ struct FunctionDecl {
     int dtor_prio;
     int is_naked;
     int is_noinline;
+    int is_inline;
+    int is_always_inline;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -963,6 +968,8 @@ void opt_set_bit_tests(int mode);
 int opt_bit_tests_enabled(void);
 void opt_set_ira_share_spill_slots(int mode);
 int opt_ira_share_spill_slots_enabled(void);
+void opt_set_inline(int mode);
+int opt_inline_enabled(void);
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;
@@ -1498,11 +1505,21 @@ int target_backend_ready(const TargetDesc *t);
 typedef struct FILE FILE;
 typedef long fpos_t;
 static int g_opt_o2_mode;
-static int g_opt_printf_return_value_override = -1;
+static int g_opt_level_cur;
+static int g_opt_inline_override = -1;
 struct LoadPhiIns { size_t at; IRValue phi, val; };
 typedef struct LoadPhiIns LoadPhiIns;
 struct IV { IRValue iv; int64_t step, init; size_t step_i, copy_i, init_i; };
 typedef struct IV IV;
+void opt_set_inline(int mode) {
+    g_opt_inline_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_inline_enabled(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_inline_override >= 0) return g_opt_inline_override;
+    return 1;
+}
+static int g_opt_printf_return_value_override = -1;
 void opt_set_printf_return_value(int mode) {
     g_opt_printf_return_value_override = (mode < 0) ? -1 : (mode ? 1 : 0);
 }
@@ -2850,7 +2867,12 @@ static int inline_count_params(const IRFunction *fn) {
     return n;
 }
 static int fn_is_inline_candidate(const IRFunction *fn, int *out_body_size) {
-    if (!fn || !fn->is_static || !fn->name) return 0;
+    if (!fn || !fn->name) return 0;
+    if (fn->is_always_inline) {
+    } else {
+        if (!opt_inline_enabled()) return 0;
+        if (!fn->is_static && !fn->is_inline) return 0;
+    }
     if (fn->is_variadic || fn->is_naked || fn->is_noinline || fn->has_dyn_alloca
         || fn->needs_apply || fn->needs_apply_args || fn->is_weak
         || fn->ret_is_complex_ld || fn->ret_x87_bytes
@@ -3242,7 +3264,9 @@ static void opt_inline_module(IRModule *ir) {
     int *call_counts = xmalloc(nf * sizeof(int));
     int *cand_size = xmalloc(nf * sizeof(int));
     char *is_cand = xmalloc(nf);
-    for (int round = 0; round < (g_opt_o2_mode ? 5 : 3); round++) {
+    int max_rounds = g_opt_o2_mode ? 5 : 3;
+    if (!opt_inline_enabled() && max_rounds < 8) max_rounds = 8;
+    for (int round = 0; round < max_rounds; round++) {
         runtime.memset(call_counts, 0, nf * sizeof(int));
         for (size_t fi = 0; fi < nf; fi++) {
             is_cand[fi] = (char)fn_is_inline_candidate(&ir->functions.data[fi],
@@ -3265,10 +3289,13 @@ static void opt_inline_module(IRModule *ir) {
         int any_inlined = 0;
         for (size_t fi = 0; fi < nf; fi++) {
             IRFunction *caller = &ir->functions.data[fi];
-            if (fn_real_insts(caller) > (g_opt_o2_mode ? 20000 : 1500)) continue;
+            int caller_too_big =
+                fn_real_insts(caller) > (size_t)(g_opt_o2_mode ? 20000 : 1500);
             int caller_changed = 0;
             for (size_t ii = 0; ii < caller->insts.len; ii++) {
-                if (fn_real_insts(caller) > (g_opt_o2_mode ? 25000 : 2000)) break;
+                if (!caller_too_big
+                    && fn_real_insts(caller) > (size_t)(g_opt_o2_mode ? 25000 : 2000))
+                    caller_too_big = 1;
                 const IRInst *in = &caller->insts.data[ii];
                 if (in->op != IR_CALL || in->call_callee >= 0 || !in->call_name)
                     continue;
@@ -3283,6 +3310,8 @@ static void opt_inline_module(IRModule *ir) {
                 if (target < 0) continue;
                 int sz = cand_size[target];
                 int cc = call_counts[target];
+                int always = ir->functions.data[target].is_always_inline;
+                if (caller_too_big && !always) continue;
                 int has_brt = 0;
                 if (sz > 200 && sz <= 380 && cc <= 2) {
                     const IRFunction *cal = &ir->functions.data[target];
@@ -3307,16 +3336,20 @@ static void opt_inline_module(IRModule *ir) {
                               || (sz <= 380 && cc <= 2 && has_brt)
                               || (cc == 1 && sz <= 4000);
                 }
+                if (always) ok_size = 1;
                 if (!ok_size) continue;
                 int ret_mode = 0;
                 if (!callsite_can_inline(caller, &ir->functions.data[target],
                                          ii, &ret_mode))
                     continue;
+                size_t len_before = caller->insts.len;
                 inline_one_callsite(caller, &ir->functions.data[target],
                                     ii, ret_mode);
                 caller_changed = 1;
                 any_inlined = 1;
-                ii += (size_t)sz;
+                size_t removed = (ret_mode == 4) ? 2 : 1;
+                size_t inserted = caller->insts.len + removed - len_before;
+                ii += inserted > 0 ? inserted - 1 : 0;
                 if (ii >= caller->insts.len) break;
             }
             if (caller_changed) {
@@ -28314,12 +28347,32 @@ static int opt_reorder_blocks(IRFunction *fn) {
     }
     return changed;
 }
+static void opt_remove_inline_only(IRModule *ir) {
+    if (!ir) return;
+    for (size_t fi = 0; fi < ir->functions.len; ) {
+        IRFunction *fn = &ir->functions.data[fi];
+        if (!fn->is_inline_only) {
+            fi++;
+            continue;
+        }
+        opt_free_function_contents(fn);
+        if (fi + 1 < ir->functions.len) {
+            runtime.memmove(&ir->functions.data[fi],
+                    &ir->functions.data[fi + 1],
+                    (ir->functions.len - fi - 1) * sizeof(IRFunction));
+        }
+        ir->functions.len--;
+    }
+}
 void opt(IRModule *ir, int opt_level, int want_debug) {
     g_opt_o2_mode = opt_level >= 2;
+    g_opt_level_cur = opt_level;
     ra_set_o1_mode(opt_level > 0);
     ra_set_o2_mode(g_opt_o2_mode);
     codegen_set_o1_mode(opt_level > 0);
     if (opt_level == 0) {
+        opt_inline_module(ir);
+        opt_remove_inline_only(ir);
         for (size_t i = 0; i < ir->functions.len; i++) {
             IRFunction *fn = &ir->functions.data[i];
             ra_set_reserve_va_scratch(0);
@@ -28724,6 +28777,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             (void)opt_coalesce_countdown_sub(fn);
     }
     opt_remove_unref_static(ir);
+    opt_remove_inline_only(ir);
     opt_toplevel_reorder(ir);
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];

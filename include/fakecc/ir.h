@@ -343,6 +343,10 @@ typedef struct {
     int   dtor_prio;
     int   is_naked;       /* 1 = no compiler-injected prologue/epilogue */
     int   is_noinline;    /* 1 = __attribute__((noinline)) */
+    int   is_inline;      /* 1 = declared `inline` (-finline candidate) */
+    int   is_always_inline; /* 1 = __attribute__((always_inline)) */
+    int   is_inline_only; /* 1 = GNU89 `extern inline` body: available for
+                           * inlining only, never emitted as a symbol */
     int   has_dyn_alloca; /* 1 = function uses dynamic alloca / VLA */
     /* GNU __builtin_apply_args: save incoming arg regs at prologue (GCC
      * migrates the save to function entry so later calls cannot clobber

@@ -910,6 +910,10 @@ int main(int argc, char **argv) {
             opt_set_ira_share_spill_slots(1);
         } else if (strcmp(argv[i], "-fno-ira-share-spill-slots") == 0) {
             opt_set_ira_share_spill_slots(0);
+        } else if (strcmp(argv[i], "-finline") == 0) {
+            opt_set_inline(1);
+        } else if (strcmp(argv[i], "-fno-inline") == 0) {
+            opt_set_inline(0);
         } else if (strcmp(argv[i], "-fno-builtin") == 0) {
             g_no_builtin = 1;
         } else if (strncmp(argv[i], "-fno-builtin-", 13) == 0) {
