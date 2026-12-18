@@ -32,6 +32,10 @@ void branch_profile_compute(BranchProfile *bp, const CFG *cfg,
 
 void branch_profile_free(BranchProfile *bp);
 
+/* -fipa-profile: 1 if a direct call to NAME targets a cold function
+ * (explicit __attribute__((cold)) or inferred unlikely-executed). */
+int ipa_profile_callee_is_cold(const char *name);
+
 /* Probability of the edge from block `from` to successor index `si`. */
 int branch_profile_edge_prob(const BranchProfile *bp, size_t from, size_t si);
 

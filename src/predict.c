@@ -146,6 +146,12 @@ static int block_is_cold_sink_d(const IRFunction *fn, const CFG *cfg, int bid,
         if (in->op == IR_CALL) {
             if (is_cold_call_name(in->call_name))
                 saw_cold_call = 1;
+            /* gcc PRED_COLD_FUNCTION: paths leading to a call of a cold
+             * function (explicit __attribute__((cold)) or inferred by
+             * -fipa-profile) are unlikely. */
+            else if (in->call_callee < 0
+                     && ipa_profile_callee_is_cold(in->call_name))
+                saw_cold_call = 1;
         } else if (in->op == IR_RETURN) {
             saw_return = 1;
             rk = 1;

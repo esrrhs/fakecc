@@ -242,6 +242,11 @@ struct IRFunction {
     int is_noinline;
     int is_inline;
     int is_always_inline;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn;
+    int ipa_cold;
+    int ipa_hot;
     int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
@@ -309,6 +314,15 @@ struct IRModule {
     char **const_attr_names;
     size_t n_const_attr_names;
     size_t cap_const_attr_names;
+    char **cold_attr_names;
+    size_t n_cold_attr_names;
+    size_t cap_cold_attr_names;
+    char **hot_attr_names;
+    size_t n_hot_attr_names;
+    size_t cap_hot_attr_names;
+    char **noreturn_attr_names;
+    size_t n_noreturn_attr_names;
+    size_t cap_noreturn_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -828,6 +842,9 @@ struct FunctionDecl {
     int is_always_inline;
     int is_pure_attr;
     int is_const_attr;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -982,6 +999,10 @@ void opt_set_tree_builtin_call_dce(int mode);
 int opt_tree_builtin_call_dce_enabled(void);
 void opt_set_ipa_modref(int mode);
 int opt_ipa_modref_enabled(void);
+void opt_set_ipa_profile(int mode);
+int opt_ipa_profile_enabled(void);
+int ipa_profile_is_cold(const char *name);
+int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
 int opt_math_errno(void);
 void opt_set_freestanding(int on);
@@ -1311,6 +1332,7 @@ struct BranchProfile {
 void branch_profile_compute(BranchProfile *bp, const CFG *cfg,
                             const IRFunction *fn);
 void branch_profile_free(BranchProfile *bp);
+int ipa_profile_callee_is_cold(const char *name);
 int branch_profile_edge_prob(const BranchProfile *bp, size_t from, size_t si);
 enum {
     PTA_LOC_ANYTHING = 0,
@@ -2878,6 +2900,8 @@ static int opt_sroa(IRFunction *fn) {
     runtime.free(alloca_idx); runtime.free(cands);
     return 1;
 }
+static int ipap_inline_blocked(const IRModule *ir, const IRFunction *caller,
+                               const IRFunction *callee, size_t ii);
 static int inline_count_params(const IRFunction *fn) {
     int n = 0;
     while ((size_t)n < fn->insts.len && fn->insts.data[n].op == IR_PARAM) n++;
@@ -3355,6 +3379,8 @@ static void opt_inline_module(IRModule *ir) {
                 }
                 if (always) ok_size = 1;
                 if (!ok_size) continue;
+                if (ipap_inline_blocked(ir, caller, &ir->functions.data[target], ii))
+                    continue;
                 int ret_mode = 0;
                 if (!callsite_can_inline(caller, &ir->functions.data[target],
                                          ii, &ret_mode))
@@ -29065,6 +29091,437 @@ static void opt_remove_inline_only(IRModule *ir) {
         ir->functions.len--;
     }
 }
+enum {
+    IPA_FREQ_COLD = 0,
+    IPA_FREQ_ONCE = 1,
+    IPA_FREQ_NORMAL = 2,
+    IPA_FREQ_HOT = 3
+};
+struct IpaProfNode {
+    char *name;
+    int freq;
+    int explicit_cold;
+    int explicit_hot;
+    int local;
+    int addr_taken;
+};typedef struct IpaProfNode IpaProfNode;
+static IpaProfNode *g_ipap = ((void*)0);
+static size_t g_ipap_n = 0;
+static char **g_ipap_ext_cold = ((void*)0);
+static size_t g_ipap_ext_cold_n = 0;
+static int g_opt_ipa_profile_override = -1;
+static int g_ipap_active = 0;
+void opt_set_ipa_profile(int mode) {
+    g_opt_ipa_profile_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_ipa_profile_enabled(void) {
+    if (g_opt_level_cur <= 0) return 0;
+    if (g_opt_ipa_profile_override >= 0) return g_opt_ipa_profile_override;
+    return 1;
+}
+static int ipap_fn_index(const IRModule *ir, const char *name);
+static void ipa_profile_reset(void) {
+    for (size_t i = 0; i < g_ipap_n; i++) runtime.free(g_ipap[i].name);
+    runtime.free(g_ipap);
+    g_ipap = ((void*)0);
+    g_ipap_n = 0;
+    for (size_t i = 0; i < g_ipap_ext_cold_n; i++) runtime.free(g_ipap_ext_cold[i]);
+    runtime.free(g_ipap_ext_cold);
+    g_ipap_ext_cold = ((void*)0);
+    g_ipap_ext_cold_n = 0;
+    g_ipap_active = 0;
+}
+static int ipap_find(const char *name) {
+    if (!name) return -1;
+    for (size_t i = 0; i < g_ipap_n; i++)
+        if (runtime.strcmp(g_ipap[i].name, name) == 0) return (int)i;
+    return -1;
+}
+static int ipap_name_in(char **arr, size_t n, const char *name) {
+    if (!name) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (arr[i] && runtime.strcmp(arr[i], name) == 0) return 1;
+    return 0;
+}
+static int ipap_builtin_noreturn(const char *name) {
+    if (!name) return 0;
+    return runtime.strcmp(name, "abort") == 0 || runtime.strcmp(name, "exit") == 0
+        || runtime.strcmp(name, "_exit") == 0 || runtime.strcmp(name, "_Exit") == 0
+        || runtime.strcmp(name, "__builtin_abort") == 0
+        || runtime.strcmp(name, "__builtin_trap") == 0
+        || runtime.strcmp(name, "__builtin_unreachable") == 0
+        || runtime.strcmp(name, "__builtin_exit") == 0
+        || runtime.strcmp(name, "__assert_fail") == 0
+        || runtime.strcmp(name, "__stack_chk_fail") == 0;
+}
+static int ipap_call_is_cold_target(const IRModule *ir, const IRInst *in) {
+    if (in->op != IR_CALL || in->call_callee >= 0 || !in->call_name) return 0;
+    const char *nm = in->call_name;
+    if (ipap_name_in(ir->cold_attr_names, ir->n_cold_attr_names, nm)) return 1;
+    if (g_ipap_active) {
+        int k = ipap_find(nm);
+        if (k >= 0 && g_ipap[k].freq == IPA_FREQ_COLD) return 1;
+        for (size_t i = 0; i < g_ipap_ext_cold_n; i++)
+            if (runtime.strcmp(g_ipap_ext_cold[i], nm) == 0) return 1;
+    }
+    return 0;
+}
+int ipa_profile_callee_is_cold(const char *name) {
+    if (!name || !g_ipap_active) return 0;
+    int k = ipap_find(name);
+    if (k >= 0) return g_ipap[k].freq == IPA_FREQ_COLD;
+    for (size_t i = 0; i < g_ipap_ext_cold_n; i++)
+        if (runtime.strcmp(g_ipap_ext_cold[i], name) == 0) return 1;
+    return 0;
+}
+int ipa_profile_is_cold(const char *name) {
+    return ipa_profile_callee_is_cold(name);
+}
+int ipa_profile_is_hot(const char *name) {
+    if (!name || !g_ipap_active) return 0;
+    int k = ipap_find(name);
+    return k >= 0 && g_ipap[k].freq == IPA_FREQ_HOT;
+}
+static int ipap_block_has_cold_or_noreturn(const IRModule *ir,
+                                           const IRFunction *fn,
+                                           const CFGBlock *b,
+                                           int noreturn_counts) {
+    for (size_t i = b->start; i < b->end && i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_CALL || in->call_callee >= 0 || !in->call_name)
+            continue;
+        if (noreturn_counts != 2 && ipap_call_is_cold_target(ir, in)) return 1;
+        if (noreturn_counts == 2 && ipap_call_is_cold_target(ir, in)) {
+            int k = ipap_find(in->call_name);
+            if (k < 0 || ipap_name_in(ir->noreturn_attr_names,
+                                     ir->n_noreturn_attr_names, in->call_name))
+                return 1;
+            {
+                int fi = ipap_fn_index(ir, in->call_name);
+                if (fi >= 0 && ir->functions.data[fi].is_noreturn) return 1;
+            }
+        }
+        if (noreturn_counts) {
+            if (ipap_builtin_noreturn(in->call_name)) return 1;
+            if (ipap_name_in(ir->noreturn_attr_names,
+                             ir->n_noreturn_attr_names, in->call_name))
+                return 1;
+        }
+    }
+    return 0;
+}
+static void ipap_loop_depths(const CFG *cfg, const DomTree *dt, int *depth) {
+    size_t n = cfg->num;
+    for (size_t b = 0; b < n; b++) depth[b] = 0;
+    if (n == 0) return;
+    char *inloop = xmalloc(n);
+    int *stack = xmalloc(n * sizeof(int));
+    for (size_t u = 0; u < n; u++) {
+        const CFGBlock *ub = &cfg->blocks[u];
+        for (size_t si = 0; si < ub->num_succs; si++) {
+            int h = ub->succs[si];
+            if (h < 0 || (size_t)h >= n) continue;
+            if (!domtree_dominates(dt, h, (int)u)) continue;
+            runtime.memset(inloop, 0, n);
+            size_t sp = 0;
+            inloop[h] = 1;
+            if ((int)u != h) { inloop[u] = 1; stack[sp++] = (int)u; }
+            while (sp > 0) {
+                int x = stack[--sp];
+                const CFGBlock *xb = &cfg->blocks[x];
+                for (size_t pi = 0; pi < xb->num_preds; pi++) {
+                    int p = xb->preds[pi];
+                    if (p < 0 || (size_t)p >= n || inloop[p]) continue;
+                    inloop[p] = 1;
+                    stack[sp++] = p;
+                }
+            }
+            for (size_t b = 0; b < n; b++)
+                if (inloop[b] && depth[b] < 64) depth[b]++;
+        }
+    }
+    runtime.free(inloop);
+    runtime.free(stack);
+}
+static int ipap_body_all_paths_cold(const IRModule *ir, const IRFunction *fn) {
+    if (fn->insts.len == 0) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    size_t n = cfg.num;
+    if (n == 0) { cfg_free(&cfg); return 0; }
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    int *depth = xmalloc(n * sizeof(int));
+    ipap_loop_depths(&cfg, &dt, depth);
+    BranchProfile bp;
+    branch_profile_compute(&bp, &cfg, fn);
+    int hot_loop = 0;
+    int saw_cold = 0;
+    char *mark = xmalloc(n);
+    for (size_t b = 0; b < n; b++) {
+        mark[b] = (char)ipap_block_has_cold_or_noreturn(ir, fn, &cfg.blocks[b], 2);
+        if (mark[b]) saw_cold = 1;
+        if (depth[b] > 0 && bp.block_freq && bp.block_freq[b] >= 10000)
+            hot_loop = 1;
+    }
+    int all_cold = 0;
+    if (saw_cold && !hot_loop) {
+        char *vis = xmalloc(n);
+        runtime.memset(vis, 0, n);
+        int *st = xmalloc(n * sizeof(int));
+        size_t sp = 0;
+        int reached_return = 0;
+        if (cfg.entry >= 0 && (size_t)cfg.entry < n) {
+            vis[cfg.entry] = 1;
+            st[sp++] = cfg.entry;
+        }
+        while (sp > 0) {
+            int b = st[--sp];
+            const CFGBlock *bb = &cfg.blocks[b];
+            if (mark[b]) continue;
+            int ends_ret = bb->end > bb->start && bb->end <= fn->insts.len
+                && fn->insts.data[bb->end - 1].op == IR_RETURN;
+            if (ends_ret || bb->num_succs == 0) {
+                reached_return = 1;
+                continue;
+            }
+            for (size_t si = 0; si < bb->num_succs; si++) {
+                int s = bb->succs[si];
+                if (s < 0 || (size_t)s >= n || vis[s]) continue;
+                vis[s] = 1;
+                st[sp++] = s;
+            }
+        }
+        all_cold = !reached_return;
+        runtime.free(vis);
+        runtime.free(st);
+    }
+    runtime.free(mark);
+    runtime.free(depth);
+    branch_profile_free(&bp);
+    domtree_free(&dt);
+    cfg_free(&cfg);
+    return all_cold;
+}
+static int ipap_block_of_inst(const CFG *cfg, size_t ii) {
+    for (size_t b = 0; b < cfg->num; b++)
+        if (ii >= cfg->blocks[b].start && ii < cfg->blocks[b].end)
+            return (int)b;
+    return -1;
+}
+static int ipap_site_is_cold(int caller_freq, const CFG *cfg,
+                             const BranchProfile *bp, size_t ii) {
+    if (caller_freq == IPA_FREQ_COLD) return 1;
+    int b = ipap_block_of_inst(cfg, ii);
+    if (b < 0 || !bp->block_freq) return 0;
+    int f = bp->block_freq[b];
+    if (caller_freq == IPA_FREQ_ONCE
+        && (int64_t)f * 3 < (int64_t)10000 * 2)
+        return 1;
+    if ((int64_t)f * 1000 < (int64_t)10000) return 1;
+    return 0;
+}
+static int ipap_fn_index(const IRModule *ir, const char *name) {
+    for (size_t f = 0; f < ir->functions.len; f++)
+        if (ir->functions.data[f].name
+            && runtime.strcmp(ir->functions.data[f].name, name) == 0)
+            return (int)f;
+    return -1;
+}
+static void ipa_profile_module(IRModule *ir) {
+    ipa_profile_reset();
+    size_t nf = ir->functions.len;
+    g_ipap = xmalloc((nf ? nf : 1) * sizeof(IpaProfNode));
+    g_ipap_n = 0;
+    for (size_t i = 0; i < nf; i++) {
+        IRFunction *fn = &ir->functions.data[i];
+        fn->ipa_cold = 0;
+        fn->ipa_hot = 0;
+        if (!fn->name) continue;
+        if (ipap_find(fn->name) >= 0) continue;
+        IpaProfNode *nd = &g_ipap[g_ipap_n++];
+        runtime.memset(nd, 0, sizeof(*nd));
+        nd->name = xstrdup(fn->name);
+        nd->explicit_cold = fn->is_cold_attr
+            || ipap_name_in(ir->cold_attr_names, ir->n_cold_attr_names, fn->name);
+        nd->explicit_hot = fn->is_hot_attr
+            || ipap_name_in(ir->hot_attr_names, ir->n_hot_attr_names, fn->name);
+        int noret = fn->is_noreturn
+            || ipap_name_in(ir->noreturn_attr_names, ir->n_noreturn_attr_names, fn->name);
+        if (nd->explicit_cold) nd->freq = IPA_FREQ_COLD;
+        else if (nd->explicit_hot) nd->freq = IPA_FREQ_HOT;
+        else if (noret)
+            nd->freq = IPA_FREQ_COLD;
+        else if (fn->is_constructor || fn->is_destructor
+                 || runtime.strcmp(fn->name, "main") == 0)
+            nd->freq = IPA_FREQ_ONCE;
+        else nd->freq = IPA_FREQ_NORMAL;
+        nd->local = fn->is_static && !fn->is_weak && !fn->is_constructor
+            && !fn->is_destructor;
+    }
+    {
+        size_t ne = ir->n_cold_attr_names;
+        g_ipap_ext_cold = xmalloc((ne ? ne : 1) * sizeof(char *));
+        for (size_t i = 0; i < ne; i++) {
+            if (ipap_find(ir->cold_attr_names[i]) >= 0) continue;
+            g_ipap_ext_cold[g_ipap_ext_cold_n++] = xstrdup(ir->cold_attr_names[i]);
+        }
+    }
+    g_ipap_active = 1;
+    if (!opt_ipa_profile_enabled()) {
+        for (size_t i = 0; i < nf; i++) {
+            IRFunction *fn = &ir->functions.data[i];
+            int k = fn->name ? ipap_find(fn->name) : -1;
+            if (k >= 0) {
+                fn->ipa_cold = g_ipap[k].explicit_cold;
+                fn->ipa_hot = g_ipap[k].explicit_hot && !g_ipap[k].explicit_cold;
+            }
+        }
+        return;
+    }
+    for (size_t fi = 0; fi < nf; fi++) {
+        const IRFunction *fn = &ir->functions.data[fi];
+        for (size_t ii = 0; ii < fn->insts.len; ii++) {
+            const IRInst *in = &fn->insts.data[ii];
+            if (in->op == IR_FADDR && in->call_name) {
+                int k = ipap_find(in->call_name);
+                if (k >= 0) g_ipap[k].addr_taken = 1;
+            }
+        }
+    }
+    for (size_t gi = 0; gi < ir->globals.len; gi++) {
+        const IRGlobal *g = &ir->globals.data[gi];
+        for (int x = 0; x < g->num_fixups; x++) {
+            int k;
+            if (g->fixups[x].sym) {
+                k = ipap_find(g->fixups[x].sym);
+                if (k >= 0) g_ipap[k].addr_taken = 1;
+            }
+            if (g->fixups[x].sub) {
+                k = ipap_find(g->fixups[x].sub);
+                if (k >= 0) g_ipap[k].addr_taken = 1;
+            }
+        }
+    }
+    for (size_t ai = 0; ai < ir->aliases.len; ai++) {
+        int k = ipap_find(ir->aliases.data[ai].target);
+        if (k >= 0) g_ipap[k].addr_taken = 1;
+        k = ipap_find(ir->aliases.data[ai].name);
+        if (k >= 0) g_ipap[k].addr_taken = 1;
+    }
+    for (size_t i = 0; i < g_ipap_n; i++)
+        if (g_ipap[i].addr_taken) g_ipap[i].local = 0;
+    int changed = 1;
+    int rounds = 0;
+    while (changed && rounds < 64) {
+        changed = 0;
+        rounds++;
+        for (size_t ci = 0; ci < g_ipap_n; ci++) {
+            IpaProfNode *nd = &g_ipap[ci];
+            if (nd->explicit_cold || nd->explicit_hot) continue;
+            int fi = ipap_fn_index(ir, nd->name);
+            if (fi < 0) continue;
+            if (nd->freq != IPA_FREQ_COLD && nd->freq != IPA_FREQ_ONCE
+                && ipap_body_all_paths_cold(ir, &ir->functions.data[fi])) {
+                nd->freq = IPA_FREQ_COLD;
+                changed = 1;
+                continue;
+            }
+            if (!nd->local) continue;
+            int maybe_cold = 1, maybe_once = 1, nsites = 0;
+            int any_hot_site = 0;
+            for (size_t fj = 0; fj < nf; fj++) {
+                const IRFunction *caller = &ir->functions.data[fj];
+                int has_call = 0;
+                for (size_t ii = 0; ii < caller->insts.len; ii++) {
+                    const IRInst *in = &caller->insts.data[ii];
+                    if (in->op == IR_CALL && in->call_callee < 0 && in->call_name
+                        && runtime.strcmp(in->call_name, nd->name) == 0) { has_call = 1; break; }
+                }
+                if (!has_call) continue;
+                if ((int)fj == fi) continue;
+                int ck = caller->name ? ipap_find(caller->name) : -1;
+                int cfreq = ck >= 0 ? g_ipap[ck].freq : IPA_FREQ_NORMAL;
+                CFG cfg;
+                cfg_build(&cfg, &caller->insts);
+                DomTree dt;
+                domtree_build_idom(&dt, &cfg);
+                int *depth = xmalloc((cfg.num ? cfg.num : 1) * sizeof(int));
+                ipap_loop_depths(&cfg, &dt, depth);
+                BranchProfile bp;
+                branch_profile_compute(&bp, &cfg, caller);
+                for (size_t ii = 0; ii < caller->insts.len; ii++) {
+                    const IRInst *in = &caller->insts.data[ii];
+                    if (in->op != IR_CALL || in->call_callee >= 0 || !in->call_name)
+                        continue;
+                    if (runtime.strcmp(in->call_name, nd->name) != 0) continue;
+                    nsites++;
+                    int b = ipap_block_of_inst(&cfg, ii);
+                    int in_loop = (b >= 0 && depth[b] > 0);
+                    int site_cold = ipap_site_is_cold(cfreq, &cfg, &bp, ii);
+                    if (cfreq == IPA_FREQ_COLD) {
+                        maybe_once = 0;
+                    } else if (cfreq == IPA_FREQ_ONCE) {
+                        maybe_cold = 0;
+                        if (in_loop) maybe_once = 0;
+                    } else {
+                        if (!site_cold) maybe_cold = 0;
+                        maybe_once = 0;
+                    }
+                    if (cfreq != IPA_FREQ_COLD && b >= 0 && bp.block_freq
+                        && (depth[b] >= 2
+                            || (depth[b] >= 1 && bp.block_freq[b] >= 10000)
+                            || bp.block_freq[b] >= 2 * 10000))
+                        any_hot_site = 1;
+                }
+                branch_profile_free(&bp);
+                runtime.free(depth);
+                domtree_free(&dt);
+                cfg_free(&cfg);
+            }
+            if (nsites == 0) {
+                maybe_cold = 0;
+                maybe_once = 0;
+            }
+            if (maybe_cold && nd->freq != IPA_FREQ_COLD) {
+                nd->freq = IPA_FREQ_COLD;
+                changed = 1;
+            } else if (!maybe_cold && nd->freq == IPA_FREQ_COLD) {
+            } else if (!maybe_cold && any_hot_site && nd->freq != IPA_FREQ_HOT) {
+                nd->freq = IPA_FREQ_HOT;
+                changed = 1;
+            } else if (!maybe_cold && maybe_once && nd->freq == IPA_FREQ_NORMAL) {
+                nd->freq = IPA_FREQ_ONCE;
+                changed = 1;
+            }
+        }
+    }
+    for (size_t i = 0; i < nf; i++) {
+        IRFunction *fn = &ir->functions.data[i];
+        int k = fn->name ? ipap_find(fn->name) : -1;
+        if (k < 0) continue;
+        fn->ipa_cold = (g_ipap[k].freq == IPA_FREQ_COLD);
+        fn->ipa_hot = (g_ipap[k].freq == IPA_FREQ_HOT);
+    }
+}
+static int ipap_inline_blocked(const IRModule *ir, const IRFunction *caller,
+                               const IRFunction *callee, size_t ii) {
+    if (!g_ipap_active || !opt_ipa_profile_enabled()) return 0;
+    if (callee->is_always_inline) return 0;
+    if (!callee->name || !ipa_profile_callee_is_cold(callee->name)) return 0;
+    int ck = caller->name ? ipap_find(caller->name) : -1;
+    int cfreq = ck >= 0 ? g_ipap[ck].freq : IPA_FREQ_NORMAL;
+    if (cfreq == IPA_FREQ_COLD) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &caller->insts);
+    BranchProfile bp;
+    branch_profile_compute(&bp, &cfg, caller);
+    int cold_site = ipap_site_is_cold(cfreq, &cfg, &bp, ii);
+    branch_profile_free(&bp);
+    cfg_free(&cfg);
+    (void)ir;
+    return !cold_site;
+}
 void opt(IRModule *ir, int opt_level, int want_debug) {
     g_opt_o2_mode = opt_level >= 2;
     g_opt_level_cur = opt_level;
@@ -29112,7 +29569,9 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         }
     }
+    ipa_profile_module(ir);
     opt_inline_module(ir);
+    ipa_profile_module(ir);
     ipa_free_modref();
     ipa_compute_modref(ir);
     if (opt_dse_unloaded_static(ir)) {

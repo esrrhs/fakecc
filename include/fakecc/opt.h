@@ -59,6 +59,17 @@ int opt_tree_builtin_call_dce_enabled(void);
 void opt_set_ipa_modref(int mode);
 int opt_ipa_modref_enabled(void);
 
+/* -fipa-profile / -fno-ipa-profile override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_ipa_profile(int mode);
+int opt_ipa_profile_enabled(void);
+
+/* -fipa-profile queries (valid after opt() ran on the module).
+ * Return 1 if NAME is a cold / hot function: explicit attribute, or
+ * inferred by interprocedural frequency propagation. */
+int ipa_profile_is_cold(const char *name);
+int ipa_profile_is_hot(const char *name);
+
 /* -fmath-errno (default) / -fno-math-errno: may errno-setting math
  * builtins be assumed not to set errno? */
 void opt_set_math_errno(int on);

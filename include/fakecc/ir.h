@@ -345,6 +345,11 @@ typedef struct {
     int   is_noinline;    /* 1 = __attribute__((noinline)) */
     int   is_inline;      /* 1 = declared `inline` (-finline candidate) */
     int   is_always_inline; /* 1 = __attribute__((always_inline)) */
+    int   is_cold_attr;   /* 1 = __attribute__((cold)) (any declaration) */
+    int   is_hot_attr;    /* 1 = __attribute__((hot)) (any declaration) */
+    int   is_noreturn;    /* 1 = __attribute__((noreturn)) (any declaration) */
+    int   ipa_cold;       /* -fipa-profile: cold / unlikely executed */
+    int   ipa_hot;        /* -fipa-profile: hot hint */
     int   is_inline_only; /* 1 = GNU89 `extern inline` body: available for
                            * inlining only, never emitted as a symbol */
     int   has_dyn_alloca; /* 1 = function uses dynamic alloca / VLA */
@@ -439,6 +444,15 @@ typedef struct {
     size_t n_pure_attr_names, cap_pure_attr_names;
     char **const_attr_names;
     size_t n_const_attr_names, cap_const_attr_names;
+    /* Names declared `__attribute__((cold))` / `__attribute__((hot))` /
+     * `__attribute__((noreturn))` (declarations without a body included).
+     * Consumed by -fipa-profile for external callees. */
+    char **cold_attr_names;
+    size_t n_cold_attr_names, cap_cold_attr_names;
+    char **hot_attr_names;
+    size_t n_hot_attr_names, cap_hot_attr_names;
+    char **noreturn_attr_names;
+    size_t n_noreturn_attr_names, cap_noreturn_attr_names;
 } IRModule;
 
 void ir_module_init(IRModule *m);

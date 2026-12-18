@@ -1,6 +1,7 @@
 #include "fakecc/opt.h"
 #include "fakecc/regalloc.h"
 #include "fakecc/cfg.h"
+#include "fakecc/predict.h"
 #include "fakecc/domtree.h"
 #include "fakecc/common.h"
 #include "fakecc/codegen.h"
@@ -3183,6 +3184,270 @@ static int count_modref_ops(const char *src, int opt_level, int modref_mode,
     return cnt;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* -fipa-profile tests                                                 */
+/* ------------------------------------------------------------------ */
+
+static IRModule *ipap_compile_module(const char *src, int opt_level, int mode,
+                                     TranslationUnit *tu, TokenArray *tokens) {
+    token_array_init(tokens);
+    T_ASSERT_EQ_INT(lex(src, "<ipap>", tokens), FAKECC_OK);
+    tu_init(tu);
+    T_ASSERT_EQ_INT(parse(tokens, tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(tu, 0), FAKECC_OK);
+    IRModule *ir = malloc(sizeof(IRModule));
+    ir_module_init(ir);
+    T_ASSERT_EQ_INT(ir_generate(tu, ir, opt_level == 0), FAKECC_OK);
+    opt_set_ipa_profile(mode);
+    opt(ir, opt_level, 0);
+    opt_set_ipa_profile(-1);
+    return ir;
+}
+
+static void ipap_free_module(IRModule *ir, TranslationUnit *tu, TokenArray *tokens) {
+    ir_module_free(ir);
+    free(ir);
+    tu_free(tu);
+    token_array_free(tokens);
+}
+
+static int ipap_count_calls(const IRModule *ir, const char *fn_name,
+                            const char *callee) {
+    int cnt = 0;
+    for (size_t i = 0; i < ir->functions.len; i++) {
+        const IRFunction *fn = &ir->functions.data[i];
+        if (!fn->name || strcmp(fn->name, fn_name) != 0) continue;
+        for (size_t k = 0; k < fn->insts.len; k++) {
+            const IRInst *in = &fn->insts.data[k];
+            if (in->op == IR_CALL && in->call_callee < 0 && in->call_name
+                && strcmp(in->call_name, callee) == 0)
+                cnt++;
+        }
+    }
+    return cnt;
+}
+
+static int ipap_fn_flag(const IRModule *ir, const char *fn_name, int hot) {
+    for (size_t i = 0; i < ir->functions.len; i++) {
+        const IRFunction *fn = &ir->functions.data[i];
+        if (fn->name && strcmp(fn->name, fn_name) == 0)
+            return hot ? fn->ipa_hot : fn->ipa_cold;
+    }
+    return -1;
+}
+
+/* Probability of the edge leaving the first CBR whose successor block
+ * (true or false) contains a direct call to CALLEE. */
+static int ipap_branch_prob_to_call(const IRModule *ir, const char *fn_name,
+                                   const char *callee) {
+    for (size_t i = 0; i < ir->functions.len; i++) {
+        const IRFunction *fn = &ir->functions.data[i];
+        if (!fn->name || strcmp(fn->name, fn_name) != 0) continue;
+        CFG cfg;
+        cfg_build(&cfg, &fn->insts);
+        BranchProfile bp;
+        branch_profile_compute(&bp, &cfg, fn);
+        int res = -1;
+        for (size_t b = 0; b < cfg.num && res < 0; b++) {
+            const CFGBlock *bb = &cfg.blocks[b];
+            if (bb->end <= bb->start || fn->insts.data[bb->end - 1].op != IR_CBR)
+                continue;
+            for (size_t si = 0; si < bb->num_succs && res < 0; si++) {
+                int s = bb->succs[si];
+                if (s < 0 || (size_t)s >= cfg.num) continue;
+                const CFGBlock *sb = &cfg.blocks[s];
+                for (size_t k = sb->start; k < sb->end; k++) {
+                    const IRInst *in = &fn->insts.data[k];
+                    if (in->op == IR_CALL && in->call_name
+                        && strcmp(in->call_name, callee) == 0) {
+                        res = branch_profile_edge_prob(&bp, b, si);
+                        break;
+                    }
+                }
+            }
+        }
+        branch_profile_free(&bp);
+        cfg_free(&cfg);
+        return res;
+    }
+    return -1;
+}
+
+#if defined(__x86_64__) && defined(__linux__)
+static int compile_and_run_ipap(const char *src, int opt_level, int mode) {
+    TokenArray tokens;
+    TranslationUnit tu;
+    IRModule *ir = ipap_compile_module(src, opt_level, mode, &tu, &tokens);
+    ra_set_o1_mode(opt_level >= 1 ? 1 : 0);
+    codegen_set_o1_mode(opt_level >= 1 ? 1 : 0);
+    emit_set_object_mode(0);
+    EmitModule em;
+    emit_module_init(&em);
+    codegen(ir, &em, 0);
+    const char *path = "/tmp/fakecc_test_ipap";
+    emit_elf(&em, path);
+    emit_module_free(&em);
+    ra_set_o1_mode(0);
+    codegen_set_o1_mode(0);
+    ipap_free_module(ir, &tu, &tokens);
+    int rc = system("/tmp/fakecc_test_ipap");
+    remove(path);
+    return rc;
+}
+#endif
+
+static const char *ipap_src_chain =
+    "package main;\n"
+    "extern void abort(void);\n"
+    "__attribute__((cold)) void cerr(void) { abort(); }\n"
+    "__attribute__((noinline)) static int cold_inner(int x) { int s = x * 3 + 1; s ^= x >> 2; s += x * 7; s ^= s >> 3; return s; }\n"
+    "__attribute__((noinline)) static int cold_outer(int x) { int s = cold_inner(x) + x * 5; s ^= x << 1; s += x * 11; return s; }\n"
+    "int hot_caller(int x) {\n"
+    "    int s = 0;\n"
+    "    for (int i = 0; i < x; i++) s += i;\n"
+    "    if (x == -12345) { cerr(); s += cold_outer(x); }\n"
+    "    return s;\n"
+    "}\n"
+    "int main(void) { return hot_caller(10) == 45 ? 0 : 1; }\n";
+
+static void test_opt_o1_ipa_profile_cold_chain(void) {
+    TranslationUnit tu;
+    TokenArray tokens;
+    IRModule *ir = ipap_compile_module(ipap_src_chain, 1, -1, &tu, &tokens);
+    /* Explicit cold, and the static helper chain called only from the
+     * cold block / cold functions is inferred cold. */
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("cerr"), 1);
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("cold_outer"), 1);
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("cold_inner"), 1);
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("hot_caller"), 0);
+    T_ASSERT_EQ_INT(ipap_fn_flag(ir, "cold_inner", 0), 1);
+    /* Cold helpers are not inlined into the non-cold call site? They are
+     * called from a cold block, so calls may be inlined there; the cold
+     * classification itself must hold. */
+    int p_cold = ipap_branch_prob_to_call(ir, "hot_caller", "cerr");
+    if (p_cold >= 0) T_ASSERT(p_cold < BR_PROB_BASE / 2);
+    ipap_free_module(ir, &tu, &tokens);
+
+    /* Propagation disabled: helpers are not inferred cold, while the
+     * explicit attribute is still honoured. */
+    ir = ipap_compile_module(ipap_src_chain, 1, 0, &tu, &tokens);
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("cerr"), 1);
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("cold_outer"), 0);
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("cold_inner"), 0);
+    ipap_free_module(ir, &tu, &tokens);
+
+    ir = ipap_compile_module(ipap_src_chain, 0, -1, &tu, &tokens);
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("cold_outer"), 0);
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("cold_inner"), 0);
+    ipap_free_module(ir, &tu, &tokens);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_ipap(ipap_src_chain, 1, -1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_ipap(ipap_src_chain, 1, 0), 0);
+    T_ASSERT_EQ_INT(compile_and_run_ipap(ipap_src_chain, 0, -1), 0);
+#endif
+}
+
+static const char *ipap_src_inline =
+    "package main;\n"
+    "extern void abort(void);\n"
+    "static int cold_helper(int x) { int s = x * 3 + 1; s ^= x >> 2; s += x * 7; s ^= s >> 3; return s; }\n"
+    "__attribute__((__cold__)) int cold_entry(int x) { abort(); return x; }\n"
+    "int caller(int x) {\n"
+    "    int s = cold_helper(x) + cold_helper(x + 1);\n"
+    "    if (x < 0) s += cold_entry(x);\n"
+    "    return s;\n"
+    "}\n"
+    "int main(void) { return caller(3) > 0 ? 0 : 1; }\n";
+
+static void test_opt_o1_ipa_profile_no_inline_cold(void) {
+    TranslationUnit tu;
+    TokenArray tokens;
+    /* cold_helper is static, called from hot blocks of caller only on
+     * normal paths -> not cold; use explicit cold on a helper instead. */
+    const char *src =
+        "package main;\n"
+        "__attribute__((cold)) static int cold_helper(int x) { int s = x * 3 + 1; s ^= x >> 2; s += x * 7; s ^= s >> 3; return s; }\n"
+        "int caller(int x) {\n"
+        "    int s = cold_helper(x) + cold_helper(x + 1);\n"
+        "    return s;\n"
+        "}\n"
+        "int main(void) { return caller(3) > 0 ? 0 : 1; }\n";
+    IRModule *ir = ipap_compile_module(src, 1, -1, &tu, &tokens);
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("cold_helper"), 1);
+    T_ASSERT(ipap_count_calls(ir, "caller", "cold_helper") >= 1);
+    ipap_free_module(ir, &tu, &tokens);
+
+    ir = ipap_compile_module(src, 1, 0, &tu, &tokens);
+    T_ASSERT_EQ_INT(ipap_count_calls(ir, "caller", "cold_helper"), 0);
+    ipap_free_module(ir, &tu, &tokens);
+    (void)ipap_src_inline;
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_ipap(src, 1, -1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_ipap(src, 1, 0), 0);
+#endif
+}
+
+static void test_opt_o1_ipa_profile_not_cold_cases(void) {
+    TranslationUnit tu;
+    TokenArray tokens;
+    /* Address taken: cannot infer cold. */
+    const char *src_addr =
+        "package main;\n"
+        "extern void abort(void);\n"
+        "__attribute__((cold)) void cerr(void) { abort(); }\n"
+        "__attribute__((noinline)) static int helper(int x) { return x * 3 + 1; }\n"
+        "static int (*fp)(int) = helper;\n"
+        "int hot(int x) {\n"
+        "    int s = 0;\n"
+        "    if (x == -777) { cerr(); s += helper(x); }\n"
+        "    return s + fp(x);\n"
+        "}\n"
+        "int main(void) { return hot(2) == 7 ? 0 : 1; }\n";
+    IRModule *ir = ipap_compile_module(src_addr, 1, -1, &tu, &tokens);
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("helper"), 0);
+    ipap_free_module(ir, &tu, &tokens);
+
+    /* Called from a hot loop: not cold, gets hot hint. */
+    const char *src_loop =
+        "package main;\n"
+        "extern void abort(void);\n"
+        "__attribute__((cold)) void cerr(void) { abort(); }\n"
+        "__attribute__((noinline)) static int helper(int x) { return x * 3 + 1; }\n"
+        "int hot(int x) {\n"
+        "    int s = 0;\n"
+        "    for (int i = 0; i < x; i++) s += helper(i);\n"
+        "    if (x == -777) { cerr(); s += helper(x); }\n"
+        "    return s;\n"
+        "}\n"
+        "int main(void) { return hot(2) >= 0 ? 0 : 1; }\n";
+    ir = ipap_compile_module(src_loop, 1, -1, &tu, &tokens);
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("helper"), 0);
+    ipap_free_module(ir, &tu, &tokens);
+
+    /* Explicit hot is never overridden; prototype/definition merge and
+     * postfix attributes. */
+    const char *src_hot =
+        "package main;\n"
+        "__attribute__((noinline)) static int helper(int x) __attribute__((__hot__));\n"
+        "__attribute__((cold)) void cerr(void);\n"
+        "extern void abort(void);\n"
+        "void cerr(void) { abort(); }\n"
+        "__attribute__((noinline)) static int helper(int x) { return x * 3 + 1; }\n"
+        "int hot(int x) { if (x == -777) { cerr(); return helper(x); } return x; }\n"
+        "int main(void) { return hot(2) == 2 ? 0 : 1; }\n";
+    ir = ipap_compile_module(src_hot, 1, -1, &tu, &tokens);
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("helper"), 0);
+    T_ASSERT_EQ_INT(ipa_profile_is_hot("helper"), 1);
+    T_ASSERT_EQ_INT(ipa_profile_is_cold("cerr"), 1);
+    ipap_free_module(ir, &tu, &tokens);
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_ipap(src_addr, 1, -1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_ipap(src_loop, 1, -1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_ipap(src_hot, 1, -1), 0);
+#endif
+}
+
 static void test_opt_o1_ipa_modref_param_noalias_fre_licm(void) {
     const char *src =
         "package main;\n"
@@ -3387,5 +3652,8 @@ int main(void) {
     test_opt_o1_ipa_modref_struct_field_offsets();
     test_opt_o1_ipa_modref_global_dse();
     test_opt_o1_ipa_modref_alias_negative();
+    test_opt_o1_ipa_profile_cold_chain();
+    test_opt_o1_ipa_profile_no_inline_cold();
+    test_opt_o1_ipa_profile_not_cold_cases();
     return t_finalize();
 }

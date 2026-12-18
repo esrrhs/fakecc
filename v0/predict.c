@@ -242,6 +242,11 @@ struct IRFunction {
     int is_noinline;
     int is_inline;
     int is_always_inline;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn;
+    int ipa_cold;
+    int ipa_hot;
     int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
@@ -309,6 +314,15 @@ struct IRModule {
     char **const_attr_names;
     size_t n_const_attr_names;
     size_t cap_const_attr_names;
+    char **cold_attr_names;
+    size_t n_cold_attr_names;
+    size_t cap_cold_attr_names;
+    char **hot_attr_names;
+    size_t n_hot_attr_names;
+    size_t cap_hot_attr_names;
+    char **noreturn_attr_names;
+    size_t n_noreturn_attr_names;
+    size_t cap_noreturn_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -828,6 +842,9 @@ struct FunctionDecl {
     int is_always_inline;
     int is_pure_attr;
     int is_const_attr;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -1001,6 +1018,7 @@ struct BranchProfile {
 void branch_profile_compute(BranchProfile *bp, const CFG *cfg,
                             const IRFunction *fn);
 void branch_profile_free(BranchProfile *bp);
+int ipa_profile_callee_is_cold(const char *name);
 int branch_profile_edge_prob(const BranchProfile *bp, size_t from, size_t si);
 struct DomTree {
     int *idom;
@@ -1103,6 +1121,9 @@ static int block_is_cold_sink_d(const IRFunction *fn, const CFG *cfg, int bid,
         const IRInst *in = &fn->insts.data[i];
         if (in->op == IR_CALL) {
             if (is_cold_call_name(in->call_name))
+                saw_cold_call = 1;
+            else if (in->call_callee < 0
+                     && ipa_profile_callee_is_cold(in->call_name))
                 saw_cold_call = 1;
         } else if (in->op == IR_RETURN) {
             saw_return = 1;

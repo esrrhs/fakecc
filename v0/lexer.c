@@ -568,6 +568,9 @@ struct FunctionDecl {
     int is_always_inline;
     int is_pure_attr;
     int is_const_attr;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;

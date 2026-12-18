@@ -922,6 +922,10 @@ int main(int argc, char **argv) {
             opt_set_ipa_modref(1);
         } else if (strcmp(argv[i], "-fno-ipa-modref") == 0) {
             opt_set_ipa_modref(0);
+        } else if (strcmp(argv[i], "-fipa-profile") == 0) {
+            opt_set_ipa_profile(1);
+        } else if (strcmp(argv[i], "-fno-ipa-profile") == 0) {
+            opt_set_ipa_profile(0);
         } else if (strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (strcmp(argv[i], "-fno-math-errno") == 0) {

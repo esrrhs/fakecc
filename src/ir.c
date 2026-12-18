@@ -175,6 +175,15 @@ void ir_module_init(IRModule *m) {
     m->const_attr_names = NULL;
     m->n_const_attr_names = 0;
     m->cap_const_attr_names = 0;
+    m->cold_attr_names = NULL;
+    m->n_cold_attr_names = 0;
+    m->cap_cold_attr_names = 0;
+    m->hot_attr_names = NULL;
+    m->n_hot_attr_names = 0;
+    m->cap_hot_attr_names = 0;
+    m->noreturn_attr_names = NULL;
+    m->n_noreturn_attr_names = 0;
+    m->cap_noreturn_attr_names = 0;
 }
 
 void ir_module_free(IRModule *m) {
@@ -243,6 +252,18 @@ void ir_module_free(IRModule *m) {
     free(m->const_attr_names);
     m->const_attr_names = NULL;
     m->n_const_attr_names = 0;
+    for (size_t i = 0; i < m->n_cold_attr_names; i++) free(m->cold_attr_names[i]);
+    free(m->cold_attr_names);
+    m->cold_attr_names = NULL;
+    m->n_cold_attr_names = 0;
+    for (size_t i = 0; i < m->n_hot_attr_names; i++) free(m->hot_attr_names[i]);
+    free(m->hot_attr_names);
+    m->hot_attr_names = NULL;
+    m->n_hot_attr_names = 0;
+    for (size_t i = 0; i < m->n_noreturn_attr_names; i++) free(m->noreturn_attr_names[i]);
+    free(m->noreturn_attr_names);
+    m->noreturn_attr_names = NULL;
+    m->n_noreturn_attr_names = 0;
     m->functions.data = NULL;
     m->functions.len = 0;
     m->functions.cap = 0;
@@ -14021,6 +14042,15 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
         if (afd->is_const_attr)
             ir_add_attr_name(&ir->const_attr_names, &ir->n_const_attr_names,
                              &ir->cap_const_attr_names, afd->name);
+        if (afd->is_cold_attr)
+            ir_add_attr_name(&ir->cold_attr_names, &ir->n_cold_attr_names,
+                             &ir->cap_cold_attr_names, afd->name);
+        if (afd->is_hot_attr)
+            ir_add_attr_name(&ir->hot_attr_names, &ir->n_hot_attr_names,
+                             &ir->cap_hot_attr_names, afd->name);
+        if (afd->is_noreturn_attr)
+            ir_add_attr_name(&ir->noreturn_attr_names, &ir->n_noreturn_attr_names,
+                             &ir->cap_noreturn_attr_names, afd->name);
     }
 
     irsymtable_init(&g_ir_globals_st);
@@ -14207,6 +14237,25 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
             irfn.is_inline = m_inline;
             irfn.is_always_inline = m_always;
             irfn.is_noinline = m_noinline;
+        }
+        {
+            /* Merge cold / hot / noreturn from every declaration of this
+             * function in the TU (prototype and definition alike). */
+            int m_cold = fd->is_cold_attr;
+            int m_hot = fd->is_hot_attr;
+            int m_noreturn = fd->is_noreturn_attr;
+            for (size_t j = 0; j < tu->functions.len && fd->name; j++) {
+                const FunctionDecl *od = &tu->functions.data[j];
+                if (!od->name || strcmp(od->name, fd->name) != 0) continue;
+                if (od->is_cold_attr) m_cold = 1;
+                if (od->is_hot_attr) m_hot = 1;
+                if (od->is_noreturn_attr) m_noreturn = 1;
+            }
+            irfn.is_cold_attr = m_cold;
+            irfn.is_hot_attr = m_hot;
+            irfn.is_noreturn = m_noreturn;
+            irfn.ipa_cold = 0;
+            irfn.ipa_hot = 0;
         }
         irfn.ctor_prio = fd->ctor_prio ? fd->ctor_prio : 65535;
         irfn.dtor_prio = fd->dtor_prio ? fd->dtor_prio : 65535;

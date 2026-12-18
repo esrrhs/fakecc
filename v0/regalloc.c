@@ -242,6 +242,11 @@ struct IRFunction {
     int is_noinline;
     int is_inline;
     int is_always_inline;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn;
+    int ipa_cold;
+    int ipa_hot;
     int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
@@ -309,6 +314,15 @@ struct IRModule {
     char **const_attr_names;
     size_t n_const_attr_names;
     size_t cap_const_attr_names;
+    char **cold_attr_names;
+    size_t n_cold_attr_names;
+    size_t cap_cold_attr_names;
+    char **hot_attr_names;
+    size_t n_hot_attr_names;
+    size_t cap_hot_attr_names;
+    char **noreturn_attr_names;
+    size_t n_noreturn_attr_names;
+    size_t cap_noreturn_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -828,6 +842,9 @@ struct FunctionDecl {
     int is_always_inline;
     int is_pure_attr;
     int is_const_attr;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -1041,6 +1058,10 @@ void opt_set_tree_builtin_call_dce(int mode);
 int opt_tree_builtin_call_dce_enabled(void);
 void opt_set_ipa_modref(int mode);
 int opt_ipa_modref_enabled(void);
+void opt_set_ipa_profile(int mode);
+int opt_ipa_profile_enabled(void);
+int ipa_profile_is_cold(const char *name);
+int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
 int opt_math_errno(void);
 void opt_set_freestanding(int on);
@@ -1149,6 +1170,7 @@ struct BranchProfile {
 void branch_profile_compute(BranchProfile *bp, const CFG *cfg,
                             const IRFunction *fn);
 void branch_profile_free(BranchProfile *bp);
+int ipa_profile_callee_is_cold(const char *name);
 int branch_profile_edge_prob(const BranchProfile *bp, size_t from, size_t si);
 typedef struct FILE FILE;
 typedef long fpos_t;

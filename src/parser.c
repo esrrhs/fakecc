@@ -147,6 +147,9 @@ static int g_parsed_noinline = 0;
 static int g_parsed_always_inline = 0;
 static int g_parsed_pure_attr = 0;   /* __attribute__((pure)) */
 static int g_parsed_const_attr = 0;  /* __attribute__((const)) */
+static int g_parsed_cold_attr = 0;   /* __attribute__((cold)) */
+static int g_parsed_hot_attr = 0;    /* __attribute__((hot)) */
+static int g_parsed_noreturn_attr = 0; /* __attribute__((noreturn)) */
 static int g_parsed_constructor = 0;
 static int g_parsed_destructor = 0;
 static int g_parsed_ctor_prio = 65535;
@@ -237,6 +240,21 @@ static int parse_attribute(Parser *p, int *align, int *packed, int *sso, int *ve
             const char *name = peek(p)->text;
             if (strcmp(name, "pure") == 0 || strcmp(name, "__pure__") == 0) {
                 g_parsed_pure_attr = 1;
+                advance(p);
+                continue;
+            }
+            if (strcmp(name, "cold") == 0 || strcmp(name, "__cold__") == 0) {
+                g_parsed_cold_attr = 1;
+                advance(p);
+                continue;
+            }
+            if (strcmp(name, "hot") == 0 || strcmp(name, "__hot__") == 0) {
+                g_parsed_hot_attr = 1;
+                advance(p);
+                continue;
+            }
+            if (strcmp(name, "noreturn") == 0 || strcmp(name, "__noreturn__") == 0) {
+                g_parsed_noreturn_attr = 1;
                 advance(p);
                 continue;
             }
@@ -5499,6 +5517,12 @@ static FunctionDecl parse_function_decl(Parser *p) {
     g_parsed_pure_attr = 0;
     fn.is_const_attr = g_parsed_const_attr;
     g_parsed_const_attr = 0;
+    fn.is_cold_attr = g_parsed_cold_attr;
+    g_parsed_cold_attr = 0;
+    fn.is_hot_attr = g_parsed_hot_attr;
+    g_parsed_hot_attr = 0;
+    fn.is_noreturn_attr = g_parsed_noreturn_attr;
+    g_parsed_noreturn_attr = 0;
     fn.is_inline = is_inline;
     fn.is_constructor = g_parsed_constructor;
     fn.is_destructor = g_parsed_destructor;
@@ -5715,6 +5739,18 @@ static FunctionDecl parse_function_decl(Parser *p) {
     if (g_parsed_const_attr) {
         fn.is_const_attr = 1;
         g_parsed_const_attr = 0;
+    }
+    if (g_parsed_cold_attr) {
+        fn.is_cold_attr = 1;
+        g_parsed_cold_attr = 0;
+    }
+    if (g_parsed_hot_attr) {
+        fn.is_hot_attr = 1;
+        g_parsed_hot_attr = 0;
+    }
+    if (g_parsed_noreturn_attr) {
+        fn.is_noreturn_attr = 1;
+        g_parsed_noreturn_attr = 0;
     }
     if (g_parsed_inline) {
         fn.is_inline = 1;

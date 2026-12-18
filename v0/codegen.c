@@ -515,6 +515,11 @@ struct IRFunction {
     int is_noinline;
     int is_inline;
     int is_always_inline;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn;
+    int ipa_cold;
+    int ipa_hot;
     int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
@@ -582,6 +587,15 @@ struct IRModule {
     char **const_attr_names;
     size_t n_const_attr_names;
     size_t cap_const_attr_names;
+    char **cold_attr_names;
+    size_t n_cold_attr_names;
+    size_t cap_cold_attr_names;
+    char **hot_attr_names;
+    size_t n_hot_attr_names;
+    size_t cap_hot_attr_names;
+    char **noreturn_attr_names;
+    size_t n_noreturn_attr_names;
+    size_t cap_noreturn_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -1101,6 +1115,9 @@ struct FunctionDecl {
     int is_always_inline;
     int is_pure_attr;
     int is_const_attr;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;

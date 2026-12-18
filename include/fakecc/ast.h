@@ -465,6 +465,9 @@ typedef struct {
     int    is_always_inline; /* 1 = __attribute__((always_inline)) */
     int    is_pure_attr;  /* 1 = __attribute__((pure)) on this declaration */
     int    is_const_attr; /* 1 = __attribute__((const)) on this declaration */
+    int    is_cold_attr;  /* 1 = __attribute__((cold)) on this declaration */
+    int    is_hot_attr;   /* 1 = __attribute__((hot)) on this declaration */
+    int    is_noreturn_attr; /* 1 = __attribute__((noreturn)) on this declaration */
 } FunctionDecl;
 
 typedef struct {

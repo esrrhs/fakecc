@@ -242,6 +242,11 @@ struct IRFunction {
     int is_noinline;
     int is_inline;
     int is_always_inline;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn;
+    int ipa_cold;
+    int ipa_hot;
     int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
@@ -309,6 +314,15 @@ struct IRModule {
     char **const_attr_names;
     size_t n_const_attr_names;
     size_t cap_const_attr_names;
+    char **cold_attr_names;
+    size_t n_cold_attr_names;
+    size_t cap_cold_attr_names;
+    char **hot_attr_names;
+    size_t n_hot_attr_names;
+    size_t cap_hot_attr_names;
+    char **noreturn_attr_names;
+    size_t n_noreturn_attr_names;
+    size_t cap_noreturn_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -828,6 +842,9 @@ struct FunctionDecl {
     int is_always_inline;
     int is_pure_attr;
     int is_const_attr;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -982,6 +999,10 @@ void opt_set_tree_builtin_call_dce(int mode);
 int opt_tree_builtin_call_dce_enabled(void);
 void opt_set_ipa_modref(int mode);
 int opt_ipa_modref_enabled(void);
+void opt_set_ipa_profile(int mode);
+int opt_ipa_profile_enabled(void);
+int ipa_profile_is_cold(const char *name);
+int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
 int opt_math_errno(void);
 void opt_set_freestanding(int on);
@@ -1157,6 +1178,15 @@ void ir_module_init(IRModule *m) {
     m->const_attr_names = ((void*)0);
     m->n_const_attr_names = 0;
     m->cap_const_attr_names = 0;
+    m->cold_attr_names = ((void*)0);
+    m->n_cold_attr_names = 0;
+    m->cap_cold_attr_names = 0;
+    m->hot_attr_names = ((void*)0);
+    m->n_hot_attr_names = 0;
+    m->cap_hot_attr_names = 0;
+    m->noreturn_attr_names = ((void*)0);
+    m->n_noreturn_attr_names = 0;
+    m->cap_noreturn_attr_names = 0;
 }
 void ir_module_free(IRModule *m) {
     for (size_t i = 0; i < m->functions.len; i++) {
@@ -1222,6 +1252,18 @@ void ir_module_free(IRModule *m) {
     runtime.free(m->const_attr_names);
     m->const_attr_names = ((void*)0);
     m->n_const_attr_names = 0;
+    for (size_t i = 0; i < m->n_cold_attr_names; i++) runtime.free(m->cold_attr_names[i]);
+    runtime.free(m->cold_attr_names);
+    m->cold_attr_names = ((void*)0);
+    m->n_cold_attr_names = 0;
+    for (size_t i = 0; i < m->n_hot_attr_names; i++) runtime.free(m->hot_attr_names[i]);
+    runtime.free(m->hot_attr_names);
+    m->hot_attr_names = ((void*)0);
+    m->n_hot_attr_names = 0;
+    for (size_t i = 0; i < m->n_noreturn_attr_names; i++) runtime.free(m->noreturn_attr_names[i]);
+    runtime.free(m->noreturn_attr_names);
+    m->noreturn_attr_names = ((void*)0);
+    m->n_noreturn_attr_names = 0;
     m->functions.data = ((void*)0);
     m->functions.len = 0;
     m->functions.cap = 0;
@@ -13556,6 +13598,15 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
         if (afd->is_const_attr)
             ir_add_attr_name(&ir->const_attr_names, &ir->n_const_attr_names,
                              &ir->cap_const_attr_names, afd->name);
+        if (afd->is_cold_attr)
+            ir_add_attr_name(&ir->cold_attr_names, &ir->n_cold_attr_names,
+                             &ir->cap_cold_attr_names, afd->name);
+        if (afd->is_hot_attr)
+            ir_add_attr_name(&ir->hot_attr_names, &ir->n_hot_attr_names,
+                             &ir->cap_hot_attr_names, afd->name);
+        if (afd->is_noreturn_attr)
+            ir_add_attr_name(&ir->noreturn_attr_names, &ir->n_noreturn_attr_names,
+                             &ir->cap_noreturn_attr_names, afd->name);
     }
     irsymtable_init(&g_ir_globals_st);
     for (size_t g = 0; g < tu->globals.len; g++) {
@@ -13707,6 +13758,23 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
             irfn.is_inline = m_inline;
             irfn.is_always_inline = m_always;
             irfn.is_noinline = m_noinline;
+        }
+        {
+            int m_cold = fd->is_cold_attr;
+            int m_hot = fd->is_hot_attr;
+            int m_noreturn = fd->is_noreturn_attr;
+            for (size_t j = 0; j < tu->functions.len && fd->name; j++) {
+                const FunctionDecl *od = &tu->functions.data[j];
+                if (!od->name || runtime.strcmp(od->name, fd->name) != 0) continue;
+                if (od->is_cold_attr) m_cold = 1;
+                if (od->is_hot_attr) m_hot = 1;
+                if (od->is_noreturn_attr) m_noreturn = 1;
+            }
+            irfn.is_cold_attr = m_cold;
+            irfn.is_hot_attr = m_hot;
+            irfn.is_noreturn = m_noreturn;
+            irfn.ipa_cold = 0;
+            irfn.ipa_hot = 0;
         }
         irfn.ctor_prio = fd->ctor_prio ? fd->ctor_prio : 65535;
         irfn.dtor_prio = fd->dtor_prio ? fd->dtor_prio : 65535;
