@@ -1053,6 +1053,114 @@ static void test_if_conversion2(void) {
     a64_free(&a);
 }
 
+
+static void test_fold_mem_offsets(void) {
+    A64Asm a;
+
+    /* 1. Basic ADD + LDR folding & dead ADD deletion (x9 caller-saved dead at ret) */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_X9, A64_X0, 16, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_X9, 8);
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 2);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* LDR X0, [X0, #24]: 0xF9400C00 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF9400C00u);
+    a64_free(&a);
+
+    /* 2. SUB + LDR -> signed 9-bit LDUR [-256..255] */
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_X9, A64_X0, 16, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_X9, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 2);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* LDUR X0, [X0, #-16]: 0xF85F0000 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF85F0000u);
+    a64_free(&a);
+
+    /* 3. 12-bit scaled boundary: 32760 (4095*8) folds; 32768 out-of-range does NOT fold */
+    a64_init(&a);
+    /* 32760 = (7 << 12) + 4088 -> two chained ADDs: 28672 + 4088 = 32760 */
+    a64_add_imm12(&a, A64_X9, A64_X0, 7, 1, 1, 0);
+    a64_add_imm12(&a, A64_X10, A64_X9, 4088, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_X10, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 3);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* LDR X0, [X0, #32760]: imm12 = 4095 (0xFFF) -> 0xF97FFC00 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF97FFC00u);
+    a64_free(&a);
+
+    /* Out of range: 8 << 12 = 32768 > 4095*8 -> must NOT fold or delete */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_X9, A64_X0, 8, 1, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_X9, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    a64_free(&a);
+
+    /* 4. 9-bit signed LDUR boundary: -256 fits, -264 does NOT fold */
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_X9, A64_X0, 256, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_X9, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 2);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* LDUR X0, [X0, #-256]: imm9=0x100 -> 0xF8500000 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF8500000u);
+    a64_free(&a);
+
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_X9, A64_X0, 264, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_X9, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    a64_free(&a);
+
+    /* 5. Cross-BB dominating path folding */
+    a64_init(&a);
+    int Lskip = a64_new_label(&a);
+    a64_add_imm12(&a, A64_X9, A64_X0, 16, 0, 1, 0);
+    a64_cbz(&a, A64_X1, Lskip, 1);
+    a64_ldr64(&a, A64_X0, A64_X9, 8);
+    a64_ret(&a, A64_LR);
+    a64_bind(&a, Lskip);
+    a64_ldr64(&a, A64_X0, A64_X9, 16);
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 3);
+    T_ASSERT_EQ_INT(a.code.len, 20); /* ADD deleted, 5 insns left */
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    a64_free(&a);
+
+    /* 6. SAFETY: ADDS with live NZCV must NOT delete ADDS */
+    a64_init(&a);
+    int Lnz = a64_new_label(&a);
+    a64_add_imm12(&a, A64_X9, A64_X0, 8, 0, 1, 1); /* ADDS X9, X0, #8 */
+    a64_ldr64(&a, A64_X2, A64_X9, 0);
+    a64_bcond(&a, A64_EQ, Lnz);
+    a64_mov_reg(&a, A64_X0, A64_X2, 1);
+    a64_bind(&a, Lnz);
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) == 1);
+    T_ASSERT_EQ_INT(a.code.len, 20); /* ADDS kept! */
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    a64_free(&a);
+
+    /* 7. SAFETY: base redefined before use (and live) must NOT fold */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_X9, A64_X0, 8, 0, 1, 0);
+    a64_add_imm12(&a, A64_X0, A64_X0, 1, 0, 1, 0);
+    a64_ldr64(&a, A64_X2, A64_X9, 0);
+    a64_add_reg(&a, A64_X0, A64_X0, A64_X2, A64_LSL, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    T_ASSERT_EQ_INT(a.code.len, 20);
+    a64_free(&a);
+}
+
 int main(void) {
     test_golden_match();
     test_mov_imm64();
@@ -1069,5 +1177,6 @@ int main(void) {
     test_combine_stack_adjustments();
     test_dse();
     test_if_conversion2();
+    test_fold_mem_offsets();
     return t_finalize();
 }

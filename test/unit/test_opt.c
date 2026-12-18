@@ -4494,6 +4494,173 @@ static void test_opt_o1_loop_im_cond_store_and_multiexit(void) {
 #endif
 }
 
+static void test_opt_o1_fold_mem_offsets(void) {
+    /* Verify default switch behavior & explicit overrides */
+    opt_set_fold_mem_offsets(-1);
+    opt_set_fold_mem_offsets(0);
+    T_ASSERT_EQ_INT(opt_fold_mem_offsets_enabled(), 0);
+    opt_set_fold_mem_offsets(1);
+    T_ASSERT_EQ_INT(opt_fold_mem_offsets_enabled(), 1);
+    opt_set_fold_mem_offsets(-1);
+
+    const char *src =
+        "package main;\n"
+        "int fold_pos_neg(const int *p) {\n"
+        "    const int *q = p + 4;\n"
+        "    const int *r = p - 2;\n"
+        "    return q[0] + q[1] + r[0];\n"
+        "}\n"
+        "int fold_redef_safe(const int *p, const int *alt) {\n"
+        "    const int *q = p + 2;\n"
+        "    p = alt;\n"
+        "    return *q + *p;\n"
+        "}\n"
+        "int fold_oob_safe(const char *p, int pick) {\n"
+        "    if (pick) {\n"
+        "        const char *q = p + 0x100000000LL;\n"
+        "        return (int)(long long)(q - p);\n"
+        "    }\n"
+        "    return (int)p[0];\n"
+        "}\n"
+        "int fold_flags_safe(const int *p, long long *out_addr) {\n"
+        "    long long res = 0;\n"
+        "    int ov = __builtin_add_overflow((long long)p, 8LL, &res);\n"
+        "    *out_addr = res;\n"
+        "    return ov + *(const int *)res;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    int arr[10] = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100};\n"
+        "    if (fold_pos_neg(&arr[3]) != (arr[7] + arr[8] + arr[1])) return 1;\n"
+        "    if (fold_redef_safe(&arr[0], &arr[5]) != (arr[2] + arr[5])) return 2;\n"
+        "    char ch = 42;\n"
+        "    if (fold_oob_safe(&ch, 0) != 42) return 3;\n"
+        "    long long addr = 0;\n"
+        "    if (fold_flags_safe(&arr[0], &addr) != arr[2]) return 4;\n"
+        "    if (addr != (long long)&arr[2]) return 5;\n"
+        "    return 0;\n"
+        "}\n";
+
+    opt_set_fold_mem_offsets(1);
+    X64FnStats xon, xoff;
+    inspect_x64_fn_stats(src, "fold_pos_neg", 1, -1, -1, -1, &xon);
+    opt_set_fold_mem_offsets(0);
+    inspect_x64_fn_stats(src, "fold_pos_neg", 1, -1, -1, -1, &xoff);
+    opt_set_fold_mem_offsets(-1);
+    T_ASSERT(xon.n_bytes <= xoff.n_bytes);
+
+    opt_set_fold_mem_offsets(1);
+    A64FnStats aon, aoff;
+    inspect_arm64_fn_stats(src, "fold_pos_neg", 1, -1, -1, -1, &aon);
+    opt_set_fold_mem_offsets(0);
+    inspect_arm64_fn_stats(src, "fold_pos_neg", 1, -1, -1, -1, &aoff);
+    opt_set_fold_mem_offsets(-1);
+    T_ASSERT(aon.n_words < aoff.n_words);
+
+#if defined(__x86_64__) && defined(__linux__)
+    opt_set_fold_mem_offsets(1);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_fold_mem_offsets(0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_fold_mem_offsets(-1);
+#endif
+}
+
+static int count_fn_op(const IRFunction *fn, IROpcode op) {
+    int n = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        if (fn->insts.data[i].op == op) n++;
+    }
+    return n;
+}
+
+static void test_opt_o1_split_wide_types(void) {
+    /* Verify switch override behavior */
+    opt_set_split_wide_types(0);
+    T_ASSERT_EQ_INT(opt_split_wide_types_enabled(), 0);
+    opt_set_split_wide_types(1);
+    T_ASSERT_EQ_INT(opt_split_wide_types_enabled(), 1);
+    opt_set_split_wide_types(-1);
+
+    const char *src =
+        "package main;\n"
+        "typedef unsigned int u32;\n"
+        "typedef unsigned short u16;\n"
+        "typedef unsigned long long u64;\n"
+        "typedef struct { int a; int b; } Pair;\n"
+        "u32 pack_extract_direct(u32 lo, u32 hi) {\n"
+        "    u64 v = ((u64)hi << 32) | (u64)lo;\n"
+        "    return (u32)v + (u32)(v >> 32);\n"
+        "}\n"
+        "u32 pack_select_split(int c, u32 a0, u32 b0, u32 a1, u32 b1) {\n"
+        "    u64 p0 = ((u64)b0 << 32) | (u64)a0;\n"
+        "    u64 p1 = ((u64)b1 << 32) | (u64)a1;\n"
+        "    u64 v = c ? p0 : p1;\n"
+        "    return (u32)v + (u32)(v >> 32);\n"
+        "}\n"
+        "int agg_copy_forward(const Pair *src, Pair *dst) {\n"
+        "    Pair tmp = *src;\n"
+        "    tmp.a += 3;\n"
+        "    *dst = tmp;\n"
+        "    return tmp.a + tmp.b;\n"
+        "}\n"
+        "u32 overlap_union_safe(u32 x) {\n"
+        "    union { u32 w; unsigned char b[4]; } u;\n"
+        "    u.w = x;\n"
+        "    return (u32)u.b[1] + ((u32)u.b[2] << 8);\n"
+        "}\n"
+        "u32 volatile_wide_safe(volatile u64 *p) {\n"
+        "    u64 v = *p;\n"
+        "    return (u32)v + (u32)(v >> 32);\n"
+        "}\n"
+        "int main(void) {\n"
+        "    if (pack_extract_direct(11, 22) != 33) return 1;\n"
+        "    if (pack_select_split(1, 3, 4, 5, 6) != 7) return 2;\n"
+        "    if (pack_select_split(0, 3, 4, 5, 6) != 11) return 3;\n"
+        "    Pair s = {10, 20}, d = {0, 0};\n"
+        "    if (agg_copy_forward(&s, &d) != 33 || d.a != 13 || d.b != 20) return 4;\n"
+        "    if (overlap_union_safe(0x11223344u) != 0x2233u) return 5;\n"
+        "    volatile u64 vv = 0x0000000500000007ULL;\n"
+        "    if (volatile_wide_safe(&vv) != 12) return 6;\n"
+        "    return 0;\n"
+        "}\n";
+
+    /* Enabled at -O1: pack_extract_direct & pack_select_split eliminate BOR/SHL/SHR;
+     * volatile_wide_safe keeps its single 8-byte volatile load! */
+    opt_set_split_wide_types(1);
+    TranslationUnit tu;
+    TokenArray tokens;
+    IRModule *ir = ipap_compile_module(src, 1, -1, &tu, &tokens);
+    const IRFunction *f_dir = find_ir_fn(ir, "pack_extract_direct");
+    const IRFunction *f_sel = find_ir_fn(ir, "pack_select_split");
+    const IRFunction *f_vol = find_ir_fn(ir, "volatile_wide_safe");
+    T_ASSERT(f_dir && f_sel && f_vol);
+    T_ASSERT_EQ_INT(count_fn_op(f_dir, IR_BOR), 0);
+    T_ASSERT_EQ_INT(count_fn_op(f_dir, IR_SHL), 0);
+    T_ASSERT_EQ_INT(count_fn_op(f_dir, IR_SHR), 0);
+    T_ASSERT_EQ_INT(count_fn_op(f_sel, IR_BOR), 0);
+    T_ASSERT_EQ_INT(count_fn_op(f_sel, IR_SHL), 0);
+    T_ASSERT_EQ_INT(count_fn_op(f_sel, IR_SHR), 0);
+    T_ASSERT_EQ_INT(count_fn_op(f_vol, IR_LOAD_PTR), 1);
+    ipap_free_module(ir, &tu, &tokens);
+
+    /* Disabled with -fno-split-wide-types: pack_select_split keeps its wide ops */
+    opt_set_split_wide_types(0);
+    IRModule *ir_off = ipap_compile_module(src, 1, -1, &tu, &tokens);
+    const IRFunction *f_sel_off = find_ir_fn(ir_off, "pack_select_split");
+    T_ASSERT(f_sel_off != NULL);
+    T_ASSERT(count_fn_op(f_sel_off, IR_BOR) >= 1);
+    ipap_free_module(ir_off, &tu, &tokens);
+    opt_set_split_wide_types(-1);
+
+#if defined(__x86_64__) && defined(__linux__)
+    opt_set_split_wide_types(1);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_split_wide_types(0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_split_wide_types(-1);
+#endif
+}
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -4564,5 +4731,7 @@ int main(void) {
     test_opt_o1_loop_im_global_and_tls_promote();
     test_opt_o1_loop_im_modref_alias_volatile_atomic();
     test_opt_o1_loop_im_cond_store_and_multiexit();
+    test_opt_o1_fold_mem_offsets();
+    test_opt_o1_split_wide_types();
     return t_finalize();
 }

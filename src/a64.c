@@ -3696,3 +3696,642 @@ int a64_if_conversion2(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
     free(words);
     return changes;
 }
+
+/* ================================================================== */
+/* Post-emission GCC -ffold-mem-offsets pass on A64 word stream       */
+/* ================================================================== */
+
+static int a64_add_i64_ok(int64_t a, int64_t b, int64_t *out) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b))
+        return 0;
+    *out = a + b;
+    return 1;
+}
+
+/* Parse 64-bit ADD/SUB/ADDS/SUBS (immediate) computing a GP register != SP/XZR.
+ * Returns 1 on match. */
+static int a64_parse_fold_add_sub(uint32_t w, int *out_rd, int *out_rn,
+                                  int64_t *out_imm, int *out_sets_flags) {
+    uint32_t op = w & 0xFF800000u;
+    int sign = 0, sets_flags = 0;
+    if (op == 0x91000000u)      { sign = 1;  sets_flags = 0; } /* ADD  */
+    else if (op == 0xD1000000u) { sign = -1; sets_flags = 0; } /* SUB  */
+    else if (op == 0xB1000000u) { sign = 1;  sets_flags = 1; } /* ADDS */
+    else if (op == 0xF1000000u) { sign = -1; sets_flags = 1; } /* SUBS */
+    else return 0;
+
+    int rd = (int)(w & 31u);
+    int rn = (int)((w >> 5) & 31u);
+    if (rd == 31) return 0; /* Never touch SP adjustments or CMP/CMN (XZR) */
+
+    int64_t imm12 = (int64_t)((w >> 10) & 0xFFFu);
+    if ((w >> 22) & 1u) imm12 <<= 12;
+
+    *out_rd = rd;
+    *out_rn = rn;
+    *out_imm = (sign > 0) ? imm12 : -imm12;
+    *out_sets_flags = sets_flags;
+    return 1;
+}
+
+typedef struct {
+    int      kind;          /* 1 = single-reg (uimm or unscaled), 2 = pair */
+    int      rn;            /* base register 0..31 (31=SP) */
+    int64_t  disp;          /* current signed byte displacement */
+    int      scale;         /* access alignment scale (1,2,4,8,16) */
+    int      is_load;
+    uint32_t nonbase_use;   /* GP bits used as stored data (not base) */
+} A64FoldMem;
+
+static int a64_parse_fold_mem(uint32_t w, A64FoldMem *out) {
+    memset(out, 0, sizeof *out);
+    /* Single-register unsigned-immediate: [29:27]=111, [25:24]=01 */
+    if ((w & 0x3B000000u) == 0x39000000u) {
+        int size = (int)((w >> 30) & 3u);
+        int v    = (int)((w >> 26) & 1u);
+        int opc  = (int)((w >> 22) & 3u);
+        if (!v && size == 3 && opc >= 2) return 0; /* PRFM / reserved */
+        if (!v && size == 2 && opc == 3) return 0;
+        if (v && size != 0 && (opc & 2)) return 0;
+        int scale = (v && size == 0 && (opc & 2)) ? 16 : (1 << size);
+        int imm12 = (int)((w >> 10) & 0xFFFu);
+        int rn    = (int)((w >> 5) & 31u);
+        int rt    = (int)(w & 31u);
+        int is_ld = v ? (opc & 1) : (opc != 0);
+        out->kind        = 1;
+        out->rn          = rn;
+        out->disp        = (int64_t)imm12 * (int64_t)scale;
+        out->scale       = scale;
+        out->is_load     = is_ld;
+        out->nonbase_use = (!is_ld && !v) ? gp_bit_zr(rt) : 0u;
+        return 1;
+    }
+    /* Single-register unscaled (LDUR/STUR): [29:27]=111, [25:24]=00, bit21=0, [11:10]=00 */
+    if ((w & 0x3B200C00u) == 0x38000000u) {
+        int size = (int)((w >> 30) & 3u);
+        int v    = (int)((w >> 26) & 1u);
+        int opc  = (int)((w >> 22) & 3u);
+        if (!v && size == 3 && opc >= 2) return 0;
+        if (!v && size == 2 && opc == 3) return 0;
+        if (v && size != 0 && (opc & 2)) return 0;
+        int scale = (v && size == 0 && (opc & 2)) ? 16 : (1 << size);
+        int imm9  = (int)((w >> 12) & 0x1FFu);
+        if (imm9 >= 256) imm9 -= 512;
+        int rn    = (int)((w >> 5) & 31u);
+        int rt    = (int)(w & 31u);
+        int is_ld = v ? (opc & 1) : (opc != 0);
+        out->kind        = 1;
+        out->rn          = rn;
+        out->disp        = (int64_t)imm9;
+        out->scale       = scale;
+        out->is_load     = is_ld;
+        out->nonbase_use = (!is_ld && !v) ? gp_bit_zr(rt) : 0u;
+        return 1;
+    }
+    /* Pair signed-offset (LDP/STP): [29:27]=101, [25:23]=010 */
+    if ((w & 0x3B800000u) == 0x29000000u) {
+        int opc  = (int)((w >> 30) & 3u);
+        int v    = (int)((w >> 26) & 1u);
+        int lbit = (int)((w >> 22) & 1u);
+        int scale;
+        if (!v) {
+            if (opc == 0) scale = 4;
+            else if (opc == 1 && lbit) scale = 4; /* LDPSW */
+            else if (opc == 2) scale = 8;
+            else return 0;
+        } else {
+            if (opc == 0) scale = 4;
+            else if (opc == 1) scale = 8;
+            else if (opc == 2) scale = 16;
+            else return 0;
+        }
+        int imm7 = (int)((w >> 15) & 0x7Fu);
+        if (imm7 >= 64) imm7 -= 128;
+        int rn   = (int)((w >> 5) & 31u);
+        int rt   = (int)(w & 31u);
+        int rt2  = (int)((w >> 10) & 31u);
+        out->kind        = 2;
+        out->rn          = rn;
+        out->disp        = (int64_t)imm7 * (int64_t)scale;
+        out->scale       = scale;
+        out->is_load     = lbit;
+        out->nonbase_use = (!lbit && !v) ? (gp_bit_zr(rt) | gp_bit_zr(rt2)) : 0u;
+        return 1;
+    }
+    return 0;
+}
+
+static int a64_rewrite_fold_mem(uint32_t w, const A64FoldMem *m,
+                                int new_rn, int64_t new_disp,
+                                uint32_t *out_w) {
+    if (new_rn < 0 || new_rn > 31) return 0;
+    if (m->kind == 1) {
+        if (new_disp >= 0 && (new_disp % m->scale) == 0 &&
+            (new_disp / m->scale) <= 4095) {
+            uint32_t imm12 = (uint32_t)(new_disp / m->scale);
+            *out_w = (w & 0xC4C0001Fu)
+                   | 0x39000000u
+                   | (imm12 << 10)
+                   | ((uint32_t)(new_rn & 31) << 5);
+            return 1;
+        }
+        if (new_disp >= -256 && new_disp <= 255) {
+            uint32_t imm9 = (uint32_t)(new_disp & 0x1FF);
+            *out_w = (w & 0xC4C0001Fu)
+                   | 0x38000000u
+                   | (imm9 << 12)
+                   | ((uint32_t)(new_rn & 31) << 5);
+            return 1;
+        }
+        return 0;
+    }
+    if (m->kind == 2) {
+        if ((new_disp % m->scale) != 0) return 0;
+        int64_t q = new_disp / m->scale;
+        if (q < -64 || q > 63) return 0;
+        *out_w = (w & 0xFFC07C1Fu)
+               | (((uint32_t)q & 0x7Fu) << 15)
+               | ((uint32_t)(new_rn & 31) << 5);
+        return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    uint8_t state; /* 0 = TOP (unvisited), 1 = KNOWN, 2 = BOTTOM */
+    int8_t  base;  /* 0..31 (31 = SP) */
+    int64_t off;
+} A64OffVal;
+
+typedef struct {
+    A64OffVal r[31]; /* GP x0..x30 */
+} A64OffState;
+
+static void a64_off_state_bottom(A64OffState *s) {
+    for (int i = 0; i < 31; i++) {
+        s->r[i].state = 2;
+        s->r[i].base = -1;
+        s->r[i].off = 0;
+    }
+}
+
+static void a64_off_state_top(A64OffState *s) {
+    for (int i = 0; i < 31; i++) {
+        s->r[i].state = 0;
+        s->r[i].base = -1;
+        s->r[i].off = 0;
+    }
+}
+
+static int a64_off_state_meet(A64OffState *dst, const A64OffState *src) {
+    int changed = 0;
+    for (int i = 0; i < 31; i++) {
+        if (src->r[i].state == 0) continue;
+        if (dst->r[i].state == 0) {
+            dst->r[i] = src->r[i];
+            changed = 1;
+        } else if (dst->r[i].state == 1) {
+            if (src->r[i].state != 1 ||
+                dst->r[i].base != src->r[i].base ||
+                dst->r[i].off != src->r[i].off) {
+                dst->r[i].state = 2;
+                dst->r[i].base = -1;
+                dst->r[i].off = 0;
+                changed = 1;
+            }
+        }
+    }
+    return changed;
+}
+
+static void a64_off_invalidate_reg(A64OffState *s, int reg) {
+    if (reg >= 0 && reg < 31) {
+        s->r[reg].state = 2;
+        s->r[reg].base = -1;
+        s->r[reg].off = 0;
+    }
+    for (int k = 0; k < 31; k++) {
+        if (s->r[k].state == 1 && s->r[k].base == reg) {
+            s->r[k].state = 2;
+            s->r[k].base = -1;
+            s->r[k].off = 0;
+        }
+    }
+}
+
+static void a64_off_transfer_insn(A64OffState *s, uint32_t w, int is_pinned) {
+    int rd = 0, rn = 0, sf = 0;
+    int64_t imm = 0;
+    if (a64_parse_fold_add_sub(w, &rd, &rn, &imm, &sf)) {
+        int ebase = rn;
+        int64_t eoff = imm;
+        int ok = !is_pinned;
+        if (ok && rn < 31 && s->r[rn].state == 1) {
+            int64_t sum = 0;
+            if (a64_add_i64_ok(s->r[rn].off, imm, &sum)) {
+                ebase = s->r[rn].base;
+                eoff = sum;
+            }
+        }
+        a64_off_invalidate_reg(s, rd);
+        if (ok && ebase != rd) {
+            s->r[rd].state = 1;
+            s->r[rd].base = (int8_t)ebase;
+            s->r[rd].off = eoff;
+        }
+        return;
+    }
+
+    /* Check plain GP 64-bit MOV Xd, Xm (ORR Xd, XZR, Xm) to propagate offsets */
+    int mrd = -1, mrm = -1, mis64 = 0;
+    if (!is_pinned && a64_parse_gp_mov(w, &mrd, &mrm, &mis64) && mis64 &&
+        mrd >= 0 && mrd < 31 && mrm >= 0 && mrm < 31 && mrd != mrm) {
+        A64OffVal srcv = s->r[mrm];
+        a64_off_invalidate_reg(s, mrd);
+        if (srcv.state == 1 && srcv.base != mrd) {
+            s->r[mrd] = srcv;
+        }
+        return;
+    }
+
+    A64InsnInfo inf = a64_decode_info(w);
+    uint32_t defs = inf.def_gp;
+    if (inf.is_barrier) {
+        int is_call = ((w & 0xFC000000u) == 0x94000000u ||
+                       (w & 0xFFFFFC1Fu) == 0xD63F0000u);
+        if (!is_call) {
+            a64_off_state_bottom(s);
+            return;
+        }
+    }
+    for (int d = 0; d < 32; d++) {
+        if (defs & (1u << (unsigned)d))
+            a64_off_invalidate_reg(s, d);
+    }
+}
+
+int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                         const uint32_t *pinned_offs, size_t npinned,
+                         uint32_t *out_remap) {
+    if (!a || fn_end <= fn_start || ((fn_end - fn_start) & 3u) != 0) {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+        return 0;
+    }
+    size_t nwords = (fn_end - fn_start) / 4u;
+    if (nwords == 0) {
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+        return 0;
+    }
+
+    uint32_t *words = xmalloc(nwords * sizeof(uint32_t));
+    for (size_t i = 0; i < nwords; i++)
+        words[i] = read_word_at(a, fn_start + (uint32_t)(i * 4u));
+
+    uint8_t *pinned = xmalloc(nwords);
+    uint8_t *leader = xmalloc(nwords);
+    uint8_t *deleted = xmalloc(nwords);
+    memset(deleted, 0, nwords);
+    a64_mark_pinned_and_leaders(a, fn_start, fn_end, words, nwords,
+                                pinned_offs, npinned, pinned, leader);
+
+    /* Partition into basic blocks. */
+    size_t nb = 0;
+    for (size_t i = 0; i < nwords; i++) {
+        if (leader[i]) nb++;
+    }
+    size_t *bb_start = xmalloc(nb * sizeof(size_t));
+    size_t *bb_end   = xmalloc(nb * sizeof(size_t));
+    int    *word_bb  = xmalloc(nwords * sizeof(int));
+    {
+        size_t b = 0;
+        for (size_t i = 0; i < nwords; i++) {
+            if (leader[i]) {
+                if (b > 0) bb_end[b - 1] = i;
+                bb_start[b] = i;
+                b++;
+            }
+            word_bb[i] = (int)(b - 1);
+        }
+        if (nb > 0) bb_end[nb - 1] = nwords;
+    }
+
+    /* Map each word index to its branch fixup target label (or -1). */
+    int *fix_lbl = xmalloc(nwords * sizeof(int));
+    for (size_t i = 0; i < nwords; i++) fix_lbl[i] = -1;
+    for (size_t fi = 0; fi < a->nfixups; fi++) {
+        uint32_t at = a->fixups[fi].at;
+        if (at >= fn_start && at < fn_end && ((at - fn_start) & 3u) == 0 &&
+            a->fixups[fi].kind != A64_FIX_ADRP &&
+            a->fixups[fi].kind != A64_FIX_ADRP_ADD) {
+            fix_lbl[(at - fn_start) / 4u] = a->fixups[fi].label;
+        }
+    }
+
+    /* Build BB successor table (up to 2 successors per block). */
+    int (*succ)[2] = xmalloc(nb * sizeof(*succ));
+    uint8_t *nsucc = xmalloc(nb);
+    uint8_t *exit_kind = xmalloc(nb); /* 0=normal, 1=ret, 2=unknown/ind */
+    for (size_t b = 0; b < nb; b++) {
+        nsucc[b] = 0;
+        exit_kind[b] = 0;
+        size_t last = bb_end[b] - 1;
+        uint32_t lw = words[last];
+        A64InsnInfo inf = a64_decode_info(lw);
+        if (inf.is_ret) {
+            exit_kind[b] = 1;
+            continue;
+        }
+        if (inf.is_ind_br) {
+            exit_kind[b] = 2;
+            continue;
+        }
+        if (inf.is_branch) {
+            int L = fix_lbl[last];
+            if (L >= 0 && (size_t)L < a->nlabels &&
+                a->labels[L].bound &&
+                a->labels[L].pos >= fn_start && a->labels[L].pos < fn_end &&
+                ((a->labels[L].pos - fn_start) & 3u) == 0) {
+                int tb = word_bb[(a->labels[L].pos - fn_start) / 4u];
+                succ[b][nsucc[b]++] = tb;
+            } else {
+                exit_kind[b] = 2;
+            }
+            if (!inf.is_uncond_branch) {
+                if (b + 1 < nb) succ[b][nsucc[b]++] = (int)(b + 1);
+                else exit_kind[b] = 2;
+            }
+        } else {
+            if (b + 1 < nb) succ[b][nsucc[b]++] = (int)(b + 1);
+            else exit_kind[b] = 2;
+        }
+    }
+
+    A64OffState *in_st  = xmalloc(nb * sizeof(A64OffState));
+    A64OffState *out_st = xmalloc(nb * sizeof(A64OffState));
+    uint32_t *live_in_gp   = xmalloc(nb * sizeof(uint32_t));
+    uint32_t *live_out_gp  = xmalloc(nb * sizeof(uint32_t));
+    uint8_t  *live_in_nzcv = xmalloc(nb);
+    uint8_t  *live_out_nzcv = xmalloc(nb);
+
+    int changes = 0;
+    size_t ndel = 0;
+
+    for (int iter = 0; iter < 2; iter++) {
+        int iter_changes = 0;
+
+        /* 1. Forward available (reg = base + off) dataflow across CFG. */
+        for (size_t b = 0; b < nb; b++) {
+            a64_off_state_top(&in_st[b]);
+            a64_off_state_top(&out_st[b]);
+        }
+        a64_off_state_bottom(&in_st[0]);
+
+        for (int round = 0; round < 32; round++) {
+            int df_ch = 0;
+            for (size_t b = 0; b < nb; b++) {
+                if (in_st[b].r[0].state == 0) continue; /* unreachable so far */
+                A64OffState cur = in_st[b];
+                for (size_t i = bb_start[b]; i < bb_end[b]; i++) {
+                    if (deleted[i]) continue;
+                    a64_off_transfer_insn(&cur, words[i], pinned[i]);
+                }
+                if (memcmp(&out_st[b], &cur, sizeof(A64OffState)) != 0) {
+                    out_st[b] = cur;
+                    df_ch = 1;
+                }
+                for (int s = 0; s < nsucc[b]; s++) {
+                    int sb = succ[b][s];
+                    if (a64_off_state_meet(&in_st[sb], &out_st[b]))
+                        df_ch = 1;
+                }
+            }
+            if (!df_ch) break;
+        }
+
+        /* 2. Rewrite foldable memory operands using converged available offsets. */
+        for (size_t b = 0; b < nb; b++) {
+            A64OffState cur = in_st[b];
+            if (cur.r[0].state == 0) a64_off_state_bottom(&cur);
+            for (size_t i = bb_start[b]; i < bb_end[b]; i++) {
+                if (deleted[i]) continue;
+                A64FoldMem fm;
+                if (!pinned[i] && a64_parse_fold_mem(words[i], &fm) &&
+                    fm.rn < 31 && cur.r[fm.rn].state == 1) {
+                    int64_t ndisp = 0;
+                    uint32_t nw = 0;
+                    if (a64_add_i64_ok(fm.disp, cur.r[fm.rn].off, &ndisp) &&
+                        a64_rewrite_fold_mem(words[i], &fm, cur.r[fm.rn].base,
+                                             ndisp, &nw)) {
+                        words[i] = nw;
+                        changes++;
+                        iter_changes++;
+                    }
+                }
+                a64_off_transfer_insn(&cur, words[i], pinned[i]);
+            }
+        }
+
+        /* 3. Compute exact backward GP + NZCV liveness across CFG. */
+        memset(live_in_gp, 0, nb * sizeof(uint32_t));
+        memset(live_out_gp, 0, nb * sizeof(uint32_t));
+        memset(live_in_nzcv, 0, nb);
+        memset(live_out_nzcv, 0, nb);
+
+        for (int round = 0; round < 32; round++) {
+            int lv_ch = 0;
+            for (size_t bi = nb; bi > 0; bi--) {
+                size_t b = bi - 1;
+                uint32_t ogp = 0;
+                uint8_t onz = 0;
+                if (exit_kind[b] == 1) {
+                    /* RET: x0..x7 (return regs), x19..x30, SP live-out; NZCV dead. */
+                    ogp = 0xFFF800FFu;
+                    onz = 0;
+                } else if (exit_kind[b] == 2) {
+                    ogp = 0xFFFFFFFFu;
+                    onz = 1;
+                }
+                for (int s = 0; s < nsucc[b]; s++) {
+                    int sb = succ[b][s];
+                    ogp |= live_in_gp[sb];
+                    onz |= live_in_nzcv[sb];
+                }
+                live_out_gp[b] = ogp;
+                live_out_nzcv[b] = onz;
+
+                uint32_t gp = ogp;
+                uint8_t nz = onz;
+                for (size_t ii = bb_end[b]; ii > bb_start[b]; ii--) {
+                    size_t i = ii - 1;
+                    if (deleted[i]) continue;
+                    uint32_t w = words[i];
+                    A64InsnInfo inf = a64_decode_info(w);
+                    gp = (gp & ~inf.def_gp) | inf.use_gp;
+                    int is_call = ((w & 0xFC000000u) == 0x94000000u ||
+                                   (w & 0xFFFFFC1Fu) == 0xD63F0000u);
+                    if (is_call) {
+                        nz = 0; /* calls clobber NZCV and do not read it */
+                    } else if (inf.is_barrier) {
+                        nz = 1;
+                    } else {
+                        if (a64_insn_writes_nzcv(w)) nz = 0;
+                        if (a64_insn_reads_nzcv(w, NULL, NULL)) nz = 1;
+                    }
+                }
+                if (gp != live_in_gp[b] || nz != live_in_nzcv[b]) {
+                    live_in_gp[b] = gp;
+                    live_in_nzcv[b] = nz;
+                    lv_ch = 1;
+                }
+            }
+            if (!lv_ch) break;
+        }
+
+        /* 4. Handle intra-BB in-place (rd == rn) ADD/SUB when all uses before
+         *    redef/death are foldable mem ops and the def itself becomes dead. */
+        for (size_t b = 0; b < nb; b++) {
+            for (size_t i = bb_start[b]; i < bb_end[b]; i++) {
+                if (deleted[i] || pinned[i]) continue;
+                int rd = 0, rn = 0, sf = 0;
+                int64_t imm = 0;
+                if (!a64_parse_fold_add_sub(words[i], &rd, &rn, &imm, &sf))
+                    continue;
+                if (rd != rn) continue;
+
+                /* Check NZCV liveness right after instruction i if sf==1. */
+                if (sf) {
+                    int nz_live = -1;
+                    for (size_t k = i + 1; k < bb_end[b]; k++) {
+                        if (deleted[k]) continue;
+                        uint32_t wk = words[k];
+                        A64InsnInfo ik = a64_decode_info(wk);
+                        int is_call = ((wk & 0xFC000000u) == 0x94000000u ||
+                                       (wk & 0xFFFFFC1Fu) == 0xD63F0000u);
+                        if (is_call) { nz_live = 0; break; }
+                        if (ik.is_barrier) { nz_live = 1; break; }
+                        if (a64_insn_reads_nzcv(wk, NULL, NULL)) { nz_live = 1; break; }
+                        if (a64_insn_writes_nzcv(wk)) { nz_live = 0; break; }
+                    }
+                    if (nz_live < 0) nz_live = live_out_nzcv[b];
+                    if (nz_live) continue;
+                }
+
+                uint32_t rbit = 1u << (unsigned)rd;
+                size_t fold_idx[32];
+                uint32_t fold_w[32];
+                int nfold = 0;
+                int ok = 1;
+                int dead = 0;
+
+                for (size_t j = i + 1; j < bb_end[b]; j++) {
+                    if (deleted[j]) continue;
+                    uint32_t wj = words[j];
+                    A64InsnInfo ij = a64_decode_info(wj);
+                    int uses_r = (ij.use_gp & rbit) != 0;
+                    int defs_r = (ij.def_gp & rbit) != 0;
+                    if (uses_r) {
+                        A64FoldMem fm;
+                        int64_t ndisp = 0;
+                        uint32_t nw = 0;
+                        if (pinned[j] || nfold >= 32 ||
+                            !a64_parse_fold_mem(wj, &fm) ||
+                            fm.rn != rd ||
+                            (fm.nonbase_use & rbit) != 0 ||
+                            !a64_add_i64_ok(fm.disp, imm, &ndisp) ||
+                            !a64_rewrite_fold_mem(wj, &fm, rd, ndisp, &nw)) {
+                            ok = 0;
+                            break;
+                        }
+                        fold_idx[nfold] = j;
+                        fold_w[nfold] = nw;
+                        nfold++;
+                    }
+                    if (defs_r) {
+                        dead = 1;
+                        break;
+                    }
+                    if (ij.is_barrier) { ok = 0; break; }
+                }
+                if (!dead) {
+                    if ((live_out_gp[b] & rbit) != 0) ok = 0;
+                    else dead = 1;
+                }
+                if (ok && dead && nfold > 0) {
+                    for (int k = 0; k < nfold; k++)
+                        words[fold_idx[k]] = fold_w[k];
+                    deleted[i] = 1;
+                    ndel++;
+                    changes += nfold + 1;
+                    iter_changes += nfold + 1;
+                }
+            }
+        }
+
+        /* 5. Eliminate dead ADD/SUB/ADDS/SUBS offset defs using backward liveness. */
+        for (size_t b = 0; b < nb; b++) {
+            uint32_t gp = live_out_gp[b];
+            uint8_t nz = live_out_nzcv[b];
+            for (size_t ii = bb_end[b]; ii > bb_start[b]; ii--) {
+                size_t i = ii - 1;
+                if (deleted[i]) continue;
+                uint32_t w = words[i];
+                int rd = 0, rn = 0, sf = 0;
+                int64_t imm = 0;
+                if (!pinned[i] &&
+                    a64_parse_fold_add_sub(w, &rd, &rn, &imm, &sf)) {
+                    if ((gp & (1u << (unsigned)rd)) == 0 && (!sf || !nz)) {
+                        deleted[i] = 1;
+                        ndel++;
+                        changes++;
+                        iter_changes++;
+                        continue;
+                    }
+                }
+                A64InsnInfo inf = a64_decode_info(w);
+                gp = (gp & ~inf.def_gp) | inf.use_gp;
+                int is_call = ((w & 0xFC000000u) == 0x94000000u ||
+                               (w & 0xFFFFFC1Fu) == 0xD63F0000u);
+                if (is_call) {
+                    nz = 0;
+                } else if (inf.is_barrier) {
+                    nz = 1;
+                } else {
+                    if (a64_insn_writes_nzcv(w)) nz = 0;
+                    if (a64_insn_reads_nzcv(w, NULL, NULL)) nz = 1;
+                }
+            }
+        }
+
+        if (iter_changes == 0) break;
+    }
+
+    if (ndel > 0) {
+        a64_compact_words(a, fn_start, fn_end, words, deleted, nwords,
+                          out_remap);
+    } else {
+        if (changes > 0) {
+            for (size_t i = 0; i < nwords; i++)
+                write_word_at(a, fn_start + (uint32_t)(i * 4u), words[i]);
+        }
+        a64_init_identity_remap(fn_start, fn_end, out_remap);
+    }
+
+    free(live_out_nzcv);
+    free(live_in_nzcv);
+    free(live_out_gp);
+    free(live_in_gp);
+    free(out_st);
+    free(in_st);
+    free(exit_kind);
+    free(nsucc);
+    free(succ);
+    free(fix_lbl);
+    free(word_bb);
+    free(bb_end);
+    free(bb_start);
+    free(deleted);
+    free(leader);
+    free(pinned);
+    free(words);
+    return changes;
+}

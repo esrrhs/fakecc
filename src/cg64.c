@@ -7428,6 +7428,8 @@ static void emit_function(C64 *c, int fi) {
         A64_RUN_POST_PASS(a64_combine_stack_adjustments);
     if (codegen_auto_inc_dec_enabled())
         A64_RUN_POST_PASS(a64_auto_inc_dec);
+    if (opt_fold_mem_offsets_enabled())
+        A64_RUN_POST_PASS(a64_fold_mem_offsets);
     #undef A64_RUN_POST_PASS
 
     if (dbg_func_idx >= 0) {

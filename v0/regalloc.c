@@ -1074,6 +1074,10 @@ void opt_set_dse(int mode);
 int opt_dse_enabled(void);
 void opt_set_if_conversion2(int mode);
 int opt_if_conversion2_enabled(void);
+void opt_set_fold_mem_offsets(int mode);
+int opt_fold_mem_offsets_enabled(void);
+void opt_set_split_wide_types(int mode);
+int opt_split_wide_types_enabled(void);
 int ipa_profile_is_cold(const char *name);
 int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
@@ -1923,14 +1927,21 @@ static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
         if (ptr < 0 || ptr >= fn->next_value_id || def[ptr] < 0) return n;
         int prev_def = def[ptr];
         const IRInst *pd = &fn->insts.data[prev_def];
-        if (pd->op != IR_ADD) break;
-        if (def_op_is(fn, def, pd->b, IR_CONST)
-            && !def_op_is(fn, def, pd->a, IR_CONST)) {
+        if (pd->op == IR_ADD) {
+            if (def_op_is(fn, def, pd->b, IR_CONST)
+                && !def_op_is(fn, def, pd->a, IR_CONST)) {
+                ptr = pd->a;
+                peeled_const = 1;
+            } else if (def_op_is(fn, def, pd->a, IR_CONST)
+                       && !def_op_is(fn, def, pd->b, IR_CONST)) {
+                ptr = pd->b;
+                peeled_const = 1;
+            } else
+                break;
+        } else if (pd->op == IR_SUB && !pd->is_float
+                   && def_op_is(fn, def, pd->b, IR_CONST)
+                   && !def_op_is(fn, def, pd->a, IR_CONST)) {
             ptr = pd->a;
-            peeled_const = 1;
-        } else if (def_op_is(fn, def, pd->a, IR_CONST)
-                   && !def_op_is(fn, def, pd->b, IR_CONST)) {
-            ptr = pd->b;
             peeled_const = 1;
         } else
             break;

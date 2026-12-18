@@ -274,6 +274,16 @@ int a64_cprop_registers(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                         const uint32_t *pinned_offs, size_t npinned,
                         uint32_t *out_remap);
 
+/* Post-emission GCC -ffold-mem-offsets pass on one function's A64 word range.
+ * Folds constant ADD/SUB/ADDS/SUBS address offset chains into single-register
+ * unsigned-imm LDR/STR, unscaled signed-imm9 LDUR/STUR, and pair LDP/STP
+ * displacements within basic blocks and across dominating CFG paths, and
+ * eliminates dead offset-computation instructions when GP and NZCV liveness
+ * permit.  Returns the number of rewrites + deletions. */
+int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                         const uint32_t *pinned_offs, size_t npinned,
+                         uint32_t *out_remap);
+
 /* Post-emission GCC -fcombine-stack-adjustments pass on one function's A64
  * word range.  Combines adjacent/non-interfering ADD/SUB SP, SP, #imm inside
  * a basic block, eliminates zero-net adjustments, and safely shifts unsigned

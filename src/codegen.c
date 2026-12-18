@@ -640,6 +640,18 @@ int opt_if_conversion2_enabled(void) {
     return g_codegen_o1_mode;
 }
 
+static int g_opt_fold_mem_offsets_override = -1;
+
+void opt_set_fold_mem_offsets(int mode) {
+    g_opt_fold_mem_offsets_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_fold_mem_offsets_enabled(void) {
+    if (g_opt_fold_mem_offsets_override >= 0)
+        return g_opt_fold_mem_offsets_override;
+    return g_codegen_o1_mode;
+}
+
 
 static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra);
 
@@ -7266,6 +7278,750 @@ static void x64_post_if_conversion2(
     free(lbl_refs);
 }
 
+/* ================================================================== */
+/* x86-64 post-RA -ffold-mem-offsets                                  */
+/* ================================================================== */
+enum {
+    X64_FMO_OTHER = 0,
+    X64_FMO_OFF,    /* lea r64, [base+disp] | add/sub r64, imm */
+    X64_FMO_MEM,    /* foldable [base+disp] load/store */
+};
+
+typedef struct {
+    size_t   off;
+    size_t   len;
+    uint8_t  kind;
+    uint8_t  sets_flags;
+    uint8_t  reads_flags;
+    uint8_t  ends_bb;
+    uint8_t  is_ret;
+    uint8_t  is_mov64;
+    uint8_t  is_load;
+    uint8_t  is_xmm;
+    uint8_t  legacy_pfx;
+    uint8_t  has_rex;
+    uint8_t  rex;
+    uint8_t  op_len;
+    uint8_t  op_bytes[2];
+    int8_t   dst;       /* OFF/mov64: dest reg; MEM: reg operand */
+    int8_t   base;      /* OFF/mov64: src/base reg; MEM: base reg */
+    int64_t  imm;       /* OFF: signed offset; MEM: signed disp */
+    uint16_t use_gp;
+    uint16_t def_gp;
+} X64FmoInsn;
+
+static int x64_fmo_read_i32(const uint8_t *p) {
+    uint32_t u = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                 ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return (int32_t)u;
+}
+
+/* Decode one x86-64 instruction for -ffold-mem-offsets.
+ * Returns 1 if decoded with exact length and GP/EFLAGS semantics, 0 otherwise. */
+static int x64_fmo_decode(const uint8_t *p, size_t max_len, X64FmoInsn *out) {
+    if (max_len == 0) return 0;
+    memset(out, 0, sizeof *out);
+    out->dst = -1;
+    out->base = -1;
+
+    size_t i = 0;
+    uint8_t lpfx = 0;
+    if (p[i] == 0x66 || p[i] == 0xF2 || p[i] == 0xF3) {
+        lpfx = p[i++];
+        if (i >= max_len) return 0;
+    }
+
+    uint8_t rex = 0;
+    int has_rex = 0;
+    if ((p[i] & 0xF0) == 0x40) {
+        rex = p[i++];
+        has_rex = 1;
+        if (i >= max_len) return 0;
+    }
+    int rex_w = (rex >> 3) & 1;
+    int rex_r = (rex >> 2) & 1;
+    int rex_x = (rex >> 1) & 1;
+    int rex_b = rex & 1;
+
+    uint8_t op = p[i++];
+
+    /* NOP */
+    if (!has_rex && op == 0x90 && (lpfx == 0 || lpfx == 0x66)) {
+        out->kind = X64_FMO_OTHER;
+        out->len = i;
+        return 1;
+    }
+    /* RET */
+    if (!lpfx && !has_rex && op == 0xC3) {
+        out->kind = X64_FMO_OTHER;
+        out->is_ret = 1;
+        out->ends_bb = 1;
+        out->len = i;
+        return 1;
+    }
+    /* Short/near unconditional JMP */
+    if (!lpfx && !has_rex && op == 0xEB && i + 1 <= max_len) {
+        out->kind = X64_FMO_OTHER;
+        out->ends_bb = 1;
+        out->len = i + 1;
+        return 1;
+    }
+    if (!lpfx && !has_rex && op == 0xE9 && i + 4 <= max_len) {
+        out->kind = X64_FMO_OTHER;
+        out->ends_bb = 1;
+        out->len = i + 4;
+        return 1;
+    }
+    /* Short conditional Jcc */
+    if (!lpfx && !has_rex && (op & 0xF0) == 0x70 && i + 1 <= max_len) {
+        out->kind = X64_FMO_OTHER;
+        out->reads_flags = 1;
+        out->ends_bb = 1;
+        out->len = i + 1;
+        return 1;
+    }
+    /* ADD/SUB RAX, imm32 (REX.W 05/2D imm32) */
+    if (!lpfx && has_rex && rex_w && !rex_r && !rex_x && !rex_b &&
+        (op == 0x05 || op == 0x2D) && i + 4 <= max_len) {
+        int32_t imm32 = x64_fmo_read_i32(p + i);
+        out->kind = X64_FMO_OFF;
+        out->dst = REG_RAX;
+        out->base = REG_RAX;
+        out->imm = (op == 0x05) ? (int64_t)imm32 : -(int64_t)imm32;
+        out->sets_flags = 1;
+        out->use_gp = (uint16_t)(1u << REG_RAX);
+        out->def_gp = (uint16_t)(1u << REG_RAX);
+        out->len = i + 4;
+        return 1;
+    }
+    /* MOV r32, imm32 / MOV r64, imm64 (B8+rd) */
+    if (!lpfx && !rex_r && !rex_x && (op & 0xF8) == 0xB8) {
+        int rd = (op & 7) | (rex_b << 3);
+        size_t imm_len = rex_w ? 8u : 4u;
+        if (i + imm_len <= max_len) {
+            out->kind = X64_FMO_OTHER;
+            out->def_gp = (uint16_t)(1u << rd);
+            out->len = i + imm_len;
+            return 1;
+        }
+        return 0;
+    }
+    /* MOV r/m, imm32 (C7 /0 mod=3) */
+    if (!lpfx && !rex_r && !rex_x && op == 0xC7 && i + 5 <= max_len) {
+        uint8_t modrm = p[i];
+        if ((modrm & 0xF8) == 0xC0) {
+            int rm = (modrm & 7) | (rex_b << 3);
+            out->kind = X64_FMO_OTHER;
+            out->def_gp = (uint16_t)(1u << rm);
+            out->len = i + 5;
+            return 1;
+        }
+        return 0;
+    }
+    /* ALU r64/r32, imm8/imm32 (83 / 81 mod=3) */
+    if (!lpfx && !rex_r && !rex_x && (op == 0x83 || op == 0x81) && i < max_len) {
+        uint8_t modrm = p[i];
+        if ((modrm >> 6) == 3) {
+            int subop = (modrm >> 3) & 7;
+            int rm = (modrm & 7) | (rex_b << 3);
+            size_t ilen = (op == 0x83) ? 1u : 4u;
+            if (i + 1 + ilen <= max_len &&
+                (subop == 0 || subop == 1 || subop == 4 || subop == 5 ||
+                 subop == 6 || subop == 7)) {
+                int64_t imm = (op == 0x83) ? (int64_t)(int8_t)p[i + 1]
+                                           : (int64_t)x64_fmo_read_i32(p + i + 1);
+                if (rex_w && rm != REG_RSP && (subop == 0 || subop == 5)) {
+                    out->kind = X64_FMO_OFF;
+                    out->dst = (int8_t)rm;
+                    out->base = (int8_t)rm;
+                    out->imm = (subop == 0) ? imm : -imm;
+                } else {
+                    out->kind = X64_FMO_OTHER;
+                }
+                out->sets_flags = 1;
+                out->use_gp = (uint16_t)(1u << rm);
+                out->def_gp = (subop == 7) ? 0u : (uint16_t)(1u << rm);
+                out->len = i + 1 + ilen;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    /* Two-byte 0F opcodes */
+    if (op == 0x0F) {
+        if (i >= max_len) return 0;
+        uint8_t op2 = p[i++];
+        /* Near Jcc rel32 */
+        if (!lpfx && !has_rex && (op2 & 0xF0) == 0x80 && i + 4 <= max_len) {
+            out->kind = X64_FMO_OTHER;
+            out->reads_flags = 1;
+            out->ends_bb = 1;
+            out->len = i + 4;
+            return 1;
+        }
+        /* SETcc r8 (mod=3) */
+        if (!lpfx && !rex_r && !rex_x && (op2 & 0xF0) == 0x90 && i < max_len) {
+            uint8_t modrm = p[i];
+            if ((modrm >> 6) == 3) {
+                int rm = (modrm & 7) | (rex_b << 3);
+                if (!has_rex && rm >= 4) return 0;
+                out->kind = X64_FMO_OTHER;
+                out->reads_flags = 1;
+                out->use_gp = (uint16_t)(1u << rm);
+                out->def_gp = (uint16_t)(1u << rm);
+                out->len = i + 1;
+                return 1;
+            }
+            return 0;
+        }
+        /* CMOVcc r, r (mod=3) */
+        if (!lpfx && !rex_x && (op2 & 0xF0) == 0x40 && i < max_len) {
+            uint8_t modrm = p[i];
+            if ((modrm >> 6) == 3) {
+                int reg = ((modrm >> 3) & 7) | (rex_r << 3);
+                int rm  = (modrm & 7) | (rex_b << 3);
+                out->kind = X64_FMO_OTHER;
+                out->reads_flags = 1;
+                out->use_gp = (uint16_t)((1u << reg) | (1u << rm));
+                out->def_gp = (uint16_t)(1u << reg);
+                out->len = i + 1;
+                return 1;
+            }
+            return 0;
+        }
+        /* MOVZX (0F B6/B7), MOVSX (0F BE/BF), MOVSS/MOVSD (F3/F2 0F 10/11) */
+        int is_zx_sx = (!lpfx && (op2 == 0xB6 || op2 == 0xB7 ||
+                                  op2 == 0xBE || op2 == 0xBF));
+        int is_fp_ls = ((lpfx == 0xF2 || lpfx == 0xF3) &&
+                        (op2 == 0x10 || op2 == 0x11));
+        if ((is_zx_sx || is_fp_ls) && !rex_x && i < max_len) {
+            uint8_t modrm = p[i++];
+            int mod = modrm >> 6;
+            int reg = ((modrm >> 3) & 7) | (rex_r << 3);
+            int rm  = (modrm & 7) | (rex_b << 3);
+            if (mod == 3) {
+                out->kind = X64_FMO_OTHER;
+                if (is_zx_sx) {
+                    if (!has_rex && (op2 == 0xB6 || op2 == 0xBE) && rm >= 4)
+                        return 0;
+                    out->use_gp = (uint16_t)(1u << rm);
+                    out->def_gp = (uint16_t)(1u << reg);
+                }
+                out->len = i;
+                return 1;
+            }
+            if ((rm & 7) == 4) {
+                if (i >= max_len || p[i] != 0x24) return 0;
+                i++;
+            }
+            if (mod == 0 && (rm & 7) == 5) return 0; /* RIP-relative */
+            int32_t disp = 0;
+            if (mod == 1) {
+                if (i + 1 > max_len) return 0;
+                disp = (int8_t)p[i++];
+            } else if (mod == 2) {
+                if (i + 4 > max_len) return 0;
+                disp = x64_fmo_read_i32(p + i);
+                i += 4;
+            }
+            int is_load = is_zx_sx ? 1 : (op2 == 0x10);
+            out->kind = X64_FMO_MEM;
+            out->is_load = (uint8_t)is_load;
+            out->is_xmm = (uint8_t)is_fp_ls;
+            out->legacy_pfx = lpfx;
+            out->has_rex = (uint8_t)has_rex;
+            out->rex = rex;
+            out->op_len = 2;
+            out->op_bytes[0] = 0x0F;
+            out->op_bytes[1] = op2;
+            out->dst = (int8_t)reg;
+            out->base = (int8_t)rm;
+            out->imm = (int64_t)disp;
+            out->use_gp = (uint16_t)(1u << rm);
+            out->def_gp = (is_load && !is_fp_ls) ? (uint16_t)(1u << reg) : 0u;
+            out->len = i;
+            return 1;
+        }
+        return 0;
+    }
+
+    /* LEA r64, [base + disp] (REX.W 8D, no index) */
+    if (!lpfx && has_rex && rex_w && !rex_x && op == 0x8D && i < max_len) {
+        uint8_t modrm = p[i++];
+        int mod = modrm >> 6;
+        int reg = ((modrm >> 3) & 7) | (rex_r << 3);
+        int rm  = (modrm & 7) | (rex_b << 3);
+        if (mod == 3) return 0;
+        if ((rm & 7) == 4) {
+            if (i >= max_len || p[i] != 0x24) return 0;
+            i++;
+        }
+        if (mod == 0 && (rm & 7) == 5) return 0;
+        int32_t disp = 0;
+        if (mod == 1) {
+            if (i + 1 > max_len) return 0;
+            disp = (int8_t)p[i++];
+        } else if (mod == 2) {
+            if (i + 4 > max_len) return 0;
+            disp = x64_fmo_read_i32(p + i);
+            i += 4;
+        }
+        out->kind = (reg == REG_RSP) ? X64_FMO_OTHER : X64_FMO_OFF;
+        out->dst = (int8_t)reg;
+        out->base = (int8_t)rm;
+        out->imm = (int64_t)disp;
+        out->use_gp = (uint16_t)(1u << rm);
+        out->def_gp = (uint16_t)(1u << reg);
+        out->len = i;
+        return 1;
+    }
+
+    /* MOV (88/89/8A/8B) and MOVSXD (REX.W 63) */
+    int is_mov_mem = 0;
+    int is_load = 0;
+    if (!rex_x && i < max_len) {
+        if ((lpfx == 0 || lpfx == 0x66) && (op == 0x89 || op == 0x8B)) {
+            is_mov_mem = 1;
+            is_load = (op == 0x8B);
+        } else if (lpfx == 0 && (op == 0x88 || op == 0x8A)) {
+            is_mov_mem = 1;
+            is_load = (op == 0x8A);
+        } else if (lpfx == 0 && has_rex && rex_w && op == 0x63) {
+            is_mov_mem = 1;
+            is_load = 1;
+        }
+    }
+    if (is_mov_mem) {
+        uint8_t modrm = p[i++];
+        int mod = modrm >> 6;
+        int reg = ((modrm >> 3) & 7) | (rex_r << 3);
+        int rm  = (modrm & 7) | (rex_b << 3);
+        if (mod == 3) {
+            if ((op == 0x88 || op == 0x8A) && !has_rex && (reg >= 4 || rm >= 4))
+                return 0;
+            int dreg = is_load ? reg : rm;
+            int sreg = is_load ? rm : reg;
+            out->kind = X64_FMO_OTHER;
+            if (!lpfx && has_rex && rex_w && (op == 0x89 || op == 0x8B)) {
+                out->is_mov64 = 1;
+                out->dst = (int8_t)dreg;
+                out->base = (int8_t)sreg;
+            }
+            out->use_gp = (uint16_t)(1u << sreg);
+            out->def_gp = (uint16_t)(1u << dreg);
+            out->len = i;
+            return 1;
+        }
+        if ((op == 0x88 || op == 0x8A) && !has_rex && reg >= 4) return 0;
+        if ((rm & 7) == 4) {
+            if (i >= max_len || p[i] != 0x24) return 0;
+            i++;
+        }
+        if (mod == 0 && (rm & 7) == 5) return 0;
+        int32_t disp = 0;
+        if (mod == 1) {
+            if (i + 1 > max_len) return 0;
+            disp = (int8_t)p[i++];
+        } else if (mod == 2) {
+            if (i + 4 > max_len) return 0;
+            disp = x64_fmo_read_i32(p + i);
+            i += 4;
+        }
+        out->kind = X64_FMO_MEM;
+        out->is_load = (uint8_t)is_load;
+        out->is_xmm = 0;
+        out->legacy_pfx = lpfx;
+        out->has_rex = (uint8_t)has_rex;
+        out->rex = rex;
+        out->op_len = 1;
+        out->op_bytes[0] = op;
+        out->dst = (int8_t)reg;
+        out->base = (int8_t)rm;
+        out->imm = (int64_t)disp;
+        out->use_gp = (uint16_t)((1u << rm) | (is_load ? 0u : (1u << reg)));
+        out->def_gp = is_load ? (uint16_t)(1u << reg) : 0u;
+        out->len = i;
+        return 1;
+    }
+
+    /* Register-register ALU / CMP / TEST (mod=3) */
+    if (!lpfx && !rex_x && i < max_len &&
+        (op == 0x01 || op == 0x03 || op == 0x09 || op == 0x0B ||
+         op == 0x21 || op == 0x23 || op == 0x29 || op == 0x2B ||
+         op == 0x31 || op == 0x33 || op == 0x39 || op == 0x3B ||
+         op == 0x85)) {
+        uint8_t modrm = p[i];
+        if ((modrm >> 6) == 3) {
+            int reg = ((modrm >> 3) & 7) | (rex_r << 3);
+            int rm  = (modrm & 7) | (rex_b << 3);
+            int is_cmp_test = (op == 0x39 || op == 0x3B || op == 0x85);
+            int dreg = (op & 2) ? reg : rm;
+            int is_zero_idiom = ((op == 0x31 || op == 0x33 ||
+                                  op == 0x29 || op == 0x2B) && reg == rm);
+            out->kind = X64_FMO_OTHER;
+            out->sets_flags = 1;
+            out->use_gp = is_zero_idiom ? 0u : (uint16_t)((1u << reg) | (1u << rm));
+            out->def_gp = is_cmp_test ? 0u : (uint16_t)(1u << dreg);
+            out->len = i + 1;
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static size_t x64_fmo_encode_mem(const X64FmoInsn *m, int new_base,
+                                 int32_t new_disp, uint8_t *out) {
+    size_t n = 0;
+    if (m->legacy_pfx) out[n++] = m->legacy_pfx;
+    uint8_t nrex = (uint8_t)((m->has_rex ? (m->rex & ~1u) : 0x40u) |
+                             ((new_base >= 8) ? 1u : 0u));
+    if (m->has_rex || new_base >= 8) out[n++] = nrex;
+    for (uint8_t k = 0; k < m->op_len; k++) out[n++] = m->op_bytes[k];
+
+    int mod;
+    if (new_disp == 0 && (new_base & 7) != 5) mod = 0;
+    else if (new_disp >= -128 && new_disp <= 127) mod = 1;
+    else mod = 2;
+
+    out[n++] = (uint8_t)((mod << 6) | ((m->dst & 7) << 3) | (new_base & 7));
+    if ((new_base & 7) == 4) out[n++] = 0x24; /* SIB: no index, base=RSP/R12 */
+    if (mod == 1) {
+        out[n++] = (uint8_t)(int8_t)new_disp;
+    } else if (mod == 2) {
+        uint32_t u = (uint32_t)new_disp;
+        out[n++] = (uint8_t)(u & 0xFFu);
+        out[n++] = (uint8_t)((u >> 8) & 0xFFu);
+        out[n++] = (uint8_t)((u >> 16) & 0xFFu);
+        out[n++] = (uint8_t)((u >> 24) & 0xFFu);
+    }
+    return n;
+}
+
+static int x64_size_cmp(const void *a, const void *b) {
+    size_t x = *(const size_t *)a, y = *(const size_t *)b;
+    return (x < y) ? -1 : (x > y) ? 1 : 0;
+}
+
+/* x86-64 post-RA -ffold-mem-offsets */
+static void x64_post_fold_mem_offsets(
+    EmitModule *out, size_t fn_start,
+    size_t *label_off, int nlabels,
+    size_t *align_pad_at, int *align_pad_len,
+    Patch **patches_io, size_t *num_patches_io,
+    CallPatch *call_patches, size_t num_call_patches,
+    FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t *prologue_end_pc,
+    size_t *after_push_rbp_pc, size_t *after_mov_rbp_pc,
+    size_t *after_sub_rsp_pc,
+    size_t reloc_base, size_t line_base,
+    int dbg_func_idx, int want_debug) {
+    size_t fn_end = out->text.len;
+    if (fn_end <= fn_start) return;
+    const uint8_t *d = (const uint8_t *)out->text.data;
+
+    /* Collect sorted basic-block boundary offsets inside [fn_start, fn_end]. */
+    size_t cap_b = 32 + (size_t)(nlabels > 0 ? nlabels : 0) +
+                   (*num_patches_io) + g_n_rel_locals;
+    size_t *bounds = xmalloc(cap_b * sizeof(size_t));
+    size_t nb = 0;
+    #define FMO_ADD_B(OFF) do { \
+        size_t _o = (OFF); \
+        if (_o >= fn_start && _o <= fn_end) { \
+            if (nb >= cap_b) { \
+                cap_b *= 2; \
+                bounds = xrealloc(bounds, cap_b * sizeof(size_t)); \
+            } \
+            bounds[nb++] = _o; \
+        } \
+    } while (0)
+    FMO_ADD_B(fn_start);
+    FMO_ADD_B(fn_end);
+    if (prologue_end_pc && *prologue_end_pc > fn_start) FMO_ADD_B(*prologue_end_pc);
+    if (label_off) {
+        for (int L = 0; L < nlabels; L++) {
+            if (label_off[L] != (size_t)-1) FMO_ADD_B(label_off[L]);
+        }
+    }
+    if (align_pad_at && align_pad_len) {
+        for (int L = 0; L < nlabels; L++) {
+            if (align_pad_len[L] > 0) {
+                FMO_ADD_B(align_pad_at[L]);
+                FMO_ADD_B(align_pad_at[L] + (size_t)align_pad_len[L]);
+            }
+        }
+    }
+    for (size_t i = 0; i < *num_patches_io; i++)
+        FMO_ADD_B((*patches_io)[i].after_off);
+    for (size_t i = 0; i < g_n_rel_locals; i++)
+        FMO_ADD_B(g_rel_locals[i].target_off);
+    #undef FMO_ADD_B
+
+    qsort(bounds, nb, sizeof(size_t), x64_size_cmp);
+    size_t ub = 0;
+    for (size_t i = 0; i < nb; i++) {
+        if (ub == 0 || bounds[i] != bounds[ub - 1]) bounds[ub++] = bounds[i];
+    }
+
+    X64CodeEdit *edits = NULL;
+    size_t nedits = 0, cap_edits = 0;
+
+    X64FmoInsn *insns = NULL;
+    size_t cap_insns = 0;
+    uint8_t *pinned = NULL;
+    uint8_t *deleted = NULL;
+    uint8_t *modified = NULL;
+    uint8_t (*mod_bytes)[16] = NULL;
+    uint8_t *mod_len = NULL;
+
+    for (size_t bi = 0; bi + 1 < ub; bi++) {
+        size_t bs = bounds[bi], be = bounds[bi + 1];
+        if (bs >= be) continue;
+
+        /* Decode as much of [bs, be) as x64_fmo_decode recognizes. */
+        size_t ni = 0;
+        size_t pos = bs;
+        int ended_with_ret = 0;
+        while (pos < be) {
+            if (ni >= cap_insns) {
+                cap_insns = cap_insns ? cap_insns * 2 : 64;
+                insns     = xrealloc(insns, cap_insns * sizeof(X64FmoInsn));
+                pinned    = xrealloc(pinned, cap_insns);
+                deleted   = xrealloc(deleted, cap_insns);
+                modified  = xrealloc(modified, cap_insns);
+                mod_bytes = xrealloc(mod_bytes, cap_insns * sizeof(*mod_bytes));
+                mod_len   = xrealloc(mod_len, cap_insns);
+            }
+            X64FmoInsn ins;
+            if (!x64_fmo_decode(d + pos, be - pos, &ins)) break;
+            ins.off = pos;
+            insns[ni] = ins;
+            pinned[ni] = (uint8_t)x64_span_is_pinned(
+                ins.off, ins.len, out, reloc_base,
+                call_patches, num_call_patches,
+                fnaddr_patches, num_fnaddr_patches,
+                align_pad_at, align_pad_len, nlabels,
+                after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                prologue_end_pc ? *prologue_end_pc : 0,
+                want_debug);
+            deleted[ni] = 0;
+            modified[ni] = 0;
+            mod_len[ni] = 0;
+            ni++;
+            pos += ins.len;
+            if (ins.is_ret) { ended_with_ret = 1; break; }
+            if (ins.ends_bb) break;
+        }
+        if (ni < 2) continue;
+
+        /* Conservative live-out at end of decoded window:
+         * if ended with RET, only RAX, RDX, RBX, RBP, RSP, R12..R15 live and
+         * EFLAGS dead; otherwise all GP regs and EFLAGS live. */
+        uint16_t live_out_gp = ended_with_ret
+            ? (uint16_t)((1u << REG_RAX) | (1u << REG_RDX) | (1u << REG_RBX) |
+                         (1u << REG_RBP) | (1u << REG_RSP) | (1u << REG_R12) |
+                         (1u << REG_R13) | (1u << REG_R14) | (1u << REG_R15))
+            : 0xFFFFu;
+        int live_out_flags = ended_with_ret ? 0 : 1;
+
+        /* 1. Forward pass: track dst = base + off (dst != base) and fold MEM. */
+        uint8_t valid[16];
+        int8_t  obase[16];
+        int64_t odisp[16];
+        memset(valid, 0, sizeof valid);
+        for (size_t i = 0; i < ni; i++) {
+            X64FmoInsn *in = &insns[i];
+            if (in->kind == X64_FMO_MEM && !pinned[i] &&
+                in->base >= 0 && in->base < 16 && valid[in->base]) {
+                int nb_reg = obase[in->base];
+                int64_t nd = in->imm + odisp[in->base];
+                if (nd >= INT32_MIN && nd <= INT32_MAX) {
+                    size_t nlen = x64_fmo_encode_mem(in, nb_reg, (int32_t)nd,
+                                                     mod_bytes[i]);
+                    if (nlen > 0 && nlen <= 16) {
+                        in->base = (int8_t)nb_reg;
+                        in->imm = nd;
+                        in->use_gp = (uint16_t)((1u << nb_reg) |
+                            ((!in->is_load && !in->is_xmm) ? (1u << in->dst) : 0u));
+                        modified[i] = 1;
+                        mod_len[i] = (uint8_t)nlen;
+                    }
+                }
+            }
+            /* Transfer state */
+            if (in->kind == X64_FMO_OFF && !pinned[i] && in->dst != in->base) {
+                int eb = in->base;
+                int64_t eo = in->imm;
+                if (valid[in->base]) {
+                    int64_t sum = odisp[in->base] + in->imm;
+                    if (sum >= INT32_MIN && sum <= INT32_MAX) {
+                        eb = obase[in->base];
+                        eo = sum;
+                    }
+                }
+                /* Invalidate anything depending on in->dst */
+                valid[in->dst] = 0;
+                for (int r = 0; r < 16; r++) {
+                    if (valid[r] && obase[r] == in->dst) valid[r] = 0;
+                }
+                if (eb != in->dst) {
+                    valid[in->dst] = 1;
+                    obase[in->dst] = (int8_t)eb;
+                    odisp[in->dst] = eo;
+                }
+            } else if (in->is_mov64 && !pinned[i] && in->dst != in->base) {
+                uint8_t sv = valid[in->base];
+                int8_t  sb = obase[in->base];
+                int64_t so = odisp[in->base];
+                valid[in->dst] = 0;
+                for (int r = 0; r < 16; r++) {
+                    if (valid[r] && obase[r] == in->dst) valid[r] = 0;
+                }
+                if (sv && sb != in->dst) {
+                    valid[in->dst] = 1;
+                    obase[in->dst] = sb;
+                    odisp[in->dst] = so;
+                }
+            } else {
+                for (int r = 0; r < 16; r++) {
+                    if (in->def_gp & (1u << r)) {
+                        valid[r] = 0;
+                        for (int k = 0; k < 16; k++) {
+                            if (valid[k] && obase[k] == r) valid[k] = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 2. In-place (dst == base) ADD/SUB/LEA folding when all uses before
+         *    redef/death are foldable MEM ops and def + flags are dead. */
+        for (size_t i = 0; i < ni; i++) {
+            X64FmoInsn *in = &insns[i];
+            if (deleted[i] || pinned[i] || in->kind != X64_FMO_OFF) continue;
+            if (in->dst != in->base) continue;
+            int r = in->dst;
+            uint16_t rbit = (uint16_t)(1u << r);
+
+            if (in->sets_flags) {
+                int fl = -1;
+                for (size_t k = i + 1; k < ni; k++) {
+                    if (deleted[k]) continue;
+                    if (insns[k].reads_flags) { fl = 1; break; }
+                    if (insns[k].sets_flags)  { fl = 0; break; }
+                }
+                if (fl < 0) fl = live_out_flags;
+                if (fl) continue;
+            }
+
+            size_t fidx[32];
+            int64_t fdisp[32];
+            int nf = 0;
+            int ok = 1, dead = 0;
+            for (size_t j = i + 1; j < ni; j++) {
+                if (deleted[j]) continue;
+                X64FmoInsn *ij = &insns[j];
+                int uses_r = (ij->use_gp & rbit) != 0;
+                int defs_r = (ij->def_gp & rbit) != 0;
+                if (uses_r) {
+                    int nonbase = (ij->kind == X64_FMO_MEM && !ij->is_load &&
+                                   !ij->is_xmm && ij->dst == r);
+                    int64_t nd = ij->imm + in->imm;
+                    if (pinned[j] || nf >= 32 || ij->kind != X64_FMO_MEM ||
+                        ij->base != r || nonbase ||
+                        nd < INT32_MIN || nd > INT32_MAX) {
+                        ok = 0;
+                        break;
+                    }
+                    fidx[nf] = j;
+                    fdisp[nf] = nd;
+                    nf++;
+                }
+                if (defs_r) { dead = 1; break; }
+            }
+            if (!dead) {
+                if (live_out_gp & rbit) ok = 0;
+                else dead = 1;
+            }
+            if (ok && dead && nf > 0) {
+                for (int k = 0; k < nf; k++) {
+                    size_t ji = fidx[k];
+                    size_t nlen = x64_fmo_encode_mem(&insns[ji], r,
+                                                     (int32_t)fdisp[k],
+                                                     mod_bytes[ji]);
+                    if (nlen > 0 && nlen <= 16) {
+                        insns[ji].imm = fdisp[k];
+                        modified[ji] = 1;
+                        mod_len[ji] = (uint8_t)nlen;
+                    }
+                }
+                deleted[i] = 1;
+            }
+        }
+
+        /* 3. Backward pass: delete dead X64_FMO_OFF instructions. */
+        uint16_t live_gp = live_out_gp;
+        int live_fl = live_out_flags;
+        for (size_t ii = ni; ii > 0; ii--) {
+            size_t i = ii - 1;
+            if (deleted[i]) continue;
+            X64FmoInsn *in = &insns[i];
+            if (!pinned[i] && in->kind == X64_FMO_OFF) {
+                if ((live_gp & (1u << in->dst)) == 0 &&
+                    (!in->sets_flags || !live_fl)) {
+                    deleted[i] = 1;
+                    continue;
+                }
+            }
+            live_gp = (uint16_t)((live_gp & ~in->def_gp) | in->use_gp);
+            if (in->sets_flags) live_fl = 0;
+            if (in->reads_flags) live_fl = 1;
+        }
+
+        /* 4. Emit X64CodeEdits for deleted and modified instructions. */
+        for (size_t i = 0; i < ni; i++) {
+            if (!deleted[i] && !modified[i]) continue;
+            if (nedits >= cap_edits) {
+                cap_edits = cap_edits ? cap_edits * 2 : 16;
+                edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit));
+            }
+            edits[nedits].old_off = insns[i].off;
+            edits[nedits].old_len = insns[i].len;
+            if (deleted[i]) {
+                edits[nedits].new_len = 0;
+            } else {
+                edits[nedits].new_len = mod_len[i];
+                memcpy(edits[nedits].new_bytes, mod_bytes[i], mod_len[i]);
+            }
+            nedits++;
+        }
+    }
+
+    if (nedits > 0) {
+        x64_apply_code_edits(out, fn_start, edits, nedits, NULL,
+                             label_off, nlabels, align_pad_at, align_pad_len,
+                             patches_io, num_patches_io,
+                             call_patches, num_call_patches,
+                             fnaddr_patches, num_fnaddr_patches,
+                             dbg_obs, num_dbg_obs,
+                             prologue_end_pc, after_push_rbp_pc,
+                             after_mov_rbp_pc, after_sub_rsp_pc,
+                             reloc_base, line_base, dbg_func_idx);
+    }
+
+    free(mod_len);
+    free(mod_bytes);
+    free(modified);
+    free(deleted);
+    free(pinned);
+    free(insns);
+    free(edits);
+    free(bounds);
+}
+
+
 
 /* Compute which callee-saved registers this function actually uses.
  * Sets used_bit for each of RBX / R12 / R13 / RSI / RDI / R14 / R15 (0 or 1). */
@@ -9207,6 +9963,20 @@ static int fold_ptr_off(const IRFunction *fn, const int *def, const int *alloca_
             }
         }
     }
+    if (d->op == IR_SUB && !d->is_float && opt_fold_mem_offsets_enabled()) {
+        int base_off = 0;
+        if (d->b >= 0 && d->b < fn->next_value_id && def[d->b] >= 0) {
+            const IRInst *imm = &fn->insts.data[def[d->b]];
+            if (imm->op == IR_CONST && !imm->is_float && imm->imm != INT64_MIN
+                && fold_ptr_off(fn, def, alloca_off, d->a, &base_off, depth + 1)) {
+                int64_t noff = (int64_t)base_off - imm->imm;
+                if (noff >= INT32_MIN && noff <= INT32_MAX) {
+                    *out_off = (int)noff;
+                    return 1;
+                }
+            }
+        }
+    }
     return 0;
 }
 
@@ -9784,6 +10554,18 @@ static int fold_gep(const IRFunction *fn, const int *def,
             return 0;
         }
         const IRInst *d = &fn->insts.data[cp];
+        if (d->op == IR_SUB && !d->is_float && opt_fold_mem_offsets_enabled()) {
+            int64_t sc_imm = 0;
+            if (ssa_const_imm(fn, def, d->b, &sc_imm) && sc_imm != INT64_MIN) {
+                int64_t nd = (int64_t)disp - sc_imm;
+                if (imm_fits_i32(nd)) {
+                    disp = (int)nd;
+                    cur = d->a;
+                    expect = cp - 1;
+                    continue;
+                }
+            }
+        }
         if (d->op != IR_ADD) {
             /* Const GEPs peeled to a register / GADDR / load base:
              *   ADD(ADD(p, 4), 4) → [p+8].  Without this, PARAM/LOAD
@@ -10163,7 +10945,7 @@ static int classify_ptr_addr(const IRFunction *fn, const int *def,
  * (addr_fold_extras extends base's live range to every dereference). */
 static int af_disp_only_ok(const IRFunction *fn, const int *def,
                            IRValue ptr, IRValue base, IRValue idx) {
-    if (!g_codegen_o1_mode) return 0;
+    if (!opt_fold_mem_offsets_enabled()) return 0;
     if (idx >= 0 || base < 0 || ptr < 0) return 0;
     if (ptr >= fn->next_value_id || base >= fn->next_value_id) return 0;
     if (!def || def[ptr] < 0) return 0;
@@ -25210,6 +25992,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
             if (opt_dse_enabled()) {
                 x64_post_dse(
+                    out, start_offset, label_off, nlabels,
+                    align_pad_at, align_pad_len,
+                    &patches, &num_patches,
+                    call_patches + fn_call_base, num_call_patches - fn_call_base,
+                    fnaddr_patches + fn_fnaddr_base, num_fnaddr_patches - fn_fnaddr_base,
+                    dbg_obs, num_dbg_obs,
+                    &prologue_end_pc, &after_push_rbp_pc,
+                    &after_mov_rbp_pc, &after_sub_rsp_pc,
+                    fn_reloc_base, fn_line_base, dbg_func_idx, want_debug);
+            }
+            if (opt_fold_mem_offsets_enabled()) {
+                x64_post_fold_mem_offsets(
                     out, start_offset, label_off, nlabels,
                     align_pad_at, align_pad_len,
                     &patches, &num_patches,

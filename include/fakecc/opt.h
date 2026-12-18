@@ -99,6 +99,16 @@ int opt_dse_enabled(void);
 void opt_set_if_conversion2(int mode);
 int opt_if_conversion2_enabled(void);
 
+/* -ffold-mem-offsets / -fno-fold-mem-offsets override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_fold_mem_offsets(int mode);
+int opt_fold_mem_offsets_enabled(void);
+
+/* -fsplit-wide-types / -fno-split-wide-types override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_split_wide_types(int mode);
+int opt_split_wide_types_enabled(void);
+
 /* -fipa-profile queries (valid after opt() ran on the module).
  * Return 1 if NAME is a cold / hot function: explicit attribute, or
  * inferred by interprocedural frequency propagation. */

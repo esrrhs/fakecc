@@ -1417,6 +1417,10 @@ void opt_set_dse(int mode);
 int opt_dse_enabled(void);
 void opt_set_if_conversion2(int mode);
 int opt_if_conversion2_enabled(void);
+void opt_set_fold_mem_offsets(int mode);
+int opt_fold_mem_offsets_enabled(void);
+void opt_set_split_wide_types(int mode);
+int opt_split_wide_types_enabled(void);
 int ipa_profile_is_cold(const char *name);
 int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
@@ -2355,6 +2359,14 @@ int main(int argc, char **argv) {
             opt_set_if_conversion2(1);
         } else if (runtime.strcmp(argv[i], "-fno-if-conversion2") == 0) {
             opt_set_if_conversion2(0);
+        } else if (runtime.strcmp(argv[i], "-ffold-mem-offsets") == 0) {
+            opt_set_fold_mem_offsets(1);
+        } else if (runtime.strcmp(argv[i], "-fno-fold-mem-offsets") == 0) {
+            opt_set_fold_mem_offsets(0);
+        } else if (runtime.strcmp(argv[i], "-fsplit-wide-types") == 0) {
+            opt_set_split_wide_types(1);
+        } else if (runtime.strcmp(argv[i], "-fno-split-wide-types") == 0) {
+            opt_set_split_wide_types(0);
         } else if (runtime.strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (runtime.strcmp(argv[i], "-fno-math-errno") == 0) {
