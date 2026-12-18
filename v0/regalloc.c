@@ -1052,6 +1052,10 @@ void opt_set_bit_tests(int mode);
 int opt_bit_tests_enabled(void);
 void opt_set_ira_share_spill_slots(int mode);
 int opt_ira_share_spill_slots_enabled(void);
+void opt_set_ira_share_save_slots(int mode);
+int opt_ira_share_save_slots_enabled(void);
+void opt_set_ira_hoist_pressure(int mode);
+int opt_ira_hoist_pressure_enabled(void);
 void opt_set_inline(int mode);
 int opt_inline_enabled(void);
 void opt_set_tree_builtin_call_dce(int mode);
@@ -1062,6 +1066,8 @@ void opt_set_ipa_profile(int mode);
 int opt_ipa_profile_enabled(void);
 void opt_set_shrink_wrap(int mode);
 int opt_shrink_wrap_enabled(void);
+void opt_set_shrink_wrap_separate(int mode);
+int opt_shrink_wrap_separate_enabled(void);
 void opt_set_compare_elim(int mode);
 int opt_compare_elim_enabled(void);
 void opt_set_cprop_registers(int mode);
@@ -1197,6 +1203,7 @@ static int ra_reserve_va_scratch = 0;
 static int ra_o1_mode = 0;
 static int ra_o2_mode = 0;
 static int g_opt_ira_share_spill_slots_override = -1;
+static int g_opt_ira_share_save_slots_override = -1;
 static const IRModule *ra_module = ((void*)0);
 static const char **ra_callee_names;
 static const uint32_t *ra_callee_gp_masks;
@@ -1218,6 +1225,14 @@ void opt_set_ira_share_spill_slots(int mode) {
 int opt_ira_share_spill_slots_enabled(void) {
     if (g_opt_ira_share_spill_slots_override >= 0)
         return g_opt_ira_share_spill_slots_override;
+    return ra_o1_mode;
+}
+void opt_set_ira_share_save_slots(int mode) {
+    g_opt_ira_share_save_slots_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_ira_share_save_slots_enabled(void) {
+    if (g_opt_ira_share_save_slots_override >= 0)
+        return g_opt_ira_share_save_slots_override;
     return ra_o1_mode;
 }
 void ra_set_module(const IRModule *ir) {
@@ -4191,7 +4206,6 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
     int num_spills = 0;
     greedy_color(&g, order, liv, &cfg, forbid_mask,
                  colors, spill_slots, &num_spills, cls, fn, float_class);
-    runtime.free(forbid_mask);
     for (int v = 0; v < nv; v++) {
         if (!value_in_class(fn, v, float_class, cls->exclude_16byte_ld)) {
             colors[v] = REG_NONE;
@@ -4434,7 +4448,9 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
             num_spills = nsp;
         }
     }
-    if (opt_ira_share_spill_slots_enabled() && num_spills >= 2 && fn) {
+    int share_spill = opt_ira_share_spill_slots_enabled();
+    int share_save = opt_ira_share_save_slots_enabled();
+    if ((share_spill || share_save) && num_spills >= 2 && fn) {
         int *dedicated = xmalloc((size_t)nv * sizeof(int));
         int *spilled = xmalloc((size_t)nv * sizeof(int));
         char *in_spilled = xmalloc((size_t)nv);
@@ -4444,7 +4460,13 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         int nded = 0, nsp = 0;
         for (int v = 0; v < nv; v++) {
             if (colors[v] >= 0 || spill_slots[v] < 0) continue;
-            if (!value_in_class(fn, v, float_class, cls->exclude_16byte_ld)) {
+            int is_save_slot = (cls->caller_saved != 0
+                                && (forbid_mask[v] & cls->caller_saved) != 0);
+            int allow_share = is_save_slot
+                ? (share_save && g_opt_ira_share_spill_slots_override != 0)
+                : share_spill;
+            if (!value_in_class(fn, v, float_class, cls->exclude_16byte_ld)
+                || !allow_share) {
                 dedicated[nded++] = v;
             } else {
                 spilled[nsp++] = v;
@@ -4609,6 +4631,7 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         if (slots % 2 != 0) slots++;
         ra->stack_size = cls->spill_bytes * slots;
     }
+    runtime.free(forbid_mask);
     runtime.free(order);
     ig_free(&g);
     liv_free(liv, nv);

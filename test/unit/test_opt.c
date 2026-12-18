@@ -4661,6 +4661,561 @@ static void test_opt_o1_split_wide_types(void) {
 #endif
 }
 
+/* ------------------------------------------------------------------ */
+/* -fira-hoist-pressure: register-pressure-aware LICM cost model       */
+/* ------------------------------------------------------------------ */
+static int count_op_in_loop_body(const IRFunction *fn, IROpcode op) {
+    /* Locate the innermost backedge (label -> later BR/CBR targeting label)
+     * and count occurrences of op inside [label_pos, backedge_pos]. */
+    int total = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        if (fn->insts.data[i].op != IR_LABEL) continue;
+        int lid = (int)fn->insts.data[i].imm;
+        size_t back = 0;
+        for (size_t j = i + 1; j < fn->insts.len; j++) {
+            const IRInst *in = &fn->insts.data[j];
+            if ((in->op == IR_BR && (int)in->imm == lid)
+                || (in->op == IR_CBR && ((int)in->imm == lid || in->b == lid))) {
+                back = j;
+            }
+        }
+        if (back > i) {
+            for (size_t k = i; k <= back; k++)
+                if (fn->insts.data[k].op == op) total++;
+            break;
+        }
+    }
+    return total;
+}
+
+static void test_opt_o1_ira_hoist_pressure(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) int high_press(int n, volatile int *in, volatile int *out) {\n"
+        "    int a0 = in[0], a1 = in[1], a2 = in[2], a3 = in[3];\n"
+        "    int a4 = in[4], a5 = in[5], a6 = in[6], a7 = in[7];\n"
+        "    int a8 = in[8], a9 = in[9], a10 = in[10], a11 = in[11];\n"
+        "    int acc = 0;\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        int t0 = a0 + 11;\n"
+        "        int t1 = a1 + 22;\n"
+        "        int t2 = a2 + 33;\n"
+        "        int t3 = a3 + 44;\n"
+        "        int t4 = a4 + 55;\n"
+        "        int t5 = a5 + 66;\n"
+        "        int t6 = a6 + 77;\n"
+        "        int t7 = a7 + 88;\n"
+        "        int m = i + 3;\n"
+        "        acc += (a0 + i) + (t0 & m) + (t0 >> 1) + (a1 + i) + (t1 & m) + (t1 >> 1)\n"
+        "             + (a2 + i) + (t2 & m) + (t2 >> 1) + (a3 + i) + (t3 & m) + (t3 >> 1)\n"
+        "             + (a4 + i) + (t4 & m) + (t4 >> 1) + (a5 + i) + (t5 & m) + (t5 >> 1)\n"
+        "             + (a6 + i) + (t6 & m) + (t6 >> 1) + (a7 + i) + (t7 & m) + (t7 >> 1)\n"
+        "             + a8 + a9 + a10 + a11;\n"
+        "        *out = acc;\n"
+        "    }\n"
+        "    return acc;\n"
+        "}\n"
+        "__attribute__((noinline)) int low_press(int n, int x, int y, volatile int *out) {\n"
+        "    int acc = 0;\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        int inv = (x * y) + (x / 3);\n"
+        "        acc += inv + i;\n"
+        "        *out = acc;\n"
+        "    }\n"
+        "    return acc;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    volatile int arr[12];\n"
+        "    for (int k = 0; k < 12; k++) arr[k] = k + 1;\n"
+        "    volatile int sink = 0;\n"
+        "    int r1 = high_press(5, arr, &sink);\n"
+        "    int r2 = low_press(5, 12, 7, &sink);\n"
+        "    if (r2 != 450) return 1;\n"
+        "    int ref = 0;\n"
+        "    for (int i = 0; i < 5; i++) {\n"
+        "        int m = i + 3;\n"
+        "        ref += (1+i)+((1+11)&m)+((1+11)>>1)+(2+i)+((2+22)&m)+((2+22)>>1)\n"
+        "             + (3+i)+((3+33)&m)+((3+33)>>1)+(4+i)+((4+44)&m)+((4+44)>>1)\n"
+        "             + (5+i)+((5+55)&m)+((5+55)>>1)+(6+i)+((6+66)&m)+((6+66)>>1)\n"
+        "             + (7+i)+((7+77)&m)+((7+77)>>1)+(8+i)+((8+88)&m)+((8+88)>>1)\n"
+        "             + 9+10+11+12;\n"
+        "    }\n"
+        "    if (r1 != ref) return 2;\n"
+        "    return 0;\n"
+        "}\n";
+
+    TranslationUnit tu;
+    TokenArray tokens;
+
+    /* With -fira-hoist-pressure ON (default at -O1): low_press still hoists
+     * MUL out of the loop (0 MUL inside loop), while high_press keeps cheap
+     * constant-offset ADDs inside the loop (more ADDs in loop than OFF). */
+    opt_set_ira_hoist_pressure(1);
+    IRModule *ir_on = ipap_compile_module(src, 1, -1, &tu, &tokens);
+    const IRFunction *hp_on = find_ir_fn(ir_on, "high_press");
+    const IRFunction *lp_on = find_ir_fn(ir_on, "low_press");
+    T_ASSERT(hp_on && lp_on);
+    int loop_adds_on = count_op_in_loop_body(hp_on, IR_ADD);
+    int loop_muls_lp = count_op_in_loop_body(lp_on, IR_MUL);
+    T_ASSERT_EQ_INT(loop_muls_lp, 0);
+    ipap_free_module(ir_on, &tu, &tokens);
+
+    opt_set_ira_hoist_pressure(0);
+    IRModule *ir_off = ipap_compile_module(src, 1, -1, &tu, &tokens);
+    const IRFunction *hp_off = find_ir_fn(ir_off, "high_press");
+    T_ASSERT(hp_off != NULL);
+    int loop_adds_off = count_op_in_loop_body(hp_off, IR_ADD);
+    T_ASSERT(loop_adds_on > loop_adds_off);
+    ipap_free_module(ir_off, &tu, &tokens);
+    opt_set_ira_hoist_pressure(-1);
+
+#if defined(__x86_64__) && defined(__linux__)
+    opt_set_ira_hoist_pressure(1);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_ira_hoist_pressure(0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_ira_hoist_pressure(-1);
+#endif
+}
+
+/* ------------------------------------------------------------------ */
+/* -fira-share-save-slots: call-crossing save slot coloring            */
+/* ------------------------------------------------------------------ */
+static int inspect_save_slots_for_fn(const char *src, const char *fn_name,
+                                     int opt_level, int save_mode,
+                                     int float_class, int *out_spilled_vals) {
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<save_share>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+
+    ra_set_o1_mode(opt_level >= 1 ? 1 : 0);
+    opt_set_ira_share_save_slots(save_mode);
+
+    int slots = -1;
+    for (size_t i = 0; i < ir.functions.len; i++) {
+        IRFunction *fn = &ir.functions.data[i];
+        if (!fn->name || strcmp(fn->name, fn_name) != 0) continue;
+        RAResult *ra = float_class ? reg_alloc_xmm(fn) : reg_alloc(fn);
+        T_ASSERT(ra != NULL);
+        slots = ra->num_spill_slots;
+        if (out_spilled_vals) {
+            int nsp = 0;
+            for (int v = 0; v < ra->num_values; v++)
+                if (ra->reg[v] < 0 && ra->spill_slot[v] >= 0) nsp++;
+            *out_spilled_vals = nsp;
+        }
+        ra_result_free(ra);
+        break;
+    }
+    T_ASSERT(slots >= 0);
+
+    opt_set_ira_share_save_slots(-1);
+    ra_set_o1_mode(0);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    return slots;
+}
+
+static void test_opt_o1_ira_share_save_slots(void) {
+    const char *src =
+        "package main;\n"
+        "volatile double gvd = 0.0;\n"
+        "__attribute__((noinline)) double poke(double x) { gvd = x; return x * 2.0 + 1.0; }\n"
+        "__attribute__((noinline)) double f(volatile double *p) {\n"
+        "    double a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];\n"
+        "    double s1 = poke(a0);\n"
+        "    double r1 = s1 + a0 + a1 + a2 + a3;\n"
+        "    double b0 = p[4] + r1, b1 = p[5] + r1, b2 = p[6] + r1, b3 = p[7] + r1;\n"
+        "    double s2 = poke(b0);\n"
+        "    double r2 = s2 + b0 + b1 + b2 + b3;\n"
+        "    double c0 = p[8] + r2, c1 = p[9] + r2, c2 = p[10] + r2, c3 = p[11] + r2;\n"
+        "    double s3 = poke(c0);\n"
+        "    return s3 + c0 + c1 + c2 + c3;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    volatile double arr[12];\n"
+        "    for (int i = 0; i < 12; i++) arr[i] = (double)(i + 1);\n"
+        "    double r = f(arr);\n"
+        "    return (r == 751.0) ? 0 : 1;\n"
+        "}\n";
+
+    int vals_on = 0, vals_off = 0;
+    int slots_on = inspect_save_slots_for_fn(src, "f", 1, -1, 1, &vals_on);
+    int slots_off = inspect_save_slots_for_fn(src, "f", 1, 0, 1, &vals_off);
+    T_ASSERT(vals_on >= 12);
+    T_ASSERT_EQ_INT(vals_on, vals_off);
+    T_ASSERT(slots_off >= 12);
+    T_ASSERT(slots_on < slots_off);
+    T_ASSERT(slots_on <= slots_off / 2);
+
+    int o0_def = inspect_save_slots_for_fn(src, "f", 0, -1, 1, NULL);
+    int o0_on  = inspect_save_slots_for_fn(src, "f", 0, 1, 1, NULL);
+    T_ASSERT(o0_on <= o0_def);
+
+#if defined(__x86_64__) && defined(__linux__)
+    opt_set_ira_share_save_slots(1);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_ira_share_save_slots(0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_ira_share_save_slots(-1);
+#endif
+}
+
+/* ------------------------------------------------------------------ */
+/* -fshrink-wrap-separate: x86-64 and ARM64 per-component wrapping     */
+/* ------------------------------------------------------------------ */
+static int x64_count_entry_cs_pushes(const char *src, const char *fn_name,
+                                     int sw_mode, int sep_mode) {
+    emit_set_object_mode(1);
+    opt_set_shrink_wrap(sw_mode);
+    opt_set_shrink_wrap_separate(sep_mode);
+    codegen_set_o1_mode(1);
+    ra_set_o1_mode(1);
+
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<sw_sep_x64>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, 0), FAKECC_OK);
+    opt(&ir, 1, 0);
+
+    EmitModule em;
+    emit_module_init(&em);
+    codegen(&ir, &em, 0);
+
+    int sym_i = emit_module_find_symbol(&em, fn_name);
+    T_ASSERT(sym_i >= 0);
+    size_t off = em.syms[sym_i].value;
+    size_t sz = em.syms[sym_i].size;
+    const uint8_t *code = (const uint8_t *)(em.text.data + off);
+
+    size_t p = 0;
+    if (p + 4 <= sz && code[p] == 0x55 && code[p+1] == 0x48
+        && code[p+2] == 0x89 && code[p+3] == 0xE5)
+        p += 4;
+    int pushes = 0;
+    while (p < sz) {
+        if (code[p] == 0x53) {
+            pushes++;
+            p += 1;
+        } else if (p + 1 < sz && code[p] == 0x41
+                   && code[p+1] >= 0x54 && code[p+1] <= 0x57) {
+            pushes++;
+            p += 2;
+        } else {
+            break;
+        }
+    }
+
+    emit_module_free(&em);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    opt_set_shrink_wrap_separate(-1);
+    opt_set_shrink_wrap(-1);
+    codegen_set_o1_mode(0);
+    ra_set_o1_mode(0);
+    emit_set_object_mode(0);
+    return pushes;
+}
+
+static void test_opt_o1_shrink_wrap_separate_x64(void) {
+    codegen_set_o1_mode(1);
+    opt_set_shrink_wrap(0);
+    opt_set_shrink_wrap_separate(1);
+    T_ASSERT_EQ_INT(opt_shrink_wrap_separate_enabled(), 0);
+    opt_set_shrink_wrap(1);
+    T_ASSERT_EQ_INT(opt_shrink_wrap_separate_enabled(), 1);
+    opt_set_shrink_wrap_separate(0);
+    T_ASSERT_EQ_INT(opt_shrink_wrap_separate_enabled(), 0);
+    opt_set_shrink_wrap(-1);
+    opt_set_shrink_wrap_separate(-1);
+    codegen_set_o1_mode(0);
+
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) int step(int x) { return x * 3 + 7; }\n"
+        "__attribute__((noinline)) int dispatch(int mode, int a, int b, int c, int n) {\n"
+        "    int base = step(mode);\n"
+        "    if (mode == 0) return base + 1;\n"
+        "    if (mode == 1) {\n"
+        "        int sum = base;\n"
+        "        for (int i = 0; i < n; i++) {\n"
+        "            int u = step(a + i);\n"
+        "            int v = step(b + i);\n"
+        "            sum += u + v + c;\n"
+        "        }\n"
+        "        return sum;\n"
+        "    }\n"
+        "    return base - a;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    if (dispatch(0, 10, 20, 30, 4) != 8) return 1;\n"
+        "    if (dispatch(2, 10, 20, 30, 4) != 3) return 2;\n"
+        "    if (dispatch(1, 10, 20, 30, 4) != 582) return 3;\n"
+        "    return 0;\n"
+        "}\n";
+
+    int pushes_sep = x64_count_entry_cs_pushes(src, "dispatch", 1, 1);
+    int pushes_off = x64_count_entry_cs_pushes(src, "dispatch", 1, 0);
+    T_ASSERT(pushes_off >= 2);
+    T_ASSERT(pushes_sep < pushes_off);
+
+#if defined(__x86_64__) && defined(__linux__)
+    opt_set_shrink_wrap(1);
+    opt_set_shrink_wrap_separate(1);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_shrink_wrap_separate(0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_shrink_wrap(-1);
+    opt_set_shrink_wrap_separate(-1);
+#endif
+}
+
+static int a64_count_entry_cs_saves(const char *src, const char *fn_name,
+                                    int sw_mode, int sep_mode) {
+    const TargetDesc *saved = target_current();
+    target_set_current(target_arm64_macos());
+    emit_set_object_mode(1);
+    opt_set_shrink_wrap(sw_mode);
+    opt_set_shrink_wrap_separate(sep_mode);
+    codegen_set_o1_mode(1);
+    ra_set_o1_mode(1);
+
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<sw_sep_a64>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, 0), FAKECC_OK);
+    opt(&ir, 1, 0);
+
+    EmitModule em;
+    emit_module_init(&em);
+    codegen(&ir, &em, 0);
+
+    int sym_i = emit_module_find_symbol(&em, fn_name);
+    T_ASSERT(sym_i >= 0);
+    size_t off = em.syms[sym_i].value;
+    size_t sz = em.syms[sym_i].size;
+    T_ASSERT(sz >= 4 && (sz & 3u) == 0 && off + sz <= em.text.len);
+    size_t nw = sz / 4u;
+
+    int cs_saves = 0;
+    for (size_t i = 0; i < nw; i++) {
+        uint32_t w;
+        memcpy(&w, em.text.data + off + i * 4u, 4);
+        uint32_t op6 = (w >> 26) & 0x3fu;
+        if (op6 == 0x05u || op6 == 0x25u || (w & 0xff000010u) == 0x54000000u
+            || (w & 0x7e000000u) == 0x34000000u || w == 0xd65f03c0u)
+            break;
+        if ((w & 0xffc00000u) == 0xa9000000u) {
+            unsigned rt1 = w & 31u;
+            unsigned rt2 = (w >> 10) & 31u;
+            if (rt1 >= 19 && rt1 <= 28) cs_saves++;
+            if (rt2 >= 19 && rt2 <= 28) cs_saves++;
+        }
+        if ((w & 0xffc00000u) == 0xf9000000u) {
+            unsigned rt = w & 31u;
+            if (rt >= 19 && rt <= 28) cs_saves++;
+        }
+    }
+
+    emit_module_free(&em);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    opt_set_shrink_wrap_separate(-1);
+    opt_set_shrink_wrap(-1);
+    codegen_set_o1_mode(0);
+    ra_set_o1_mode(0);
+    emit_set_object_mode(0);
+    target_set_current(saved);
+    return cs_saves;
+}
+
+static void test_opt_o1_shrink_wrap_separate_arm64(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) int step(int x) { return x * 3 + 7; }\n"
+        "__attribute__((noinline)) int dispatch(int mode, int a, int b, int c, int n) {\n"
+        "    int base = step(mode);\n"
+        "    if (mode == 0) return base + 1;\n"
+        "    if (mode == 1) {\n"
+        "        int sum = base;\n"
+        "        for (int i = 0; i < n; i++) {\n"
+        "            int u = step(a + i);\n"
+        "            int v = step(b + i);\n"
+        "            sum += u + v + c;\n"
+        "        }\n"
+        "        return sum;\n"
+        "    }\n"
+        "    return base - a;\n"
+        "}\n";
+
+    int saves_sep = a64_count_entry_cs_saves(src, "dispatch", 1, 1);
+    int saves_off = a64_count_entry_cs_saves(src, "dispatch", 1, 0);
+    T_ASSERT(saves_off >= 2);
+    T_ASSERT(saves_sep < saves_off);
+}
+
+/* Regression: -fshrink-wrap-separate with omit-fp on an initially empty frame
+ * (prologue_stack == 0) must shift component save slots by +8 so the lowest
+ * slot does not land at -0x8(%rsp) (the red zone, clobbered by calls). */
+static void test_opt_o1_shrink_wrap_separate_empty_frame_no_redzone(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) int clobber_stack(int x) {\n"
+        "    volatile int buf[8];\n"
+        "    for (int i = 0; i < 8; i++) buf[i] = x + i * 17;\n"
+        "    return buf[0] + buf[7];\n"
+        "}\n"
+        "__attribute__((noinline)) int empty_frame_sep(int cond, int a, int b, int c) {\n"
+        "    if (cond == 0) return a + 1;\n"
+        "    int s = clobber_stack(a);\n"
+        "    int t = clobber_stack(b);\n"
+        "    int u = clobber_stack(c);\n"
+        "    return s + t + u + a * 3 + b * 5 + c * 7;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    if (empty_frame_sep(0, 10, 20, 30) != 11) return 1;\n"
+        "    int want = (10 + 10 + 7*17) + (20 + 20 + 7*17) + (30 + 30 + 7*17)\n"
+        "             + 10*3 + 20*5 + 30*7;\n"
+        "    if (empty_frame_sep(1, 10, 20, 30) != want) return 2;\n"
+        "    return 0;\n"
+        "}\n";
+
+    /* Verify no negative disp8(%rsp) store/load in emitted x86-64 code:
+     * 48/4c 89/8b (44|4c|54|5c|64|6c|74|7c) 24 <neg_i8> */
+    emit_set_object_mode(1);
+    opt_set_shrink_wrap(1);
+    opt_set_shrink_wrap_separate(1);
+    codegen_set_o1_mode(1);
+    ra_set_o1_mode(1);
+
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<sw_sep_redzone>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, 0), FAKECC_OK);
+    opt(&ir, 1, 0);
+
+    EmitModule em;
+    emit_module_init(&em);
+    codegen(&ir, &em, 0);
+
+    int sym_i = emit_module_find_symbol(&em, "empty_frame_sep");
+    T_ASSERT(sym_i >= 0);
+    size_t off = em.syms[sym_i].value;
+    size_t sz = em.syms[sym_i].size;
+    const uint8_t *code = (const uint8_t *)(em.text.data + off);
+    int neg_rsp = 0;
+    for (size_t i = 0; i + 5 <= sz; i++) {
+        if ((code[i] == 0x48 || code[i] == 0x4C)
+            && (code[i+1] == 0x89 || code[i+1] == 0x8B)
+            && (code[i+2] & 0xC7) == 0x44
+            && code[i+3] == 0x24
+            && (int8_t)code[i+4] < 0) {
+            neg_rsp++;
+        }
+    }
+    T_ASSERT_EQ_INT(neg_rsp, 0);
+
+    emit_module_free(&em);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    opt_set_shrink_wrap_separate(-1);
+    opt_set_shrink_wrap(-1);
+    codegen_set_o1_mode(0);
+    ra_set_o1_mode(0);
+    emit_set_object_mode(0);
+
+#if defined(__x86_64__) && defined(__linux__)
+    opt_set_shrink_wrap(1);
+    opt_set_shrink_wrap_separate(1);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_shrink_wrap(-1);
+    opt_set_shrink_wrap_separate(-1);
+#endif
+}
+
+/* Regression: spilled IR_ADD fused into alu_cbr_at (ADD -> EQ/NE 0 -> CBR)
+ * must keep its spill slot when live across later calls; only rematerialized
+ * call-arg ADD(param/frame,imm) may reclaim its spill slot. */
+static void test_opt_o1_alu_cbr_spilled_add_survives_call(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) int clobber_rax(int x) { return x * 13 + 99; }\n"
+        "__attribute__((noinline)) int sum_and_branch(int *cs, int flag, int n) {\n"
+        "    int sep_omit = 0;\n"
+        "    int cur_cs = cs[0] + cs[1] + cs[2] + cs[3] + cs[4] + cs[5] + cs[6];\n"
+        "    if (cur_cs == 0) return 0;\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        (void)clobber_rax(i);\n"
+        "        if (flag) sep_omit = (flag == 1);\n"
+        "    }\n"
+        "    if (n > 0) {\n"
+        "        int n_keep = cur_cs - n;\n"
+        "        return n_keep * 10 + sep_omit;\n"
+        "    }\n"
+        "    return cur_cs;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    int a[7] = {1, 1, 1, 1, 1, 0, 0};\n"
+        "    int z[7] = {0, 0, 0, 0, 0, 0, 0};\n"
+        "    if (sum_and_branch(a, 1, 3) != 21) return 1;\n"
+        "    if (sum_and_branch(a, 0, 3) != 20) return 2;\n"
+        "    if (sum_and_branch(a, 2, 0) != 5) return 3;\n"
+        "    if (sum_and_branch(z, 1, 3) != 0) return 4;\n"
+        "    return 0;\n"
+        "}\n";
+
+#if defined(__x86_64__) && defined(__linux__)
+    opt_set_shrink_wrap(1);
+    opt_set_shrink_wrap_separate(1);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_shrink_wrap_separate(0);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 1), 0);
+    opt_set_shrink_wrap(-1);
+    opt_set_shrink_wrap_separate(-1);
+    T_ASSERT_EQ_INT(compile_and_run_bcdce(src, 0), 0);
+#else
+    (void)src;
+#endif
+}
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -4733,5 +5288,11 @@ int main(void) {
     test_opt_o1_loop_im_cond_store_and_multiexit();
     test_opt_o1_fold_mem_offsets();
     test_opt_o1_split_wide_types();
+    test_opt_o1_ira_hoist_pressure();
+    test_opt_o1_ira_share_save_slots();
+    test_opt_o1_shrink_wrap_separate_x64();
+    test_opt_o1_shrink_wrap_separate_arm64();
+    test_opt_o1_shrink_wrap_separate_empty_frame_no_redzone();
+    test_opt_o1_alu_cbr_spilled_add_survives_call();
     return t_finalize();
 }

@@ -31,6 +31,7 @@ static int ra_o1_mode = 0;
 static int ra_o2_mode = 0;
 /* -fira-share-spill-slots override: -1 = default (O1+), 0 = off, 1 = on. */
 static int g_opt_ira_share_spill_slots_override = -1;
+static int g_opt_ira_share_save_slots_override = -1;
 static const IRModule *ra_module = NULL;
 static const char **ra_callee_names;
 static const uint32_t *ra_callee_gp_masks;
@@ -57,6 +58,16 @@ void opt_set_ira_share_spill_slots(int mode) {
 int opt_ira_share_spill_slots_enabled(void) {
     if (g_opt_ira_share_spill_slots_override >= 0)
         return g_opt_ira_share_spill_slots_override;
+    return ra_o1_mode;
+}
+
+void opt_set_ira_share_save_slots(int mode) {
+    g_opt_ira_share_save_slots_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_ira_share_save_slots_enabled(void) {
+    if (g_opt_ira_share_save_slots_override >= 0)
+        return g_opt_ira_share_save_slots_override;
     return ra_o1_mode;
 }
 
@@ -3608,7 +3619,6 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
     int num_spills = 0;
     greedy_color(&g, order, liv, &cfg, forbid_mask,
                  colors, spill_slots, &num_spills, cls, fn, float_class);
-    free(forbid_mask);
 
     /* Map color indices (0..cls->nregs-1) to the backend's native register
      * codes (x86 ModRM codes or A64 register numbers).  Values not in this
@@ -3902,10 +3912,14 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         }
     }
 
-    /* -fira-share-spill-slots: general interference-graph coloring over
-     * spilled values so non-interfering spills reuse the same stack slot,
-     * with copy-affinity preference to eliminate spill-to-spill IR_COPYs. */
-    if (opt_ira_share_spill_slots_enabled() && num_spills >= 2 && fn) {
+    /* -fira-share-spill-slots / -fira-share-save-slots: general
+     * interference-graph coloring over spilled values so non-interfering
+     * ordinary spills (-fira-share-spill-slots) and call-crossing save slots
+     * (-fira-share-save-slots) reuse stack slots, with copy-affinity
+     * preference to eliminate spill-to-spill IR_COPYs. */
+    int share_spill = opt_ira_share_spill_slots_enabled();
+    int share_save = opt_ira_share_save_slots_enabled();
+    if ((share_spill || share_save) && num_spills >= 2 && fn) {
         int *dedicated = xmalloc((size_t)nv * sizeof(int));
         int *spilled = xmalloc((size_t)nv * sizeof(int));
         char *in_spilled = xmalloc((size_t)nv);
@@ -3915,7 +3929,13 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         int nded = 0, nsp = 0;
         for (int v = 0; v < nv; v++) {
             if (colors[v] >= 0 || spill_slots[v] < 0) continue;
-            if (!value_in_class(fn, v, float_class, cls->exclude_16byte_ld)) {
+            int is_save_slot = (cls->caller_saved != 0
+                                && (forbid_mask[v] & cls->caller_saved) != 0);
+            int allow_share = is_save_slot
+                ? (share_save && g_opt_ira_share_spill_slots_override != 0)
+                : share_spill;
+            if (!value_in_class(fn, v, float_class, cls->exclude_16byte_ld)
+                || !allow_share) {
                 dedicated[nded++] = v;
             } else {
                 spilled[nsp++] = v;
@@ -4108,6 +4128,7 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
     }
 
     /* Cleanup. */
+    free(forbid_mask);
     free(order);
     ig_free(&g);
     liv_free(liv, nv);

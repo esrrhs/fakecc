@@ -577,6 +577,19 @@ int opt_shrink_wrap_enabled(void) {
     return 1;
 }
 
+static int g_opt_shrink_wrap_separate_override = -1;
+
+void opt_set_shrink_wrap_separate(int mode) {
+    g_opt_shrink_wrap_separate_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_shrink_wrap_separate_enabled(void) {
+    if (!opt_shrink_wrap_enabled()) return 0;
+    if (g_opt_shrink_wrap_separate_override >= 0)
+        return g_opt_shrink_wrap_separate_override;
+    return 1;
+}
+
 static int g_opt_compare_elim_override = -1;
 static int g_opt_cprop_registers_override = -1;
 static int g_opt_omit_frame_pointer_override = -1;
@@ -2736,6 +2749,25 @@ static void emit_load_spill(Buffer *b, int reg, int off) {
     }
     spill_fwd_end_dst(sf, reg);
     spill_fwd_note_store(reg, off);
+}
+
+/* Raw fixed-frame-slot save/restore for -fshrink-wrap-separate:
+ * bypasses spill-forwarding, register copy propagation, and private-slot DSE
+ * so component callee-saved saves/restores are never forwarded or elided. */
+static void emit_cs_save_slot(Buffer *b, int reg, int rbp_off) {
+    int base = REG_RBP, aoff = rbp_off;
+    frame_base_off(&base, &aoff);
+    emit_rex_wrb(b, 1, reg, base);
+    emit_byte(b, 0x89);
+    emit_modrm_disp(b, reg, base, aoff);
+}
+
+static void emit_cs_restore_slot(Buffer *b, int reg, int rbp_off) {
+    int base = REG_RBP, aoff = rbp_off;
+    frame_base_off(&base, &aoff);
+    emit_rex_wrb(b, 1, reg, base);
+    emit_byte(b, 0x8B);
+    emit_modrm_disp(b, reg, base, aoff);
 }
 
 static void emit_lea_rbp(Buffer *b, int dst, int off) {
@@ -9716,6 +9748,236 @@ static void x64_plan_shrink_wrap(X64SWPlan *pl, const IRFunction *fn,
         pl->prolog_lbl = (int)fn->insts.data[pl->prolog_inst].imm;
 }
 
+/* Per-component shrink-wrapping plan (-fshrink-wrap-separate) for x86-64.
+ * Each separated callee-saved GP register is assigned a fixed rbp/rsp-relative
+ * frame slot (no push/pop SP perturbation), saved at its dominating non-loop
+ * block P_k, and restored at returns reachable from P_k. */
+typedef struct X64SepSWPlan {
+    int active;
+    int nblocks;
+    int n_sep;
+    int comp_cs_idx[7];
+    int comp_hw_reg[7];
+    int comp_rbp_off[7];
+    int comp_save_block[7];
+    int comp_save_inst[7];
+    char comp_saved[7];
+    char *comp_in[7];
+    int *inst_block;
+} X64SepSWPlan;
+
+static void x64_sep_sw_free(X64SepSWPlan *sp) {
+    for (int k = 0; k < 7; k++) {
+        free(sp->comp_in[k]);
+        sp->comp_in[k] = NULL;
+    }
+    free(sp->inst_block);
+    sp->inst_block = NULL;
+    sp->active = 0;
+    sp->n_sep = 0;
+}
+
+static void x64_sep_emit_saves_at(Buffer *b, X64SepSWPlan *sp, int inst_idx) {
+    if (!sp->active) return;
+    for (int k = 0; k < sp->n_sep; k++) {
+        if (!sp->comp_saved[k] && sp->comp_save_inst[k] == inst_idx) {
+            emit_cs_save_slot(b, sp->comp_hw_reg[k], sp->comp_rbp_off[k]);
+            sp->comp_saved[k] = 1;
+        }
+    }
+}
+
+static void x64_sep_emit_restores(Buffer *b, const X64SepSWPlan *sp, int blk) {
+    if (!sp->active || blk < 0 || blk >= sp->nblocks) return;
+    int any = 0;
+    for (int k = sp->n_sep - 1; k >= 0; k--) {
+        if (sp->comp_in[k] && sp->comp_in[k][blk]) {
+            emit_cs_restore_slot(b, sp->comp_hw_reg[k], sp->comp_rbp_off[k]);
+            any = 1;
+        }
+    }
+    if (any) rcp_force_clear();
+}
+
+static void x64_plan_shrink_wrap_separate(X64SepSWPlan *sp,
+                                          const IRFunction *fn,
+                                          const RAResult *ra,
+                                          const X64SWPlan *sw_plan,
+                                          const int *param_home_off,
+                                          int nparams,
+                                          int cs_used[7],
+                                          int prologue_stack,
+                                          int *out_prologue_stack_emit) {
+    memset(sp, 0, sizeof(*sp));
+    *out_prologue_stack_emit = prologue_stack;
+    int sep_omit_uncompensated = 0;
+
+    if (!opt_shrink_wrap_separate_enabled()) return;
+    if (!fn || !ra || fn->is_naked || fn->is_variadic || fn->has_dyn_alloca
+        || fn->needs_apply || fn->needs_apply_args)
+        return;
+    /* Windows x64 SEH .pdata/.xdata UNWIND_INFO requires entry-prologue saves. */
+    if (target_current()->os == TOS_WINDOWS) return;
+
+    int cur_cs = cs_used[0] + cs_used[1] + cs_used[2] + cs_used[3]
+               + cs_used[4] + cs_used[5] + cs_used[6];
+    if (cur_cs == 0) return;
+
+    for (size_t j = 0; j < fn->insts.len; j++) {
+        IROpcode op = fn->insts.data[j].op;
+        if (op == IR_JMP_PTR || op == IR_LADDR || op == IR_DYN_ALLOCA
+            || op == IR_ASM)
+            return;
+    }
+
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int nblocks = (int)cfg.num;
+    if (nblocks < 2) {
+        cfg_free(&cfg);
+        return;
+    }
+
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+
+    char *has_ret = xmalloc((size_t)nblocks);
+    memset(has_ret, 0, (size_t)nblocks);
+    for (int b = 0; b < nblocks; b++) {
+        for (size_t j = cfg.blocks[b].start; j < cfg.blocks[b].end; j++) {
+            if (fn->insts.data[j].op == IR_RETURN) {
+                has_ret[b] = 1;
+                break;
+            }
+        }
+    }
+    if (fn->insts.len > 0) {
+        IROpcode lastop = fn->insts.data[fn->insts.len - 1].op;
+        if (lastop != IR_RETURN && lastop != IR_BR && lastop != IR_CBR
+            && lastop != IR_BR_TABLE && lastop != IR_JMP_PTR)
+            has_ret[nblocks - 1] = 1;
+    }
+
+    static const int cs_hw[7] = {
+        REG_RBX, REG_R12, REG_R13, REG_RSI, REG_RDI, REG_R14, REG_R15
+    };
+    char *need_c = xmalloc((size_t)nblocks);
+    char *in_c = xmalloc((size_t)nblocks);
+
+    for (int ci = 0; ci < 7; ci++) {
+        if (!cs_used[ci]) continue;
+        int hw = cs_hw[ci];
+        memset(need_c, 0, (size_t)nblocks);
+
+        /* Parameter setup targeting hw requires hw at entry / sw_prolog. */
+        for (int p = 0; p < nparams; p++) {
+            if (param_home_off && param_home_off[p] != 0) continue;
+            int dv = fn->insts.data[p].dst;
+            if (dv >= 0 && dv < ra->num_values
+                && !value_is_float_class(fn, dv) && ra->reg[dv] == hw) {
+                int pb = (sw_plan->active && sw_plan->param_class
+                          && sw_plan->param_class[p] == SW_PARAM_DEFER)
+                         ? sw_plan->prolog_block : 0;
+                if (pb >= 0 && pb < nblocks) need_c[pb] = 1;
+            }
+        }
+
+        for (int b = 0; b < nblocks; b++) {
+            if (need_c[b]) continue;
+            for (size_t j = cfg.blocks[b].start; j < cfg.blocks[b].end; j++) {
+                const IRInst *in = &fn->insts.data[j];
+                if (in->op == IR_PARAM || in->op == IR_LABEL
+                    || in->op == IR_DBG_VALUE)
+                    continue;
+                int hit = 0;
+                #define X64_SEP_CHK(V) do { \
+                    int _v = (V); \
+                    if (_v >= 0 && _v < ra->num_values \
+                        && !value_is_float_class(fn, _v) \
+                        && ra->reg[_v] == hw) hit = 1; \
+                } while (0)
+                if (in->dst >= 0) X64_SEP_CHK(in->dst);
+                if (!hit && in->op != IR_BR && in->a >= 0) X64_SEP_CHK(in->a);
+                if (!hit && in->op != IR_BR && in->op != IR_CBR && in->b >= 0)
+                    X64_SEP_CHK(in->b);
+                if (!hit && (in->op == IR_RETURN || in->op == IR_SELECT
+                             || ir_op_with_overflow(in->op)) && in->c >= 0)
+                    X64_SEP_CHK(in->c);
+                if (!hit && in->op == IR_RETURN && in->d >= 0) X64_SEP_CHK(in->d);
+                if (!hit && in->op == IR_CALL && in->call_args) {
+                    for (int ak = 0; ak < in->call_nargs && !hit; ak++)
+                        X64_SEP_CHK(in->call_args[ak]);
+                }
+                #undef X64_SEP_CHK
+                if (hit) { need_c[b] = 1; break; }
+            }
+        }
+
+        int P_c = -1;
+        if (!shrink_wrap_solve(&cfg, &dt, need_c, has_ret, &P_c, in_c))
+            continue;
+        if (P_c <= 0 || cfg.blocks[P_c].start >= fn->insts.len)
+            continue;
+
+        if (sw_plan->active) {
+            /* Must lie strictly inside main shrink-wrapped region so frame is
+             * already allocated at P_c and component actually saves work on a
+             * wrapped return path. */
+            if (!sw_plan->in_wrap[P_c] || P_c == sw_plan->prolog_block)
+                continue;
+            int has_wrapped_skip = 0;
+            for (int b = 0; b < nblocks; b++) {
+                if ((b == 0 || dt.idom[b] >= 0) && has_ret[b]
+                    && sw_plan->in_wrap[b] && !in_c[b]) {
+                    has_wrapped_skip = 1;
+                    break;
+                }
+            }
+            if (!has_wrapped_skip) continue;
+        }
+
+        int k = sp->n_sep++;
+        sp->comp_cs_idx[k] = ci;
+        sp->comp_hw_reg[k] = hw;
+        sep_omit_uncompensated = (curr_omit_fp && prologue_stack == 0);
+        sp->comp_save_block[k] = P_c;
+        sp->comp_save_inst[k] = (int)cfg.blocks[P_c].start;
+        sp->comp_in[k] = xmalloc((size_t)nblocks);
+        memcpy(sp->comp_in[k], in_c, (size_t)nblocks);
+    }
+
+    free(in_c);
+    free(need_c);
+    free(has_ret);
+    domtree_free(&dt);
+
+    if (sp->n_sep > 0) {
+        int n_keep = cur_cs - sp->n_sep;
+        for (int k = 0; k < sp->n_sep; k++) {
+            cs_used[sp->comp_cs_idx[k]] = 0;
+            /* rbp_off is the framed address (entry_rsp-8 + rbp_off).  With
+             * omit-fp, frame_addr_off() subtracts 8 on the assumption that
+             * prologue_stack reserved the missing saved-rbp slot.  A function
+             * whose original frame was empty skipped that reservation, so the
+             * component slots would land 8 bytes too low and the lowest one
+             * in the red zone, where calls overwrite it.  Shift them up. */
+            sp->comp_rbp_off[k] = -8 * (n_keep + 1 + k)
+                                 + (sep_omit_uncompensated ? 8 : 0);
+        }
+        *out_prologue_stack_emit = prologue_stack + 8 * sp->n_sep;
+        sp->nblocks = nblocks;
+        sp->inst_block = xmalloc((fn->insts.len ? fn->insts.len : 1) * sizeof(int));
+        for (size_t j = 0; j < fn->insts.len; j++) sp->inst_block[j] = -1;
+        for (int b = 0; b < nblocks; b++) {
+            for (size_t j = cfg.blocks[b].start; j < cfg.blocks[b].end; j++)
+                sp->inst_block[j] = b;
+        }
+        sp->active = 1;
+    }
+
+    cfg_free(&cfg);
+}
+
 static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7],
                             int has_dyn_alloca, int omit_fp) {
     /* emit_add_rsp_imm32 / emit_pop_r update curr_rsp_delta.  Probability-
@@ -13855,6 +14117,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
          * later same-BB compare-elim consumer will reuse them. */
         char *alu_need_flags = xmalloc(ninst_f ? ninst_f : 1);
         memset(alu_need_flags, 0, ninst_f ? ninst_f : 1);
+        /* Spilled sole-use call-arg ADD(param/frame,imm) rematerialized at the
+         * call site; only these fused_skip ADDs may reclaim their spill slot. */
+        char *call_arg_add_skip = xmalloc(ninst_f ? ninst_f : 1);
+        memset(call_arg_add_skip, 0, ninst_f ? ninst_f : 1);
         int *alu_mem_off = xmalloc(ninst_f * sizeof(int));
         char *alu_mem_side = xmalloc(ninst_f); /* 0=none 1=b 2=a */
         char *ovf_keep_flags = xmalloc(ninst_f);
@@ -16060,6 +16326,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                     if (!only_call) continue;
                     fused_skip[di] = 1;
+                    call_arg_add_skip[di] = 1;
                     if (base_frame && raw_uses[base] == 1) {
                         needed[base] = 0;
                         if (base_ldi >= 0) fused_skip[base_ldi] = 1;
@@ -17155,10 +17422,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int freed = 0;
             int old_spill_bytes = mra->stack_size;
             for (size_t fj = 0; fj < fn->insts.len; fj++) {
-                if (!fused_skip[fj]) continue;
+                if (!call_arg_add_skip[fj]) continue;
                 const IRInst *fi = &fn->insts.data[fj];
                 /* Only reclaim slots for rematerialized ADD+imm call args.
-                 * Other fused_skip ops (loads, zext, …) may still reload. */
+                 * Other fused_skip ADDs (e.g. alu_cbr_at) still emit and
+                 * spill/reload their result across later uses. */
                 if (fi->op != IR_ADD || fi->is_float) continue;
                 if (fi->dst < 0 || fi->dst >= mra->num_values) continue;
                 if (mra->spill_slot[fi->dst] < 0) continue;
@@ -17336,6 +17604,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                              prologue_stack);
         g_sw_prolog_lbl = sw_plan.active ? sw_plan.prolog_lbl : -1;
 
+        /* Per-component callee-saved shrink-wrapping (-fshrink-wrap-separate). */
+        X64SepSWPlan sep_plan;
+        int prologue_stack_emit = prologue_stack;
+        x64_plan_shrink_wrap_separate(&sep_plan, fn, ra, &sw_plan,
+                                      param_home_off, nparams, cs_used,
+                                      prologue_stack, &prologue_stack_emit);
+
         /* gcc -fdefer-pop: delay post-call add %rsp until the next
          * non-call boundary (or fold into the next call's cleanup). */
         int deferred_rsp_cleanup = 0;
@@ -17363,10 +17638,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (cs_used[5]) emit_push_r(&out->text, REG_R14); \
                 if (cs_used[6]) emit_push_r(&out->text, REG_R15); \
             } \
-            if (target_current()->os == TOS_WINDOWS && prologue_stack >= 4096) { \
+            if (target_current()->os == TOS_WINDOWS && prologue_stack_emit >= 4096) { \
                 emit_byte(&out->text, 0x49); emit_byte(&out->text, 0x89); \
                 emit_byte(&out->text, 0xE3); /* mov r11, rsp */ \
-                emit_mov_imm32(&out->text, REG_RAX, prologue_stack); \
+                emit_mov_imm32(&out->text, REG_RAX, prologue_stack_emit); \
                 emit_byte(&out->text, 0x49); emit_byte(&out->text, 0x29); \
                 emit_byte(&out->text, 0xC3); /* sub r11, rax */ \
                 emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x89); \
@@ -17384,8 +17659,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     emit_byte(&out->text, (uint8_t)rel); \
                 } \
             } \
-            if (prologue_stack != 0) \
-                emit_sub_rsp_imm32(&out->text, prologue_stack); \
+            if (prologue_stack_emit != 0) \
+                emit_sub_rsp_imm32(&out->text, prologue_stack_emit); \
             curr_rsp_delta = 0; \
             after_sub_rsp_pc = out->text.len; \
         } while (0)
@@ -18587,6 +18862,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     sw_prolog_emitted = 1;
                 }
             }
+            if (sep_plan.active && inst->op != IR_LABEL)
+                x64_sep_emit_saves_at(&out->text, &sep_plan, (int)j);
             /* Naked bodies are the asm the user wrote. A compiler-inserted
              * zeroing or return would land in the caller's frame or after
              * the asm ret. */
@@ -22575,6 +22852,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     spill_fwd_clear();
                     sw_prolog_emitted = 1;
                 }
+                if (sep_plan.active)
+                    x64_sep_emit_saves_at(&out->text, &sep_plan, (int)j);
                 break;
             }
 
@@ -25045,6 +25324,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
                         deferred_rsp_cleanup = 0;
                     }
+                    if (sep_plan.active && sep_plan.inst_block[j] >= 0)
+                        x64_sep_emit_restores(&out->text, &sep_plan, sep_plan.inst_block[j]);
                     if (share_epi && !((int)j == last_ret && !needs_wrap_ret)) {
                     if (n_epi_jmps >= cap_epi_jmps) {
                         cap_epi_jmps = cap_epi_jmps ? cap_epi_jmps * 2 : 8;
@@ -25054,7 +25335,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 } else {
                     if (share_epi && epi_off == (size_t)-1)
                         epi_off = out->text.len;
-                    emit_epilogue(&out->text, prologue_stack, cs_used,
+                    emit_epilogue(&out->text, prologue_stack_emit, cs_used,
                                   fn->has_dyn_alloca, omit_fp);
                 }
                 }
@@ -25955,13 +26236,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (!needs_wrap_ret) {
                 emit_byte(&out->text, 0xC3);
             } else {
-                if (share_epi && epi_off == (size_t)-1)
-                    epi_off = out->text.len;
                 if (deferred_rsp_cleanup > 0) {
                     emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
                     deferred_rsp_cleanup = 0;
                 }
-                emit_epilogue(&out->text, prologue_stack, cs_used, fn->has_dyn_alloca, omit_fp);
+                if (sep_plan.active && sep_plan.nblocks > 0)
+                    x64_sep_emit_restores(&out->text, &sep_plan, sep_plan.nblocks - 1);
+                if (share_epi && epi_off == (size_t)-1)
+                    epi_off = out->text.len;
+                emit_epilogue(&out->text, prologue_stack_emit, cs_used, fn->has_dyn_alloca, omit_fp);
             }
         }
         if (share_epi && n_epi_jmps > 0 && epi_off != (size_t)-1) {
@@ -25972,6 +26255,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         #undef X64_EMIT_PROLOGUE_FRAME
         #undef X64_EMIT_PARAMS
         g_sw_prolog_lbl = -1;
+        x64_sep_sw_free(&sep_plan);
         x64_sw_plan_free(&sw_plan);
         /* naked: never inject a trailing ret; asm owns the exit. */
 
@@ -26314,6 +26598,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         free(alu_setcc_at);
         free(alu_cbr_at);
         free(alu_need_flags);
+        free(call_arg_add_skip);
         free(alu_mem_off);
         free(alu_mem_side);
         free(call_store_off);

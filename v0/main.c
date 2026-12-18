@@ -1395,6 +1395,10 @@ void opt_set_bit_tests(int mode);
 int opt_bit_tests_enabled(void);
 void opt_set_ira_share_spill_slots(int mode);
 int opt_ira_share_spill_slots_enabled(void);
+void opt_set_ira_share_save_slots(int mode);
+int opt_ira_share_save_slots_enabled(void);
+void opt_set_ira_hoist_pressure(int mode);
+int opt_ira_hoist_pressure_enabled(void);
 void opt_set_inline(int mode);
 int opt_inline_enabled(void);
 void opt_set_tree_builtin_call_dce(int mode);
@@ -1405,6 +1409,8 @@ void opt_set_ipa_profile(int mode);
 int opt_ipa_profile_enabled(void);
 void opt_set_shrink_wrap(int mode);
 int opt_shrink_wrap_enabled(void);
+void opt_set_shrink_wrap_separate(int mode);
+int opt_shrink_wrap_separate_enabled(void);
 void opt_set_compare_elim(int mode);
 int opt_compare_elim_enabled(void);
 void opt_set_cprop_registers(int mode);
@@ -2335,6 +2341,18 @@ int main(int argc, char **argv) {
             opt_set_shrink_wrap(1);
         } else if (runtime.strcmp(argv[i], "-fno-shrink-wrap") == 0) {
             opt_set_shrink_wrap(0);
+        } else if (runtime.strcmp(argv[i], "-fshrink-wrap-separate") == 0) {
+            opt_set_shrink_wrap_separate(1);
+        } else if (runtime.strcmp(argv[i], "-fno-shrink-wrap-separate") == 0) {
+            opt_set_shrink_wrap_separate(0);
+        } else if (runtime.strcmp(argv[i], "-fira-hoist-pressure") == 0) {
+            opt_set_ira_hoist_pressure(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ira-hoist-pressure") == 0) {
+            opt_set_ira_hoist_pressure(0);
+        } else if (runtime.strcmp(argv[i], "-fira-share-save-slots") == 0) {
+            opt_set_ira_share_save_slots(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ira-share-save-slots") == 0) {
+            opt_set_ira_share_save_slots(0);
         } else if (runtime.strcmp(argv[i], "-fcompare-elim") == 0) {
             opt_set_compare_elim(1);
         } else if (runtime.strcmp(argv[i], "-fno-compare-elim") == 0) {

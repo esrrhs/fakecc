@@ -930,6 +930,18 @@ int main(int argc, char **argv) {
             opt_set_shrink_wrap(1);
         } else if (strcmp(argv[i], "-fno-shrink-wrap") == 0) {
             opt_set_shrink_wrap(0);
+        } else if (strcmp(argv[i], "-fshrink-wrap-separate") == 0) {
+            opt_set_shrink_wrap_separate(1);
+        } else if (strcmp(argv[i], "-fno-shrink-wrap-separate") == 0) {
+            opt_set_shrink_wrap_separate(0);
+        } else if (strcmp(argv[i], "-fira-hoist-pressure") == 0) {
+            opt_set_ira_hoist_pressure(1);
+        } else if (strcmp(argv[i], "-fno-ira-hoist-pressure") == 0) {
+            opt_set_ira_hoist_pressure(0);
+        } else if (strcmp(argv[i], "-fira-share-save-slots") == 0) {
+            opt_set_ira_share_save_slots(1);
+        } else if (strcmp(argv[i], "-fno-ira-share-save-slots") == 0) {
+            opt_set_ira_share_save_slots(0);
         } else if (strcmp(argv[i], "-fcompare-elim") == 0) {
             opt_set_compare_elim(1);
         } else if (strcmp(argv[i], "-fno-compare-elim") == 0) {

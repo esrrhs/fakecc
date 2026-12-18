@@ -41,6 +41,16 @@ int opt_bit_tests_enabled(void);
 void opt_set_ira_share_spill_slots(int mode);
 int opt_ira_share_spill_slots_enabled(void);
 
+/* -fira-share-save-slots / -fno-ira-share-save-slots override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_ira_share_save_slots(int mode);
+int opt_ira_share_save_slots_enabled(void);
+
+/* -fira-hoist-pressure / -fno-ira-hoist-pressure override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_ira_hoist_pressure(int mode);
+int opt_ira_hoist_pressure_enabled(void);
+
 /* -finline / -fno-inline override:
  * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on.
  * Like GCC, non-always_inline inlining never happens at -O0; -fno-inline
@@ -68,6 +78,12 @@ int opt_ipa_profile_enabled(void);
  * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
 void opt_set_shrink_wrap(int mode);
 int opt_shrink_wrap_enabled(void);
+
+/* -fshrink-wrap-separate / -fno-shrink-wrap-separate override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on.
+ * Constrained by -fno-shrink-wrap (always disabled when shrink-wrap is off). */
+void opt_set_shrink_wrap_separate(int mode);
+int opt_shrink_wrap_separate_enabled(void);
 
 /* -fcompare-elim / -fno-compare-elim override:
  * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */

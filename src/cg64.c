@@ -5501,6 +5501,303 @@ static void a64_plan_shrink_wrap(A64SWPlan *pl, C64 *c, const IRFunction *fn,
     pl->prolog_inst = (int)pl->cfg.blocks[P].start;
 }
 
+/* Per-component shrink-wrapping plan (-fshrink-wrap-separate) for ARM64.
+ * Separated callee-saved GP (x19..x28) and FP (v8..v15) registers keep their
+ * fixed frame slots (zero SP/frame offset change), are saved at their
+ * dominating non-loop block P_k, and restored at returns reachable from P_k. */
+enum { A64_MAX_SEP = 20 };
+typedef struct A64SepSWPlan {
+    int active;
+    int nblocks;
+    int n_sep;
+    int omit_fp;
+    int use_scr0;
+    char cs_sep[16];
+    char vcs_sep[8];
+    int comp_is_fp[A64_MAX_SEP];
+    int comp_hw_reg[A64_MAX_SEP];
+    int comp_slot_off[A64_MAX_SEP];
+    int comp_save_inst[A64_MAX_SEP];
+    char comp_saved[A64_MAX_SEP];
+    char *comp_in[A64_MAX_SEP];
+    int *inst_block;
+} A64SepSWPlan;
+
+static void a64_sep_sw_free(A64SepSWPlan *sp) {
+    for (int k = 0; k < A64_MAX_SEP; k++) {
+        free(sp->comp_in[k]);
+        sp->comp_in[k] = NULL;
+    }
+    free(sp->inst_block);
+    sp->inst_block = NULL;
+    sp->active = 0;
+    sp->n_sep = 0;
+}
+
+static void a64_sep_emit_saves_at(C64 *c, A64SepSWPlan *sp, int inst_idx) {
+    if (!sp->active) return;
+    int base = sp->omit_fp ? (sp->use_scr0 ? SCR0 : A64_SP) : A64_FP;
+    int scr_ready = 0;
+    for (int k = 0; k < sp->n_sep; k++) {
+        if (!sp->comp_saved[k] && sp->comp_save_inst[k] == inst_idx) {
+            if (sp->use_scr0 && !scr_ready) {
+                emit_fp_addr(c, SCR0, 0);
+                scr_ready = 1;
+            }
+            if (sp->comp_is_fp[k])
+                str_q(c->as, sp->comp_hw_reg[k], base, sp->comp_slot_off[k]);
+            else
+                a64_str64(c->as, sp->comp_hw_reg[k], base, sp->comp_slot_off[k]);
+            sp->comp_saved[k] = 1;
+        }
+    }
+}
+
+static void a64_sep_emit_restores(C64 *c, const A64SepSWPlan *sp, int blk) {
+    if (!sp->active || blk < 0 || blk >= sp->nblocks) return;
+    int base = sp->omit_fp ? (sp->use_scr0 ? SCR0 : A64_SP) : A64_FP;
+    int scr_ready = 0;
+    for (int k = sp->n_sep - 1; k >= 0; k--) {
+        if (sp->comp_in[k] && sp->comp_in[k][blk]) {
+            if (sp->use_scr0 && !scr_ready) {
+                emit_fp_addr(c, SCR0, 0);
+                scr_ready = 1;
+            }
+            if (sp->comp_is_fp[k])
+                ldr_q(c->as, sp->comp_hw_reg[k], base, sp->comp_slot_off[k]);
+            else
+                a64_ldr64(c->as, sp->comp_hw_reg[k], base, sp->comp_slot_off[k]);
+        }
+    }
+}
+
+static void a64_plan_shrink_wrap_separate(A64SepSWPlan *sp, C64 *c,
+                                          const IRFunction *fn,
+                                          const A64SWPlan *sw_plan,
+                                          const C64PMove *mv, int nparams,
+                                          const C64FIn *fin, int nfin,
+                                          const int *cs, int ncs, int cs_pairs,
+                                          int cs_area,
+                                          const int *vcs, int nvcs,
+                                          int omit_fp, int locals,
+                                          int save_total) {
+    memset(sp, 0, sizeof(*sp));
+    if (!opt_shrink_wrap_separate_enabled()) return;
+    if (!fn || fn->is_naked || fn->is_variadic || fn->has_dyn_alloca
+        || fn->needs_apply || fn->needs_apply_args || c->dyn_sp_off != -1)
+        return;
+    if (omit_fp && (locals + save_total) == 0) return;
+    if (ncs == 0 && nvcs == 0) return;
+
+    for (size_t j = 0; j < fn->insts.len; j++) {
+        IROpcode op = fn->insts.data[j].op;
+        if (op == IR_JMP_PTR || op == IR_LADDR || op == IR_DYN_ALLOCA
+            || op == IR_ASM)
+            return;
+    }
+
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int nblocks = (int)cfg.num;
+    if (nblocks < 2) {
+        cfg_free(&cfg);
+        return;
+    }
+
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+
+    char *has_ret = xmalloc((size_t)nblocks);
+    memset(has_ret, 0, (size_t)nblocks);
+    for (int b = 0; b < nblocks; b++) {
+        for (size_t j = cfg.blocks[b].start; j < cfg.blocks[b].end; j++) {
+            if (fn->insts.data[j].op == IR_RETURN) {
+                has_ret[b] = 1;
+                break;
+            }
+        }
+    }
+    if (fn->insts.len > 0) {
+        IROpcode lastop = fn->insts.data[fn->insts.len - 1].op;
+        if (lastop != IR_RETURN && lastop != IR_BR && lastop != IR_CBR
+            && lastop != IR_BR_TABLE && lastop != IR_JMP_PTR)
+            has_ret[nblocks - 1] = 1;
+    }
+
+    int use_scr0 = omit_fp && (locals + save_total > 504);
+    int base_off = omit_fp ? (use_scr0 ? 0 : locals) : 16;
+
+    char *need_c = xmalloc((size_t)nblocks);
+    char *in_c = xmalloc((size_t)nblocks);
+
+    /* Try separating each callee-saved GP register (excluding A64_LR). */
+    for (int i = 0; i < ncs && sp->n_sep < A64_MAX_SEP; i++) {
+        int hw = cs[i];
+        if (hw == A64_LR) continue;
+        memset(need_c, 0, (size_t)nblocks);
+
+        for (int p = 0; p < nparams; p++) {
+            if (mv[p].done) continue;
+            if (mv[p].dst_reg == hw) {
+                int pb = (sw_plan->active && mv[p].cls == A64_SW_DEFER)
+                         ? sw_plan->prolog_block : 0;
+                if (pb >= 0 && pb < nblocks) need_c[pb] = 1;
+            }
+        }
+        for (int b = 0; b < nblocks; b++) {
+            if (need_c[b]) continue;
+            for (size_t j = cfg.blocks[b].start; j < cfg.blocks[b].end; j++) {
+                const IRInst *s = &fn->insts.data[j];
+                if (s->op == IR_PARAM || s->op == IR_LABEL || s->op == IR_DBG_VALUE)
+                    continue;
+                int hit = 0;
+                #define A64_SEP_GP(V) do { \
+                    int _v = (V); \
+                    if (_v >= 0 && !scalar_fp_val(c, _v) && !vec16_val(c, _v) \
+                        && home_reg(c, _v) == hw) hit = 1; \
+                } while (0)
+                if (s->dst >= 0) A64_SEP_GP(s->dst);
+                if (!hit && s->op != IR_BR && s->a >= 0) A64_SEP_GP(s->a);
+                if (!hit && s->op != IR_BR && s->op != IR_CBR && s->b >= 0)
+                    A64_SEP_GP(s->b);
+                if (!hit && (s->op == IR_RETURN || s->op == IR_SELECT) && s->c >= 0)
+                    A64_SEP_GP(s->c);
+                if (!hit && s->op == IR_RETURN && s->d >= 0) A64_SEP_GP(s->d);
+                if (!hit && s->op == IR_CALL && s->call_args) {
+                    for (int ak = 0; ak < s->call_nargs && !hit; ak++)
+                        A64_SEP_GP(s->call_args[ak]);
+                }
+                #undef A64_SEP_GP
+                if (hit) { need_c[b] = 1; break; }
+            }
+        }
+
+        int P_c = -1;
+        if (!shrink_wrap_solve(&cfg, &dt, need_c, has_ret, &P_c, in_c))
+            continue;
+        if (P_c <= 0 || cfg.blocks[P_c].start >= fn->insts.len)
+            continue;
+        if (sw_plan->active) {
+            if (!sw_plan->in_wrap[P_c] || P_c == sw_plan->prolog_block)
+                continue;
+            int has_wrapped_skip = 0;
+            for (int b = 0; b < nblocks; b++) {
+                if ((b == 0 || dt.idom[b] >= 0) && has_ret[b]
+                    && sw_plan->in_wrap[b] && !in_c[b]) {
+                    has_wrapped_skip = 1;
+                    break;
+                }
+            }
+            if (!has_wrapped_skip) continue;
+        }
+
+        int slot_off;
+        if (!omit_fp && (ncs & 1) && i == ncs - 1)
+            slot_off = 16 + 16 * cs_pairs - 8;
+        else
+            slot_off = base_off + 8 * i;
+
+        int k = sp->n_sep++;
+        sp->cs_sep[i] = 1;
+        sp->comp_is_fp[k] = 0;
+        sp->comp_hw_reg[k] = hw;
+        sp->comp_slot_off[k] = slot_off;
+        sp->comp_save_inst[k] = (int)cfg.blocks[P_c].start;
+        sp->comp_in[k] = xmalloc((size_t)nblocks);
+        memcpy(sp->comp_in[k], in_c, (size_t)nblocks);
+    }
+
+    /* Try separating each callee-saved FP/SIMD register (v8..v15). */
+    for (int i = 0; i < nvcs && sp->n_sep < A64_MAX_SEP; i++) {
+        int hw = vcs[i];
+        memset(need_c, 0, (size_t)nblocks);
+
+        for (int p = 0; p < nfin; p++) {
+            if (fin[p].dst == hw) {
+                int pb = (sw_plan->active && fin[p].cls == A64_SW_DEFER)
+                         ? sw_plan->prolog_block : 0;
+                if (pb >= 0 && pb < nblocks) need_c[pb] = 1;
+            }
+        }
+        for (int b = 0; b < nblocks; b++) {
+            if (need_c[b]) continue;
+            for (size_t j = cfg.blocks[b].start; j < cfg.blocks[b].end; j++) {
+                const IRInst *s = &fn->insts.data[j];
+                if (s->op == IR_PARAM || s->op == IR_LABEL || s->op == IR_DBG_VALUE)
+                    continue;
+                int hit = 0;
+                #define A64_SEP_FP(V) do { \
+                    int _v = (V); \
+                    if (_v >= 0 && c->ra_fp && _v < c->ra_fp->num_values \
+                        && (scalar_fp_val(c, _v) || vec16_val(c, _v)) \
+                        && c->ra_fp->reg[_v] == hw) hit = 1; \
+                } while (0)
+                if (s->dst >= 0) A64_SEP_FP(s->dst);
+                if (!hit && s->op != IR_BR && s->a >= 0) A64_SEP_FP(s->a);
+                if (!hit && s->op != IR_BR && s->op != IR_CBR && s->b >= 0)
+                    A64_SEP_FP(s->b);
+                if (!hit && (s->op == IR_RETURN || s->op == IR_SELECT) && s->c >= 0)
+                    A64_SEP_FP(s->c);
+                if (!hit && s->op == IR_RETURN && s->d >= 0) A64_SEP_FP(s->d);
+                if (!hit && s->op == IR_CALL && s->call_args) {
+                    for (int ak = 0; ak < s->call_nargs && !hit; ak++)
+                        A64_SEP_FP(s->call_args[ak]);
+                }
+                #undef A64_SEP_FP
+                if (hit) { need_c[b] = 1; break; }
+            }
+        }
+
+        int P_c = -1;
+        if (!shrink_wrap_solve(&cfg, &dt, need_c, has_ret, &P_c, in_c))
+            continue;
+        if (P_c <= 0 || cfg.blocks[P_c].start >= fn->insts.len)
+            continue;
+        if (sw_plan->active) {
+            if (!sw_plan->in_wrap[P_c] || P_c == sw_plan->prolog_block)
+                continue;
+            int has_wrapped_skip = 0;
+            for (int b = 0; b < nblocks; b++) {
+                if ((b == 0 || dt.idom[b] >= 0) && has_ret[b]
+                    && sw_plan->in_wrap[b] && !in_c[b]) {
+                    has_wrapped_skip = 1;
+                    break;
+                }
+            }
+            if (!has_wrapped_skip) continue;
+        }
+
+        int k = sp->n_sep++;
+        sp->vcs_sep[i] = 1;
+        sp->comp_is_fp[k] = 1;
+        sp->comp_hw_reg[k] = hw;
+        sp->comp_slot_off[k] = base_off + cs_area + 16 * i;
+        sp->comp_save_inst[k] = (int)cfg.blocks[P_c].start;
+        sp->comp_in[k] = xmalloc((size_t)nblocks);
+        memcpy(sp->comp_in[k], in_c, (size_t)nblocks);
+    }
+
+    free(in_c);
+    free(need_c);
+    free(has_ret);
+    domtree_free(&dt);
+
+    if (sp->n_sep > 0) {
+        sp->active = 1;
+        sp->nblocks = nblocks;
+        sp->omit_fp = omit_fp;
+        sp->use_scr0 = use_scr0;
+        sp->inst_block = xmalloc((fn->insts.len ? fn->insts.len : 1) * sizeof(int));
+        for (size_t j = 0; j < fn->insts.len; j++) sp->inst_block[j] = -1;
+        for (int b = 0; b < nblocks; b++) {
+            for (size_t j = cfg.blocks[b].start; j < cfg.blocks[b].end; j++)
+                sp->inst_block[j] = b;
+        }
+    }
+
+    cfg_free(&cfg);
+}
+
 static void emit_function(C64 *c, int fi) {
     const IRFunction *fn = c->fn;
     A64Asm *a = c->as;
@@ -5892,6 +6189,11 @@ static void emit_function(C64 *c, int fi) {
     if (!(omit_fp && total_frame == 0))
         a64_plan_shrink_wrap(&sw_plan, c, fn, mv, nparams, fin, nfin);
 
+    A64SepSWPlan sep_plan;
+    a64_plan_shrink_wrap_separate(&sep_plan, c, fn, &sw_plan, mv, nparams,
+                                  fin, nfin, cs, ncs, cs_pairs, cs_area,
+                                  vcs, nvcs, omit_fp, locals, save_total);
+
     #define A64_EMIT_PROLOGUE() do { \
         if (omit_fp) { \
             if (total_frame > 0) { \
@@ -5900,15 +6202,31 @@ static void emit_function(C64 *c, int fi) {
                     int _sb = (locals + save_total <= 504) ? A64_SP : SCR0; \
                     int _so = (_sb == A64_SP) ? locals : 0; \
                     if (_sb == SCR0) emit_fp_addr(c, SCR0, 0); \
-                    for (int p2 = 0; p2 < ncs / 2; p2++) \
-                        a64_stp64(a, cs[2*p2], cs[2*p2+1], _sb, _so + 16*p2, A64_PAIR_OFFSET); \
-                    if (ncs & 1) \
+                    for (int p2 = 0; p2 < ncs / 2; p2++) { \
+                        if (!sep_plan.cs_sep[2*p2] && !sep_plan.cs_sep[2*p2+1]) \
+                            a64_stp64(a, cs[2*p2], cs[2*p2+1], _sb, _so + 16*p2, A64_PAIR_OFFSET); \
+                        else { \
+                            if (!sep_plan.cs_sep[2*p2]) \
+                                a64_str64(a, cs[2*p2], _sb, _so + 16*p2); \
+                            if (!sep_plan.cs_sep[2*p2+1]) \
+                                a64_str64(a, cs[2*p2+1], _sb, _so + 16*p2 + 8); \
+                        } \
+                    } \
+                    if ((ncs & 1) && !sep_plan.cs_sep[ncs-1]) \
                         a64_str64(a, cs[ncs-1], _sb, _so + 16*(ncs / 2)); \
                     { \
                         int qbase = _so + cs_area; \
-                        for (int p2 = 0; p2 < nvcs / 2; p2++) \
-                            stp_q(a, vcs[2 * p2], vcs[2 * p2 + 1], _sb, qbase + 32 * p2); \
-                        if (nvcs & 1) \
+                        for (int p2 = 0; p2 < nvcs / 2; p2++) { \
+                            if (!sep_plan.vcs_sep[2*p2] && !sep_plan.vcs_sep[2*p2+1]) \
+                                stp_q(a, vcs[2 * p2], vcs[2 * p2 + 1], _sb, qbase + 32 * p2); \
+                            else { \
+                                if (!sep_plan.vcs_sep[2*p2]) \
+                                    str_q(a, vcs[2 * p2], _sb, qbase + 32 * p2); \
+                                if (!sep_plan.vcs_sep[2*p2+1]) \
+                                    str_q(a, vcs[2 * p2 + 1], _sb, qbase + 32 * p2 + 16); \
+                            } \
+                        } \
+                        if ((nvcs & 1) && !sep_plan.vcs_sep[nvcs - 1]) \
                             str_q(a, vcs[nvcs - 1], _sb, qbase + 32 * (nvcs / 2)); \
                     } \
                 } \
@@ -5921,15 +6239,31 @@ static void emit_function(C64 *c, int fi) {
             if (dbg_func_idx >= 0) \
                 emit_module_dbg_func_frame64(c->out, dbg_func_idx, dbg_after_stp_pc, \
                                              dbg_after_mov_fp_pc, (size_t)save_total); \
-            for (int p2 = 0; p2 < ncs / 2; p2++) \
-                a64_stp64(a, cs[2*p2], cs[2*p2+1], A64_FP, 16 + 16*p2, A64_PAIR_OFFSET); \
-            if (ncs & 1) \
+            for (int p2 = 0; p2 < ncs / 2; p2++) { \
+                if (!sep_plan.cs_sep[2*p2] && !sep_plan.cs_sep[2*p2+1]) \
+                    a64_stp64(a, cs[2*p2], cs[2*p2+1], A64_FP, 16 + 16*p2, A64_PAIR_OFFSET); \
+                else { \
+                    if (!sep_plan.cs_sep[2*p2]) \
+                        a64_str64(a, cs[2*p2], A64_FP, 16 + 16*p2); \
+                    if (!sep_plan.cs_sep[2*p2+1]) \
+                        a64_str64(a, cs[2*p2+1], A64_FP, 16 + 16*p2 + 8); \
+                } \
+            } \
+            if ((ncs & 1) && !sep_plan.cs_sep[ncs-1]) \
                 a64_str64(a, cs[ncs-1], A64_FP, 16 + 16*cs_pairs - 8); \
             { \
                 int qbase = 16 + cs_area; \
-                for (int p2 = 0; p2 < nvcs / 2; p2++) \
-                    stp_q(a, vcs[2 * p2], vcs[2 * p2 + 1], A64_FP, qbase + 32 * p2); \
-                if (nvcs & 1) \
+                for (int p2 = 0; p2 < nvcs / 2; p2++) { \
+                    if (!sep_plan.vcs_sep[2*p2] && !sep_plan.vcs_sep[2*p2+1]) \
+                        stp_q(a, vcs[2 * p2], vcs[2 * p2 + 1], A64_FP, qbase + 32 * p2); \
+                    else { \
+                        if (!sep_plan.vcs_sep[2*p2]) \
+                            str_q(a, vcs[2 * p2], A64_FP, qbase + 32 * p2); \
+                        if (!sep_plan.vcs_sep[2*p2+1]) \
+                            str_q(a, vcs[2 * p2 + 1], A64_FP, qbase + 32 * p2 + 16); \
+                    } \
+                } \
+                if ((nvcs & 1) && !sep_plan.vcs_sep[nvcs - 1]) \
                     str_q(a, vcs[nvcs - 1], A64_FP, qbase + 32 * (nvcs / 2)); \
             } \
             if (locals) \
@@ -6244,6 +6578,8 @@ static void emit_function(C64 *c, int fi) {
                 sw_prolog_emitted = 1;
             }
         }
+        if (sep_plan.active && s->op != IR_LABEL)
+            a64_sep_emit_saves_at(c, &sep_plan, (int)j);
         if (c64_ir_dump_on())
             fprintf(stderr, "  IR[%zu] op=%d a=%d b=%d dst=%d imm=%d w=%d "
                             "name=%s\n",
@@ -6596,6 +6932,8 @@ static void emit_function(C64 *c, int fi) {
                 A64_EMIT_PARAMS(A64_SW_DEFER);
                 sw_prolog_emitted = 1;
             }
+            if (sep_plan.active)
+                a64_sep_emit_saves_at(c, &sep_plan, (int)j);
             break;
         case IR_BR:
             a64_b(a, vlabels_get(c, (int)s->imm));
@@ -6757,14 +7095,24 @@ static void emit_function(C64 *c, int fi) {
             if (s->a >= 0 && vec16_val(c, s->a)) {
                 int r = load_q(c, s->a, -1);
                 fmov_q(a, A64_V0, r);
-                if (sw_bare_ret) a64_ret(a, A64_LR); else a64_b(a, epilog);
+                if (sw_bare_ret) a64_ret(a, A64_LR);
+                else {
+                    if (sep_plan.active && sep_plan.inst_block[j] >= 0)
+                        a64_sep_emit_restores(c, &sep_plan, sep_plan.inst_block[j]);
+                    a64_b(a, epilog);
+                }
                 break;
             }
             if (s->a >= 0 && scalar_fp_val(c, s->a)) {
                 int r = load_fp(c, s->a, -1);
                 int isd = vw(c, s->a) == 8;
                 if (r != A64_V0) a64_fmov_reg(a, A64_V0, r, isd);
-                if (sw_bare_ret) a64_ret(a, A64_LR); else a64_b(a, epilog);
+                if (sw_bare_ret) a64_ret(a, A64_LR);
+                else {
+                    if (sep_plan.active && sep_plan.inst_block[j] >= 0)
+                        a64_sep_emit_restores(c, &sep_plan, sep_plan.inst_block[j]);
+                    a64_b(a, epilog);
+                }
                 break;
             }
             if (s->align16 == A64_MARK_HFA && s->a >= 0) {
@@ -6797,7 +7145,12 @@ static void emit_function(C64 *c, int fi) {
                 if (r != A64_X0)
                     a64_mov_reg(a, A64_X0, r, wide);
             }
-            if (sw_bare_ret) a64_ret(a, A64_LR); else a64_b(a, epilog);
+            if (sw_bare_ret) a64_ret(a, A64_LR);
+            else {
+                if (sep_plan.active && sep_plan.inst_block[j] >= 0)
+                    a64_sep_emit_restores(c, &sep_plan, sep_plan.inst_block[j]);
+                a64_b(a, epilog);
+            }
             break;
         }
 
@@ -7167,6 +7520,12 @@ static void emit_function(C64 *c, int fi) {
     #undef A64_EMIT_PROLOGUE
     #undef A64_EMIT_PARAMS
     #undef PM_EMIT
+    if (sep_plan.active && sep_plan.nblocks > 0 && fn->insts.len > 0) {
+        IROpcode lastop = fn->insts.data[fn->insts.len - 1].op;
+        if (lastop != IR_RETURN && lastop != IR_BR && lastop != IR_CBR
+            && lastop != IR_BR_TABLE && lastop != IR_JMP_PTR)
+            a64_sep_emit_restores(c, &sep_plan, sep_plan.nblocks - 1);
+    }
     a64_sw_plan_free(&sw_plan);
 
     /* ---- Epilogue ---- */
@@ -7177,15 +7536,31 @@ static void emit_function(C64 *c, int fi) {
                 int _sb = (locals + save_total <= 504) ? A64_SP : SCR0;
                 int _so = (_sb == A64_SP) ? locals : 0;
                 if (_sb == SCR0) emit_fp_addr(c, SCR0, 0);
-                for (int p = 0; p < ncs / 2; p++)
-                    a64_ldp64(a, cs[2*p], cs[2*p+1], _sb, _so + 16*p, A64_PAIR_OFFSET);
-                if (ncs & 1)
+                for (int p = 0; p < ncs / 2; p++) {
+                    if (!sep_plan.cs_sep[2*p] && !sep_plan.cs_sep[2*p+1])
+                        a64_ldp64(a, cs[2*p], cs[2*p+1], _sb, _so + 16*p, A64_PAIR_OFFSET);
+                    else {
+                        if (!sep_plan.cs_sep[2*p])
+                            a64_ldr64(a, cs[2*p], _sb, _so + 16*p);
+                        if (!sep_plan.cs_sep[2*p+1])
+                            a64_ldr64(a, cs[2*p+1], _sb, _so + 16*p + 8);
+                    }
+                }
+                if ((ncs & 1) && !sep_plan.cs_sep[ncs-1])
                     a64_ldr64(a, cs[ncs-1], _sb, _so + 16*(ncs / 2));
                 {
                     int qbase = _so + cs_area;
-                    for (int p = 0; p < nvcs / 2; p++)
-                        ldp_q(a, vcs[2 * p], vcs[2 * p + 1], _sb, qbase + 32 * p);
-                    if (nvcs & 1)
+                    for (int p = 0; p < nvcs / 2; p++) {
+                        if (!sep_plan.vcs_sep[2*p] && !sep_plan.vcs_sep[2*p+1])
+                            ldp_q(a, vcs[2 * p], vcs[2 * p + 1], _sb, qbase + 32 * p);
+                        else {
+                            if (!sep_plan.vcs_sep[2*p])
+                                ldr_q(a, vcs[2 * p], _sb, qbase + 32 * p);
+                            if (!sep_plan.vcs_sep[2*p+1])
+                                ldr_q(a, vcs[2 * p + 1], _sb, qbase + 32 * p + 16);
+                        }
+                    }
+                    if ((nvcs & 1) && !sep_plan.vcs_sep[nvcs - 1])
                         ldr_q(a, vcs[nvcs - 1], _sb, qbase + 32 * (nvcs / 2));
                 }
             }
@@ -7194,20 +7569,37 @@ static void emit_function(C64 *c, int fi) {
         a64_ret(a, A64_LR);
     } else {
         mov_sp_like(a, A64_SP, A64_FP);
-        for (int p = 0; p < ncs / 2; p++)
-            a64_ldp64(a, cs[2*p], cs[2*p+1], A64_FP, 16 + 16*p, A64_PAIR_OFFSET);
-        if (ncs & 1)
+        for (int p = 0; p < ncs / 2; p++) {
+            if (!sep_plan.cs_sep[2*p] && !sep_plan.cs_sep[2*p+1])
+                a64_ldp64(a, cs[2*p], cs[2*p+1], A64_FP, 16 + 16*p, A64_PAIR_OFFSET);
+            else {
+                if (!sep_plan.cs_sep[2*p])
+                    a64_ldr64(a, cs[2*p], A64_FP, 16 + 16*p);
+                if (!sep_plan.cs_sep[2*p+1])
+                    a64_ldr64(a, cs[2*p+1], A64_FP, 16 + 16*p + 8);
+            }
+        }
+        if ((ncs & 1) && !sep_plan.cs_sep[ncs-1])
             a64_ldr64(a, cs[ncs-1], A64_FP, 16 + 16*cs_pairs - 8);
         {
             int qbase = 16 + cs_area;
-            for (int p = 0; p < nvcs / 2; p++)
-                ldp_q(a, vcs[2 * p], vcs[2 * p + 1], A64_FP, qbase + 32 * p);
-            if (nvcs & 1)
+            for (int p = 0; p < nvcs / 2; p++) {
+                if (!sep_plan.vcs_sep[2*p] && !sep_plan.vcs_sep[2*p+1])
+                    ldp_q(a, vcs[2 * p], vcs[2 * p + 1], A64_FP, qbase + 32 * p);
+                else {
+                    if (!sep_plan.vcs_sep[2*p])
+                        ldr_q(a, vcs[2 * p], A64_FP, qbase + 32 * p);
+                    if (!sep_plan.vcs_sep[2*p+1])
+                        ldr_q(a, vcs[2 * p + 1], A64_FP, qbase + 32 * p + 16);
+                }
+            }
+            if ((nvcs & 1) && !sep_plan.vcs_sep[nvcs - 1])
                 ldr_q(a, vcs[nvcs - 1], A64_FP, qbase + 32 * (nvcs / 2));
         }
         a64_ldp64(a, A64_FP, A64_LR, A64_SP, save_total, A64_PAIR_POST);
         a64_ret(a, A64_LR);
     }
+    a64_sep_sw_free(&sep_plan);
 
     /* Post-emission GCC -O1 machine-code passes on this function's A64 stream:
      *   1. -fcprop-registers (basic-block GP & FP copy propagation)
