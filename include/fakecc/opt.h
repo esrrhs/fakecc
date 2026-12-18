@@ -64,6 +64,11 @@ int opt_ipa_modref_enabled(void);
 void opt_set_ipa_profile(int mode);
 int opt_ipa_profile_enabled(void);
 
+/* -fshrink-wrap / -fno-shrink-wrap override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_shrink_wrap(int mode);
+int opt_shrink_wrap_enabled(void);
+
 /* -fipa-profile queries (valid after opt() ran on the module).
  * Return 1 if NAME is a cold / hot function: explicit attribute, or
  * inferred by interprocedural frequency propagation. */

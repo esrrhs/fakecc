@@ -3597,6 +3597,285 @@ static void test_opt_o1_ipa_modref_alias_negative(void) {
 #endif
 }
 
+
+/* ================================================================== */
+/* -fshrink-wrap: general dominator-tree + loop-hoisting tests         */
+/* ================================================================== */
+
+static int sw_is_x64_prolog_push(const uint8_t *code, size_t len, size_t pos) {
+    if (pos >= len) return 0;
+    /* push rbx (0x53) / push rbp (0x55) */
+    if (code[pos] == 0x53 || code[pos] == 0x55) return 1;
+    /* push r12..r15 (0x41 0x54..0x57) */
+    if (pos + 1 < len && code[pos] == 0x41
+        && code[pos + 1] >= 0x54 && code[pos + 1] <= 0x57)
+        return 1;
+    return 0;
+}
+
+static void sw_inspect_x64_fn(const char *src, const char *fn_name,
+                              int opt_level, int sw_mode,
+                              int *starts_with_push, int *bare_rets_before_push,
+                              int *found_push) {
+    *starts_with_push = 0;
+    *bare_rets_before_push = 0;
+    *found_push = 0;
+
+    opt_set_shrink_wrap(sw_mode);
+    codegen_set_o1_mode(opt_level >= 1 ? 1 : 0);
+
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<shrink_wrap_x64>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+
+    EmitModule em;
+    emit_module_init(&em);
+    codegen(&ir, &em, 0);
+
+    int sym_i = emit_module_find_symbol(&em, fn_name);
+    T_ASSERT(sym_i >= 0);
+    size_t off = em.syms[sym_i].value;
+    size_t sz = em.syms[sym_i].size;
+    T_ASSERT(sz > 0 && off + sz <= em.text.len);
+    const uint8_t *code = (const uint8_t *)em.text.data + off;
+
+    *starts_with_push = sw_is_x64_prolog_push(code, sz, 0);
+    size_t first_push = sz;
+    for (size_t i = 0; i < sz; i++) {
+        if (sw_is_x64_prolog_push(code, sz, i)) {
+            first_push = i;
+            *found_push = 1;
+            break;
+        }
+    }
+    int rets = 0;
+    for (size_t i = 0; i < first_push; i++) {
+        if (code[i] == 0xC3) rets++;
+    }
+    *bare_rets_before_push = rets;
+
+    emit_module_free(&em);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    opt_set_shrink_wrap(-1);
+    codegen_set_o1_mode(0);
+}
+
+#if defined(__x86_64__) && defined(__linux__)
+static int sw_compile_and_run(const char *src, int opt_level, int sw_mode) {
+    opt_set_shrink_wrap(sw_mode);
+    codegen_set_o1_mode(opt_level >= 1 ? 1 : 0);
+    int rc = compile_and_run_bcdce(src, opt_level);
+    opt_set_shrink_wrap(-1);
+    codegen_set_o1_mode(0);
+    return rc;
+}
+#endif
+
+static void test_opt_o1_shrink_wrap_multi_early_chain(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) int work(int a, int b, int i) {\n"
+        "    return a * 3 + b * 5 + i;\n"
+        "}\n"
+        "__attribute__((noinline)) int multi_early(int a, int b, int n) {\n"
+        "    if (a <= 0) return 0;\n"
+        "    if (b <= 0) return -1;\n"
+        "    if (a == b) return 1;\n"
+        "    int sum = 0;\n"
+        "    for (int i = 0; i < n; i++) sum += work(a, b, i);\n"
+        "    return sum + a + b;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    if (multi_early(0, 5, 3) != 0) return 1;\n"
+        "    if (multi_early(-2, 5, 3) != 0) return 2;\n"
+        "    if (multi_early(4, 0, 3) != -1) return 3;\n"
+        "    if (multi_early(4, -7, 3) != -1) return 4;\n"
+        "    if (multi_early(4, 4, 3) != 1) return 5;\n"
+        "    if (multi_early(2, 5, 0) != 7) return 6;\n"
+        "    /* work(2,5,0..3) = 31+32+33+34 = 130; +2+5 = 137 */\n"
+        "    if (multi_early(2, 5, 4) != 137) return 7;\n"
+        "    return 0;\n"
+        "}\n";
+
+    int starts_push = 0, bare_rets = 0, has_push = 0;
+    sw_inspect_x64_fn(src, "multi_early", 1, -1, &starts_push, &bare_rets, &has_push);
+    T_ASSERT_EQ_INT(starts_push, 0);
+    T_ASSERT_EQ_INT(has_push, 1);
+    T_ASSERT(bare_rets >= 3);
+
+    sw_inspect_x64_fn(src, "multi_early", 1, 0, &starts_push, &bare_rets, &has_push);
+    T_ASSERT_EQ_INT(starts_push, 1);
+    T_ASSERT_EQ_INT(bare_rets, 0);
+
+    sw_inspect_x64_fn(src, "multi_early", 0, -1, &starts_push, &bare_rets, &has_push);
+    T_ASSERT_EQ_INT(starts_push, 1);
+    T_ASSERT_EQ_INT(bare_rets, 0);
+
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(sw_compile_and_run(src, 1, -1), 0);
+    T_ASSERT_EQ_INT(sw_compile_and_run(src, 1, 0), 0);
+    T_ASSERT_EQ_INT(sw_compile_and_run(src, 0, -1), 0);
+#endif
+}
+
+static void test_opt_o1_shrink_wrap_loop_hoist(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) int step(int x, int i, int n) {\n"
+        "    return x + i * 2 + n;\n"
+        "}\n"
+        "__attribute__((noinline)) int loop_no_early(int n, int x) {\n"
+        "    int sum = 0;\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        if (x > 0) sum += step(x, i, n);\n"
+        "        else sum += i;\n"
+        "    }\n"
+        "    return sum;\n"
+        "}\n"
+        "__attribute__((noinline)) int loop_with_early(int n, int x) {\n"
+        "    if (n <= 0) return -9;\n"
+        "    int sum = 0;\n"
+        "    for (int i = 0; i < n; i++) {\n"
+        "        if (x > 0) sum += step(x, i, n);\n"
+        "        else sum += i;\n"
+        "    }\n"
+        "    return sum;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    int exp_pos = 0;\n"
+        "    for (int i = 0; i < 100; i++) exp_pos += (3 + i * 2 + 100);\n"
+        "    int exp_neg = 0;\n"
+        "    for (int i = 0; i < 100; i++) exp_neg += i;\n"
+        "    if (loop_no_early(100, 3) != exp_pos) return 1;\n"
+        "    if (loop_no_early(100, 0) != exp_neg) return 2;\n"
+        "    if (loop_with_early(0, 3) != -9) return 3;\n"
+        "    if (loop_with_early(-5, 3) != -9) return 4;\n"
+        "    if (loop_with_early(100, 3) != exp_pos) return 5;\n"
+        "    if (loop_with_early(100, 0) != exp_neg) return 6;\n"
+        "    return 0;\n"
+        "}\n";
+
+    int starts_push = 0, bare_rets = 0, has_push = 0;
+    sw_inspect_x64_fn(src, "loop_no_early", 1, -1, &starts_push, &bare_rets, &has_push);
+    T_ASSERT_EQ_INT(starts_push, 1);
+
+    sw_inspect_x64_fn(src, "loop_with_early", 1, -1, &starts_push, &bare_rets, &has_push);
+    T_ASSERT_EQ_INT(starts_push, 0);
+    T_ASSERT_EQ_INT(has_push, 1);
+
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(sw_compile_and_run(src, 1, -1), 0);
+    T_ASSERT_EQ_INT(sw_compile_and_run(src, 1, 0), 0);
+#endif
+}
+
+static void sw_inspect_arm64_fn(const char *src, const char *fn_name,
+                                int opt_level, int sw_mode,
+                                int *starts_with_stp, int *bare_rets_before_stp,
+                                int *found_stp) {
+    *starts_with_stp = 0;
+    *bare_rets_before_stp = 0;
+    *found_stp = 0;
+
+    const TargetDesc *saved = target_current();
+    target_set_current(target_arm64_macos());
+    emit_set_object_mode(1);
+    opt_set_shrink_wrap(sw_mode);
+    codegen_set_o1_mode(opt_level >= 1 ? 1 : 0);
+
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<shrink_wrap_a64>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+
+    EmitModule em;
+    emit_module_init(&em);
+    codegen(&ir, &em, 0);
+
+    int sym_i = emit_module_find_symbol(&em, fn_name);
+    T_ASSERT(sym_i >= 0);
+    size_t off = em.syms[sym_i].value;
+    size_t sz = em.syms[sym_i].size;
+    T_ASSERT(sz >= 4 && (sz & 3u) == 0 && off + sz <= em.text.len);
+    size_t nw = sz / 4u;
+
+    size_t first_stp = nw;
+    for (size_t i = 0; i < nw; i++) {
+        uint32_t w;
+        memcpy(&w, em.text.data + off + i * 4u, 4);
+        if ((w & 0xffc07fffu) == 0xa9807bfdu) {
+            first_stp = i;
+            *found_stp = 1;
+            break;
+        }
+    }
+    *starts_with_stp = (first_stp == 0);
+    int rets = 0;
+    for (size_t i = 0; i < first_stp; i++) {
+        uint32_t w;
+        memcpy(&w, em.text.data + off + i * 4u, 4);
+        if (w == 0xd65f03c0u) rets++;
+    }
+    *bare_rets_before_stp = rets;
+
+    emit_module_free(&em);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    opt_set_shrink_wrap(-1);
+    codegen_set_o1_mode(0);
+    emit_set_object_mode(0);
+    target_set_current(saved);
+}
+
+static void test_opt_o1_shrink_wrap_arm64(void) {
+    const char *src =
+        "package main;\n"
+        "__attribute__((noinline)) int work(int a, int b, int i) {\n"
+        "    return a * 3 + b * 5 + i;\n"
+        "}\n"
+        "int multi_early(int a, int b, int n) {\n"
+        "    if (a <= 0) return 0;\n"
+        "    if (b <= 0) return -1;\n"
+        "    if (a == b) return 1;\n"
+        "    int sum = 0;\n"
+        "    for (int i = 0; i < n; i++) sum += work(a, b, i);\n"
+        "    return sum + a + b;\n"
+        "}\n";
+
+    int starts_stp = 0, bare_rets = 0, has_stp = 0;
+    sw_inspect_arm64_fn(src, "multi_early", 1, -1, &starts_stp, &bare_rets, &has_stp);
+    T_ASSERT_EQ_INT(starts_stp, 0);
+    T_ASSERT_EQ_INT(has_stp, 1);
+    T_ASSERT(bare_rets >= 3);
+
+    sw_inspect_arm64_fn(src, "multi_early", 1, 0, &starts_stp, &bare_rets, &has_stp);
+    T_ASSERT_EQ_INT(starts_stp, 1);
+    T_ASSERT_EQ_INT(bare_rets, 0);
+}
+
+
 int main(void) {
     test_opt_reduces_alloca();
     test_opt_folds_return();
@@ -3655,5 +3934,8 @@ int main(void) {
     test_opt_o1_ipa_profile_cold_chain();
     test_opt_o1_ipa_profile_no_inline_cold();
     test_opt_o1_ipa_profile_not_cold_cases();
+    test_opt_o1_shrink_wrap_multi_early_chain();
+    test_opt_o1_shrink_wrap_loop_hoist();
+    test_opt_o1_shrink_wrap_arm64();
     return t_finalize();
 }

@@ -1255,6 +1255,43 @@ static inline int ir_call_ret_ptr_live_after(const IRInst *inst) {
 static inline int ir_op_with_overflow(IROpcode op) {
     return op == IR_ADDO || op == IR_SUBO || op == IR_MULO;
 }
+struct CFGBlock {
+    int id;
+    int label;
+    size_t start;
+    size_t end;
+    int *preds;
+    size_t num_preds;
+    size_t cap_preds;
+    int *succs;
+    size_t num_succs;
+    size_t cap_succs;
+    int preds_buf[2];
+    int succs_buf[2];
+};typedef struct CFGBlock CFGBlock;
+struct CFG {
+    CFGBlock *blocks;
+    size_t num;
+    size_t cap;
+    int entry;
+    int *label_map;
+    int label_map_cap;
+};typedef struct CFG CFG;
+void cfg_build(CFG *g, const IRInstArray *insts);
+void cfg_free(CFG *g);
+int cfg_find_label(const CFG *g, int label);
+void cfg_link(CFG *g, int from, int to);
+int *cfg_rpo(const CFG *g);
+struct DomTree {
+    int *idom;
+    int **df;
+    size_t *df_len;
+    size_t n;
+};typedef struct DomTree DomTree;
+void domtree_build(DomTree *dt, const CFG *cfg);
+void domtree_build_idom(DomTree *dt, const CFG *cfg);
+int domtree_dominates(const DomTree *dt, int a, int b);
+void domtree_free(DomTree *dt);
 void codegen(const IRModule *ir, EmitModule *out, int want_debug);
 void codegen_set_code_model(int kernel);
 int codegen_code_model_is_kernel(void);
@@ -1262,6 +1299,9 @@ void codegen_set_o1_mode(int on);
 int codegen_is_o1_mode(void);
 void codegen_set_auto_inc_dec(int mode);
 int codegen_auto_inc_dec_enabled(void);
+int shrink_wrap_solve(const CFG *cfg, const DomTree *dt,
+                      const char *need, const char *has_ret,
+                      int *out_prolog_block, char *in_wrap);
 struct IAsmOperand {
     int kind;
     int reg;
@@ -1363,6 +1403,8 @@ void opt_set_ipa_modref(int mode);
 int opt_ipa_modref_enabled(void);
 void opt_set_ipa_profile(int mode);
 int opt_ipa_profile_enabled(void);
+void opt_set_shrink_wrap(int mode);
+int opt_shrink_wrap_enabled(void);
 int ipa_profile_is_cold(const char *name);
 int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
@@ -2273,6 +2315,10 @@ int main(int argc, char **argv) {
             opt_set_ipa_profile(1);
         } else if (runtime.strcmp(argv[i], "-fno-ipa-profile") == 0) {
             opt_set_ipa_profile(0);
+        } else if (runtime.strcmp(argv[i], "-fshrink-wrap") == 0) {
+            opt_set_shrink_wrap(1);
+        } else if (runtime.strcmp(argv[i], "-fno-shrink-wrap") == 0) {
+            opt_set_shrink_wrap(0);
         } else if (runtime.strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (runtime.strcmp(argv[i], "-fno-math-errno") == 0) {

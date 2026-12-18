@@ -1001,6 +1001,8 @@ void opt_set_ipa_modref(int mode);
 int opt_ipa_modref_enabled(void);
 void opt_set_ipa_profile(int mode);
 int opt_ipa_profile_enabled(void);
+void opt_set_shrink_wrap(int mode);
+int opt_shrink_wrap_enabled(void);
 int ipa_profile_is_cold(const char *name);
 int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
@@ -1279,13 +1281,6 @@ void link_set_image_base(uint64_t base);
 uint64_t link_image_base(void);
 int link_kernel_multiboot(const char **obj_paths, size_t npaths,
                           const char *out_path);
-void codegen(const IRModule *ir, EmitModule *out, int want_debug);
-void codegen_set_code_model(int kernel);
-int codegen_code_model_is_kernel(void);
-void codegen_set_o1_mode(int on);
-int codegen_is_o1_mode(void);
-void codegen_set_auto_inc_dec(int mode);
-int codegen_auto_inc_dec_enabled(void);
 struct CFGBlock {
     int id;
     int label;
@@ -1323,6 +1318,16 @@ void domtree_build(DomTree *dt, const CFG *cfg);
 void domtree_build_idom(DomTree *dt, const CFG *cfg);
 int domtree_dominates(const DomTree *dt, int a, int b);
 void domtree_free(DomTree *dt);
+void codegen(const IRModule *ir, EmitModule *out, int want_debug);
+void codegen_set_code_model(int kernel);
+int codegen_code_model_is_kernel(void);
+void codegen_set_o1_mode(int on);
+int codegen_is_o1_mode(void);
+void codegen_set_auto_inc_dec(int mode);
+int codegen_auto_inc_dec_enabled(void);
+int shrink_wrap_solve(const CFG *cfg, const DomTree *dt,
+                      const char *need, const char *has_ret,
+                      int *out_prolog_block, char *in_wrap);
 struct BranchProfile {
     size_t nblocks;
     int **succ_prob;

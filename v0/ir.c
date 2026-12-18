@@ -1001,6 +1001,8 @@ void opt_set_ipa_modref(int mode);
 int opt_ipa_modref_enabled(void);
 void opt_set_ipa_profile(int mode);
 int opt_ipa_profile_enabled(void);
+void opt_set_shrink_wrap(int mode);
+int opt_shrink_wrap_enabled(void);
 int ipa_profile_is_cold(const char *name);
 int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);

@@ -926,6 +926,10 @@ int main(int argc, char **argv) {
             opt_set_ipa_profile(1);
         } else if (strcmp(argv[i], "-fno-ipa-profile") == 0) {
             opt_set_ipa_profile(0);
+        } else if (strcmp(argv[i], "-fshrink-wrap") == 0) {
+            opt_set_shrink_wrap(1);
+        } else if (strcmp(argv[i], "-fno-shrink-wrap") == 0) {
+            opt_set_shrink_wrap(0);
         } else if (strcmp(argv[i], "-fmath-errno") == 0) {
             opt_set_math_errno(1);
         } else if (strcmp(argv[i], "-fno-math-errno") == 0) {

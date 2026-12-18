@@ -1424,6 +1424,43 @@ void a64_ldr_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
 int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                      const uint32_t *pinned_offs, size_t npinned,
                      uint32_t *out_remap);
+struct CFGBlock {
+    int id;
+    int label;
+    size_t start;
+    size_t end;
+    int *preds;
+    size_t num_preds;
+    size_t cap_preds;
+    int *succs;
+    size_t num_succs;
+    size_t cap_succs;
+    int preds_buf[2];
+    int succs_buf[2];
+};typedef struct CFGBlock CFGBlock;
+struct CFG {
+    CFGBlock *blocks;
+    size_t num;
+    size_t cap;
+    int entry;
+    int *label_map;
+    int label_map_cap;
+};typedef struct CFG CFG;
+void cfg_build(CFG *g, const IRInstArray *insts);
+void cfg_free(CFG *g);
+int cfg_find_label(const CFG *g, int label);
+void cfg_link(CFG *g, int from, int to);
+int *cfg_rpo(const CFG *g);
+struct DomTree {
+    int *idom;
+    int **df;
+    size_t *df_len;
+    size_t n;
+};typedef struct DomTree DomTree;
+void domtree_build(DomTree *dt, const CFG *cfg);
+void domtree_build_idom(DomTree *dt, const CFG *cfg);
+int domtree_dominates(const DomTree *dt, int a, int b);
+void domtree_free(DomTree *dt);
 void codegen(const IRModule *ir, EmitModule *out, int want_debug);
 void codegen_set_code_model(int kernel);
 int codegen_code_model_is_kernel(void);
@@ -1431,6 +1468,9 @@ void codegen_set_o1_mode(int on);
 int codegen_is_o1_mode(void);
 void codegen_set_auto_inc_dec(int mode);
 int codegen_auto_inc_dec_enabled(void);
+int shrink_wrap_solve(const CFG *cfg, const DomTree *dt,
+                      const char *need, const char *has_ret,
+                      int *out_prolog_block, char *in_wrap);
 void opt(IRModule *ir, int opt_level, int want_debug);
 void opt_set_printf_return_value(int mode);
 int opt_printf_return_value_enabled(void);
@@ -1450,6 +1490,8 @@ void opt_set_ipa_modref(int mode);
 int opt_ipa_modref_enabled(void);
 void opt_set_ipa_profile(int mode);
 int opt_ipa_profile_enabled(void);
+void opt_set_shrink_wrap(int mode);
+int opt_shrink_wrap_enabled(void);
 int ipa_profile_is_cold(const char *name);
 int ipa_profile_is_hot(const char *name);
 void opt_set_math_errno(int on);
@@ -1731,8 +1773,6 @@ static void note_page_reloc(C64 *c, uint32_t at, int gidx, const char *name,
     c->gfix[c->ngfix].bind = -1;
     c->ngfix++;
 }
-struct FIn { int src; int dst; int spill; int isd; int stack; int done; };
-typedef struct FIn FIn;
 static size_t c64_bind_slot(C64 *c, const char *name) {
     for (size_t i = 0; i < c->nbind; i++)
         if (runtime.strcmp(c->bind_name[i], name) == 0) return i;
@@ -5780,6 +5820,429 @@ static int c64_ir_dump_on(void) {
     if (cached < 0) cached = runtime.getenv("FAKECC_DUMP_IR") != ((void*)0);
     return cached;
 }
+enum {
+    A64_SW_UNUSED = 0,
+    A64_SW_ENTRY = 1,
+    A64_SW_DEFER = 2
+};
+struct C64PMove {
+    int src_reg; int src_mem;
+    int src_vec;
+    int dst_reg; int dst_mem;
+    int is64; int done;
+    int is_blob;
+    int cls;
+};typedef struct C64PMove C64PMove;
+struct C64FIn {
+    int src; int dst; int spill; int isd; int stack; int done;
+    int val;
+    int cls;
+};typedef struct C64FIn C64FIn;
+struct A64SWPlan {
+    int active;
+    int prolog_block;
+    int prolog_inst;
+    CFG cfg;
+    char *in_wrap;
+    int *inst_block;
+    int n_alias;
+    int *alias_val;
+    int *alias_is_fp;
+    int *alias_reg;
+    int *orig_reg;
+};typedef struct A64SWPlan A64SWPlan;
+static void a64_sw_plan_free(A64SWPlan *pl) {
+    if (!pl) return;
+    if (pl->cfg.blocks) cfg_free(&pl->cfg);
+    runtime.free(pl->in_wrap);
+    runtime.free(pl->inst_block);
+    runtime.free(pl->alias_val);
+    runtime.free(pl->alias_is_fp);
+    runtime.free(pl->alias_reg);
+    runtime.free(pl->orig_reg);
+    runtime.memset(pl, 0, sizeof(*pl));
+    pl->prolog_block = -1;
+    pl->prolog_inst = -1;
+}
+static int a64_is_callee_saved_gp(int r) {
+    return r >= A64_X19 && r <= A64_X28;
+}
+static int a64_is_callee_saved_fp(int r) {
+    return r >= A64_V8 && r <= A64_V15;
+}
+static void a64_sw_set_wrap(const A64SWPlan *pl, RAResult *ra,
+                            RAResult *ra_fp, int wrapped) {
+    if (!pl || !pl->active) return;
+    for (int i = 0; i < pl->n_alias; i++) {
+        int v = pl->alias_val[i];
+        int reg = wrapped ? pl->orig_reg[i] : pl->alias_reg[i];
+        if (pl->alias_is_fp[i]) {
+            if (ra_fp && v >= 0 && v < ra_fp->num_values)
+                ra_fp->reg[v] = reg;
+        } else {
+            if (ra && v >= 0 && v < ra->num_values)
+                ra->reg[v] = reg;
+        }
+    }
+}
+static int a64_sw_val_needs_prolog(C64 *c, const IRFunction *fn,
+                                   const char *val_is_aliased,
+                                   const char *val_is_defer_noalias,
+                                   int v, int is_def) {
+    if (v < 0 || v >= fn->next_value_id) return 0;
+    if (c->alloca_off && c->alloca_off[v] != 0) return 1;
+    if (vec16_val(c, v)) return 1;
+    if (val_is_defer_noalias && val_is_defer_noalias[v]) return 1;
+    if (val_is_aliased && val_is_aliased[v]) {
+        return is_def ? 1 : 0;
+    }
+    if (scalar_fp_val(c, v)) {
+        int hr = fp_home(c, v);
+        if (hr < 0) return 1;
+        if (a64_is_callee_saved_fp(hr)) return 1;
+        return 0;
+    }
+    if (is_remat_int(c, v)) return 0;
+    int hr = home_reg(c, v);
+    if (hr < 0) return 1;
+    if (a64_is_callee_saved_gp(hr)) return 1;
+    return 0;
+}
+static void a64_plan_shrink_wrap(A64SWPlan *pl, C64 *c, const IRFunction *fn,
+                                 C64PMove *mv, int nparams,
+                                 C64FIn *fin, int nfin) {
+    runtime.memset(pl, 0, sizeof(*pl));
+    pl->prolog_block = -1;
+    pl->prolog_inst = -1;
+    if (!opt_shrink_wrap_enabled()) return;
+    if (!fn || fn->is_naked || fn->is_variadic || fn->has_dyn_alloca
+        || fn->needs_apply || fn->needs_apply_args || c->dyn_sp_off != -1)
+        return;
+    for (size_t j = 0; j < fn->insts.len; j++) {
+        IROpcode op = fn->insts.data[j].op;
+        if (op == IR_JMP_PTR || op == IR_LADDR || op == IR_DYN_ALLOCA)
+            return;
+    }
+    cfg_build(&pl->cfg, &fn->insts);
+    if (pl->cfg.num < 2) {
+        a64_sw_plan_free(pl);
+        return;
+    }
+    int nblocks = (int)pl->cfg.num;
+    int nv = fn->next_value_id > 0 ? fn->next_value_id : 1;
+    pl->inst_block = xmalloc((fn->insts.len ? fn->insts.len : 1) * sizeof(int));
+    for (size_t j = 0; j < fn->insts.len; j++) pl->inst_block[j] = -1;
+    for (int b = 0; b < nblocks; b++) {
+        for (size_t j = pl->cfg.blocks[b].start; j < pl->cfg.blocks[b].end; j++)
+            pl->inst_block[j] = b;
+    }
+    char *val_written = xmalloc((size_t)nv);
+    char *val_aliased = xmalloc((size_t)nv);
+    char *val_defer_noalias = xmalloc((size_t)nv);
+    runtime.memset(val_written, 0, (size_t)nv);
+    runtime.memset(val_aliased, 0, (size_t)nv);
+    runtime.memset(val_defer_noalias, 0, (size_t)nv);
+    for (size_t j = (size_t)nparams; j < fn->insts.len; j++) {
+        const IRInst *in = &fn->insts.data[j];
+        if (in->dst >= 0 && in->dst < nv) val_written[in->dst] = 1;
+        if (in->op == IR_STORE && in->a >= 0 && in->a < nv)
+            val_written[in->a] = 1;
+    }
+    int cap_al = nparams + nfin + 1;
+    pl->alias_val = xmalloc((size_t)cap_al * sizeof(int));
+    pl->alias_is_fp = xmalloc((size_t)cap_al * sizeof(int));
+    pl->alias_reg = xmalloc((size_t)cap_al * sizeof(int));
+    pl->orig_reg = xmalloc((size_t)cap_al * sizeof(int));
+    unsigned defer_gp_mask = 0, defer_fp_mask = 0;
+    unsigned entry_dst_gp_mask = 0, entry_dst_fp_mask = 0;
+    for (int p = 0; p < nparams; p++) {
+        mv[p].cls = A64_SW_UNUSED;
+        if (mv[p].done) continue;
+        int v = fn->insts.data[p].dst;
+        if (mv[p].is_blob || mv[p].src_mem != -1 || mv[p].src_vec >= 0) {
+            mv[p].cls = A64_SW_DEFER;
+            if (mv[p].src_vec >= 0) defer_fp_mask |= (1u << mv[p].src_vec);
+            if (v >= 0 && v < nv) val_defer_noalias[v] = 1;
+            continue;
+        }
+        if (mv[p].dst_reg < 0 || a64_is_callee_saved_gp(mv[p].dst_reg)) {
+            mv[p].cls = A64_SW_DEFER;
+            if (mv[p].src_reg >= 0) defer_gp_mask |= (1u << mv[p].src_reg);
+            if (mv[p].src_reg >= 0 && v >= 0 && v < nv && !val_written[v]
+                && !is_remat_int(c, v)) {
+                val_aliased[v] = 1;
+                int k = pl->n_alias++;
+                pl->alias_val[k] = v;
+                pl->alias_is_fp[k] = 0;
+                pl->alias_reg[k] = mv[p].src_reg;
+                pl->orig_reg[k] = mv[p].dst_reg;
+            } else if (v >= 0 && v < nv) {
+                val_defer_noalias[v] = 1;
+            }
+        } else {
+            mv[p].cls = A64_SW_ENTRY;
+            if (mv[p].dst_reg != mv[p].src_reg)
+                entry_dst_gp_mask |= (1u << mv[p].dst_reg);
+        }
+    }
+    for (int i = 0; i < nfin; i++) {
+        fin[i].cls = A64_SW_UNUSED;
+        if (fin[i].done) continue;
+        int v = fin[i].val;
+        if (fin[i].stack || fin[i].isd == 2) {
+            fin[i].cls = A64_SW_DEFER;
+            if (!fin[i].stack && fin[i].src >= 0 && fin[i].src < 32)
+                defer_fp_mask |= (1u << fin[i].src);
+            if (v >= 0 && v < nv) val_defer_noalias[v] = 1;
+            continue;
+        }
+        if (fin[i].dst < 0 || a64_is_callee_saved_fp(fin[i].dst)) {
+            fin[i].cls = A64_SW_DEFER;
+            if (fin[i].src >= 0 && fin[i].src < 32)
+                defer_fp_mask |= (1u << fin[i].src);
+            if (fin[i].src >= 0 && v >= 0 && v < nv && !val_written[v]) {
+                val_aliased[v] = 1;
+                int k = pl->n_alias++;
+                pl->alias_val[k] = v;
+                pl->alias_is_fp[k] = 1;
+                pl->alias_reg[k] = fin[i].src;
+                pl->orig_reg[k] = fin[i].dst;
+            } else if (v >= 0 && v < nv) {
+                val_defer_noalias[v] = 1;
+            }
+        } else {
+            fin[i].cls = A64_SW_ENTRY;
+            if (fin[i].dst != fin[i].src)
+                entry_dst_fp_mask |= (1u << fin[i].dst);
+        }
+    }
+    if ((entry_dst_gp_mask & defer_gp_mask) != 0
+        || (entry_dst_fp_mask & defer_fp_mask) != 0) {
+        runtime.free(val_written);
+        runtime.free(val_aliased);
+        runtime.free(val_defer_noalias);
+        a64_sw_plan_free(pl);
+        return;
+    }
+    DomTree dt;
+    domtree_build_idom(&dt, &pl->cfg);
+    char *need = xmalloc((size_t)nblocks);
+    char *has_ret = xmalloc((size_t)nblocks);
+    runtime.memset(need, 0, (size_t)nblocks);
+    runtime.memset(has_ret, 0, (size_t)nblocks);
+    for (int b = 0; b < nblocks; b++) {
+        if (b != 0 && dt.idom[b] < 0) continue;
+        for (size_t j = pl->cfg.blocks[b].start; j < pl->cfg.blocks[b].end; j++) {
+            const IRInst *in = &fn->insts.data[j];
+            if (in->op == IR_PARAM || in->op == IR_LABEL || in->op == IR_DBG_VALUE)
+                continue;
+            if (in->op == IR_RETURN)
+                has_ret[b] = 1;
+            switch (in->op) {
+            case IR_CALL:
+            case IR_ASM:
+            case IR_ALLOCA:
+            case IR_DYN_ALLOCA:
+            case IR_FRAME_ADDR:
+            case IR_RETURN_ADDR:
+            case IR_ADDR:
+            case IR_STACK_SAVE:
+            case IR_STACK_RESTORE:
+            case IR_LONGJMP:
+            case IR_GADDR_TLS:
+                need[b] = 1;
+                continue;
+            default:
+                break;
+            }
+            if (in->dst >= 0) {
+                int is_fused_cmp = ((in->op == IR_EQ || in->op == IR_NE || in->op == IR_LT
+                                     || in->op == IR_LE || in->op == IR_GT || in->op == IR_GE)
+                                    && j + 1 < pl->cfg.blocks[b].end
+                                    && fn->insts.data[j + 1].op == IR_CBR
+                                    && fn->insts.data[j + 1].a == in->dst);
+                int skip_const_dst = is_fused_cmp || (in->op == IR_CONST && !in->is_float
+                    && !scalar_fp_val(c, in->dst) && is_remat_int(c, in->dst));
+                if (!skip_const_dst
+                    && a64_sw_val_needs_prolog(c, fn, val_aliased,
+                                               val_defer_noalias, in->dst, 1)) {
+                    need[b] = 1;
+                    continue;
+                }
+            }
+            if (in->op == IR_CBR && in->a >= 0 && in->a < nv && c->def[in->a] >= 0) {
+                const IRInst *cd = &fn->insts.data[c->def[in->a]];
+                int is_cmp = (cd->op == IR_EQ || cd->op == IR_NE || cd->op == IR_LT
+                              || cd->op == IR_LE || cd->op == IR_GT || cd->op == IR_GE);
+                if (is_cmp) {
+                    if (cd->a >= 0 && a64_sw_val_needs_prolog(c, fn, val_aliased,
+                                                              val_defer_noalias, cd->a, 0)) {
+                        need[b] = 1; continue;
+                    }
+                    if (cd->b >= 0 && a64_sw_val_needs_prolog(c, fn, val_aliased,
+                                                              val_defer_noalias, cd->b, 0)) {
+                        need[b] = 1; continue;
+                    }
+                } else if (a64_sw_val_needs_prolog(c, fn, val_aliased,
+                                                   val_defer_noalias, in->a, 0)) {
+                    need[b] = 1; continue;
+                }
+            } else if (in->a >= 0 && in->op != IR_BR && in->op != IR_LABEL) {
+                int a_is_def = (in->op == IR_STORE);
+                if (a64_sw_val_needs_prolog(c, fn, val_aliased,
+                                            val_defer_noalias, in->a, a_is_def)) {
+                    need[b] = 1;
+                    continue;
+                }
+            }
+            if (in->b >= 0 && in->op != IR_CBR && in->op != IR_BR && in->op != IR_LABEL) {
+                if (a64_sw_val_needs_prolog(c, fn, val_aliased,
+                                            val_defer_noalias, in->b, 0)) {
+                    need[b] = 1;
+                    continue;
+                }
+            }
+            if ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c >= 0) {
+                if (a64_sw_val_needs_prolog(c, fn, val_aliased,
+                                            val_defer_noalias, in->c, 0)) {
+                    need[b] = 1;
+                    continue;
+                }
+            }
+            if (in->op == IR_RETURN && in->d >= 0) {
+                if (a64_sw_val_needs_prolog(c, fn, val_aliased,
+                                            val_defer_noalias, in->d, 0)) {
+                    need[b] = 1;
+                    continue;
+                }
+            }
+        }
+    }
+    int base_n_alias = pl->n_alias;
+    pl->in_wrap = xmalloc((size_t)nblocks);
+    int P = -1;
+    for (;;) {
+        pl->n_alias = base_n_alias;
+        if (!shrink_wrap_solve(&pl->cfg, &dt, need, has_ret, &P, pl->in_wrap)) {
+            P = -1;
+            break;
+        }
+        int clob = 0;
+        if (defer_gp_mask || defer_fp_mask) {
+            unsigned pre_used_gp = defer_gp_mask | entry_dst_gp_mask;
+            char *used_in_wrap = xmalloc((size_t)nv);
+            runtime.memset(used_in_wrap, 0, (size_t)nv);
+            for (int b = 0; b < nblocks; b++) {
+                if (!pl->in_wrap[b]) continue;
+                for (size_t j = pl->cfg.blocks[b].start; j < pl->cfg.blocks[b].end; j++) {
+                    const IRInst *in = &fn->insts.data[j];
+                    if (in->op == IR_PARAM || in->op == IR_LABEL || in->op == IR_DBG_VALUE)
+                        continue;
+                    if (in->dst >= 0 && in->dst < nv) used_in_wrap[in->dst] = 1;
+                    if (in->a >= 0 && in->a < nv && in->op != IR_BR) used_in_wrap[in->a] = 1;
+                    if (in->b >= 0 && in->b < nv && in->op != IR_CBR && in->op != IR_BR) used_in_wrap[in->b] = 1;
+                    if ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c >= 0 && in->c < nv) used_in_wrap[in->c] = 1;
+                    if (in->op == IR_RETURN && in->d >= 0 && in->d < nv) used_in_wrap[in->d] = 1;
+                    if (in->op == IR_CALL && in->call_args) {
+                        for (int ak = 0; ak < in->call_nargs; ak++)
+                            if (in->call_args[ak] >= 0 && in->call_args[ak] < nv)
+                                used_in_wrap[in->call_args[ak]] = 1;
+                    }
+                }
+            }
+            for (int b = 0; b < nblocks; b++) {
+                if (pl->in_wrap[b] || (b != 0 && dt.idom[b] < 0)) continue;
+                for (size_t j = pl->cfg.blocks[b].start; j < pl->cfg.blocks[b].end; j++) {
+                    const IRInst *in = &fn->insts.data[j];
+                    if (in->op == IR_PARAM || in->op == IR_LABEL || in->op == IR_DBG_VALUE)
+                        continue;
+                    if (in->dst >= 0 && in->dst < nv && !scalar_fp_val(c, in->dst) && !vec16_val(c, in->dst)) {
+                        int hr = home_reg(c, in->dst);
+                        if (hr >= 0 && hr < 32) pre_used_gp |= (1u << hr);
+                    }
+                }
+            }
+            int gp_remap[32];
+            for (int r = 0; r < 32; r++) gp_remap[r] = -1;
+            for (int r = A64_X0; r <= A64_X8; r++) {
+                if (!(defer_gp_mask & (1u << r))) continue;
+                for (int cand = A64_X9; cand <= A64_X15; cand++) {
+                    if (!(pre_used_gp & (1u << cand))) {
+                        gp_remap[r] = cand;
+                        pre_used_gp |= (1u << cand);
+                        break;
+                    }
+                }
+            }
+            char *remapped_val = xmalloc((size_t)nv);
+            runtime.memset(remapped_val, 0, (size_t)nv);
+            for (int b = 0; b < nblocks; b++) {
+                if (pl->in_wrap[b] || (b != 0 && dt.idom[b] < 0)) continue;
+                int b_clob = 0;
+                for (size_t j = pl->cfg.blocks[b].start; j < pl->cfg.blocks[b].end; j++) {
+                    const IRInst *in = &fn->insts.data[j];
+                    if (in->op == IR_PARAM || in->op == IR_LABEL || in->op == IR_DBG_VALUE)
+                        continue;
+                    int vals[2];
+                    int nv2 = 0;
+                    if (in->dst >= 0 && in->dst < nv) vals[nv2++] = in->dst;
+                    if (in->op == IR_STORE && in->a >= 0 && in->a < nv) vals[nv2++] = in->a;
+                    for (int vi = 0; vi < nv2; vi++) {
+                        int v = vals[vi];
+                        if (scalar_fp_val(c, v) || vec16_val(c, v)) {
+                            int hr = fp_home(c, v);
+                            if (hr >= 0 && hr < 32 && (defer_fp_mask & (1u << hr)))
+                                b_clob = 1;
+                        } else {
+                            int hr = home_reg(c, v);
+                            if (hr >= 0 && hr < 32 && (defer_gp_mask & (1u << hr))) {
+                                if (!used_in_wrap[v] && gp_remap[hr] >= 0) {
+                                    if (!remapped_val[v]) {
+                                        remapped_val[v] = 1;
+                                        if (pl->n_alias >= cap_al) {
+                                            cap_al = cap_al ? cap_al * 2 : 16;
+                                            pl->alias_val = xrealloc(pl->alias_val, (size_t)cap_al * sizeof(int));
+                                            pl->alias_is_fp = xrealloc(pl->alias_is_fp, (size_t)cap_al * sizeof(int));
+                                            pl->alias_reg = xrealloc(pl->alias_reg, (size_t)cap_al * sizeof(int));
+                                            pl->orig_reg = xrealloc(pl->orig_reg, (size_t)cap_al * sizeof(int));
+                                        }
+                                        int k = pl->n_alias++;
+                                        pl->alias_val[k] = v;
+                                        pl->alias_is_fp[k] = 0;
+                                        pl->alias_reg[k] = gp_remap[hr];
+                                        pl->orig_reg[k] = hr;
+                                    }
+                                } else {
+                                    b_clob = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (b_clob) {
+                    need[b] = 1;
+                    clob = 1;
+                }
+            }
+            runtime.free(remapped_val);
+            runtime.free(used_in_wrap);
+        }
+        if (!clob) break;
+    }
+    runtime.free(need);
+    runtime.free(has_ret);
+    runtime.free(val_written);
+    runtime.free(val_aliased);
+    runtime.free(val_defer_noalias);
+    domtree_free(&dt);
+    if (P <= 0 || pl->cfg.blocks[P].start >= fn->insts.len) {
+        a64_sw_plan_free(pl);
+        return;
+    }
+    pl->active = 1;
+    pl->prolog_block = P;
+    pl->prolog_inst = (int)pl->cfg.blocks[P].start;
+}
 static void emit_function(C64 *c, int fi) {
     const IRFunction *fn = c->fn;
     A64Asm *a = c->as;
@@ -5928,47 +6391,6 @@ static void emit_function(C64 *c, int fi) {
     c->save_total = save_total;
     c->vlabels = xmalloc((size_t)fn->next_label_id * sizeof(int));
     for (int i = 0; i < fn->next_label_id; i++) c->vlabels[i] = -1;
-    a64_stp64(a, A64_FP, A64_LR, A64_SP, -save_total, A64_PAIR_PRE);
-    size_t dbg_after_stp_pc = a->code.len;
-    mov_sp_like(a, A64_FP, A64_SP);
-    size_t dbg_after_mov_fp_pc = a->code.len;
-    if (dbg_func_idx >= 0)
-        emit_module_dbg_func_frame64(c->out, dbg_func_idx, dbg_after_stp_pc,
-                                     dbg_after_mov_fp_pc, (size_t)save_total);
-    for (int p = 0; p < ncs / 2; p++)
-        a64_stp64(a, cs[2*p], cs[2*p+1], A64_FP, 16 + 16*p, A64_PAIR_OFFSET);
-    if (ncs & 1)
-        a64_str64(a, cs[ncs-1], A64_FP, 16 + 16*cs_pairs - 8);
-    {
-        int qbase = 16 + cs_area;
-        for (int p = 0; p < nvcs / 2; p++)
-            stp_q(a, vcs[2 * p], vcs[2 * p + 1], A64_FP, qbase + 32 * p);
-        if (nvcs & 1)
-            str_q(a, vcs[nvcs - 1], A64_FP, qbase + 32 * (nvcs / 2));
-    }
-    if (locals)
-        sub_sp_bytes(a, (unsigned)locals);
-    if (c->dyn_sp_off != -1) {
-        emit_fp_addr(c, A64_X16, c->dyn_sp_off);
-        mov_sp_like(a, A64_X17, A64_SP);
-        a64_str64(a, A64_X17, A64_X16, 0);
-    }
-    if (fn->needs_apply_args) {
-        for (int i = 0; i < 8; i++) {
-            emit_fp_addr(c, A64_X17, c->apply_args_off + 64 + i * 8);
-            a64_str64(a, A64_X0 + i, A64_X17, 0);
-        }
-        for (int i = 0; i < 8; i++) {
-            emit_fp_addr(c, A64_X17, c->apply_args_off + 128 + i * 16);
-            str_q(a, A64_V0 + i, A64_X17, 0);
-        }
-        emit_fp_addr(c, A64_X16, c->apply_args_off + 0);
-        for (int k = 0; k < 64; k += 8) {
-            emit_fp_addr(c, A64_X17, save_total + k);
-            a64_ldr64(a, A64_X17, A64_X17, 0);
-            a64_str64(a, A64_X17, A64_X16, k);
-        }
-    }
     int nparams = 0;
     while (nparams < (int)fn->insts.len &&
            fn->insts.data[nparams].op == IR_PARAM)
@@ -5983,41 +6405,38 @@ static void emit_function(C64 *c, int fi) {
             arrive_off[p] = 0;
         }
     }
-    struct PMove { int src_reg; int src_mem;
-                    int src_vec;
-                    int dst_reg; int dst_mem;
-                    int is64; int done;
-                    int is_blob; };typedef struct PMove PMove;
-    PMove *mv = xmalloc((size_t)(nparams > 0 ? nparams : 1) * sizeof(PMove));
-    FIn *fin = xmalloc((size_t)(nparams > 0 ? nparams : 1) * sizeof(FIn));
+    C64PMove *mv = xmalloc((size_t)(nparams > 0 ? nparams : 1) * sizeof(C64PMove));
+    C64FIn *fin = xmalloc((size_t)(nparams > 0 ? nparams : 1) * sizeof(C64FIn));
     int nfin = 0;
     int gp_idx = 0, fp_idx = 0, stack_arg_idx = 0;
     for (int p = 0; p < nparams; p++) {
-        const IRInst *s = &fn->insts.data[p];
+        const IRInst *s2 = &fn->insts.data[p];
         mv[p].src_vec = -1;
         mv[p].src_reg = -1;
         mv[p].src_mem = -1;
         mv[p].is_blob = 0;
-        if (s->force_stack && s->alloca_bytes > 0) {
-            int al = (s->align16 == 64) ? 64 : (s->align16 == 32) ? 32 : 16;
+        mv[p].cls = A64_SW_UNUSED;
+        if (s2->force_stack && s2->alloca_bytes > 0) {
+            int al = (s2->align16 == 64) ? 64 : (s2->align16 == 32) ? 32 : 16;
             int byte = 8 * stack_arg_idx;
             if (byte % al) byte += al - (byte % al);
             mv[p].src_mem = save_total + byte;
-            stack_arg_idx = (byte + s->alloca_bytes + 7) / 8;
+            stack_arg_idx = (byte + s2->alloca_bytes + 7) / 8;
             mv[p].is_blob = 1;
-            if (!param_is_used(fn, s->dst)) {
+            if (!param_is_used(fn, s2->dst)) {
                 mv[p].done = 1;
                 continue;
             }
-            int bhr = home_reg(c, s->dst);
+            int bhr = home_reg(c, s2->dst);
             mv[p].dst_reg = bhr >= 0 ? bhr : -1;
-            mv[p].dst_mem = bhr >= 0 ? -1 : spill_off(c, s->dst);
+            mv[p].dst_mem = bhr >= 0 ? -1 : spill_off(c, s2->dst);
             mv[p].is64 = 1;
+            mv[p].done = 0;
             continue;
         }
-        int is_sret = fn->sret_value >= 0 && s->dst == fn->sret_value;
-        if (vec16_val(c, s->dst)) {
-            int from_stack = s->force_stack || fp_idx >= 8;
+        int is_sret = fn->sret_value >= 0 && s2->dst == fn->sret_value;
+        if (vec16_val(c, s2->dst)) {
+            int from_stack = s2->force_stack || fp_idx >= 8;
             int srcv;
             if (from_stack) {
                 int byte = 8 * stack_arg_idx;
@@ -6035,176 +6454,60 @@ static void emit_function(C64 *c, int fi) {
             mv[p].src_vec = from_stack ? -1 : srcv;
             mv[p].dst_reg = -1;
             mv[p].src_mem = from_stack ? srcv : -1;
-            if (param_is_used(fn, s->dst)) {
-                int dh = fp_home(c, s->dst);
+            if (param_is_used(fn, s2->dst)) {
+                int dh = fp_home(c, s2->dst);
                 fin[nfin].src = srcv;
                 fin[nfin].dst = dh;
-                fin[nfin].spill = dh < 0 ? fp_spill(c, s->dst) : 0;
+                fin[nfin].spill = dh < 0 ? fp_spill(c, s2->dst) : 0;
                 fin[nfin].isd = 2;
                 fin[nfin].stack = from_stack;
                 fin[nfin].done = 0;
+                fin[nfin].val = s2->dst;
+                fin[nfin].cls = A64_SW_UNUSED;
                 nfin++;
             }
             continue;
         }
-        if (scalar_fp_val(c, s->dst)) {
-            int isd = s->width == 8;
-            int from_stack = s->force_stack || fp_idx >= 8;
+        if (scalar_fp_val(c, s2->dst)) {
+            int isd = s2->width == 8;
+            int from_stack = s2->force_stack || fp_idx >= 8;
             int srcv = from_stack ? save_total + 8 * stack_arg_idx++ : fp_idx++;
             mv[p].done = 1;
             mv[p].src_reg = -1;
             mv[p].src_vec = from_stack ? -1 : srcv;
             mv[p].dst_reg = -1;
             mv[p].src_mem = from_stack ? srcv : -1;
-            if (param_is_used(fn, s->dst)) {
-                int dh = fp_home(c, s->dst);
+            if (param_is_used(fn, s2->dst)) {
+                int dh = fp_home(c, s2->dst);
                 fin[nfin].src = srcv;
                 fin[nfin].dst = dh;
-                fin[nfin].spill = dh < 0 ? fp_spill(c, s->dst) : 0;
+                fin[nfin].spill = dh < 0 ? fp_spill(c, s2->dst) : 0;
                 fin[nfin].isd = isd;
                 fin[nfin].stack = from_stack;
                 fin[nfin].done = 0;
+                fin[nfin].val = s2->dst;
+                fin[nfin].cls = A64_SW_UNUSED;
                 nfin++;
             }
             continue;
         }
-        if (s->is_float && !s->force_stack) {
+        if (s2->is_float && !s2->force_stack) {
             mv[p].src_vec = fp_idx++;
         } else if (is_sret) {
             mv[p].src_reg = A64_X8;
-        } else if (s->force_stack || gp_idx >= 8) {
+        } else if (s2->force_stack || gp_idx >= 8) {
             mv[p].src_mem = save_total + 8 * stack_arg_idx++;
         } else {
             mv[p].src_reg = A64_X0 + gp_idx++;
         }
-        int hr = home_reg(c, s->dst);
+        int hr = home_reg(c, s2->dst);
         if (hr >= 0) { mv[p].dst_reg = hr; mv[p].dst_mem = -1; }
-        else { mv[p].dst_reg = -1; mv[p].dst_mem = spill_off(c, s->dst); }
-        mv[p].is64 = s->width == 8;
-        if (!param_is_used(fn, s->dst))
+        else { mv[p].dst_reg = -1; mv[p].dst_mem = spill_off(c, s2->dst); }
+        mv[p].is64 = s2->width == 8;
+        if (!param_is_used(fn, s2->dst))
             mv[p].done = 1;
         else
             mv[p].done = (mv[p].src_reg >= 0 && mv[p].dst_reg == mv[p].src_reg);
-    }
-    int remaining = 0;
-    for (int p = 0; p < nparams; p++) remaining += !mv[p].done;
-    {
-        int nleft = nfin;
-        while (nleft > 0) {
-            int picked = -1;
-            for (int i = 0; i < nfin; i++) {
-                if (fin[i].done) continue;
-                int blocked = 0;
-                if (fin[i].dst >= 0)
-                    for (int j = 0; j < nfin; j++) {
-                        if (fin[j].done || j == i || fin[j].stack) continue;
-                        if (fin[j].src == fin[i].dst) { blocked = 1; break; }
-                    }
-                if (!blocked && fin[i].dst >= 0)
-                    for (int q = 0; q < nparams; q++)
-                        if (!mv[q].done && mv[q].src_vec == fin[i].dst) {
-                            blocked = 1;
-                            break;
-                        }
-                if (!blocked) { picked = i; break; }
-            }
-            if (picked < 0) {
-                int released = 0;
-                for (int q = 0; q < nparams; q++) {
-                    if (mv[q].done || mv[q].src_vec < 0) continue;
-                    int cycle = 0;
-                    if (mv[q].dst_reg >= 0)
-                        for (int r = 0; r < nparams; r++)
-                            if (!mv[r].done && r != q
-                                && mv[r].src_reg == mv[q].dst_reg) {
-                                cycle = 1;
-                                break;
-                            }
-                    if (cycle) continue;
-                    do { PMove *_m = &mv[(q)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0);
-                    released = 1;
-                    break;
-                }
-                if (released) continue;
-                for (int i = 0; i < nfin; i++)
-                    if (!fin[i].done && !fin[i].stack) {
-                        if (fin[i].isd == 2) fmov_q(a, A64_V31, fin[i].src);
-                        else a64_fmov_reg(a, A64_V31, fin[i].src, fin[i].isd);
-                        fin[i].src = A64_V31;
-                        break;
-                    }
-                continue;
-            }
-            FIn *m = &fin[picked];
-            int tmp = m->dst >= 0 ? m->dst : A64_V30;
-            if (m->stack) {
-                emit_fp_addr(c, A64_X16, m->src);
-                if (m->isd == 2) ldr_q(a, tmp, A64_X16, 0);
-                else if (m->isd) a64_ldr_d(a, tmp, A64_X16, 0);
-                else a64_ldr_s(a, tmp, A64_X16, 0);
-            } else if (m->isd == 2) {
-                fmov_q(a, tmp, m->src);
-            } else if (tmp != m->src) {
-                a64_fmov_reg(a, tmp, m->src, m->isd);
-            }
-            if (m->dst < 0) {
-                if (m->isd == 2) {
-                    emit_fp_addr(c, A64_X17, m->spill);
-                    str_q(a, tmp, A64_X17, 0);
-                } else {
-                    fp_frame(c, tmp, m->spill, m->isd, 1, 0);
-                }
-            }
-            m->done = 1;
-            nleft--;
-        }
-    }
-    while (remaining > 0) {
-        int picked = -1;
-        for (int p = 0; p < nparams; p++) {
-            if (mv[p].done) continue;
-            int blocked = 0;
-            for (int q = 0; q < nparams; q++) {
-                if (mv[q].done || q == p) continue;
-                if (mv[p].dst_reg >= 0 && mv[q].src_reg >= 0 &&
-                    mv[q].src_reg != mv[q].dst_reg &&
-                    mv[p].dst_reg == mv[q].src_reg) { blocked = 1; break; }
-            }
-            if (!blocked) { picked = p; break; }
-        }
-        if (picked >= 0) { do { PMove *_m = &mv[(picked)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0); continue; }
-        int i0 = -1;
-        for (int p = 0; p < nparams; p++)
-            if (!mv[p].done && mv[p].src_reg >= 0 && mv[p].dst_reg >= 0) {
-                i0 = p; break;
-            }
-        if (i0 < 0) {
-            c64_die(c, &fn->insts.data[0], "parameter shuffle");
-            break;
-        }
-        mv[i0].is64 = 1;
-        a64_mov_reg(a, A64_X16, mv[i0].src_reg, 1);
-        int cur = mv[i0].src_reg;
-        for (;;) {
-            int q = -1;
-            for (int p = 0; p < nparams; p++)
-                if (!mv[p].done && mv[p].dst_reg >= 0 &&
-                    mv[p].dst_reg != mv[p].src_reg &&
-                    mv[p].dst_reg == cur) { q = p; break; }
-            if (q < 0) {
-                c64_die(c, &fn->insts.data[0], "parameter cycle");
-                remaining = 0;
-                break;
-            }
-            if (q == i0) {
-                a64_mov_reg(a, mv[i0].dst_reg, A64_X16, 1);
-                mv[i0].done = 1; remaining--;
-                break;
-            }
-            cur = mv[q].src_reg;
-            mv[q].is64 = 1;
-            do { PMove *_m = &mv[(q)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0);
-        }
     }
     if (arrive_kind) {
         for (int p = 0; p < nparams; p++) {
@@ -6220,9 +6523,36 @@ static void emit_function(C64 *c, int fi) {
             }
         }
     }
-    runtime.free(mv);
-    runtime.free(fin);
     c->vararg_off = save_total + 8 * stack_arg_idx;
+    A64SWPlan sw_plan;
+    a64_plan_shrink_wrap(&sw_plan, c, fn, mv, nparams, fin, nfin);
+    if (sw_plan.active) {
+        do { int _only = (A64_SW_ENTRY); int remaining = 0; for (int p2 = 0; p2 < nparams; p2++) { if (!mv[p2].done && (!_only || mv[p2].cls == _only)) remaining++; } { int nleft = 0; for (int i2 = 0; i2 < nfin; i2++) if (!fin[i2].done && (!_only || fin[i2].cls == _only)) nleft++; while (nleft > 0) { int picked = -1; for (int i2 = 0; i2 < nfin; i2++) { if (fin[i2].done || (_only && fin[i2].cls != _only)) continue; int blocked = 0; if (fin[i2].dst >= 0) for (int j2 = 0; j2 < nfin; j2++) { if (fin[j2].done || (_only && fin[j2].cls != _only) || j2 == i2 || fin[j2].stack) continue; if (fin[j2].src == fin[i2].dst) { blocked = 1; break; } } if (!blocked && fin[i2].dst >= 0) for (int q2 = 0; q2 < nparams; q2++) if (!mv[q2].done && (!_only || mv[q2].cls == _only) && mv[q2].src_vec == fin[i2].dst) { blocked = 1; break; } if (!blocked) { picked = i2; break; } } if (picked < 0) { int released = 0; for (int q2 = 0; q2 < nparams; q2++) { if (mv[q2].done || (_only && mv[q2].cls != _only) || mv[q2].src_vec < 0) continue; int cycle = 0; if (mv[q2].dst_reg >= 0) for (int r2 = 0; r2 < nparams; r2++) if (!mv[r2].done && (!_only || mv[r2].cls == _only) && r2 != q2 && mv[r2].src_reg == mv[q2].dst_reg) { cycle = 1; break; } if (cycle) continue; do { C64PMove *_m = &mv[(q2)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0); released = 1; break; } if (released) continue; for (int i2 = 0; i2 < nfin; i2++) if (!fin[i2].done && (!_only || fin[i2].cls == _only) && !fin[i2].stack) { if (fin[i2].isd == 2) fmov_q(a, A64_V31, fin[i2].src); else a64_fmov_reg(a, A64_V31, fin[i2].src, fin[i2].isd); fin[i2].src = A64_V31; break; } continue; } C64FIn *m2 = &fin[picked]; int tmp = m2->dst >= 0 ? m2->dst : A64_V30; if (m2->stack) { emit_fp_addr(c, A64_X16, m2->src); if (m2->isd == 2) ldr_q(a, tmp, A64_X16, 0); else if (m2->isd) a64_ldr_d(a, tmp, A64_X16, 0); else a64_ldr_s(a, tmp, A64_X16, 0); } else if (m2->isd == 2) { fmov_q(a, tmp, m2->src); } else if (tmp != m2->src) { a64_fmov_reg(a, tmp, m2->src, m2->isd); } if (m2->dst < 0) { if (m2->isd == 2) { emit_fp_addr(c, A64_X17, m2->spill); str_q(a, tmp, A64_X17, 0); } else { fp_frame(c, tmp, m2->spill, m2->isd, 1, 0); } } m2->done = 1; nleft--; } } while (remaining > 0) { int picked = -1; for (int p2 = 0; p2 < nparams; p2++) { if (mv[p2].done || (_only && mv[p2].cls != _only)) continue; int blocked = 0; for (int q2 = 0; q2 < nparams; q2++) { if (mv[q2].done || (_only && mv[q2].cls != _only) || q2 == p2) continue; if (mv[p2].dst_reg >= 0 && mv[q2].src_reg >= 0 && mv[q2].src_reg != mv[q2].dst_reg && mv[p2].dst_reg == mv[q2].src_reg) { blocked = 1; break; } } if (!blocked) { picked = p2; break; } } if (picked >= 0) { do { C64PMove *_m = &mv[(picked)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0); continue; } int i0 = -1; for (int p2 = 0; p2 < nparams; p2++) if (!mv[p2].done && (!_only || mv[p2].cls == _only) && mv[p2].src_reg >= 0 && mv[p2].dst_reg >= 0) { i0 = p2; break; } if (i0 < 0) { c64_die(c, &fn->insts.data[0], "parameter shuffle"); break; } mv[i0].is64 = 1; a64_mov_reg(a, A64_X16, mv[i0].src_reg, 1); int cur = mv[i0].src_reg; for (;;) { int q2 = -1; for (int p2 = 0; p2 < nparams; p2++) if (!mv[p2].done && (!_only || mv[p2].cls == _only) && mv[p2].dst_reg >= 0 && mv[p2].dst_reg != mv[p2].src_reg && mv[p2].dst_reg == cur) { q2 = p2; break; } if (q2 < 0) { c64_die(c, &fn->insts.data[0], "parameter cycle"); remaining = 0; break; } if (q2 == i0) { a64_mov_reg(a, mv[i0].dst_reg, A64_X16, 1); mv[i0].done = 1; remaining--; break; } cur = mv[q2].src_reg; mv[q2].is64 = 1; do { C64PMove *_m = &mv[(q2)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0); } } } while (0);
+    } else {
+        do { a64_stp64(a, A64_FP, A64_LR, A64_SP, -save_total, A64_PAIR_PRE); size_t dbg_after_stp_pc = a->code.len; mov_sp_like(a, A64_FP, A64_SP); size_t dbg_after_mov_fp_pc = a->code.len; if (dbg_func_idx >= 0) emit_module_dbg_func_frame64(c->out, dbg_func_idx, dbg_after_stp_pc, dbg_after_mov_fp_pc, (size_t)save_total); for (int p2 = 0; p2 < ncs / 2; p2++) a64_stp64(a, cs[2*p2], cs[2*p2+1], A64_FP, 16 + 16*p2, A64_PAIR_OFFSET); if (ncs & 1) a64_str64(a, cs[ncs-1], A64_FP, 16 + 16*cs_pairs - 8); { int qbase = 16 + cs_area; for (int p2 = 0; p2 < nvcs / 2; p2++) stp_q(a, vcs[2 * p2], vcs[2 * p2 + 1], A64_FP, qbase + 32 * p2); if (nvcs & 1) str_q(a, vcs[nvcs - 1], A64_FP, qbase + 32 * (nvcs / 2)); } if (locals) sub_sp_bytes(a, (unsigned)locals); } while (0);
+        if (c->dyn_sp_off != -1) {
+            emit_fp_addr(c, A64_X16, c->dyn_sp_off);
+            mov_sp_like(a, A64_X17, A64_SP);
+            a64_str64(a, A64_X17, A64_X16, 0);
+        }
+        if (fn->needs_apply_args) {
+            for (int i = 0; i < 8; i++) {
+                emit_fp_addr(c, A64_X17, c->apply_args_off + 64 + i * 8);
+                a64_str64(a, A64_X0 + i, A64_X17, 0);
+            }
+            for (int i = 0; i < 8; i++) {
+                emit_fp_addr(c, A64_X17, c->apply_args_off + 128 + i * 16);
+                str_q(a, A64_V0 + i, A64_X17, 0);
+            }
+            emit_fp_addr(c, A64_X16, c->apply_args_off + 0);
+            for (int k = 0; k < 64; k += 8) {
+                emit_fp_addr(c, A64_X17, save_total + k);
+                a64_ldr64(a, A64_X17, A64_X17, 0);
+                a64_str64(a, A64_X17, A64_X16, k);
+            }
+        }
+        do { int _only = (0); int remaining = 0; for (int p2 = 0; p2 < nparams; p2++) { if (!mv[p2].done && (!_only || mv[p2].cls == _only)) remaining++; } { int nleft = 0; for (int i2 = 0; i2 < nfin; i2++) if (!fin[i2].done && (!_only || fin[i2].cls == _only)) nleft++; while (nleft > 0) { int picked = -1; for (int i2 = 0; i2 < nfin; i2++) { if (fin[i2].done || (_only && fin[i2].cls != _only)) continue; int blocked = 0; if (fin[i2].dst >= 0) for (int j2 = 0; j2 < nfin; j2++) { if (fin[j2].done || (_only && fin[j2].cls != _only) || j2 == i2 || fin[j2].stack) continue; if (fin[j2].src == fin[i2].dst) { blocked = 1; break; } } if (!blocked && fin[i2].dst >= 0) for (int q2 = 0; q2 < nparams; q2++) if (!mv[q2].done && (!_only || mv[q2].cls == _only) && mv[q2].src_vec == fin[i2].dst) { blocked = 1; break; } if (!blocked) { picked = i2; break; } } if (picked < 0) { int released = 0; for (int q2 = 0; q2 < nparams; q2++) { if (mv[q2].done || (_only && mv[q2].cls != _only) || mv[q2].src_vec < 0) continue; int cycle = 0; if (mv[q2].dst_reg >= 0) for (int r2 = 0; r2 < nparams; r2++) if (!mv[r2].done && (!_only || mv[r2].cls == _only) && r2 != q2 && mv[r2].src_reg == mv[q2].dst_reg) { cycle = 1; break; } if (cycle) continue; do { C64PMove *_m = &mv[(q2)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0); released = 1; break; } if (released) continue; for (int i2 = 0; i2 < nfin; i2++) if (!fin[i2].done && (!_only || fin[i2].cls == _only) && !fin[i2].stack) { if (fin[i2].isd == 2) fmov_q(a, A64_V31, fin[i2].src); else a64_fmov_reg(a, A64_V31, fin[i2].src, fin[i2].isd); fin[i2].src = A64_V31; break; } continue; } C64FIn *m2 = &fin[picked]; int tmp = m2->dst >= 0 ? m2->dst : A64_V30; if (m2->stack) { emit_fp_addr(c, A64_X16, m2->src); if (m2->isd == 2) ldr_q(a, tmp, A64_X16, 0); else if (m2->isd) a64_ldr_d(a, tmp, A64_X16, 0); else a64_ldr_s(a, tmp, A64_X16, 0); } else if (m2->isd == 2) { fmov_q(a, tmp, m2->src); } else if (tmp != m2->src) { a64_fmov_reg(a, tmp, m2->src, m2->isd); } if (m2->dst < 0) { if (m2->isd == 2) { emit_fp_addr(c, A64_X17, m2->spill); str_q(a, tmp, A64_X17, 0); } else { fp_frame(c, tmp, m2->spill, m2->isd, 1, 0); } } m2->done = 1; nleft--; } } while (remaining > 0) { int picked = -1; for (int p2 = 0; p2 < nparams; p2++) { if (mv[p2].done || (_only && mv[p2].cls != _only)) continue; int blocked = 0; for (int q2 = 0; q2 < nparams; q2++) { if (mv[q2].done || (_only && mv[q2].cls != _only) || q2 == p2) continue; if (mv[p2].dst_reg >= 0 && mv[q2].src_reg >= 0 && mv[q2].src_reg != mv[q2].dst_reg && mv[p2].dst_reg == mv[q2].src_reg) { blocked = 1; break; } } if (!blocked) { picked = p2; break; } } if (picked >= 0) { do { C64PMove *_m = &mv[(picked)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0); continue; } int i0 = -1; for (int p2 = 0; p2 < nparams; p2++) if (!mv[p2].done && (!_only || mv[p2].cls == _only) && mv[p2].src_reg >= 0 && mv[p2].dst_reg >= 0) { i0 = p2; break; } if (i0 < 0) { c64_die(c, &fn->insts.data[0], "parameter shuffle"); break; } mv[i0].is64 = 1; a64_mov_reg(a, A64_X16, mv[i0].src_reg, 1); int cur = mv[i0].src_reg; for (;;) { int q2 = -1; for (int p2 = 0; p2 < nparams; p2++) if (!mv[p2].done && (!_only || mv[p2].cls == _only) && mv[p2].dst_reg >= 0 && mv[p2].dst_reg != mv[p2].src_reg && mv[p2].dst_reg == cur) { q2 = p2; break; } if (q2 < 0) { c64_die(c, &fn->insts.data[0], "parameter cycle"); remaining = 0; break; } if (q2 == i0) { a64_mov_reg(a, mv[i0].dst_reg, A64_X16, 1); mv[i0].done = 1; remaining--; break; } cur = mv[q2].src_reg; mv[q2].is64 = 1; do { C64PMove *_m = &mv[(q2)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0); } } } while (0);
+    }
     int epilog = a64_new_label(a);
     c->epilog_label = epilog;
     int *val_uses = c64_count_uses(fn);
@@ -6310,8 +6640,23 @@ static void emit_function(C64 *c, int fi) {
             }
         }
     }
+    int sw_cur_wrap = 1;
+    int sw_prolog_emitted = 0;
     for (size_t j = nparams; j < fn->insts.len; j++) {
         const IRInst *s = &fn->insts.data[j];
+        if (sw_plan.active) {
+            int cur_b = sw_plan.inst_block[j];
+            int want_wrap = (cur_b >= 0) ? (int)sw_plan.in_wrap[cur_b] : 1;
+            if (want_wrap != sw_cur_wrap) {
+                a64_sw_set_wrap(&sw_plan, (RAResult *)c->ra, (RAResult *)c->ra_fp, want_wrap);
+                sw_cur_wrap = want_wrap;
+            }
+            if (!sw_prolog_emitted && (int)j == sw_plan.prolog_inst && s->op != IR_LABEL) {
+                do { a64_stp64(a, A64_FP, A64_LR, A64_SP, -save_total, A64_PAIR_PRE); size_t dbg_after_stp_pc = a->code.len; mov_sp_like(a, A64_FP, A64_SP); size_t dbg_after_mov_fp_pc = a->code.len; if (dbg_func_idx >= 0) emit_module_dbg_func_frame64(c->out, dbg_func_idx, dbg_after_stp_pc, dbg_after_mov_fp_pc, (size_t)save_total); for (int p2 = 0; p2 < ncs / 2; p2++) a64_stp64(a, cs[2*p2], cs[2*p2+1], A64_FP, 16 + 16*p2, A64_PAIR_OFFSET); if (ncs & 1) a64_str64(a, cs[ncs-1], A64_FP, 16 + 16*cs_pairs - 8); { int qbase = 16 + cs_area; for (int p2 = 0; p2 < nvcs / 2; p2++) stp_q(a, vcs[2 * p2], vcs[2 * p2 + 1], A64_FP, qbase + 32 * p2); if (nvcs & 1) str_q(a, vcs[nvcs - 1], A64_FP, qbase + 32 * (nvcs / 2)); } if (locals) sub_sp_bytes(a, (unsigned)locals); } while (0);
+                do { int _only = (A64_SW_DEFER); int remaining = 0; for (int p2 = 0; p2 < nparams; p2++) { if (!mv[p2].done && (!_only || mv[p2].cls == _only)) remaining++; } { int nleft = 0; for (int i2 = 0; i2 < nfin; i2++) if (!fin[i2].done && (!_only || fin[i2].cls == _only)) nleft++; while (nleft > 0) { int picked = -1; for (int i2 = 0; i2 < nfin; i2++) { if (fin[i2].done || (_only && fin[i2].cls != _only)) continue; int blocked = 0; if (fin[i2].dst >= 0) for (int j2 = 0; j2 < nfin; j2++) { if (fin[j2].done || (_only && fin[j2].cls != _only) || j2 == i2 || fin[j2].stack) continue; if (fin[j2].src == fin[i2].dst) { blocked = 1; break; } } if (!blocked && fin[i2].dst >= 0) for (int q2 = 0; q2 < nparams; q2++) if (!mv[q2].done && (!_only || mv[q2].cls == _only) && mv[q2].src_vec == fin[i2].dst) { blocked = 1; break; } if (!blocked) { picked = i2; break; } } if (picked < 0) { int released = 0; for (int q2 = 0; q2 < nparams; q2++) { if (mv[q2].done || (_only && mv[q2].cls != _only) || mv[q2].src_vec < 0) continue; int cycle = 0; if (mv[q2].dst_reg >= 0) for (int r2 = 0; r2 < nparams; r2++) if (!mv[r2].done && (!_only || mv[r2].cls == _only) && r2 != q2 && mv[r2].src_reg == mv[q2].dst_reg) { cycle = 1; break; } if (cycle) continue; do { C64PMove *_m = &mv[(q2)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0); released = 1; break; } if (released) continue; for (int i2 = 0; i2 < nfin; i2++) if (!fin[i2].done && (!_only || fin[i2].cls == _only) && !fin[i2].stack) { if (fin[i2].isd == 2) fmov_q(a, A64_V31, fin[i2].src); else a64_fmov_reg(a, A64_V31, fin[i2].src, fin[i2].isd); fin[i2].src = A64_V31; break; } continue; } C64FIn *m2 = &fin[picked]; int tmp = m2->dst >= 0 ? m2->dst : A64_V30; if (m2->stack) { emit_fp_addr(c, A64_X16, m2->src); if (m2->isd == 2) ldr_q(a, tmp, A64_X16, 0); else if (m2->isd) a64_ldr_d(a, tmp, A64_X16, 0); else a64_ldr_s(a, tmp, A64_X16, 0); } else if (m2->isd == 2) { fmov_q(a, tmp, m2->src); } else if (tmp != m2->src) { a64_fmov_reg(a, tmp, m2->src, m2->isd); } if (m2->dst < 0) { if (m2->isd == 2) { emit_fp_addr(c, A64_X17, m2->spill); str_q(a, tmp, A64_X17, 0); } else { fp_frame(c, tmp, m2->spill, m2->isd, 1, 0); } } m2->done = 1; nleft--; } } while (remaining > 0) { int picked = -1; for (int p2 = 0; p2 < nparams; p2++) { if (mv[p2].done || (_only && mv[p2].cls != _only)) continue; int blocked = 0; for (int q2 = 0; q2 < nparams; q2++) { if (mv[q2].done || (_only && mv[q2].cls != _only) || q2 == p2) continue; if (mv[p2].dst_reg >= 0 && mv[q2].src_reg >= 0 && mv[q2].src_reg != mv[q2].dst_reg && mv[p2].dst_reg == mv[q2].src_reg) { blocked = 1; break; } } if (!blocked) { picked = p2; break; } } if (picked >= 0) { do { C64PMove *_m = &mv[(picked)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0); continue; } int i0 = -1; for (int p2 = 0; p2 < nparams; p2++) if (!mv[p2].done && (!_only || mv[p2].cls == _only) && mv[p2].src_reg >= 0 && mv[p2].dst_reg >= 0) { i0 = p2; break; } if (i0 < 0) { c64_die(c, &fn->insts.data[0], "parameter shuffle"); break; } mv[i0].is64 = 1; a64_mov_reg(a, A64_X16, mv[i0].src_reg, 1); int cur = mv[i0].src_reg; for (;;) { int q2 = -1; for (int p2 = 0; p2 < nparams; p2++) if (!mv[p2].done && (!_only || mv[p2].cls == _only) && mv[p2].dst_reg >= 0 && mv[p2].dst_reg != mv[p2].src_reg && mv[p2].dst_reg == cur) { q2 = p2; break; } if (q2 < 0) { c64_die(c, &fn->insts.data[0], "parameter cycle"); remaining = 0; break; } if (q2 == i0) { a64_mov_reg(a, mv[i0].dst_reg, A64_X16, 1); mv[i0].done = 1; remaining--; break; } cur = mv[q2].src_reg; mv[q2].is64 = 1; do { C64PMove *_m = &mv[(q2)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0); } } } while (0);
+                sw_prolog_emitted = 1;
+            }
+        }
         if (c64_ir_dump_on())
             runtime.fprintf(runtime.stderr, "  IR[%zu] op=%d a=%d b=%d dst=%d imm=%d w=%d "
                             "name=%s\n",
@@ -6632,6 +6977,11 @@ static void emit_function(C64 *c, int fi) {
         }
         case IR_LABEL:
             a64_bind(a, vlabels_get(c, (int)s->imm));
+            if (sw_plan.active && !sw_prolog_emitted && (int)j == sw_plan.prolog_inst) {
+                do { a64_stp64(a, A64_FP, A64_LR, A64_SP, -save_total, A64_PAIR_PRE); size_t dbg_after_stp_pc = a->code.len; mov_sp_like(a, A64_FP, A64_SP); size_t dbg_after_mov_fp_pc = a->code.len; if (dbg_func_idx >= 0) emit_module_dbg_func_frame64(c->out, dbg_func_idx, dbg_after_stp_pc, dbg_after_mov_fp_pc, (size_t)save_total); for (int p2 = 0; p2 < ncs / 2; p2++) a64_stp64(a, cs[2*p2], cs[2*p2+1], A64_FP, 16 + 16*p2, A64_PAIR_OFFSET); if (ncs & 1) a64_str64(a, cs[ncs-1], A64_FP, 16 + 16*cs_pairs - 8); { int qbase = 16 + cs_area; for (int p2 = 0; p2 < nvcs / 2; p2++) stp_q(a, vcs[2 * p2], vcs[2 * p2 + 1], A64_FP, qbase + 32 * p2); if (nvcs & 1) str_q(a, vcs[nvcs - 1], A64_FP, qbase + 32 * (nvcs / 2)); } if (locals) sub_sp_bytes(a, (unsigned)locals); } while (0);
+                do { int _only = (A64_SW_DEFER); int remaining = 0; for (int p2 = 0; p2 < nparams; p2++) { if (!mv[p2].done && (!_only || mv[p2].cls == _only)) remaining++; } { int nleft = 0; for (int i2 = 0; i2 < nfin; i2++) if (!fin[i2].done && (!_only || fin[i2].cls == _only)) nleft++; while (nleft > 0) { int picked = -1; for (int i2 = 0; i2 < nfin; i2++) { if (fin[i2].done || (_only && fin[i2].cls != _only)) continue; int blocked = 0; if (fin[i2].dst >= 0) for (int j2 = 0; j2 < nfin; j2++) { if (fin[j2].done || (_only && fin[j2].cls != _only) || j2 == i2 || fin[j2].stack) continue; if (fin[j2].src == fin[i2].dst) { blocked = 1; break; } } if (!blocked && fin[i2].dst >= 0) for (int q2 = 0; q2 < nparams; q2++) if (!mv[q2].done && (!_only || mv[q2].cls == _only) && mv[q2].src_vec == fin[i2].dst) { blocked = 1; break; } if (!blocked) { picked = i2; break; } } if (picked < 0) { int released = 0; for (int q2 = 0; q2 < nparams; q2++) { if (mv[q2].done || (_only && mv[q2].cls != _only) || mv[q2].src_vec < 0) continue; int cycle = 0; if (mv[q2].dst_reg >= 0) for (int r2 = 0; r2 < nparams; r2++) if (!mv[r2].done && (!_only || mv[r2].cls == _only) && r2 != q2 && mv[r2].src_reg == mv[q2].dst_reg) { cycle = 1; break; } if (cycle) continue; do { C64PMove *_m = &mv[(q2)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0); released = 1; break; } if (released) continue; for (int i2 = 0; i2 < nfin; i2++) if (!fin[i2].done && (!_only || fin[i2].cls == _only) && !fin[i2].stack) { if (fin[i2].isd == 2) fmov_q(a, A64_V31, fin[i2].src); else a64_fmov_reg(a, A64_V31, fin[i2].src, fin[i2].isd); fin[i2].src = A64_V31; break; } continue; } C64FIn *m2 = &fin[picked]; int tmp = m2->dst >= 0 ? m2->dst : A64_V30; if (m2->stack) { emit_fp_addr(c, A64_X16, m2->src); if (m2->isd == 2) ldr_q(a, tmp, A64_X16, 0); else if (m2->isd) a64_ldr_d(a, tmp, A64_X16, 0); else a64_ldr_s(a, tmp, A64_X16, 0); } else if (m2->isd == 2) { fmov_q(a, tmp, m2->src); } else if (tmp != m2->src) { a64_fmov_reg(a, tmp, m2->src, m2->isd); } if (m2->dst < 0) { if (m2->isd == 2) { emit_fp_addr(c, A64_X17, m2->spill); str_q(a, tmp, A64_X17, 0); } else { fp_frame(c, tmp, m2->spill, m2->isd, 1, 0); } } m2->done = 1; nleft--; } } while (remaining > 0) { int picked = -1; for (int p2 = 0; p2 < nparams; p2++) { if (mv[p2].done || (_only && mv[p2].cls != _only)) continue; int blocked = 0; for (int q2 = 0; q2 < nparams; q2++) { if (mv[q2].done || (_only && mv[q2].cls != _only) || q2 == p2) continue; if (mv[p2].dst_reg >= 0 && mv[q2].src_reg >= 0 && mv[q2].src_reg != mv[q2].dst_reg && mv[p2].dst_reg == mv[q2].src_reg) { blocked = 1; break; } } if (!blocked) { picked = p2; break; } } if (picked >= 0) { do { C64PMove *_m = &mv[(picked)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0); continue; } int i0 = -1; for (int p2 = 0; p2 < nparams; p2++) if (!mv[p2].done && (!_only || mv[p2].cls == _only) && mv[p2].src_reg >= 0 && mv[p2].dst_reg >= 0) { i0 = p2; break; } if (i0 < 0) { c64_die(c, &fn->insts.data[0], "parameter shuffle"); break; } mv[i0].is64 = 1; a64_mov_reg(a, A64_X16, mv[i0].src_reg, 1); int cur = mv[i0].src_reg; for (;;) { int q2 = -1; for (int p2 = 0; p2 < nparams; p2++) if (!mv[p2].done && (!_only || mv[p2].cls == _only) && mv[p2].dst_reg >= 0 && mv[p2].dst_reg != mv[p2].src_reg && mv[p2].dst_reg == cur) { q2 = p2; break; } if (q2 < 0) { c64_die(c, &fn->insts.data[0], "parameter cycle"); remaining = 0; break; } if (q2 == i0) { a64_mov_reg(a, mv[i0].dst_reg, A64_X16, 1); mv[i0].done = 1; remaining--; break; } cur = mv[q2].src_reg; mv[q2].is64 = 1; do { C64PMove *_m = &mv[(q2)]; if (_m->is_blob) { int _addr = A64_X17; a64_add_imm12(a, _addr, A64_FP, (unsigned)_m->src_mem, 0, 1, 0); if (_m->dst_reg >= 0) { if (_m->dst_reg != _addr) a64_mov_reg(a, _m->dst_reg, _addr, 1); } else { frame_store(c, _addr, _m->dst_mem, 8, 0); } } else if (_m->src_vec >= 0) { int _tmp = _m->dst_reg >= 0 ? _m->dst_reg : A64_X17; a64_fmov_gp(a, _tmp, _m->src_vec, 0, _m->is64); if (_m->dst_reg < 0) frame_store(c, _tmp, _m->dst_mem, 8, 0); } else if (_m->dst_reg >= 0) { if (_m->src_reg >= 0) { if (_m->src_reg != _m->dst_reg) a64_mov_reg(a, _m->dst_reg, _m->src_reg, _m->is64); } else { frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); a64_mov_reg(a, _m->dst_reg, A64_X17, _m->is64); } } else { if (_m->src_reg >= 0) a64_mov_reg(a, A64_X17, _m->src_reg, _m->is64); else frame_load(c, A64_X17, _m->src_mem, 8, 1, 0); frame_store(c, A64_X17, _m->dst_mem, 8, 0); } _m->done = 1; remaining--; } while (0); } } } while (0);
+                sw_prolog_emitted = 1;
+            }
             break;
         case IR_BR:
             a64_b(a, vlabels_get(c, (int)s->imm));
@@ -6728,17 +7078,18 @@ static void emit_function(C64 *c, int fi) {
             emit_call(c, s);
             break;
         case IR_RETURN: {
+            int sw_bare_ret = (sw_plan.active && !sw_cur_wrap);
             if (s->a >= 0 && vec16_val(c, s->a)) {
                 int r = load_q(c, s->a, -1);
                 fmov_q(a, A64_V0, r);
-                a64_b(a, epilog);
+                if (sw_bare_ret) a64_ret(a, A64_LR); else a64_b(a, epilog);
                 break;
             }
             if (s->a >= 0 && scalar_fp_val(c, s->a)) {
                 int r = load_fp(c, s->a, -1);
                 int isd = vw(c, s->a) == 8;
                 if (r != A64_V0) a64_fmov_reg(a, A64_V0, r, isd);
-                a64_b(a, epilog);
+                if (sw_bare_ret) a64_ret(a, A64_LR); else a64_b(a, epilog);
                 break;
             }
             if (s->align16 == 4 && s->a >= 0) {
@@ -6771,7 +7122,7 @@ static void emit_function(C64 *c, int fi) {
                 if (r != A64_X0)
                     a64_mov_reg(a, A64_X0, r, wide);
             }
-            a64_b(a, epilog);
+            if (sw_bare_ret) a64_ret(a, A64_LR); else a64_b(a, epilog);
             break;
         }
         case IR_FRAME_ADDR: {
@@ -7094,6 +7445,13 @@ static void emit_function(C64 *c, int fi) {
     runtime.free(cbr_cmp_at);
     runtime.free(cbr_sub_at);
     runtime.free(val_uses);
+    if (sw_plan.active && !sw_cur_wrap) {
+        a64_sw_set_wrap(&sw_plan, (RAResult *)c->ra, (RAResult *)c->ra_fp, 1);
+        sw_cur_wrap = 1;
+    }
+    runtime.free(mv);
+    runtime.free(fin);
+    a64_sw_plan_free(&sw_plan);
     a64_bind(a, epilog);
     mov_sp_like(a, A64_SP, A64_FP);
     for (int p = 0; p < ncs / 2; p++)
