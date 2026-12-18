@@ -3412,11 +3412,23 @@ static void greedy_color(const InterfGraph *g, const int *order,
             int only_call = 1;
             for (size_t ui = 0; ui < fn->insts.len && only_call; ui++) {
                 const IRInst *u = &fn->insts.data[ui];
-                if ((u->op == IR_CALL || u->op == IR_ASM) && u->call_args) {
+                if (u->op == IR_ASM && u->call_args) {
+                    for (int k = 0; k < u->call_nargs; k++)
+                        if (u->call_args[k] == ad->dst) { only_call = 0; break; }
+                    continue;
+                }
+                if (u->op == IR_CALL && u->call_args) {
                     int hit = 0;
                     for (int k = 0; k < u->call_nargs; k++)
                         if (u->call_args[k] == ad->dst) { hit = 1; break; }
-                    if (hit) continue;
+                    if (hit) {
+                        /* Special-cased builtins (__syscall, __builtin_*, etc.)
+                         * load args via ensure_reg without call-arg remat. */
+                        if (u->call_name && u->call_name[0] == '_'
+                            && u->call_name[1] == '_')
+                            only_call = 0;
+                        continue;
+                    }
                 }
                 if (u->op == IR_LABEL || u->op == IR_BR || u->op == IR_DBG_VALUE)
                     continue;

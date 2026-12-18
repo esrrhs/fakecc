@@ -936,6 +936,386 @@ static void test_opt_o1_preserve_loop_backedge_copy(void) {
     ir_module_free(&mod);
 }
 
+
+/* ================================================================ */
+/* Test: -O1 -ftree-ch copies compound `&&` multi-block header      */
+/* ================================================================ */
+
+static void test_opt_o1_tree_ch_compound_and(void) {
+    IRModule mod;
+    ir_module_init(&mod);
+    IRFunction *fn = module_add_fn(&mod, 24);
+    fn->name = xstrdup("ch_compound_and");
+    fn->next_label_id = 10;
+    scev_init_meta(fn, 24, 8, 0);
+
+    /* long f(long *a, long n) {
+     *   long i = 0, s = 0;
+     *   while (i < n && a[i] != 0) { s += a[i]; i++; }
+     *   return s;
+     * } */
+    SPUSH(IR_PARAM,    0, -1, -1, 0, 8, 1); /* a */
+    SPUSH(IR_PARAM,    1, -1, -1, 1, 8, 0); /* n */
+    SPUSH(IR_CONST,    2, -1, -1, 0, 8, 0);
+    SPUSH(IR_COPY,     3,  2, -1, 0, 8, 0); /* i = 0 */
+    SPUSH(IR_COPY,     4,  2, -1, 0, 8, 0); /* s = 0 */
+    SPUSH(IR_CONST,    5, -1, -1, 8, 8, 0); /* stride 8 */
+    SPUSH(IR_CONST,    6, -1, -1, 1, 8, 0); /* step 1 */
+    SPUSH(IR_BR,      -1, -1, -1, 1, 0, 0);
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 1, 0, 0); /* L1: i < n */
+    SPUSH(IR_LT,       7,  3,  1, 0, 4, 0);
+    SPUSH(IR_CBR,     -1,  7,  4, 2, 0, 0); /* T->L2, F->L4 */
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 2, 0, 0); /* L2: a[i] != 0 */
+    SPUSH(IR_MUL,      8,  3,  5, 0, 8, 0);
+    SPUSH(IR_ADD,      9,  0,  8, 0, 8, 1);
+    SPUSH(IR_LOAD_PTR,10,  9, -1, 0, 8, 0);
+    SPUSH(IR_NE,      11, 10,  2, 0, 4, 0);
+    SPUSH(IR_CBR,     -1, 11,  4, 3, 0, 0); /* T->L3, F->L4 */
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 3, 0, 0); /* L3: body */
+    SPUSH(IR_ADD,     12,  4, 10, 0, 8, 0); /* s += a[i] (reuses header val 10!) */
+    SPUSH(IR_ADD,     13,  3,  6, 0, 8, 0); /* i++ */
+    SPUSH(IR_COPY,     4, 12, -1, 0, 8, 0);
+    SPUSH(IR_COPY,     3, 13, -1, 0, 8, 0);
+    SPUSH(IR_BR,      -1, -1, -1, 1, 0, 0);
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 4, 0, 0); /* L4: exit */
+    SPUSH(IR_RETURN,  -1,  4, -1, 0, 8, 0);
+
+    opt(&mod, 1, 0);
+
+    /* Both header exit tests (L1 and L2) must be duplicated into entry guard
+     * + bottom test, giving >= 3 CBRs (2 entry guards + 2 bottom tests, or
+     * folded i=0<n leaving >= 3 CBRs total) and >= 2 LOAD_PTRs. */
+    T_ASSERT(count_op(&fn->insts, IR_CBR) >= 3);
+    T_ASSERT(count_op(&fn->insts, IR_LOAD_PTR) >= 2);
+    ir_module_free(&mod);
+}
+
+/* ================================================================ */
+/* Test: -O1 -ftree-ch copies compound `||` multi-block header      */
+/* ================================================================ */
+
+static void test_opt_o1_tree_ch_compound_or(void) {
+    IRModule mod;
+    ir_module_init(&mod);
+    IRFunction *fn = module_add_fn(&mod, 24);
+    fn->name = xstrdup("ch_compound_or");
+    fn->next_label_id = 10;
+    scev_init_meta(fn, 24, 8, 0);
+
+    /* long f(long *a) {
+     *   long i = 0;
+     *   while (a[i] == 1 || a[i] == 2) { a[i] = 3; i++; }
+     *   return i;
+     * } */
+    SPUSH(IR_PARAM,    0, -1, -1, 0, 8, 1); /* a */
+    SPUSH(IR_CONST,    1, -1, -1, 0, 8, 0);
+    SPUSH(IR_COPY,     2,  1, -1, 0, 8, 0); /* i = 0 */
+    SPUSH(IR_CONST,    3, -1, -1, 8, 8, 0);
+    SPUSH(IR_CONST,    4, -1, -1, 1, 8, 0);
+    SPUSH(IR_CONST,    5, -1, -1, 2, 8, 0);
+    SPUSH(IR_CONST,    6, -1, -1, 3, 8, 0);
+    SPUSH(IR_BR,      -1, -1, -1, 1, 0, 0);
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 1, 0, 0); /* L1: a[i] == 1 */
+    SPUSH(IR_MUL,      7,  2,  3, 0, 8, 0);
+    SPUSH(IR_ADD,      8,  0,  7, 0, 8, 1);
+    SPUSH(IR_LOAD_PTR, 9,  8, -1, 0, 8, 0);
+    SPUSH(IR_EQ,      10,  9,  4, 0, 4, 0);
+    SPUSH(IR_CBR,     -1, 10,  2, 3, 0, 0); /* T->L3(body), F->L2 */
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 2, 0, 0); /* L2: a[i] == 2 */
+    SPUSH(IR_EQ,      11,  9,  5, 0, 4, 0);
+    SPUSH(IR_CBR,     -1, 11,  4, 3, 0, 0); /* T->L3(body), F->L4(exit) */
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 3, 0, 0); /* L3: body */
+    SPUSH(IR_STORE_PTR,-1, 8,  6, 0, 8, 0); /* a[i] = 3 */
+    SPUSH(IR_ADD,     12,  2,  4, 0, 8, 0);
+    SPUSH(IR_COPY,     2, 12, -1, 0, 8, 0);
+    SPUSH(IR_BR,      -1, -1, -1, 1, 0, 0);
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 4, 0, 0); /* L4: exit */
+    SPUSH(IR_RETURN,  -1,  2, -1, 0, 8, 0);
+
+    opt(&mod, 1, 0);
+
+    /* Compound `||` header duplicated: >= 4 CBRs (2 entry + 2 bottom). */
+    T_ASSERT(count_op(&fn->insts, IR_CBR) >= 4);
+    ir_module_free(&mod);
+}
+
+/* ================================================================ */
+/* Test: -O1 -ftree-ch handles multiple latches (continue)          */
+/* ================================================================ */
+
+static void test_opt_o1_tree_ch_multi_latch(void) {
+    IRModule mod;
+    ir_module_init(&mod);
+    IRFunction *fn = module_add_fn(&mod, 24);
+    fn->name = xstrdup("ch_multi_latch");
+    fn->next_label_id = 10;
+    scev_init_meta(fn, 24, 8, 0);
+
+    /* long f(long *a, long n) {
+     *   long i = 0, s = 0;
+     *   while (i < n) {
+     *     long v = a[i]; i++;
+     *     if (v < 0) continue;
+     *     s += v;
+     *   }
+     *   return s;
+     * } */
+    SPUSH(IR_PARAM,    0, -1, -1, 0, 8, 1); /* a */
+    SPUSH(IR_PARAM,    1, -1, -1, 1, 8, 0); /* n */
+    SPUSH(IR_CONST,    2, -1, -1, 0, 8, 0);
+    SPUSH(IR_COPY,     3,  2, -1, 0, 8, 0); /* i */
+    SPUSH(IR_COPY,     4,  2, -1, 0, 8, 0); /* s */
+    SPUSH(IR_CONST,    5, -1, -1, 8, 8, 0);
+    SPUSH(IR_CONST,    6, -1, -1, 1, 8, 0);
+    SPUSH(IR_BR,      -1, -1, -1, 1, 0, 0);
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 1, 0, 0); /* L1: header */
+    SPUSH(IR_LT,       7,  3,  1, 0, 4, 0);
+    SPUSH(IR_CBR,     -1,  7,  5, 2, 0, 0); /* T->L2, F->L5 */
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 2, 0, 0); /* L2: body */
+    SPUSH(IR_MUL,      8,  3,  5, 0, 8, 0);
+    SPUSH(IR_ADD,      9,  0,  8, 0, 8, 1);
+    SPUSH(IR_LOAD_PTR,10,  9, -1, 0, 8, 0); /* v = a[i] */
+    SPUSH(IR_ADD,     11,  3,  6, 0, 8, 0); /* i++ */
+    SPUSH(IR_COPY,     3, 11, -1, 0, 8, 0);
+    SPUSH(IR_LT,      12, 10,  2, 0, 4, 0); /* v < 0 */
+    SPUSH(IR_CBR,     -1, 12,  3, 1, 0, 0); /* T->L1 (latch1!), F->L3 */
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 3, 0, 0); /* L3: store + s += v (latch2!) */
+    SPUSH(IR_ADD,     13,  4, 10, 0, 8, 0);
+    SPUSH(IR_STORE_PTR,-1, 9, 13, 0, 8, 0); /* prevent if-convert */
+    SPUSH(IR_COPY,     4, 13, -1, 0, 8, 0);
+    SPUSH(IR_BR,      -1, -1, -1, 1, 0, 0);
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 5, 0, 0); /* L5: exit */
+    SPUSH(IR_RETURN,  -1,  4, -1, 0, 8, 0);
+
+    opt(&mod, 1, 0);
+
+    /* Header copied once even though latch1 is a CBR backedge. */
+    T_ASSERT(count_op(&fn->insts, IR_CBR) >= 3);
+    ir_module_free(&mod);
+}
+
+/* ================================================================ */
+/* Test: -O1 -ftree-ch enables LICM of param-pointer load           */
+/* ================================================================ */
+
+static void test_opt_o1_tree_ch_enables_licm_load(void) {
+    IRModule mod;
+    ir_module_init(&mod);
+    IRFunction *fn = module_add_fn(&mod, 24);
+    fn->name = xstrdup("ch_enables_licm_load");
+    fn->next_label_id = 10;
+    scev_init_meta(fn, 24, 8, 0);
+
+    /* long f(long *p, long *out, long n) {
+     *   long i = 0;
+     *   while (i < n) { long v = *p; out[i] = v; i++; } // *p invariant if p != out?
+     * }
+     * Use pure read-only loop:
+     * long f(const long *p, long n) {
+     *   long i = 0, s = 0;
+     *   while (i < n) { s = (s ^ *p) + i; i++; }
+     *   return s;
+     * } */
+    SPUSH(IR_PARAM,    0, -1, -1, 0, 8, 1); /* p */
+    SPUSH(IR_PARAM,    1, -1, -1, 1, 8, 0); /* n */
+    SPUSH(IR_CONST,    2, -1, -1, 0, 8, 0);
+    SPUSH(IR_COPY,     3,  2, -1, 0, 8, 0); /* i = 0 */
+    SPUSH(IR_COPY,     4,  2, -1, 0, 8, 0); /* s = 0 */
+    SPUSH(IR_CONST,    5, -1, -1, 1, 8, 0);
+    SPUSH(IR_BR,      -1, -1, -1, 1, 0, 0);
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 1, 0, 0); /* L1: header */
+    SPUSH(IR_LT,       6,  3,  1, 0, 4, 0);
+    SPUSH(IR_CBR,     -1,  6,  3, 2, 0, 0); /* T->L2, F->L3 */
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 2, 0, 0); /* L2: body */
+    SPUSH(IR_LOAD_PTR, 7,  0, -1, 0, 8, 0); /* *p (param ptr load!) */
+    SPUSH(IR_BXOR,     8,  4,  7, 0, 8, 0);
+    SPUSH(IR_ADD,      9,  8,  3, 0, 8, 0);
+    SPUSH(IR_ADD,     10,  3,  5, 0, 8, 0);
+    SPUSH(IR_COPY,     4,  9, -1, 0, 8, 0);
+    SPUSH(IR_COPY,     3, 10, -1, 0, 8, 0);
+    SPUSH(IR_BR,      -1, -1, -1, 1, 0, 0);
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 3, 0, 0); /* L3: exit */
+    SPUSH(IR_RETURN,  -1,  4, -1, 0, 8, 0);
+
+    opt(&mod, 1, 0);
+
+    /* Confirm *p was hoisted BEFORE the loop header (first backedge target)
+     * AND AFTER the entry guard CBR (so n <= 0 never dereferences p). */
+    int guard_cbr_pos = -1, load_pos = -1, loop_hdr_pos = -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        if (fn->insts.data[i].op == IR_CBR && guard_cbr_pos < 0)
+            guard_cbr_pos = (int)i;
+        if (fn->insts.data[i].op == IR_LOAD_PTR && load_pos < 0)
+            load_pos = (int)i;
+    }
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_BR || in->op == IR_CBR) {
+            int targets[2] = { (int)in->imm, (in->op == IR_CBR) ? (int)in->b : -1 };
+            for (int t = 0; t < 2; t++) {
+                if (targets[t] < 0) continue;
+                for (size_t j = 0; j < i; j++) {
+                    if (fn->insts.data[j].op == IR_LABEL && fn->insts.data[j].imm == targets[t]) {
+                        if (loop_hdr_pos < 0 || (int)j < loop_hdr_pos)
+                            loop_hdr_pos = (int)j;
+                    }
+                }
+            }
+        }
+    }
+    T_ASSERT(guard_cbr_pos >= 0);
+    T_ASSERT(load_pos > guard_cbr_pos);
+    T_ASSERT(loop_hdr_pos > load_pos);
+    ir_module_free(&mod);
+}
+
+/* ================================================================ */
+/* Test: -O1 -ftree-ch skips already do-while loop                  */
+/* ================================================================ */
+
+static void test_opt_o1_tree_ch_skip_dowhile(void) {
+    IRModule mod;
+    ir_module_init(&mod);
+    IRFunction *fn = module_add_fn(&mod, 16);
+    fn->name = xstrdup("ch_skip_dowhile");
+    fn->next_label_id = 10;
+    scev_init_meta(fn, 16, 8, 0);
+
+    /* long f(long *a, long n) {
+     *   long i = 0, s = 0;
+     *   do { s ^= a[i]; i++; } while (i < n);
+     *   return s;
+     * } */
+    SPUSH(IR_PARAM,    0, -1, -1, 0, 8, 1);
+    SPUSH(IR_PARAM,    1, -1, -1, 1, 8, 0);
+    SPUSH(IR_CONST,    2, -1, -1, 0, 8, 0);
+    SPUSH(IR_COPY,     3,  2, -1, 0, 8, 0);
+    SPUSH(IR_COPY,     4,  2, -1, 0, 8, 0);
+    SPUSH(IR_CONST,    5, -1, -1, 8, 8, 0);
+    SPUSH(IR_CONST,    6, -1, -1, 1, 8, 0);
+    SPUSH(IR_BR,      -1, -1, -1, 1, 0, 0);
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 1, 0, 0); /* L1: do-while body+latch */
+    SPUSH(IR_MUL,      7,  3,  5, 0, 8, 0);
+    SPUSH(IR_ADD,      8,  0,  7, 0, 8, 1);
+    SPUSH(IR_LOAD_PTR, 9,  8, -1, 0, 8, 0);
+    SPUSH(IR_BXOR,    10,  4,  9, 0, 8, 0);
+    SPUSH(IR_ADD,     11,  3,  6, 0, 8, 0);
+    SPUSH(IR_COPY,     4, 10, -1, 0, 8, 0);
+    SPUSH(IR_COPY,     3, 11, -1, 0, 8, 0);
+    SPUSH(IR_LT,      12,  3,  1, 0, 4, 0);
+    SPUSH(IR_CBR,     -1, 12,  2, 1, 0, 0); /* T->L1, F->L2 */
+
+    SPUSH(IR_LABEL,   -1, -1, -1, 2, 0, 0);
+    SPUSH(IR_RETURN,  -1,  4, -1, 0, 8, 0);
+
+    opt(&mod, 1, 0);
+
+    /* Must remain a single CBR (not duplicated). */
+    T_ASSERT_EQ_INT(count_op(&fn->insts, IR_CBR), 1);
+    ir_module_free(&mod);
+}
+
+/* ================================================================ */
+/* Test: -O1 -ftree-ch respects cost budget and forbidden ops       */
+/* ================================================================ */
+
+static void test_opt_o1_tree_ch_skip_budget_and_forbidden(void) {
+    /* Part 1: over-budget header (> 28 cost) must not be duplicated. */
+    {
+        IRModule mod;
+        ir_module_init(&mod);
+        IRFunction *fn = module_add_fn(&mod, 64);
+        fn->name = xstrdup("ch_over_budget");
+        fn->next_label_id = 10;
+        scev_init_meta(fn, 64, 8, 0);
+
+        SPUSH(IR_PARAM,  0, -1, -1, 0, 8, 1); /* p */
+        SPUSH(IR_PARAM,  1, -1, -1, 1, 8, 0); /* n */
+        SPUSH(IR_CONST,  2, -1, -1, 0, 8, 0);
+        SPUSH(IR_COPY,   3,  2, -1, 0, 8, 0); /* i */
+        SPUSH(IR_CONST,  4, -1, -1, 1, 8, 0);
+        SPUSH(IR_BR,    -1, -1, -1, 1, 0, 0);
+
+        SPUSH(IR_LABEL, -1, -1, -1, 1, 0, 0); /* L1: huge header */
+        IRValue cur = 3;
+        for (int k = 0; k < 20; k++) {
+            /* 20 non-trivial loads (cost 40 > 28) */
+            IRValue lv = 10 + k * 2;
+            IRValue av = 11 + k * 2;
+            SPUSH(IR_LOAD_PTR, lv, 0, -1, 0, 8, 0);
+            fn->insts.data[fn->insts.len - 1].is_volatile = 0;
+            SPUSH(IR_BXOR, av, cur, lv, 0, 8, 0);
+            cur = av;
+        }
+        SPUSH(IR_LT,    55, cur,  1, 0, 4, 0);
+        SPUSH(IR_CBR,   -1,  55,  3, 2, 0, 0);
+
+        SPUSH(IR_LABEL, -1, -1, -1, 2, 0, 0); /* L2: body */
+        SPUSH(IR_STORE_PTR, -1, 0, cur, 0, 8, 0);
+        SPUSH(IR_ADD,   56,  3,  4, 0, 8, 0);
+        SPUSH(IR_COPY,   3, 56, -1, 0, 8, 0);
+        SPUSH(IR_BR,    -1, -1, -1, 1, 0, 0);
+
+        SPUSH(IR_LABEL, -1, -1, -1, 3, 0, 0);
+        SPUSH(IR_RETURN,-1,  3, -1, 0, 8, 0);
+
+        opt(&mod, 1, 0);
+        T_ASSERT_EQ_INT(count_op(&fn->insts, IR_CBR), 1);
+        ir_module_free(&mod);
+    }
+
+    /* Part 2: header containing volatile load (side-effecting) must not be copied. */
+    {
+        IRModule mod;
+        ir_module_init(&mod);
+        IRFunction *fn = module_add_fn(&mod, 16);
+        fn->name = xstrdup("ch_volatile_hdr");
+        fn->next_label_id = 10;
+        scev_init_meta(fn, 16, 8, 0);
+
+        SPUSH(IR_PARAM,    0, -1, -1, 0, 8, 1); /* volatile long *p */
+        SPUSH(IR_CONST,    1, -1, -1, 0, 8, 0);
+        SPUSH(IR_COPY,     2,  1, -1, 0, 8, 0); /* c */
+        SPUSH(IR_CONST,    3, -1, -1, 1, 8, 0);
+        SPUSH(IR_BR,      -1, -1, -1, 1, 0, 0);
+
+        SPUSH(IR_LABEL,   -1, -1, -1, 1, 0, 0);
+        SPUSH(IR_LOAD_PTR, 4,  0, -1, 0, 8, 0);
+        fn->insts.data[fn->insts.len - 1].is_volatile = 1;
+        SPUSH(IR_NE,       5,  4,  1, 0, 4, 0);
+        SPUSH(IR_CBR,     -1,  5,  3, 2, 0, 0);
+
+        SPUSH(IR_LABEL,   -1, -1, -1, 2, 0, 0);
+        SPUSH(IR_ADD,      6,  2,  3, 0, 8, 0);
+        SPUSH(IR_COPY,     2,  6, -1, 0, 8, 0);
+        SPUSH(IR_BR,      -1, -1, -1, 1, 0, 0);
+
+        SPUSH(IR_LABEL,   -1, -1, -1, 3, 0, 0);
+        SPUSH(IR_RETURN,  -1,  2, -1, 0, 8, 0);
+
+        opt(&mod, 1, 0);
+        T_ASSERT_EQ_INT(count_op(&fn->insts, IR_LOAD_PTR), 1);
+        T_ASSERT_EQ_INT(count_op(&fn->insts, IR_CBR), 1);
+        ir_module_free(&mod);
+    }
+}
+
 /* ---- main ---- */
 
 int main(void) {
@@ -959,5 +1339,11 @@ int main(void) {
     test_opt_o1_scev_multi_exit();
     test_opt_o1_scev_nondom_exit();
     test_opt_o1_preserve_loop_backedge_copy();
+    test_opt_o1_tree_ch_compound_and();
+    test_opt_o1_tree_ch_compound_or();
+    test_opt_o1_tree_ch_multi_latch();
+    test_opt_o1_tree_ch_enables_licm_load();
+    test_opt_o1_tree_ch_skip_dowhile();
+    test_opt_o1_tree_ch_skip_budget_and_forbidden();
     return t_finalize();
 }

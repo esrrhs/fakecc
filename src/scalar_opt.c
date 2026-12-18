@@ -30,14 +30,36 @@ static void const_cache_build(ConstCache *c, const IRFunction *fn) {
     c->valid = xmalloc(cap * sizeof(char));
     memset(c->valid, 0, cap * sizeof(char));
     c->cap = cap;
+    int *defs = xmalloc(cap * sizeof(int));
+    memset(defs, 0, cap * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *inst = &fn->insts.data[i];
+        if (inst->op == IR_DBG_VALUE) continue;
+        if (inst->dst >= 0 && inst->dst < cap
+            && inst->op != IR_VADD && inst->op != IR_VSUB
+            && inst->op != IR_VMUL && inst->op != IR_VDIV
+            && inst->op != IR_VBAND && inst->op != IR_VBOR
+            && inst->op != IR_VBXOR && inst->op != IR_VNARROW) {
+            defs[inst->dst]++;
+        }
+        if (inst->op == IR_CALL) {
+            if (inst->b >= 0 && inst->b < cap) defs[inst->b]++;
+            if (inst->c >= 0 && inst->c < cap) defs[inst->c]++;
+            if (inst->d >= 0 && inst->d < cap) defs[inst->d]++;
+        } else if (ir_op_with_overflow(inst->op)
+                   && inst->c >= 0 && inst->c < cap) {
+            defs[inst->c]++;
+        }
+    }
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *inst = &fn->insts.data[i];
         if (inst->op == IR_CONST && !inst->is_float && inst->dst >= 0
-            && inst->dst < cap) {
+            && inst->dst < cap && defs[inst->dst] == 1) {
             c->imm[inst->dst]   = inst->imm;
             c->valid[inst->dst] = 1;
         }
     }
+    free(defs);
 }
 
 static inline void const_cache_lookup(const ConstCache *c, IRValue v, int *found, int64_t *imm) {

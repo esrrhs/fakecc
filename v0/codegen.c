@@ -12515,8 +12515,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             for (int k = ai + 1; k < (int)uj; k++) {
                 if (skip_body[k] || fused_skip[k]) continue;
                 const IRInst *m = &fn->insts.data[k];
-                if (m->op == IR_DBG_VALUE || m->op == IR_CONST || m->op == IR_COPY)
+                if (m->op == IR_DBG_VALUE || m->op == IR_CONST)
                     continue;
+                if (m->op == IR_COPY) {
+                    if (m->a == alu->dst || m->dst == alu->a
+                        || m->dst == alu->b || m->dst == alu->dst) {
+                        blocked = 1;
+                        break;
+                    }
+                    continue;
+                }
                 if (k == ci) continue;
                 blocked = 1;
                 break;
@@ -12660,12 +12668,21 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         if (u->op == IR_LABEL || u->op == IR_BR
                             || u->op == IR_DBG_VALUE)
                             continue;
-                        if ((u->op == IR_CALL || u->op == IR_ASM)
-                            && u->call_args) {
+                        if (u->op == IR_ASM && u->call_args) {
+                            for (int ak = 0; ak < u->call_nargs; ak++)
+                                if (u->call_args[ak] == av) { only_call = 0; break; }
+                            continue;
+                        }
+                        if (u->op == IR_CALL && u->call_args) {
                             int hit = 0;
                             for (int ak = 0; ak < u->call_nargs; ak++)
                                 if (u->call_args[ak] == av) { hit = 1; break; }
-                            if (hit) continue;
+                            if (hit) {
+                                if (u->call_name && u->call_name[0] == '_'
+                                    && u->call_name[1] == '_')
+                                    only_call = 0;
+                                continue;
+                            }
                         }
                         if (u->op != IR_ADDR && u->a == av) only_call = 0;
                         else if (u->op != IR_CBR && u->op != IR_CALL
@@ -14184,12 +14201,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         X87FlushStub *x87_stubs = ((void*)0);
         int nx87_stubs = 0, cap_x87_stubs = 0;
         char *x87_loop_hdr = ((void*)0);
+        char *x87_hdr_live = ((void*)0);
         if (nlabels > 0) {
             int *lab_at = xmalloc((size_t)nlabels * sizeof(int));
             x87_loop_hdr = xmalloc((size_t)nlabels);
+            x87_hdr_live = xmalloc((size_t)nlabels);
             for (int L = 0; L < nlabels; L++) {
                 lab_at[L] = -1;
                 x87_loop_hdr[L] = 0;
+                x87_hdr_live[L] = 0;
             }
             for (size_t ji = 0; ji < fn->insts.len; ji++) {
                 const IRInst *in = &fn->insts.data[ji];
@@ -18356,6 +18376,8 @@ int add_r;
                 int keep_lbl = (inst->imm >= 0 && inst->imm < nlabels
                                 && x87_loop_hdr && x87_loop_hdr[inst->imm]
                                 && x87.depth > 0);
+                if (keep_lbl && x87_hdr_live)
+                    x87_hdr_live[inst->imm] = 1;
                 if (!keep_lbl)
                     x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 spill_fwd_hold = 0;
@@ -18386,7 +18408,8 @@ int add_r;
                 if (x87.depth > 0) {
                     int br_lab = (int)inst->imm;
                     int br_back = (br_lab >= 0 && br_lab < nlabels
-                                  && label_off[br_lab] != (size_t)-1);
+                                  && label_off[br_lab] != (size_t)-1
+                                  && x87_hdr_live && x87_hdr_live[br_lab]);
                     if (!br_back)
                         x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 }
@@ -18812,14 +18835,16 @@ int add_r;
                     x87_stubs[nx87_stubs].target_lab = tlab_c;
                     x87_stubs[nx87_stubs].st = x87;
                     nx87_stubs++;
-                } else if (keep && false_fall && true_back && true_hdr) {
+                } else if (keep && false_fall && true_back && true_hdr
+                           && x87_hdr_live && x87_hdr_live[tlab_c]) {
                     if (!emit_jcc_short_to(&out->text, cc, label_off[tlab_c])) {
                         size_t p1 = emit_jcc_rel32(&out->text, cc);
                         size_t a1 = out->text.len;
                         do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p1); patches[num_patches].label = (tlab_c); patches[num_patches].after_off = (a1); num_patches++; } while (0);
                     }
                     x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
-                } else if (keep && true_back && true_hdr && !false_back && !true_fall && !false_fall) {
+                } else if (keep && true_back && true_hdr && !false_back && !true_fall && !false_fall
+                           && x87_hdr_live && x87_hdr_live[tlab_c]) {
                     if (!emit_jcc_short_to(&out->text, cc, label_off[tlab_c])) {
                         size_t p1 = emit_jcc_rel32(&out->text, cc);
                         size_t a1 = out->text.len;
@@ -18835,7 +18860,7 @@ int add_r;
                     }
                 } else if (keep && false_back && !true_back && !true_fall && !false_fall
                            && flab_c >= 0 && flab_c < nlabels
-                           && x87_loop_hdr && x87_loop_hdr[flab_c]) {
+                           && x87_hdr_live && x87_hdr_live[flab_c]) {
                     if (!emit_jcc_short_to(&out->text, (uint8_t)(cc ^ 1),
                                            label_off[flab_c])) {
                         size_t p1 = emit_jcc_rel32(&out->text, (uint8_t)(cc ^ 1));
@@ -21573,6 +21598,7 @@ int dreg;
         runtime.free(patches);
         runtime.free(x87_stubs);
         runtime.free(x87_loop_hdr);
+        runtime.free(x87_hdr_live);
         runtime.free(align_pad_at);
         runtime.free(align_pad_len);
         runtime.free(label_off);
