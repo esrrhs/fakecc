@@ -1540,6 +1540,292 @@ static void test_opt_o1_iv_to_pointer_hoisted_gaddr(void) {
     token_array_free(&tokens);
 }
 
+/* ================================================================ */
+/* Test: -O1 -fprintf-return-value (C99 sprintf/snprintf folding)   */
+/* ================================================================ */
+
+static void inspect_printf_fn(const char *src, int opt_level, int prv_mode,
+                              int *out_calls, int *out_const_ret,
+                              int64_t *out_ret_val) {
+    opt_set_printf_return_value(prv_mode);
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<printf_rv>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+    T_ASSERT(ir.functions.len >= 1);
+    IRFunction *fn = &ir.functions.data[0];
+
+    int calls = 0;
+    int nret = 0;
+    int const_ret = 0;
+    int64_t ret_val = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_CALL && in->call_name
+            && (strcmp(in->call_name, "sprintf") == 0
+                || strcmp(in->call_name, "snprintf") == 0
+                || strcmp(in->call_name, "__builtin_sprintf") == 0
+                || strcmp(in->call_name, "__builtin_snprintf") == 0)) {
+            calls++;
+        }
+        if (in->op == IR_RETURN && in->a >= 0) {
+            nret++;
+            IRValue rv = in->a;
+            for (int hop = 0; hop < 4; hop++) {
+                const IRInst *def = NULL;
+                int cnt = 0;
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    if (fn->insts.data[j].dst == rv) {
+                        def = &fn->insts.data[j];
+                        cnt++;
+                    }
+                }
+                if (cnt != 1 || !def) break;
+                if (def->op == IR_COPY && def->a >= 0) { rv = def->a; continue; }
+                if (def->op == IR_CONST && !def->is_float) {
+                    const_ret = 1;
+                    ret_val = def->imm;
+                }
+                break;
+            }
+        }
+    }
+    if (nret != 1) const_ret = 0;
+    *out_calls = calls;
+    *out_const_ret = const_ret;
+    *out_ret_val = ret_val;
+
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    opt_set_printf_return_value(-1);
+}
+
+static void test_opt_o1_printf_return_value_exact(void) {
+    struct {
+        const char *src;
+        int expect_calls;
+        int64_t expect_ret;
+    } cases[] = {
+        {
+            "package main;\n"
+            "int sprintf(char *dst, const char *fmt, ...);\n"
+            "int f(char *b) { return sprintf(b, \"hello world\"); }\n",
+            1, 11
+        },
+        {
+            "package main;\n"
+            "int sprintf(char *dst, const char *fmt, ...);\n"
+            "int f(char *b) { return sprintf(b, \"100%%\"); }\n",
+            1, 4
+        },
+        {
+            "package main;\n"
+            "int sprintf(char *dst, const char *fmt, ...);\n"
+            "int f(char *b, int c) { return sprintf(b, \"%5c:%-3c\", c, c); }\n",
+            1, 9
+        },
+        {
+            "package main;\n"
+            "int sprintf(char *dst, const char *fmt, ...);\n"
+            "int f(char *b, const char *s) {\n"
+            "    return sprintf(b, \"%s|%5s|%.2s|%6.2s|%4.0s\", \"abc\", \"ab\", \"abcde\", \"abcde\", s);\n"
+            "}\n",
+            1, 3 + 1 + 5 + 1 + 2 + 1 + 6 + 1 + 4
+        },
+        {
+            "package main;\n"
+            "int sprintf(char *dst, const char *fmt, ...);\n"
+            "int f(char *b) {\n"
+            "    return sprintf(b, \"%d|%i|%+d|% d|%05d|%.0d|%.5d\", 0, -42, 42, 42, 42, 0, -7);\n"
+            "}\n",
+            1, 1 + 1 + 3 + 1 + 3 + 1 + 3 + 1 + 5 + 1 + 0 + 1 + 6
+        },
+        {
+            "package main;\n"
+            "int sprintf(char *dst, const char *fmt, ...);\n"
+            "int f(char *b) {\n"
+            "    return sprintf(b, \"%hhd|%hd|%ld|%lld\", 256, -1, 10000000000L, -9223372036854775807LL - 1LL);\n"
+            "}\n",
+            1, 1 + 1 + 2 + 1 + 11 + 1 + 20
+        },
+        {
+            "package main;\n"
+            "int sprintf(char *dst, const char *fmt, ...);\n"
+            "int f(char *b) {\n"
+            "    return sprintf(b, \"%u|%.0u|%#x|%#x|%#X|%.0x|%hhx\", 0u, 0u, 0u, 255u, 16u, 0u, 0x1234u);\n"
+            "}\n",
+            1, 1 + 1 + 0 + 1 + 1 + 1 + 4 + 1 + 4 + 1 + 0 + 1 + 2
+        },
+        {
+            "package main;\n"
+            "int sprintf(char *dst, const char *fmt, ...);\n"
+            "int f(char *b) {\n"
+            "    return sprintf(b, \"%#o|%#.0o|%#o|%#.2o|%#.3o|%llu\", 0u, 0u, 7u, 7u, 7u, 18446744073709551615ULL);\n"
+            "}\n",
+            1, 1 + 1 + 1 + 1 + 2 + 1 + 2 + 1 + 3 + 1 + 20
+        },
+        {
+            "package main;\n"
+            "int sprintf(char *dst, const char *fmt, ...);\n"
+            "int f(char *b) {\n"
+            "    return sprintf(b, \"%*d|%*d|%.*d|%.*d|%.*s|%.*s\", 6, 42, -6, 42, 5, 7, -3, 0, 2, \"hello\", -1, \"hello\");\n"
+            "}\n",
+            1, 6 + 1 + 6 + 1 + 5 + 1 + 1 + 1 + 2 + 1 + 5
+        }
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int calls = -1, const_ret = 0;
+        int64_t ret_val = -1;
+        inspect_printf_fn(cases[i].src, 1, -1, &calls, &const_ret, &ret_val);
+        T_ASSERT_EQ_INT(calls, cases[i].expect_calls);
+        T_ASSERT_EQ_INT(const_ret, 1);
+        T_ASSERT_EQ_INT((int)ret_val, (int)cases[i].expect_ret);
+    }
+}
+
+static void test_opt_o1_printf_return_value_snprintf_zero_and_trunc(void) {
+    /* snprintf(0, 0, ...) is a pure length query: eliminate the call completely. */
+    const char *src_zero =
+        "package main;\n"
+        "int snprintf(char *dst, unsigned long n, const char *fmt, ...);\n"
+        "int f(void) { return snprintf((char *)0, 0ul, \"x=%d, s=%s\", 123, \"ab\"); }\n";
+    int calls = -1, const_ret = 0;
+    int64_t ret_val = -1;
+    inspect_printf_fn(src_zero, 1, -1, &calls, &const_ret, &ret_val);
+    T_ASSERT_EQ_INT(calls, 0);
+    T_ASSERT_EQ_INT(const_ret, 1);
+    T_ASSERT_EQ_INT((int)ret_val, 11);
+
+    /* Truncating snprintf(buf, 4, "hello %d", 12345): return value is full 11,
+     * and the call is preserved so buf still receives "hel\0". */
+    const char *src_trunc =
+        "package main;\n"
+        "int snprintf(char *dst, unsigned long n, const char *fmt, ...);\n"
+        "int f(char *buf) { return snprintf(buf, 4ul, \"hello %d\", 12345); }\n";
+    inspect_printf_fn(src_trunc, 1, -1, &calls, &const_ret, &ret_val);
+    T_ASSERT_EQ_INT(calls, 1);
+    T_ASSERT_EQ_INT(const_ret, 1);
+    T_ASSERT_EQ_INT((int)ret_val, 11);
+}
+
+static void test_opt_o1_printf_return_value_range(void) {
+    const char *src_ge1 =
+        "package main;\n"
+        "int snprintf(char *dst, unsigned long n, const char *fmt, ...);\n"
+        "int f(char *b, int x) { return snprintf(b, 32ul, \"%d\", x) >= 1; }\n";
+    int calls = -1, const_ret = 0;
+    int64_t ret_val = -1;
+    inspect_printf_fn(src_ge1, 1, -1, &calls, &const_ret, &ret_val);
+    T_ASSERT_EQ_INT(calls, 1);
+    T_ASSERT_EQ_INT(const_ret, 1);
+    T_ASSERT_EQ_INT((int)ret_val, 1);
+
+    const char *src_lt0 =
+        "package main;\n"
+        "int snprintf(char *dst, unsigned long n, const char *fmt, ...);\n"
+        "int f(char *b, int x) { return snprintf(b, 32ul, \"%d\", x) < 0; }\n";
+    inspect_printf_fn(src_lt0, 1, -1, &calls, &const_ret, &ret_val);
+    T_ASSERT_EQ_INT(calls, 1);
+    T_ASSERT_EQ_INT(const_ret, 1);
+    T_ASSERT_EQ_INT((int)ret_val, 0);
+
+    const char *src_le11 =
+        "package main;\n"
+        "int snprintf(char *dst, unsigned long n, const char *fmt, ...);\n"
+        "int f(char *b, int x) { return snprintf(b, 32ul, \"%d\", x) <= 11; }\n";
+    inspect_printf_fn(src_le11, 1, -1, &calls, &const_ret, &ret_val);
+    T_ASSERT_EQ_INT(calls, 1);
+    T_ASSERT_EQ_INT(const_ret, 1);
+    T_ASSERT_EQ_INT((int)ret_val, 1);
+
+    /* Non-tautological comparison (<= 5) must NOT fold. */
+    const char *src_le5 =
+        "package main;\n"
+        "int snprintf(char *dst, unsigned long n, const char *fmt, ...);\n"
+        "int f(char *b, int x) { return snprintf(b, 32ul, \"%d\", x) <= 5; }\n";
+    inspect_printf_fn(src_le5, 1, -1, &calls, &const_ret, &ret_val);
+    T_ASSERT_EQ_INT(calls, 1);
+    T_ASSERT_EQ_INT(const_ret, 0);
+
+    /* %hhx range [1, 2] and %.4s range [0, 4]. */
+    const char *src_hhx =
+        "package main;\n"
+        "int snprintf(char *dst, unsigned long n, const char *fmt, ...);\n"
+        "int f(char *b, unsigned u, const char *s) {\n"
+        "    return snprintf(b, 32ul, \"%hhx:%.4s\", u, s) <= 7;\n"
+        "}\n";
+    inspect_printf_fn(src_hhx, 1, -1, &calls, &const_ret, &ret_val);
+    T_ASSERT_EQ_INT(calls, 1);
+    T_ASSERT_EQ_INT(const_ret, 1);
+    T_ASSERT_EQ_INT((int)ret_val, 1);
+
+    /* Pure query snprintf(0, 0, "%d", x) >= 1 folds to 1 and drops dead call. */
+    const char *src_zero_range =
+        "package main;\n"
+        "int snprintf(char *dst, unsigned long n, const char *fmt, ...);\n"
+        "int f(int x) { return snprintf((char *)0, 0ul, \"%d\", x) >= 1; }\n";
+    inspect_printf_fn(src_zero_range, 1, -1, &calls, &const_ret, &ret_val);
+    T_ASSERT_EQ_INT(calls, 0);
+    T_ASSERT_EQ_INT(const_ret, 1);
+    T_ASSERT_EQ_INT((int)ret_val, 1);
+}
+
+static void test_opt_o1_printf_return_value_conservative_and_flags(void) {
+    const char *bailouts[] = {
+        "package main;\n"
+        "int sprintf(char *dst, const char *fmt, ...);\n"
+        "int f(char *b, int *np) { return sprintf(b, \"hi%n\", np); }\n",
+
+        "package main;\n"
+        "int snprintf(char *dst, unsigned long n, const char *fmt, ...);\n"
+        "int f(void *p) { return snprintf((char *)0, 0ul, \"%p\", p); }\n",
+
+        "package main;\n"
+        "int snprintf(char *dst, unsigned long n, const char *fmt, ...);\n"
+        "int f(void) { return snprintf((char *)0, 0ul, \"%f\", 1.5); }\n",
+
+        "package main;\n"
+        "int snprintf(char *dst, unsigned long n, const char *fmt, ...);\n"
+        "int f(const char *fmt) { return snprintf((char *)0, 0ul, fmt, 1); }\n",
+
+        "package main;\n"
+        "int snprintf(char *dst, unsigned long n, const char *fmt, ...);\n"
+        "int f(int w) { return snprintf((char *)0, 0ul, \"%*d\", w, 1); }\n",
+    };
+    for (size_t i = 0; i < sizeof(bailouts) / sizeof(bailouts[0]); i++) {
+        int calls = -1, const_ret = 0;
+        int64_t ret_val = -1;
+        inspect_printf_fn(bailouts[i], 1, -1, &calls, &const_ret, &ret_val);
+        T_ASSERT_EQ_INT(calls, 1);
+        T_ASSERT_EQ_INT(const_ret, 0);
+    }
+
+    const char *src_simple =
+        "package main;\n"
+        "int snprintf(char *dst, unsigned long n, const char *fmt, ...);\n"
+        "int f(void) { return snprintf((char *)0, 0ul, \"hello\"); }\n";
+    int calls = -1, const_ret = 0;
+    int64_t ret_val = -1;
+    /* -fno-fprintf-return-value disables folding even at -O1. */
+    inspect_printf_fn(src_simple, 1, 0, &calls, &const_ret, &ret_val);
+    T_ASSERT_EQ_INT(calls, 1);
+    T_ASSERT_EQ_INT(const_ret, 0);
+
+    /* -O0 keeps folding disabled by default. */
+    inspect_printf_fn(src_simple, 0, -1, &calls, &const_ret, &ret_val);
+    T_ASSERT_EQ_INT(calls, 1);
+    T_ASSERT_EQ_INT(const_ret, 0);
+}
+
 /* ---- main ---- */
 
 int main(void) {
@@ -1572,5 +1858,9 @@ int main(void) {
     test_opt_o1_auto_inc_dec_arm64();
     test_opt_o1_ivopts_scale_step_dst_use();
     test_opt_o1_iv_to_pointer_hoisted_gaddr();
+    test_opt_o1_printf_return_value_exact();
+    test_opt_o1_printf_return_value_snprintf_zero_and_trunc();
+    test_opt_o1_printf_return_value_range();
+    test_opt_o1_printf_return_value_conservative_and_flags();
     return t_finalize();
 }

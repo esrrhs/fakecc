@@ -1311,6 +1311,8 @@ void macho_section_offsets(const struct EmitModule *em, size_t text_len,
 size_t macho_tlv_block_tbss_base(size_t tdata_len, size_t max_align);
 int macho_codesign(const char *path);
 void opt(IRModule *ir, int opt_level, int want_debug);
+void opt_set_printf_return_value(int mode);
+int opt_printf_return_value_enabled(void);
 struct PkgContext;
 int parse(const TokenArray *tokens, TranslationUnit *tu);
 int parse_in_pkg(const TokenArray *tokens, TranslationUnit *tu,
@@ -2180,6 +2182,10 @@ int main(int argc, char **argv) {
             codegen_set_auto_inc_dec(1);
         } else if (runtime.strcmp(argv[i], "-fno-auto-inc-dec") == 0) {
             codegen_set_auto_inc_dec(0);
+        } else if (runtime.strcmp(argv[i], "-fprintf-return-value") == 0) {
+            opt_set_printf_return_value(1);
+        } else if (runtime.strcmp(argv[i], "-fno-fprintf-return-value") == 0) {
+            opt_set_printf_return_value(0);
         } else if (runtime.strcmp(argv[i], "-fno-builtin") == 0) {
             g_no_builtin = 1;
         } else if (runtime.strncmp(argv[i], "-fno-builtin-", 13) == 0) {

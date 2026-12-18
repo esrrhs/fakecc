@@ -16,4 +16,9 @@
  * orthogonal to -O. */
 void opt(IRModule *ir, int opt_level, int want_debug);
 
+/* -fprintf-return-value / -fno-fprintf-return-value override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_printf_return_value(int mode);
+int opt_printf_return_value_enabled(void);
+
 #endif /* FAKECC_OPT_H */

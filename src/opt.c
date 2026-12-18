@@ -18,6 +18,17 @@
 #include <string.h>
 
 static int g_opt_o2_mode;
+static int g_opt_printf_return_value_override = -1;
+
+void opt_set_printf_return_value(int mode) {
+    g_opt_printf_return_value_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_printf_return_value_enabled(void) {
+    if (g_opt_printf_return_value_override >= 0)
+        return g_opt_printf_return_value_override;
+    return 1;
+}
 
 /* Optimization pipeline (per function):                                */
 /*   [opt_mem2reg]  →  scalar_cleanup  →  reg_alloc                     */
@@ -14367,6 +14378,787 @@ static int opt_fold_ro_load(const IRModule *ir, IRFunction *fn) {
     return changed;
 }
 
+/* ================================================================== */
+/* opt_printf_return_value — gcc -O1 -fprintf-return-value            */
+/*                                                                    */
+/* Implements C99 7.19.6.1 format-string length & range analysis for  */
+/* sprintf / snprintf / __builtin_sprintf / __builtin_snprintf:       */
+/*   1. Pure query elimination: snprintf(dst, 0, fmt, ...) with exact */
+/*      known length N in [0, INT_MAX] -> IR_CONST N (call removed).  */
+/*   2. Exact return value folding: sprintf / snprintf with exact     */
+/*      length N in [0, INT_MAX] -> keep call for buffer side effect  */
+/*      and feed IR_CONST N to all uses of its return value.          */
+/*   3. Bounded range comparison folding: non-constant args with      */
+/*      tight [min_len, max_len] bounds fold provably constant        */
+/*      comparisons (and non-zero CBRs) on the return value.          */
+/* ================================================================== */
+
+typedef struct {
+    int valid;
+    int exact;
+    int64_t min_len;
+    int64_t max_len;
+} PrvResult;
+
+static int prv_tu_defines_fn(const IRModule *ir, const char *name) {
+    if (!ir || !name) return 0;
+    for (size_t i = 0; i < ir->functions.len; i++) {
+        if (ir->functions.data[i].name
+            && strcmp(ir->functions.data[i].name, name) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int prv_match_call(const IRModule *ir, const IRInst *in,
+                          int *out_is_snprintf) {
+    if (!in || in->op != IR_CALL || in->call_callee >= 0 || !in->call_name)
+        return 0;
+    const char *cn = in->call_name;
+    int is_sn = -1;
+    const char *plain = NULL;
+    if (strcmp(cn, "sprintf") == 0) {
+        is_sn = 0; plain = "sprintf";
+    } else if (strcmp(cn, "__builtin_sprintf") == 0) {
+        is_sn = 0; plain = "sprintf";
+    } else if (strcmp(cn, "snprintf") == 0) {
+        is_sn = 1; plain = "snprintf";
+    } else if (strcmp(cn, "__builtin_snprintf") == 0) {
+        is_sn = 1; plain = "snprintf";
+    } else {
+        return 0;
+    }
+    if (ir_builtin_disabled(cn)) return 0;
+    if (prv_tu_defines_fn(ir, plain)) return 0;
+    int min_args = is_sn ? 3 : 2;
+    if (in->call_nargs < min_args || !in->call_args) return 0;
+    if (in->call_arg_on_stack) {
+        for (int k = 0; k < in->call_nargs; k++) {
+            unsigned char fl = in->call_arg_on_stack[k];
+            if (fl & (CALL_ARG_BLOB | CALL_ARG_AGG | CALL_ARG_HFA))
+                return 0;
+        }
+    }
+    *out_is_snprintf = is_sn;
+    return 1;
+}
+
+static int prv_resolve_int_const(const IRFunction *fn, const int *udef,
+                                 const char *is_const, const int64_t *cval,
+                                 IRValue v, int depth, int64_t *out) {
+    if (depth > 8 || v < 0 || v >= fn->next_value_id) return 0;
+    if (opt_val_float(fn, v)) return 0;
+    if (is_const[v]) {
+        *out = cval[v];
+        return 1;
+    }
+    int di = udef[v];
+    if (di < 0) return 0;
+    const IRInst *d = &fn->insts.data[di];
+    if (d->op == IR_COPY && d->a >= 0) {
+        return prv_resolve_int_const(fn, udef, is_const, cval, d->a,
+                                     depth + 1, out);
+    }
+    if (d->op == IR_SEXT || d->op == IR_ZEXT || d->op == IR_TRUNC) {
+        int64_t sub = 0;
+        if (!prv_resolve_int_const(fn, udef, is_const, cval, d->a,
+                                   depth + 1, &sub))
+            return 0;
+        if (d->op == IR_SEXT) {
+            int sw = opt_val_width(fn, d->a);
+            if (sw == 1) sub = (int64_t)(int8_t)sub;
+            else if (sw == 2) sub = (int64_t)(int16_t)sub;
+            else if (sw == 4) sub = (int64_t)(int32_t)sub;
+            *out = sub;
+            return 1;
+        }
+        if (d->op == IR_ZEXT) {
+            int sw = opt_val_width(fn, d->a);
+            if (sw == 1) sub = (int64_t)(uint8_t)sub;
+            else if (sw == 2) sub = (int64_t)(uint16_t)sub;
+            else if (sw == 4) sub = (int64_t)(uint32_t)sub;
+            *out = sub;
+            return 1;
+        }
+        int dw = d->width > 0 ? d->width : 4;
+        if (d->is_unsigned) {
+            if (dw == 1) sub = (int64_t)(uint8_t)sub;
+            else if (dw == 2) sub = (int64_t)(uint16_t)sub;
+            else if (dw == 4) sub = (int64_t)(uint32_t)sub;
+        } else {
+            if (dw == 1) sub = (int64_t)(int8_t)sub;
+            else if (dw == 2) sub = (int64_t)(int16_t)sub;
+            else if (dw == 4) sub = (int64_t)(int32_t)sub;
+        }
+        *out = sub;
+        return 1;
+    }
+    return 0;
+}
+
+static int prv_resolve_ro_cstring(const IRModule *ir, const IRFunction *fn,
+                                  const int *udef, const char *is_const,
+                                  const int64_t *cval, IRValue v,
+                                  const char **out_str, size_t *out_len) {
+    const char *gname = NULL;
+    int64_t off = 0;
+    if (!ro_addr(fn, udef, is_const, cval, v, &gname, &off)) return 0;
+    const IRGlobal *g = ro_find(ir, gname);
+    if (!g || off < 0 || off >= g->size) return 0;
+    int64_t nul = -1;
+    for (int64_t pos = off; pos < g->size; pos++) {
+        if (g->init_bytes[pos] == 0) {
+            nul = pos;
+            break;
+        }
+    }
+    if (nul < 0) return 0;
+    for (int f = 0; f < g->num_fixups; f++) {
+        int64_t fo = (int64_t)g->fixups[f].offset;
+        if (off < fo + 8 && nul + 1 > fo) return 0;
+    }
+    *out_str = (const char *)(g->init_bytes + off);
+    *out_len = (size_t)(nul - off);
+    return 1;
+}
+
+static int64_t prv_count_udigits(uint64_t uv, unsigned base) {
+    int64_t n = 0;
+    do {
+        n++;
+        uv /= base;
+    } while (uv != 0);
+    return n;
+}
+
+static int64_t prv_fmt_sint_len(int64_t sv, int f_plus, int f_space,
+                                int has_prec, int64_t prec_val,
+                                int64_t width_val) {
+    int64_t sign_len = (sv < 0 || f_plus || f_space) ? 1 : 0;
+    uint64_t mag = (sv < 0) ? ((uint64_t)(-(sv + 1)) + 1ULL) : (uint64_t)sv;
+    int64_t ndig;
+    if (mag == 0) {
+        ndig = (has_prec && prec_val == 0) ? 0 : 1;
+    } else {
+        ndig = prv_count_udigits(mag, 10);
+    }
+    int64_t body = (has_prec && prec_val > ndig) ? prec_val : ndig;
+    int64_t tot = sign_len + body;
+    return (tot > width_val) ? tot : width_val;
+}
+
+static int64_t prv_fmt_uint_len(uint64_t uv, char spec, int f_hash,
+                                int has_prec, int64_t prec_val,
+                                int64_t width_val) {
+    unsigned base = 10;
+    if (spec == 'o') base = 8;
+    else if (spec == 'x' || spec == 'X') base = 16;
+
+    int64_t ndig;
+    if (uv == 0) {
+        ndig = (has_prec && prec_val == 0) ? 0 : 1;
+    } else {
+        ndig = prv_count_udigits(uv, base);
+    }
+
+    int64_t body = (has_prec && prec_val > ndig) ? prec_val : ndig;
+    int64_t prefix = 0;
+    if (spec == 'o') {
+        if (f_hash) {
+            if (uv == 0) {
+                if (body < 1) body = 1;
+            } else {
+                if (body <= ndig) body = ndig + 1;
+            }
+        }
+    } else if (spec == 'x' || spec == 'X') {
+        if (f_hash && uv != 0) prefix = 2;
+    }
+
+    int64_t tot = prefix + body;
+    return (tot > width_val) ? tot : width_val;
+}
+
+/* Parse a C99 7.19.6.1 printf format string and compute [min_len, max_len].
+ * Conservatively returns valid = 0 on any unsupported, locale-dependent,
+ * invalid, or potentially overflowing (> INT_MAX) specification. */
+static PrvResult prv_analyze_format(const IRModule *ir, const IRFunction *fn,
+                                    const int *udef, const char *is_const,
+                                    const int64_t *cval, const char *fmt,
+                                    const IRInst *call, int va_start) {
+    PrvResult res;
+    res.valid = 0;
+    res.exact = 0;
+    res.min_len = 0;
+    res.max_len = 0;
+
+    const int64_t k_int32_max = 2147483647LL;
+    const int64_t k_int32_min = -2147483647LL - 1LL;
+    const TargetDesc *tgt = target_current();
+    int long_bits = (tgt && tgt->os == TOS_WINDOWS) ? 32 : 64;
+
+    int64_t min_len = 0;
+    int64_t max_len = 0;
+    int arg_idx = va_start;
+    const char *p = fmt;
+
+    while (*p != '\0') {
+        if (*p != '%') {
+            if (min_len >= k_int32_max || max_len >= k_int32_max) return res;
+            min_len++;
+            max_len++;
+            p++;
+            continue;
+        }
+        p++; /* skip '%' */
+
+        /* Flags */
+        int f_minus = 0, f_plus = 0, f_space = 0, f_hash = 0, f_zero = 0;
+        int any_flag = 0;
+        for (;;) {
+            if (*p == '-') { f_minus = 1; any_flag = 1; p++; }
+            else if (*p == '+') { f_plus = 1; any_flag = 1; p++; }
+            else if (*p == ' ') { f_space = 1; any_flag = 1; p++; }
+            else if (*p == '#') { f_hash = 1; any_flag = 1; p++; }
+            else if (*p == '0') { f_zero = 1; any_flag = 1; p++; }
+            else break;
+        }
+        (void)f_minus;
+        /* Reject POSIX thousands grouping or glibc 'I' flag. */
+        if (*p == '\'' || *p == 'I') return res;
+
+        /* Minimum field width */
+        int has_width = 0;
+        int64_t width_val = 0;
+        if (*p == '*') {
+            p++;
+            if (*p >= '0' && *p <= '9') return res; /* positional %*1$ */
+            if (arg_idx >= call->call_nargs) return res;
+            int64_t w64 = 0;
+            if (!prv_resolve_int_const(fn, udef, is_const, cval,
+                                       call->call_args[arg_idx], 0, &w64))
+                return res;
+            arg_idx++;
+            int64_t w32 = (int64_t)(int32_t)w64;
+            if (w32 == k_int32_min) return res;
+            if (w32 < 0) {
+                f_minus = 1;
+                width_val = -w32;
+            } else {
+                width_val = w32;
+            }
+            has_width = 1;
+        } else if (*p >= '1' && *p <= '9') {
+            has_width = 1;
+            while (*p >= '0' && *p <= '9') {
+                width_val = width_val * 10 + (*p - '0');
+                if (width_val > k_int32_max) return res;
+                p++;
+            }
+            if (*p == '$') return res; /* positional %1$ */
+        }
+
+        /* Precision */
+        int has_prec = 0;
+        int64_t prec_val = 0;
+        if (*p == '.') {
+            p++;
+            has_prec = 1;
+            if (*p == '*') {
+                p++;
+                if (*p >= '0' && *p <= '9') return res; /* positional %.*1$ */
+                if (arg_idx >= call->call_nargs) return res;
+                int64_t p64 = 0;
+                if (!prv_resolve_int_const(fn, udef, is_const, cval,
+                                           call->call_args[arg_idx], 0, &p64))
+                    return res;
+                arg_idx++;
+                int64_t p32 = (int64_t)(int32_t)p64;
+                if (p32 < 0) {
+                    has_prec = 0;
+                    prec_val = 0;
+                } else {
+                    prec_val = p32;
+                }
+            } else if (*p >= '0' && *p <= '9') {
+                while (*p >= '0' && *p <= '9') {
+                    prec_val = prec_val * 10 + (*p - '0');
+                    if (prec_val > k_int32_max) return res;
+                    p++;
+                }
+                if (*p == '$') return res;
+            } else if (*p == '-' || *p == '+') {
+                return res; /* invalid precision */
+            } else {
+                prec_val = 0; /* '.' alone means precision 0 */
+            }
+        }
+
+        /* Length modifier: 0=none, 1=hh, 2=h, 3=l, 4=ll, 5=j, 6=z, 7=t, 8=L */
+        int len_mod = 0;
+        if (*p == 'h') {
+            if (p[1] == 'h') { len_mod = 1; p += 2; }
+            else { len_mod = 2; p += 1; }
+        } else if (*p == 'l') {
+            if (p[1] == 'l') { len_mod = 4; p += 2; }
+            else { len_mod = 3; p += 1; }
+        } else if (*p == 'j') { len_mod = 5; p++; }
+        else if (*p == 'z') { len_mod = 6; p++; }
+        else if (*p == 't') { len_mod = 7; p++; }
+        else if (*p == 'L') { len_mod = 8; p++; }
+
+        char spec = *p;
+        if (spec == '\0') return res;
+        p++;
+
+        int64_t d_min = 0;
+        int64_t d_max = 0;
+
+        if (spec == '%') {
+            if (any_flag || has_width || has_prec || len_mod != 0) return res;
+            d_min = 1;
+            d_max = 1;
+        } else if (spec == 'c') {
+            if (len_mod != 0) return res; /* %lc is locale-dependent */
+            if (f_plus || f_space || f_hash || f_zero || has_prec) return res;
+            if (arg_idx >= call->call_nargs) return res;
+            IRValue arg = call->call_args[arg_idx++];
+            if (opt_val_float(fn, arg)) return res;
+            d_min = (width_val > 1) ? width_val : 1;
+            d_max = d_min;
+        } else if (spec == 's') {
+            if (len_mod != 0) return res; /* %ls is locale-dependent */
+            if (f_plus || f_space || f_hash || f_zero) return res;
+            if (arg_idx >= call->call_nargs) return res;
+            IRValue arg = call->call_args[arg_idx++];
+            if (opt_val_float(fn, arg)) return res;
+            if (has_prec && prec_val == 0) {
+                d_min = width_val;
+                d_max = width_val;
+            } else {
+                const char *sval = NULL;
+                size_t slen = 0;
+                if (prv_resolve_ro_cstring(ir, fn, udef, is_const, cval, arg,
+                                           &sval, &slen)) {
+                    int64_t eff = (int64_t)slen;
+                    if (has_prec && prec_val < eff) eff = prec_val;
+                    int64_t out = (eff > width_val) ? eff : width_val;
+                    d_min = out;
+                    d_max = out;
+                } else if (has_prec) {
+                    d_min = width_val;
+                    d_max = (prec_val > width_val) ? prec_val : width_val;
+                } else {
+                    return res; /* unbounded %s */
+                }
+            }
+        } else if (spec == 'd' || spec == 'i') {
+            if (f_hash || len_mod == 8) return res;
+            if (arg_idx >= call->call_nargs) return res;
+            IRValue arg = call->call_args[arg_idx++];
+            if (opt_val_float(fn, arg)) return res;
+            int bits = 32;
+            if (len_mod == 1) bits = 8;
+            else if (len_mod == 2) bits = 16;
+            else if (len_mod == 3) bits = long_bits;
+            else if (len_mod >= 4) bits = 64;
+
+            int64_t cv = 0;
+            if (prv_resolve_int_const(fn, udef, is_const, cval, arg, 0, &cv)) {
+                int64_t sv = cv;
+                if (bits == 8) sv = (int64_t)(int8_t)cv;
+                else if (bits == 16) sv = (int64_t)(int16_t)cv;
+                else if (bits == 32) sv = (int64_t)(int32_t)cv;
+                d_min = prv_fmt_sint_len(sv, f_plus, f_space, has_prec,
+                                         prec_val, width_val);
+                d_max = d_min;
+            } else {
+                int64_t smin = k_int32_min;
+                if (bits == 8) smin = -128LL;
+                else if (bits == 16) smin = -32768LL;
+                else if (bits == 64) smin = -9223372036854775807LL - 1LL;
+                d_min = prv_fmt_sint_len(0, f_plus, f_space, has_prec,
+                                         prec_val, width_val);
+                d_max = prv_fmt_sint_len(smin, f_plus, f_space, has_prec,
+                                         prec_val, width_val);
+            }
+        } else if (spec == 'u' || spec == 'o' || spec == 'x' || spec == 'X') {
+            if (len_mod == 8 || f_plus || f_space) return res;
+            if (spec == 'u' && f_hash) return res;
+            if (arg_idx >= call->call_nargs) return res;
+            IRValue arg = call->call_args[arg_idx++];
+            if (opt_val_float(fn, arg)) return res;
+            int bits = 32;
+            if (len_mod == 1) bits = 8;
+            else if (len_mod == 2) bits = 16;
+            else if (len_mod == 3) bits = long_bits;
+            else if (len_mod >= 4) bits = 64;
+
+            int64_t cv = 0;
+            if (prv_resolve_int_const(fn, udef, is_const, cval, arg, 0, &cv)) {
+                uint64_t uv = (uint64_t)cv;
+                if (bits == 8) uv = (uint64_t)(uint8_t)cv;
+                else if (bits == 16) uv = (uint64_t)(uint16_t)cv;
+                else if (bits == 32) uv = (uint64_t)(uint32_t)cv;
+                d_min = prv_fmt_uint_len(uv, spec, f_hash, has_prec,
+                                         prec_val, width_val);
+                d_max = d_min;
+            } else {
+                uint64_t umax = 0xFFFFFFFFULL;
+                if (bits == 8) umax = 0xFFULL;
+                else if (bits == 16) umax = 0xFFFFULL;
+                else if (bits == 64) umax = 0xFFFFFFFFFFFFFFFFULL;
+                d_min = prv_fmt_uint_len(0, spec, f_hash, has_prec,
+                                         prec_val, width_val);
+                d_max = prv_fmt_uint_len(umax, spec, f_hash, has_prec,
+                                         prec_val, width_val);
+            }
+        } else {
+            /* Conservative bailout for %n, %p, floats, unknown specifiers. */
+            return res;
+        }
+
+        if (d_min < 0 || d_max < d_min || d_max > k_int32_max) return res;
+        if (min_len > k_int32_max - d_min || max_len > k_int32_max - d_max)
+            return res;
+        min_len += d_min;
+        max_len += d_max;
+    }
+
+    res.valid = 1;
+    res.min_len = min_len;
+    res.max_len = max_len;
+    res.exact = (min_len == max_len);
+    return res;
+}
+
+static int prv_eval_range_cmp(IROpcode op, int cmp_w, int uns,
+                              int64_t lo, int64_t hi, int64_t kval,
+                              int *out_res) {
+    /* lo and hi are guaranteed in [0, INT32_MAX]. */
+    if (uns) {
+        uint64_t ulo = (uint64_t)lo;
+        uint64_t uhi = (uint64_t)hi;
+        uint64_t ku = (cmp_w == 8) ? (uint64_t)kval : (uint64_t)(uint32_t)kval;
+        if (op == IR_LT) {
+            if (uhi < ku) { *out_res = 1; return 1; }
+            if (ulo >= ku) { *out_res = 0; return 1; }
+        } else if (op == IR_LE) {
+            if (uhi <= ku) { *out_res = 1; return 1; }
+            if (ulo > ku) { *out_res = 0; return 1; }
+        } else if (op == IR_GT) {
+            if (ulo > ku) { *out_res = 1; return 1; }
+            if (uhi <= ku) { *out_res = 0; return 1; }
+        } else if (op == IR_GE) {
+            if (ulo >= ku) { *out_res = 1; return 1; }
+            if (uhi < ku) { *out_res = 0; return 1; }
+        } else if (op == IR_EQ) {
+            if (ku < ulo || ku > uhi) { *out_res = 0; return 1; }
+        } else if (op == IR_NE) {
+            if (ku < ulo || ku > uhi) { *out_res = 1; return 1; }
+        }
+        return 0;
+    }
+
+    int64_t ks = (cmp_w == 8) ? kval : (int64_t)(int32_t)kval;
+    if (op == IR_LT) {
+        if (hi < ks) { *out_res = 1; return 1; }
+        if (lo >= ks) { *out_res = 0; return 1; }
+    } else if (op == IR_LE) {
+        if (hi <= ks) { *out_res = 1; return 1; }
+        if (lo > ks) { *out_res = 0; return 1; }
+    } else if (op == IR_GT) {
+        if (lo > ks) { *out_res = 1; return 1; }
+        if (hi <= ks) { *out_res = 0; return 1; }
+    } else if (op == IR_GE) {
+        if (lo >= ks) { *out_res = 1; return 1; }
+        if (hi < ks) { *out_res = 0; return 1; }
+    } else if (op == IR_EQ) {
+        if (ks < lo || ks > hi) { *out_res = 0; return 1; }
+    } else if (op == IR_NE) {
+        if (ks < lo || ks > hi) { *out_res = 1; return 1; }
+    }
+    return 0;
+}
+
+static IROpcode prv_flip_cmp(IROpcode op) {
+    if (op == IR_LT) return IR_GT;
+    if (op == IR_LE) return IR_GE;
+    if (op == IR_GT) return IR_LT;
+    if (op == IR_GE) return IR_LE;
+    return op;
+}
+
+static void prv_count_uses(const IRFunction *fn, int *use_cnt) {
+    int nv = fn->next_value_id;
+    memset(use_cnt, 0, (size_t)nv * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_DBG_VALUE) continue;
+        if (opt_op_vec_store(in->op) && in->dst >= 0 && in->dst < nv)
+            use_cnt[in->dst]++;
+        if (in->a >= 0 && in->a < nv) use_cnt[in->a]++;
+        if (in->op != IR_CBR && in->op != IR_CALL
+            && in->b >= 0 && in->b < nv)
+            use_cnt[in->b]++;
+        if (in->op != IR_CALL && !ir_op_with_overflow(in->op)
+            && in->c >= 0 && in->c < nv)
+            use_cnt[in->c]++;
+        if (in->op != IR_CALL && in->d >= 0 && in->d < nv)
+            use_cnt[in->d]++;
+        if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv)
+            use_cnt[in->call_callee]++;
+        if (in->op != IR_BR_TABLE && in->call_args) {
+            for (int k = 0; k < in->call_nargs; k++) {
+                IRValue av = in->call_args[k];
+                if (av >= 0 && av < nv) use_cnt[av]++;
+            }
+        }
+    }
+}
+
+static int opt_printf_return_value(const IRModule *ir, IRFunction *fn) {
+    if (!opt_printf_return_value_enabled()) return 0;
+    if (!ir || !fn || fn->next_value_id <= 0 || fn->insts.len == 0) return 0;
+
+    /* Fast path: skip functions without any sprintf/snprintf calls. */
+    int has_cand = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        int dummy = 0;
+        if (prv_match_call(ir, &fn->insts.data[i], &dummy)) {
+            has_cand = 1;
+            break;
+        }
+    }
+    if (!has_cand) return 0;
+
+    int nv = fn->next_value_id;
+    size_t ninst = fn->insts.len;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    int *use_cnt = xmalloc((size_t)nv * sizeof(int));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    prv_count_uses(fn, use_cnt);
+
+    char *ins_const = xmalloc(ninst);
+    int64_t *ins_val = xmalloc(ninst * sizeof(int64_t));
+    char *zero_sn_valid = xmalloc(ninst);
+    char *range_known = xmalloc((size_t)nv);
+    int64_t *range_lo = xmalloc((size_t)nv * sizeof(int64_t));
+    int64_t *range_hi = xmalloc((size_t)nv * sizeof(int64_t));
+    memset(ins_const, 0, ninst);
+    memset(ins_val, 0, ninst * sizeof(int64_t));
+    memset(zero_sn_valid, 0, ninst);
+    memset(range_known, 0, (size_t)nv);
+    memset(range_lo, 0, (size_t)nv * sizeof(int64_t));
+    memset(range_hi, 0, (size_t)nv * sizeof(int64_t));
+
+    int changed = 0;
+    int need_insert = 0;
+    int any_range = 0;
+    int any_zero_sn = 0;
+
+    for (size_t i = 0; i < ninst; i++) {
+        IRInst *in = &fn->insts.data[i];
+        int is_sn = 0;
+        if (!prv_match_call(ir, in, &is_sn)) continue;
+
+        int fmt_idx = is_sn ? 2 : 1;
+        int va_start = is_sn ? 3 : 2;
+        const char *fmt = NULL;
+        size_t fmt_len = 0;
+        if (!prv_resolve_ro_cstring(ir, fn, udef, is_const, cval,
+                                    in->call_args[fmt_idx], &fmt, &fmt_len))
+            continue;
+
+        PrvResult res = prv_analyze_format(ir, fn, udef, is_const, cval,
+                                           fmt, in, va_start);
+        if (!res.valid) continue;
+
+        int is_zero_size = 0;
+        if (is_sn) {
+            int64_t sz = 0;
+            if (prv_resolve_int_const(fn, udef, is_const, cval,
+                                      in->call_args[1], 0, &sz)
+                && sz == 0) {
+                is_zero_size = 1;
+            }
+        }
+
+        if (is_zero_size && res.exact && in->dst >= 0) {
+            /* Pure query snprintf(dst, 0, fmt, ...): eliminate call. */
+            IRValue dst = in->dst;
+            int w = in->width > 0 ? in->width : 4;
+            int u = in->is_unsigned;
+            SourceLoc loc = in->loc;
+            opt_free_inst_aux(in);
+            *in = opt_make_inst(IR_CONST, dst, -1, -1, res.min_len, w, u, 0, loc);
+            changed = 1;
+            continue;
+        }
+
+        if (res.exact && in->dst >= 0 && in->dst < nv
+            && def_cnt[in->dst] == 1 && use_cnt[in->dst] > 0) {
+            /* Keep call for write side effect; feed constant to all uses. */
+            ins_const[i] = 1;
+            ins_val[i] = res.min_len;
+            need_insert = 1;
+            continue;
+        }
+
+        if (!res.exact && in->dst >= 0 && in->dst < nv
+            && def_cnt[in->dst] == 1) {
+            range_known[in->dst] = 1;
+            range_lo[in->dst] = res.min_len;
+            range_hi[in->dst] = res.max_len;
+            any_range = 1;
+            if (is_zero_size) {
+                zero_sn_valid[i] = 1;
+                any_zero_sn = 1;
+            }
+        }
+    }
+
+    if (any_range) {
+        /* Propagate [lo, hi] through single-def COPY / SEXT / ZEXT (width >= 4). */
+        for (int pass = 0; pass < 3; pass++) {
+            int prop = 0;
+            for (size_t i = 0; i < ninst; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->dst < 0 || in->dst >= nv || def_cnt[in->dst] != 1)
+                    continue;
+                if (range_known[in->dst]) continue;
+                if (in->op == IR_COPY
+                    || ((in->op == IR_SEXT || in->op == IR_ZEXT)
+                        && (in->width == 0 || in->width >= 4))) {
+                    if (in->a >= 0 && in->a < nv && range_known[in->a]) {
+                        range_known[in->dst] = 1;
+                        range_lo[in->dst] = range_lo[in->a];
+                        range_hi[in->dst] = range_hi[in->a];
+                        prop = 1;
+                    }
+                }
+            }
+            if (!prop) break;
+        }
+
+        /* Fold provably constant comparisons and non-zero CBRs. */
+        int folded_range = 0;
+        for (size_t i = 0; i < ninst; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if (in->is_float) continue;
+            if (in->op == IR_EQ || in->op == IR_NE || in->op == IR_LT
+                || in->op == IR_LE || in->op == IR_GT || in->op == IR_GE) {
+                int cmp_w = (in->width == 8) ? 8 : 4;
+                int uns = in->is_unsigned ? 1 : 0;
+                int64_t kv = 0;
+                int res_val = 0;
+                if (in->a >= 0 && in->a < nv && range_known[in->a]
+                    && prv_resolve_int_const(fn, udef, is_const, cval,
+                                             in->b, 0, &kv)) {
+                    if (prv_eval_range_cmp(in->op, cmp_w, uns,
+                                           range_lo[in->a], range_hi[in->a],
+                                           kv, &res_val)) {
+                        in->op = IR_CONST;
+                        in->a = -1;
+                        in->b = -1;
+                        in->imm = res_val;
+                        in->width = 4;
+                        in->is_unsigned = 0;
+                        folded_range = 1;
+                        changed = 1;
+                    }
+                } else if (in->b >= 0 && in->b < nv && range_known[in->b]
+                           && prv_resolve_int_const(fn, udef, is_const, cval,
+                                                    in->a, 0, &kv)) {
+                    IROpcode flipped = prv_flip_cmp(in->op);
+                    if (prv_eval_range_cmp(flipped, cmp_w, uns,
+                                           range_lo[in->b], range_hi[in->b],
+                                           kv, &res_val)) {
+                        in->op = IR_CONST;
+                        in->a = -1;
+                        in->b = -1;
+                        in->imm = res_val;
+                        in->width = 4;
+                        in->is_unsigned = 0;
+                        folded_range = 1;
+                        changed = 1;
+                    }
+                }
+            } else if (in->op == IR_CBR) {
+                if (in->a >= 0 && in->a < nv && range_known[in->a]
+                    && range_lo[in->a] >= 1) {
+                    in->op = IR_BR;
+                    in->a = -1;
+                    in->b = -1;
+                    folded_range = 1;
+                    changed = 1;
+                }
+            }
+        }
+
+        /* If range folding left a pure snprintf(dst, 0, ...) unused, drop it. */
+        if (folded_range && any_zero_sn) {
+            prv_count_uses(fn, use_cnt);
+            for (size_t i = 0; i < ninst; i++) {
+                if (!zero_sn_valid[i]) continue;
+                IRInst *in = &fn->insts.data[i];
+                if (in->dst >= 0 && in->dst < nv && use_cnt[in->dst] == 0) {
+                    IRValue dst = in->dst;
+                    int w = in->width > 0 ? in->width : 4;
+                    int u = in->is_unsigned;
+                    SourceLoc loc = in->loc;
+                    opt_free_inst_aux(in);
+                    *in = opt_make_inst(IR_CONST, dst, -1, -1, 0, w, u, 0, loc);
+                    changed = 1;
+                }
+            }
+        }
+    }
+
+    if (need_insert) {
+        IRInstArray out;
+        out.data = NULL;
+        out.len = 0;
+        out.cap = 0;
+        for (size_t i = 0; i < ninst; i++) {
+            IRInst cur = fn->insts.data[i];
+            if (ins_const[i]) {
+                IRValue old_dst = cur.dst;
+                int w = cur.width > 0 ? cur.width : 4;
+                int u = cur.is_unsigned;
+                IRValue discard = fn->next_value_id++;
+                opt_set_value_meta(fn, discard, w, u, 0);
+                cur.dst = discard;
+                opt_push_inst(&out, cur);
+                opt_push_inst(&out,
+                    opt_make_inst(IR_CONST, old_dst, -1, -1, ins_val[i],
+                                  w, u, 0, cur.loc));
+                changed = 1;
+            } else {
+                opt_push_inst(&out, cur);
+            }
+        }
+        free(fn->insts.data);
+        fn->insts = out;
+    }
+
+    free(range_hi);
+    free(range_lo);
+    free(range_known);
+    free(zero_sn_valid);
+    free(ins_val);
+    free(ins_const);
+    free(use_cnt);
+    free(cval);
+    free(is_const);
+    free(udef);
+    free(def_cnt);
+    return changed;
+}
+
 /* ---- never-stored static load fold (gcc -O1) ---- */
 
 static int imm_asm_mentions(const char *tmpl, const char *sym) {
@@ -28113,6 +28905,9 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
         if (opt_fold_imm_static_load(ir, fn))
             scalar_opt_o1(fn);
+        /* gcc -O1 -fprintf-return-value: sprintf/snprintf return folding. */
+        if (opt_printf_return_value(ir, fn))
+            scalar_opt_o1(fn);
         if (g_opt_o2_mode && opt_fold_ro_load(ir, fn))
             scalar_opt_o1(fn);
         /* strlen-shaped scans become a call to the word-at-a-time runtime
@@ -28161,6 +28956,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         for (int dom = 0; dom < 4 && opt_dom_opts(fn); dom++)
             scalar_opt_o1(fn);
         for (int ccp = 0; ccp < 4 && opt_ccp(fn); ccp++)
+            scalar_opt_o1(fn);
+        if (opt_printf_return_value(ir, fn))
             scalar_opt_o1(fn);
         for (int ter = 0; ter < 4 && opt_ter(fn); ter++)
         for (int ter = 0; ter < 4 && opt_ter_expr(fn); ter++)
