@@ -5712,15 +5712,33 @@ static void emit_function(C64 *c, int fi) {
         }
         case IR_COPY: {
             if (vec16_val(c, s->dst) || vec16_val(c, s->a)) {
+                if (fp_home(c, s->dst) < 0 && fp_home(c, s->a) < 0
+                    && c->ra_fp && s->dst >= 0 && s->dst < c->ra_fp->num_values
+                    && s->a >= 0 && s->a < c->ra_fp->num_values
+                    && c->ra_fp->spill_slot[s->dst] >= 0
+                    && c->ra_fp->spill_slot[s->dst] == c->ra_fp->spill_slot[s->a])
+                    break;
                 int r = load_q(c, s->a, -1);
                 commit_q(c, s->dst, r);
                 break;
             }
             if (scalar_fp_val(c, s->dst) || scalar_fp_val(c, s->a)) {
+                if (fp_home(c, s->dst) < 0 && fp_home(c, s->a) < 0
+                    && c->ra_fp && s->dst >= 0 && s->dst < c->ra_fp->num_values
+                    && s->a >= 0 && s->a < c->ra_fp->num_values
+                    && c->ra_fp->spill_slot[s->dst] >= 0
+                    && c->ra_fp->spill_slot[s->dst] == c->ra_fp->spill_slot[s->a]
+                    && vw(c, s->dst) == vw(c, s->a))
+                    break;
                 int r = load_fp(c, s->a, -1);
                 commit_fp(c, s->dst, r);
                 break;
             }
+            if (home_reg(c, s->dst) < 0 && home_reg(c, s->a) < 0
+                && !is_remat_int(c, s->dst) && !is_remat_int(c, s->a)
+                && has_spill_slot(c, s->dst) && has_spill_slot(c, s->a)
+                && c->ra->spill_slot[s->dst] == c->ra->spill_slot[s->a])
+                break;
             int ra = load_op(c, s->a, -1);
             int d = dst_reg(c, s->dst);
             if (d != ra) a64_mov_reg(a, d, ra, s->width == 8);

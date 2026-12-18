@@ -36,4 +36,9 @@ int opt_branch_count_reg_enabled(void);
 void opt_set_bit_tests(int mode);
 int opt_bit_tests_enabled(void);
 
+/* -fira-share-spill-slots / -fno-ira-share-spill-slots override:
+ * -1 = default (enabled at -O1+, disabled at -O0), 0 = off, 1 = on. */
+void opt_set_ira_share_spill_slots(int mode);
+int opt_ira_share_spill_slots_enabled(void);
+
 #endif /* FAKECC_OPT_H */

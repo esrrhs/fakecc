@@ -961,6 +961,8 @@ void opt_set_branch_count_reg(int mode);
 int opt_branch_count_reg_enabled(void);
 void opt_set_bit_tests(int mode);
 int opt_bit_tests_enabled(void);
+void opt_set_ira_share_spill_slots(int mode);
+int opt_ira_share_spill_slots_enabled(void);
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;

@@ -1,4 +1,5 @@
 #include "fakecc/regalloc.h"
+#include "fakecc/opt.h"
 #include "fakecc/reg_arm64.h"
 #include "fakecc/target.h"
 #include "fakecc/cfg.h"
@@ -28,6 +29,8 @@ static int ra_reserve_va_scratch = 0;
 /* Enables -O1 register set (adds R14/R15 on x86-64) and -O1 heuristics. */
 static int ra_o1_mode = 0;
 static int ra_o2_mode = 0;
+/* -fira-share-spill-slots override: -1 = default (O1+), 0 = off, 1 = on. */
+static int g_opt_ira_share_spill_slots_override = -1;
 static const IRModule *ra_module = NULL;
 static const char **ra_callee_names;
 static const uint32_t *ra_callee_gp_masks;
@@ -45,6 +48,16 @@ void ra_set_o1_mode(int on) {
 
 void ra_set_o2_mode(int on) {
     ra_o2_mode = on ? 1 : 0;
+}
+
+void opt_set_ira_share_spill_slots(int mode) {
+    g_opt_ira_share_spill_slots_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_ira_share_spill_slots_enabled(void) {
+    if (g_opt_ira_share_spill_slots_override >= 0)
+        return g_opt_ira_share_spill_slots_override;
+    return ra_o1_mode;
 }
 
 void ra_set_module(const IRModule *ir) {
@@ -3880,6 +3893,190 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
             }
             num_spills = nsp;
         }
+    }
+
+    /* -fira-share-spill-slots: general interference-graph coloring over
+     * spilled values so non-interfering spills reuse the same stack slot,
+     * with copy-affinity preference to eliminate spill-to-spill IR_COPYs. */
+    if (opt_ira_share_spill_slots_enabled() && num_spills >= 2 && fn) {
+        int *dedicated = xmalloc((size_t)nv * sizeof(int));
+        int *spilled = xmalloc((size_t)nv * sizeof(int));
+        char *in_spilled = xmalloc((size_t)nv);
+        char *is_param = xmalloc((size_t)nv);
+        memset(in_spilled, 0, (size_t)nv);
+        memset(is_param, 0, (size_t)nv);
+        int nded = 0, nsp = 0;
+        for (int v = 0; v < nv; v++) {
+            if (colors[v] >= 0 || spill_slots[v] < 0) continue;
+            if (!value_in_class(fn, v, float_class, cls->exclude_16byte_ld)) {
+                dedicated[nded++] = v;
+            } else {
+                spilled[nsp++] = v;
+                in_spilled[v] = 1;
+            }
+        }
+        if (nsp >= 2) {
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op == IR_PARAM && in->dst >= 0 && in->dst < nv)
+                    is_param[in->dst] = 1;
+            }
+            int nsp_params = 0;
+            for (int i = 0; i < nsp; i++) {
+                if (is_param[spilled[i]]) nsp_params++;
+            }
+
+            /* Slot width for width-descending ordering and copy-affinity
+             * compatibility (GP slots are uniform 8B; SIMD values carry
+             * their scalar/vector byte width inside cls->spill_bytes). */
+            int *wid = xmalloc((size_t)nv * sizeof(int));
+            int *sdeg = xmalloc((size_t)nv * sizeof(int));
+            int *span = xmalloc((size_t)nv * sizeof(int));
+            memset(wid, 0, (size_t)nv * sizeof(int));
+            memset(sdeg, 0, (size_t)nv * sizeof(int));
+            memset(span, 0, (size_t)nv * sizeof(int));
+
+            for (int i = 0; i < nsp; i++) {
+                int u = spilled[i];
+                int w = cls->spill_bytes;
+                if (float_class && fn->value_width && u < fn->value_meta_cap
+                    && fn->value_width[u] > 0)
+                    w = fn->value_width[u];
+                wid[u] = w;
+                int deg = 0;
+                for (size_t j = 0; j < g.nodes[u].degree; j++) {
+                    int nb = g.nodes[u].neighbors[j];
+                    if (nb >= 0 && nb < nv && in_spilled[nb]) deg++;
+                }
+                if (is_param[u] && nsp_params > 1)
+                    deg += (nsp_params - 1);
+                sdeg[u] = deg;
+                span[u] = (liv[u].live_end >= liv[u].live_start)
+                          ? (liv[u].live_end - liv[u].live_start) : 0;
+            }
+
+            /* Copy-affinity graph among non-interfering spilled values of
+             * equal width so u = COPY v prefers the same spill slot. */
+            InterfGraph spill_copy_aff;
+            ig_init(&spill_copy_aff, nv);
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_COPY) continue;
+                int d = in->dst, a = in->a;
+                if (d < 0 || d >= nv || a < 0 || a >= nv || d == a) continue;
+                if (!in_spilled[d] || !in_spilled[a]) continue;
+                if (wid[d] != wid[a]) continue;
+                if (is_param[d] && is_param[a]) continue;
+                int interf = 0;
+                for (size_t j = 0; j < g.nodes[d].degree; j++) {
+                    if (g.nodes[d].neighbors[j] == a) { interf = 1; break; }
+                }
+                if (!interf)
+                    ig_add_edge(&spill_copy_aff, d, a);
+            }
+
+            /* Deterministic shellsort: descending width, descending spill-
+             * subgraph degree, descending live span, ascending SSA id. */
+            int gap = 1;
+            while (gap < nsp / 3) gap = gap * 3 + 1;
+            while (gap >= 1) {
+                for (int i = gap; i < nsp; i++) {
+                    int key = spilled[i];
+                    int j = i;
+                    while (j >= gap) {
+                        int prev = spilled[j - gap];
+                        int swap = 0;
+                        if (wid[key] != wid[prev])
+                            swap = wid[key] > wid[prev];
+                        else if (sdeg[key] != sdeg[prev])
+                            swap = sdeg[key] > sdeg[prev];
+                        else if (span[key] != span[prev])
+                            swap = span[key] > span[prev];
+                        else
+                            swap = key < prev;
+                        if (!swap) break;
+                        spilled[j] = prev;
+                        j -= gap;
+                    }
+                    spilled[j] = key;
+                }
+                gap /= 3;
+            }
+
+            /* Reset slots for all spilled values; assign dedicated slots
+             * first so values excluded from g never alias shared slots. */
+            for (int i = 0; i < nded; i++) spill_slots[dedicated[i]] = -1;
+            for (int i = 0; i < nsp; i++) spill_slots[spilled[i]] = -1;
+
+            int next_slot = 0;
+            for (int i = 0; i < nded; i++)
+                spill_slots[dedicated[i]] = next_slot++;
+            int share_base = next_slot;
+
+            int max_slots = share_base + nsp;
+            int *forbid_stamp = xmalloc((size_t)max_slots * sizeof(int));
+            memset(forbid_stamp, 0, (size_t)max_slots * sizeof(int));
+            int *param_slots = xmalloc((size_t)(nsp_params > 0 ? nsp_params : 1) * sizeof(int));
+            int n_param_slots = 0;
+            int stamp = 0;
+
+            for (int i = 0; i < nsp; i++) {
+                int u = spilled[i];
+                stamp++;
+                for (size_t j = 0; j < g.nodes[u].degree; j++) {
+                    int w = g.nodes[u].neighbors[j];
+                    if (w >= 0 && w < nv) {
+                        int sw = spill_slots[w];
+                        if (sw >= share_base && sw < max_slots)
+                            forbid_stamp[sw] = stamp;
+                    }
+                }
+                if (is_param[u]) {
+                    for (int p = 0; p < n_param_slots; p++) {
+                        int ps = param_slots[p];
+                        if (ps >= share_base && ps < max_slots)
+                            forbid_stamp[ps] = stamp;
+                    }
+                }
+
+                /* Prefer copy-affinity peer's slot when non-conflicting. */
+                int chosen = -1;
+                for (size_t j = 0; j < spill_copy_aff.nodes[u].degree; j++) {
+                    int peer = spill_copy_aff.nodes[u].neighbors[j];
+                    int ps = spill_slots[peer];
+                    if (ps >= share_base && ps < max_slots
+                        && forbid_stamp[ps] != stamp) {
+                        if (chosen < 0 || ps < chosen)
+                            chosen = ps;
+                    }
+                }
+                if (chosen < 0) {
+                    for (int s = share_base; s < next_slot; s++) {
+                        if (forbid_stamp[s] != stamp) {
+                            chosen = s;
+                            break;
+                        }
+                    }
+                }
+                if (chosen < 0)
+                    chosen = next_slot++;
+                spill_slots[u] = chosen;
+                if (is_param[u])
+                    param_slots[n_param_slots++] = chosen;
+            }
+
+            num_spills = next_slot;
+            free(param_slots);
+            free(forbid_stamp);
+            ig_free(&spill_copy_aff);
+            free(span);
+            free(sdeg);
+            free(wid);
+        }
+        free(is_param);
+        free(in_spilled);
+        free(spilled);
+        free(dedicated);
     }
 
     /* Build result. */

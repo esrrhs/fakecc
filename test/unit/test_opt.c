@@ -1,4 +1,5 @@
 #include "fakecc/opt.h"
+#include "fakecc/regalloc.h"
 #include "fakecc/cfg.h"
 #include "fakecc/domtree.h"
 #include "fakecc/common.h"
@@ -2561,6 +2562,228 @@ static void test_opt_o1_bit_tests_multi_target_and_flags(void) {
     T_ASSERT_EQ_INT(n_band, 0);
 }
 
+/* ---- -fira-share-spill-slots unit tests ---- */
+
+static int inspect_spill_slots_for_fn(const char *src, const char *fn_name,
+                                      int opt_level, int share_mode,
+                                      int *out_spilled_vals) {
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<spill>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+
+    ra_set_o1_mode(opt_level >= 1 ? 1 : 0);
+    opt_set_ira_share_spill_slots(share_mode);
+
+    int slots = -1;
+    int nsp_vals = 0;
+    for (size_t i = 0; i < ir.functions.len; i++) {
+        IRFunction *fn = &ir.functions.data[i];
+        if (fn->name && strcmp(fn->name, fn_name) == 0) {
+            RAResult *ra = reg_alloc(fn);
+            T_ASSERT(ra != NULL);
+            slots = ra->num_spill_slots;
+            for (int v = 0; v < ra->num_values; v++) {
+                if (ra->reg[v] < 0 && ra->spill_slot[v] >= 0)
+                    nsp_vals++;
+            }
+            ra_result_free(ra);
+            break;
+        }
+    }
+
+    opt_set_ira_share_spill_slots(-1);
+    ra_set_o1_mode(0);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+    if (out_spilled_vals) *out_spilled_vals = nsp_vals;
+    return slots;
+}
+
+#if defined(__x86_64__) && defined(__linux__)
+static int compile_and_run_c(const char *src, int opt_level, int share_mode) {
+    TokenArray tokens;
+    token_array_init(&tokens);
+    T_ASSERT_EQ_INT(lex(src, "<spill_run>", &tokens), FAKECC_OK);
+    TranslationUnit tu;
+    tu_init(&tu);
+    T_ASSERT_EQ_INT(parse(&tokens, &tu), FAKECC_OK);
+    T_ASSERT_EQ_INT(sema_check(&tu, 0), FAKECC_OK);
+    T_ASSERT(!sema_has_errors());
+
+    IRModule ir;
+    ir_module_init(&ir);
+    T_ASSERT_EQ_INT(ir_generate(&tu, &ir, opt_level == 0), FAKECC_OK);
+    opt(&ir, opt_level, 0);
+
+    ra_set_o1_mode(opt_level >= 1 ? 1 : 0);
+    codegen_set_o1_mode(opt_level >= 1 ? 1 : 0);
+    opt_set_ira_share_spill_slots(share_mode);
+    emit_set_object_mode(0);
+
+    EmitModule em;
+    emit_module_init(&em);
+    codegen(&ir, &em, 0);
+    const char *path = "/tmp/fakecc_test_spill_share";
+    emit_elf(&em, path);
+    emit_module_free(&em);
+
+    opt_set_ira_share_spill_slots(-1);
+    ra_set_o1_mode(0);
+    codegen_set_o1_mode(0);
+    ir_module_free(&ir);
+    tu_free(&tu);
+    token_array_free(&tokens);
+
+    int rc = system("/tmp/fakecc_test_spill_share");
+    remove(path);
+    return rc;
+}
+#endif
+
+static void test_opt_o1_ira_share_spill_slots_disjoint(void) {
+    /* Two sequential high-pressure regions separated by opaque calls:
+     * all 14 values of region 1 die before region 2 begins, so spill slots
+     * from region 1 must be reused by region 2 under -fira-share-spill-slots. */
+    const char *src =
+        "package main;\n"
+        "volatile int gv = 0;\n"
+        "__attribute__((noinline)) int opaque(int x) { gv = x; return x * 3 + 1; }\n"
+        "__attribute__((noinline)) int f(volatile int *p) {\n"
+        "  int a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];\n"
+        "  int a4 = p[4], a5 = p[5], a6 = p[6], a7 = p[7];\n"
+        "  int a8 = p[8], a9 = p[9], a10 = p[10], a11 = p[11];\n"
+        "  int a12 = p[12], a13 = p[13];\n"
+        "  int s1 = opaque(a0);\n"
+        "  int r1 = s1 + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7\n"
+        "           + a8 + a9 + a10 + a11 + a12 + a13;\n"
+        "  int b0 = p[14] + r1, b1 = p[15] + r1, b2 = p[16] + r1, b3 = p[17] + r1;\n"
+        "  int b4 = p[18] + r1, b5 = p[19] + r1, b6 = p[20] + r1, b7 = p[21] + r1;\n"
+        "  int b8 = p[22] + r1, b9 = p[23] + r1, b10 = p[24] + r1, b11 = p[25] + r1;\n"
+        "  int b12 = p[26] + r1, b13 = p[27] + r1;\n"
+        "  int s2 = opaque(b0);\n"
+        "  int r2 = s2 + b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7\n"
+        "           + b8 + b9 + b10 + b11 + b12 + b13;\n"
+        "  return r2;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  volatile int arr[28];\n"
+        "  for (int i = 0; i < 28; i++) arr[i] = i + 1;\n"
+        "  /* sum(a0..a13)=105, s1=1*3+1=4, r1=109.\n"
+        "   * b0=15+109=124, s2=124*3+1=373.\n"
+        "   * sum(15..28)=301, sum(b0..b13)=301+14*109=1827, r2=2200. */\n"
+        "  return f(arr) == 2200 ? 0 : 1;\n"
+        "}\n";
+
+    int vals_on = 0, vals_off = 0;
+    int slots_on = inspect_spill_slots_for_fn(src, "f", 1, -1, &vals_on);
+    int slots_off = inspect_spill_slots_for_fn(src, "f", 1, 0, &vals_off);
+    T_ASSERT(vals_on >= 12);
+    T_ASSERT_EQ_INT(vals_on, vals_off);
+    T_ASSERT(slots_off >= 12);
+    /* Disjoint regions must share slots: strictly fewer slots than no-share. */
+    T_ASSERT(slots_on < slots_off);
+    T_ASSERT(slots_on <= (slots_off * 2) / 3);
+
+    /* -O0 disables sharing by default; explicit -fira-share-spill-slots enables it. */
+    int o0_def = inspect_spill_slots_for_fn(src, "f", 0, -1, NULL);
+    int o0_off = inspect_spill_slots_for_fn(src, "f", 0, 0, NULL);
+    int o0_on  = inspect_spill_slots_for_fn(src, "f", 0, 1, NULL);
+    T_ASSERT_EQ_INT(o0_def, o0_off);
+    T_ASSERT(o0_on <= o0_def);
+
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_c(src, 1, -1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_c(src, 1, 0), 0);
+#endif
+}
+
+static void test_opt_o1_ira_share_spill_slots_overlap_and_loop(void) {
+    /* 1. Overlapping spills: all 14 values of region 1 remain live across
+     * region 2, so none of region 1's spilled values may share a slot with
+     * region 2's spilled values. */
+    const char *src_overlap =
+        "package main;\n"
+        "volatile int gv = 0;\n"
+        "__attribute__((noinline)) int opaque(int x) { gv = x; return x ^ 7; }\n"
+        "__attribute__((noinline)) int g(volatile int *p) {\n"
+        "  int a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];\n"
+        "  int a4 = p[4], a5 = p[5], a6 = p[6], a7 = p[7];\n"
+        "  int a8 = p[8], a9 = p[9], a10 = p[10], a11 = p[11];\n"
+        "  int a12 = p[12], a13 = p[13];\n"
+        "  int s1 = opaque(a0);\n"
+        "  int b0 = p[14] + s1, b1 = p[15] + s1, b2 = p[16] + s1, b3 = p[17] + s1;\n"
+        "  int b4 = p[18] + s1, b5 = p[19] + s1, b6 = p[20] + s1, b7 = p[21] + s1;\n"
+        "  int b8 = p[22] + s1, b9 = p[23] + s1, b10 = p[24] + s1, b11 = p[25] + s1;\n"
+        "  int s2 = opaque(b0);\n"
+        "  return s2 + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7\n"
+        "         + a8 + a9 + a10 + a11 + a12 + a13\n"
+        "         + b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7\n"
+        "         + b8 + b9 + b10 + b11;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  volatile int arr[26];\n"
+        "  for (int i = 0; i < 26; i++) arr[i] = i + 1;\n"
+        "  /* a0=1, s1=1^7=6, sum(a0..a13)=105.\n"
+        "   * b0=15+6=21, s2=21^7=18, sum(15..26)=246, sum(b0..b11)=246+72=318.\n"
+        "   * total = 18 + 105 + 318 = 441. */\n"
+        "  return g(arr) == 441 ? 0 : 1;\n"
+        "}\n";
+
+    int ov_on = 0, ov_off = 0;
+    int ov_slots_on = inspect_spill_slots_for_fn(src_overlap, "g", 1, -1, &ov_on);
+    int ov_slots_off = inspect_spill_slots_for_fn(src_overlap, "g", 1, 0, &ov_off);
+    T_ASSERT(ov_slots_off >= 18);
+    /* Every simultaneously live spilled value needs its own slot. */
+    T_ASSERT(ov_slots_on >= 18);
+    T_ASSERT(ov_slots_on <= ov_slots_off);
+
+    /* 2. Loop back-edge: values live across the back-edge must interfere with
+     * body spills so they are never clobbered on subsequent iterations. */
+    const char *src_loop =
+        "package main;\n"
+        "volatile int gv = 0;\n"
+        "__attribute__((noinline)) int opaque(int x) { gv = x; return x + 1; }\n"
+        "__attribute__((noinline)) int h(volatile int *p) {\n"
+        "  int c0 = p[0], c1 = p[1], c2 = p[2], c3 = p[3];\n"
+        "  int c4 = p[4], c5 = p[5], c6 = p[6], c7 = p[7];\n"
+        "  int c8 = p[8], c9 = p[9], c10 = p[10], c11 = p[11];\n"
+        "  int acc = 0;\n"
+        "  for (int i = 0; i < 4; i++) {\n"
+        "    int t0 = p[12] + i, t1 = p[13] + i, t2 = p[14] + i, t3 = p[15] + i;\n"
+        "    int t4 = p[16] + i, t5 = p[17] + i, t6 = p[18] + i, t7 = p[19] + i;\n"
+        "    int k = opaque(t0);\n"
+        "    acc += k + t0 + t1 + t2 + t3 + t4 + t5 + t6 + t7\n"
+        "           + c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7\n"
+        "           + c8 + c9 + c10 + c11;\n"
+        "  }\n"
+        "  return acc;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  volatile int arr[20];\n"
+        "  for (int i = 0; i < 20; i++) arr[i] = i + 1;\n"
+        "  /* sum(c0..c11)=78, sum(13..20)=132, t0=13+i, k=14+i.\n"
+        "   * iter i: (14+i) + (132+8*i) + 78 = 224 + 9*i.\n"
+        "   * i=0..3: 4*224 + 9*6 = 896 + 54 = 950. */\n"
+        "  return h(arr) == 950 ? 0 : 1;\n"
+        "}\n";
+
+#if defined(__x86_64__) && defined(__linux__)
+    T_ASSERT_EQ_INT(compile_and_run_c(src_overlap, 1, -1), 0);
+    T_ASSERT_EQ_INT(compile_and_run_c(src_loop, 1, -1), 0);
+#endif
+}
+
 /* ---- main ---- */
 
 int main(void) {
@@ -2605,5 +2828,7 @@ int main(void) {
     test_opt_o1_branch_count_reg_safety_and_flags();
     test_opt_o1_bit_tests_single_target();
     test_opt_o1_bit_tests_multi_target_and_flags();
+    test_opt_o1_ira_share_spill_slots_disjoint();
+    test_opt_o1_ira_share_spill_slots_overlap_and_loop();
     return t_finalize();
 }

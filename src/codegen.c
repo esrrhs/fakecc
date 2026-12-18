@@ -14644,10 +14644,20 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 freed = 1;
             }
             if (freed) {
+                int old_n = mra->num_spill_slots;
                 int nsp = 0;
-                for (int v = 0; v < mra->num_values; v++) {
-                    if (mra->reg[v] < 0 && mra->spill_slot[v] >= 0)
-                        mra->spill_slot[v] = nsp++;
+                if (old_n > 0) {
+                    int *slot_map = xmalloc((size_t)old_n * sizeof(int));
+                    for (int s = 0; s < old_n; s++) slot_map[s] = -1;
+                    for (int v = 0; v < mra->num_values; v++) {
+                        if (mra->reg[v] < 0 && mra->spill_slot[v] >= 0
+                            && mra->spill_slot[v] < old_n) {
+                            int os = mra->spill_slot[v];
+                            if (slot_map[os] < 0) slot_map[os] = nsp++;
+                            mra->spill_slot[v] = slot_map[os];
+                        }
+                    }
+                    free(slot_map);
                 }
                 mra->num_spill_slots = nsp;
                 {
@@ -17361,6 +17371,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     if (dr_xmm >= 0 && ar_xmm >= 0 && dr_xmm == ar_xmm) {
                         break;
                     }
+                    /* Both spilled to the same shared slot: copy is a no-op. */
+                    if (dr_xmm < 0 && ar_xmm < 0 && ra_xmm
+                        && inst->dst >= 0 && inst->dst < ra_xmm->num_values
+                        && inst->a >= 0 && inst->a < ra_xmm->num_values
+                        && ra_xmm->spill_slot[inst->dst] >= 0
+                        && ra_xmm->spill_slot[inst->dst] == ra_xmm->spill_slot[inst->a]
+                        && !(ra_xmm->remat && (ra_xmm->remat[inst->dst] || ra_xmm->remat[inst->a]))
+                        && value_vec_bytes(fn, inst->dst) == value_vec_bytes(fn, inst->a)) {
+                        break;
+                    }
                     /* Both homes are registers: copy directly instead of
                      * bouncing through xmm14. */
                     if (dr_xmm >= 0 && dr_xmm < 16 && ar_xmm >= 0 && ar_xmm < 16) {
@@ -17399,6 +17419,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     inst->dst >= 0 && inst->dst < ra->num_values &&
                     ra->reg[inst->dst] == ra->reg[inst->a] &&
                     ra->reg[inst->dst] >= 0) {
+                    break;
+                }
+                /* Both spilled to the same shared slot: copy is a no-op. */
+                if (ra && inst->a >= 0 && inst->a < ra->num_values &&
+                    inst->dst >= 0 && inst->dst < ra->num_values &&
+                    ra->reg[inst->dst] < 0 && ra->reg[inst->a] < 0 &&
+                    ra->spill_slot[inst->dst] >= 0 &&
+                    ra->spill_slot[inst->dst] == ra->spill_slot[inst->a] &&
+                    !(ra->remat && (ra->remat[inst->dst] || ra->remat[inst->a])) &&
+                    !gaddr_lea_at_copy[j]) {
                     break;
                 }
                 /* Sole-use GADDR rematerialized into this COPY dest. */

@@ -1323,6 +1323,8 @@ void opt_set_branch_count_reg(int mode);
 int opt_branch_count_reg_enabled(void);
 void opt_set_bit_tests(int mode);
 int opt_bit_tests_enabled(void);
+void opt_set_ira_share_spill_slots(int mode);
+int opt_ira_share_spill_slots_enabled(void);
 struct PkgContext;
 int parse(const TokenArray *tokens, TranslationUnit *tu);
 int parse_in_pkg(const TokenArray *tokens, TranslationUnit *tu,
@@ -2208,6 +2210,10 @@ int main(int argc, char **argv) {
             opt_set_bit_tests(1);
         } else if (runtime.strcmp(argv[i], "-fno-bit-tests") == 0) {
             opt_set_bit_tests(0);
+        } else if (runtime.strcmp(argv[i], "-fira-share-spill-slots") == 0) {
+            opt_set_ira_share_spill_slots(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ira-share-spill-slots") == 0) {
+            opt_set_ira_share_spill_slots(0);
         } else if (runtime.strcmp(argv[i], "-fno-builtin") == 0) {
             g_no_builtin = 1;
         } else if (runtime.strncmp(argv[i], "-fno-builtin-", 13) == 0) {

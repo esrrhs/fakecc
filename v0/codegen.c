@@ -13702,10 +13702,20 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 freed = 1;
             }
             if (freed) {
+                int old_n = mra->num_spill_slots;
                 int nsp = 0;
-                for (int v = 0; v < mra->num_values; v++) {
-                    if (mra->reg[v] < 0 && mra->spill_slot[v] >= 0)
-                        mra->spill_slot[v] = nsp++;
+                if (old_n > 0) {
+                    int *slot_map = xmalloc((size_t)old_n * sizeof(int));
+                    for (int s = 0; s < old_n; s++) slot_map[s] = -1;
+                    for (int v = 0; v < mra->num_values; v++) {
+                        if (mra->reg[v] < 0 && mra->spill_slot[v] >= 0
+                            && mra->spill_slot[v] < old_n) {
+                            int os = mra->spill_slot[v];
+                            if (slot_map[os] < 0) slot_map[os] = nsp++;
+                            mra->spill_slot[v] = slot_map[os];
+                        }
+                    }
+                    runtime.free(slot_map);
                 }
                 mra->num_spill_slots = nsp;
                 {
@@ -16088,6 +16098,15 @@ int add_r;
                     if (dr_xmm >= 0 && ar_xmm >= 0 && dr_xmm == ar_xmm) {
                         break;
                     }
+                    if (dr_xmm < 0 && ar_xmm < 0 && ra_xmm
+                        && inst->dst >= 0 && inst->dst < ra_xmm->num_values
+                        && inst->a >= 0 && inst->a < ra_xmm->num_values
+                        && ra_xmm->spill_slot[inst->dst] >= 0
+                        && ra_xmm->spill_slot[inst->dst] == ra_xmm->spill_slot[inst->a]
+                        && !(ra_xmm->remat && (ra_xmm->remat[inst->dst] || ra_xmm->remat[inst->a]))
+                        && value_vec_bytes(fn, inst->dst) == value_vec_bytes(fn, inst->a)) {
+                        break;
+                    }
                     if (dr_xmm >= 0 && dr_xmm < 16 && ar_xmm >= 0 && ar_xmm < 16) {
                         emit_xmm_copy(&out->text, dr_xmm, ar_xmm,
                                       value_vec_bytes(fn, inst->dst));
@@ -16121,6 +16140,15 @@ int add_r;
                     inst->dst >= 0 && inst->dst < ra->num_values &&
                     ra->reg[inst->dst] == ra->reg[inst->a] &&
                     ra->reg[inst->dst] >= 0) {
+                    break;
+                }
+                if (ra && inst->a >= 0 && inst->a < ra->num_values &&
+                    inst->dst >= 0 && inst->dst < ra->num_values &&
+                    ra->reg[inst->dst] < 0 && ra->reg[inst->a] < 0 &&
+                    ra->spill_slot[inst->dst] >= 0 &&
+                    ra->spill_slot[inst->dst] == ra->spill_slot[inst->a] &&
+                    !(ra->remat && (ra->remat[inst->dst] || ra->remat[inst->a])) &&
+                    !gaddr_lea_at_copy[j]) {
                     break;
                 }
                 if (gaddr_lea_at_copy[j] && inst->a >= 0
