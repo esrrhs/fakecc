@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -42,15 +53,6 @@ int fakecc_had_error(void);
 int fakecc_error_code(void);
 const char *fakecc_error_message(void);
 SourceLoc fakecc_error_loc(void);
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long int64_t;
-typedef int bool;
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;
@@ -425,6 +427,8 @@ struct IRInst {
     int *call_arg_nbytes;
     int alloca_bytes;
     int is_volatile;
+    int is_restrict;
+    int br_prob_pct;
     char **asm_constraints;
     char *asm_clobbers;
 };typedef struct IRInst IRInst;
@@ -495,6 +499,10 @@ struct IRFunction {
     int ret_is_complex_ld;
     int ret_x87_bytes;
     int is_variadic;
+    int va_opt_done;
+    int va_gpr_needed;
+    int va_fpr_needed;
+    int va_needs_save_area;
     int is_static;
     int is_weak;
     int is_hidden;
@@ -504,6 +512,15 @@ struct IRFunction {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn;
+    int ipa_cold;
+    int ipa_hot;
+    int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -564,6 +581,21 @@ struct IRModule {
     char **weak_refs;
     size_t n_weak_refs;
     size_t cap_weak_refs;
+    char **pure_attr_names;
+    size_t n_pure_attr_names;
+    size_t cap_pure_attr_names;
+    char **const_attr_names;
+    size_t n_const_attr_names;
+    size_t cap_const_attr_names;
+    char **cold_attr_names;
+    size_t n_cold_attr_names;
+    size_t cap_cold_attr_names;
+    char **hot_attr_names;
+    size_t n_hot_attr_names;
+    size_t cap_hot_attr_names;
+    char **noreturn_attr_names;
+    size_t n_noreturn_attr_names;
+    size_t cap_noreturn_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -1078,6 +1110,14 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_pure_attr;
+    int is_const_attr;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -1215,10 +1255,53 @@ static inline int ir_call_ret_ptr_live_after(const IRInst *inst) {
 static inline int ir_op_with_overflow(IROpcode op) {
     return op == IR_ADDO || op == IR_SUBO || op == IR_MULO;
 }
+struct CFGBlock {
+    int id;
+    int label;
+    size_t start;
+    size_t end;
+    int *preds;
+    size_t num_preds;
+    size_t cap_preds;
+    int *succs;
+    size_t num_succs;
+    size_t cap_succs;
+    int preds_buf[2];
+    int succs_buf[2];
+};typedef struct CFGBlock CFGBlock;
+struct CFG {
+    CFGBlock *blocks;
+    size_t num;
+    size_t cap;
+    int entry;
+    int *label_map;
+    int label_map_cap;
+};typedef struct CFG CFG;
+void cfg_build(CFG *g, const IRInstArray *insts);
+void cfg_free(CFG *g);
+int cfg_find_label(const CFG *g, int label);
+void cfg_link(CFG *g, int from, int to);
+int *cfg_rpo(const CFG *g);
+struct DomTree {
+    int *idom;
+    int **df;
+    size_t *df_len;
+    size_t n;
+};typedef struct DomTree DomTree;
+void domtree_build(DomTree *dt, const CFG *cfg);
+void domtree_build_idom(DomTree *dt, const CFG *cfg);
+int domtree_dominates(const DomTree *dt, int a, int b);
+void domtree_free(DomTree *dt);
 void codegen(const IRModule *ir, EmitModule *out, int want_debug);
 void codegen_set_code_model(int kernel);
 int codegen_code_model_is_kernel(void);
 void codegen_set_o1_mode(int on);
+int codegen_is_o1_mode(void);
+void codegen_set_auto_inc_dec(int mode);
+int codegen_auto_inc_dec_enabled(void);
+int shrink_wrap_solve(const CFG *cfg, const DomTree *dt,
+                      const char *need, const char *has_ret,
+                      int *out_prolog_block, char *in_wrap);
 void codegen64(const IRModule *ir, EmitModule *out, int want_debug);
 DebugTypeTag ir_type_tag(int type_kind, int is_bool);
 void debug_emit_dwarf(const EmitModule *m, uint64_t text_base_vaddr,
@@ -1247,6 +1330,138 @@ void emit_module_add_dbg_call_site(EmitModule *m, int func_idx,
                                    const DebugCallSite *cs);
 void debug_var_release(DebugVar *v);
 void debug_call_site_release(DebugCallSite *cs);
+void opt(IRModule *ir, int opt_level, int want_debug);
+void opt_set_printf_return_value(int mode);
+int opt_printf_return_value_enabled(void);
+void opt_set_stdarg_opt(int mode);
+int opt_stdarg_opt_enabled(void);
+void opt_set_branch_count_reg(int mode);
+int opt_branch_count_reg_enabled(void);
+void opt_set_bit_tests(int mode);
+int opt_bit_tests_enabled(void);
+void opt_set_ira_share_spill_slots(int mode);
+int opt_ira_share_spill_slots_enabled(void);
+void opt_set_ira_share_save_slots(int mode);
+int opt_ira_share_save_slots_enabled(void);
+void opt_set_ira_hoist_pressure(int mode);
+int opt_ira_hoist_pressure_enabled(void);
+void opt_set_inline(int mode);
+int opt_inline_enabled(void);
+void opt_set_tree_builtin_call_dce(int mode);
+int opt_tree_builtin_call_dce_enabled(void);
+void opt_set_ipa_modref(int mode);
+int opt_ipa_modref_enabled(void);
+void opt_set_ipa_pure_const(int mode);
+int opt_ipa_pure_const_enabled(void);
+void opt_set_ipa_reference(int mode);
+int opt_ipa_reference_enabled(void);
+void opt_set_ipa_reference_addressable(int mode);
+int opt_ipa_reference_addressable_enabled(void);
+void opt_set_ipa_profile(int mode);
+int opt_ipa_profile_enabled(void);
+void opt_set_shrink_wrap(int mode);
+int opt_shrink_wrap_enabled(void);
+void opt_set_shrink_wrap_separate(int mode);
+int opt_shrink_wrap_separate_enabled(void);
+void opt_set_compare_elim(int mode);
+int opt_compare_elim_enabled(void);
+void opt_set_cprop_registers(int mode);
+int opt_cprop_registers_enabled(void);
+void opt_set_omit_frame_pointer(int mode);
+int opt_omit_frame_pointer_enabled(void);
+void opt_set_combine_stack_adjustments(int mode);
+int opt_combine_stack_adjustments_enabled(void);
+void opt_set_dse(int mode);
+int opt_dse_enabled(void);
+void opt_set_if_conversion2(int mode);
+int opt_if_conversion2_enabled(void);
+void opt_set_fold_mem_offsets(int mode);
+int opt_fold_mem_offsets_enabled(void);
+void opt_set_wrapv(int on);
+int opt_wrapv_enabled(void);
+void opt_set_aggressive_loop_optimizations(int mode);
+int opt_aggressive_loop_optimizations_enabled(void);
+void opt_set_ivopts(int mode);
+int opt_ivopts_enabled(void);
+void opt_set_split_wide_types(int mode);
+int opt_split_wide_types_enabled(void);
+int ipa_profile_is_cold(const char *name);
+int ipa_profile_is_hot(const char *name);
+void opt_set_math_errno(int on);
+int opt_math_errno(void);
+void opt_set_malloc_dce(int mode);
+int opt_malloc_dce_level(void);
+void opt_set_allocation_dce(int mode);
+int opt_allocation_dce_enabled(void);
+void opt_set_lifetime_dse(int mode);
+int opt_lifetime_dse_level(void);
+void opt_set_strict_aliasing(int mode);
+int opt_strict_aliasing_enabled(void);
+void opt_set_ipa_strict_aliasing(int mode);
+int opt_ipa_strict_aliasing_enabled(void);
+void opt_set_ipa_stack_alignment(int mode);
+int opt_ipa_stack_alignment_enabled(void);
+int ipa_fn_required_stack_align(const char *name);
+void opt_set_inline_atomics(int mode);
+int opt_inline_atomics_enabled(void);
+void opt_set_function_cse(int mode);
+int opt_function_cse_enabled(void);
+void opt_set_gcse_lm(int mode);
+int opt_gcse_lm_enabled(void);
+void opt_set_reorder_blocks(int mode);
+int opt_reorder_blocks_enabled(void);
+void opt_set_toplevel_reorder(int mode);
+int opt_toplevel_reorder_enabled(void);
+void opt_set_defer_pop(int mode);
+int opt_defer_pop_enabled(void);
+void opt_set_split_ivs_in_unroller(int mode);
+int opt_split_ivs_in_unroller_enabled(void);
+void opt_set_schedule_fusion(int mode);
+int opt_schedule_fusion_enabled(void);
+enum OptPassFlag {
+    OPT_PF_TREE_CCP = 0,
+    OPT_PF_TREE_BIT_CCP,
+    OPT_PF_TREE_COPY_PROP,
+    OPT_PF_TREE_DCE,
+    OPT_PF_TREE_DSE,
+    OPT_PF_TREE_DOMINATOR_OPTS,
+    OPT_PF_TREE_FORWPROP,
+    OPT_PF_TREE_FRE,
+    OPT_PF_TREE_LOOP_IM,
+    OPT_PF_TREE_LOOP_IVCANON,
+    OPT_PF_TREE_LOOP_OPTIMIZE,
+    OPT_PF_TREE_CH,
+    OPT_PF_TREE_PTA,
+    OPT_PF_TREE_REASSOC,
+    OPT_PF_TREE_SCEV_CPROP,
+    OPT_PF_TREE_SINK,
+    OPT_PF_TREE_SLSR,
+    OPT_PF_TREE_SRA,
+    OPT_PF_TREE_PHIPROP,
+    OPT_PF_TREE_COALESCE_VARS,
+    OPT_PF_TREE_TER,
+    OPT_PF_SSA_PHIOPT,
+    OPT_PF_SSA_BACKPROP,
+    OPT_PF_THREAD_JUMPS,
+    OPT_PF_MOVE_LOOP_INVARIANTS,
+    OPT_PF_MOVE_LOOP_STORES,
+    OPT_PF_FORWARD_PROPAGATE,
+    OPT_PF_PEEPHOLE,
+    OPT_PF_JUMP_TABLES,
+    OPT_PF_EARLY_INLINING,
+    OPT_PF_INLINE_FUNCTIONS_CALLED_ONCE,
+    OPT_PF_GUESS_BRANCH_PROBABILITY,
+    OPT_PF_DCE,
+    OPT_PF_IF_CONVERSION,
+    OPT_PF_COUNT
+};typedef enum OptPassFlag OptPassFlag;
+void opt_set_level(int opt_level);
+int opt_get_level(void);
+void opt_set_pass_flag(OptPassFlag flag, int mode);
+int opt_pass_flag_enabled(OptPassFlag flag);
+int opt_parse_pass_flag(const char *arg);
+const char *opt_pass_flag_name(OptPassFlag flag);
+void opt_set_freestanding(int on);
 enum Reg {
     REG_RAX = 0,
     REG_RCX = 1,
@@ -1283,6 +1498,7 @@ struct RAResult {
     int stack_size;
     unsigned char *remat;
     int64_t *remat_imm;
+    int *remat_base;
 };typedef struct RAResult RAResult;
 struct RaRegClass {
     const int *regs;
@@ -1302,6 +1518,7 @@ void ra_result_free(RAResult *ra);
 void ra_set_reserve_va_scratch(int on);
 void ra_set_o1_mode(int on);
 void ra_set_o2_mode(int on);
+void ra_set_module(const IRModule *ir);
 void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
                             const uint32_t *xmm_masks, int count);
 enum TargetArch {
@@ -1356,29 +1573,487 @@ int iasm_assemble_body(EmitModule *out, const char *body,
                        const char **globals, int nglobals,
                        const char **externs, int nexterns);
 int assemble_s_file(const char *src, const char *filename, EmitModule *out);
-static int spill_fwd_reg = -1;
-static int spill_fwd_off = 0;
+static struct { int reg; int off; } spill_fwd[8];
+static int spill_fwd_n = 0;
 static int spill_fwd_hold = 0;
 static int last_mov_dst = -1, last_mov_src = -1, last_mov_hold = 0;
+static size_t last_mov_at = 0;
+static int trunc_fwd_v = -1, trunc_fwd_reg = -1;
+static int g_codegen_o1_mode = 0;
+static int g_auto_inc_dec_override = -1;
+struct RegCpropState {
+    int hold;
+    int active;
+    const Buffer *buf;
+    uint32_t tick;
+    uint16_t gp_eq64[16];
+    uint16_t gp_eq32[16];
+    uint16_t gp_zext32;
+    uint32_t gp_age[16];
+    uint16_t xmm_eq[16];
+    uint32_t xmm_age[16];
+};typedef struct RegCpropState RegCpropState;
+static RegCpropState g_rcp;
+struct JtCgPend { size_t ro_off; int n; int *labs; };
+typedef struct JtCgPend JtCgPend;
+static void rcp_reset_table(void) {
+    g_rcp.active = 0;
+}
+static void rcp_activate(const Buffer *b) {
+    if (g_rcp.buf != b) {
+        g_rcp.hold = 0;
+        rcp_reset_table();
+        g_rcp.buf = b;
+    }
+    if (!g_rcp.active) {
+        g_rcp.gp_zext32 = 0;
+        g_rcp.tick = 0;
+        for (int r = 0; r < 16; r++) {
+            uint16_t bit = (uint16_t)(1u << r);
+            g_rcp.gp_eq64[r] = bit;
+            g_rcp.gp_eq32[r] = bit;
+            g_rcp.gp_age[r] = 0;
+            g_rcp.xmm_eq[r] = bit;
+            g_rcp.xmm_age[r] = 0;
+        }
+        g_rcp.active = 1;
+    }
+}
+static void rcp_clear(void) {
+    if (!g_rcp.hold) rcp_reset_table();
+}
+static void rcp_force_clear(void) {
+    g_rcp.hold = 0;
+    rcp_reset_table();
+}
+static void rcp_ensure_buf(const Buffer *b) {
+    if (g_rcp.buf != b) {
+        rcp_force_clear();
+        g_rcp.buf = b;
+    }
+}
+static  void rcp_clobber_gp(int r) {
+    if (!g_rcp.active || r < 0 || r >= 16 || r == REG_RSP) return;
+    uint16_t bit = (uint16_t)(1u << r);
+    uint16_t nbit = (uint16_t)(~bit);
+    uint16_t m = (uint16_t)((g_rcp.gp_eq64[r] | g_rcp.gp_eq32[r]) & nbit);
+    if (m) {
+        for (int k = 0; k < 16; k++) {
+            if (m & (uint16_t)(1u << k)) {
+                g_rcp.gp_eq64[k] &= nbit;
+                g_rcp.gp_eq32[k] &= nbit;
+            }
+        }
+    }
+    g_rcp.gp_eq64[r] = bit;
+    g_rcp.gp_eq32[r] = bit;
+    g_rcp.gp_zext32 &= nbit;
+    g_rcp.gp_age[r] = ++g_rcp.tick;
+}
+static  void rcp_mark_zext32(const Buffer *b, int r) {
+    if (!g_codegen_o1_mode || r < 0 || r >= 16 || r == REG_RSP) return;
+    rcp_activate(b);
+    g_rcp.gp_zext32 |= (uint16_t)(1u << r);
+}
+static  void rcp_note_copy64(const Buffer *b, int dst, int src) {
+    if (!g_codegen_o1_mode || dst == src) return;
+    if (dst < 0 || dst >= 16 || src < 0 || src >= 16) return;
+    if (dst == REG_RSP || src == REG_RSP) return;
+    rcp_activate(b);
+    rcp_clobber_gp(dst);
+    uint16_t dbit = (uint16_t)(1u << dst);
+    uint16_t sbit = (uint16_t)(1u << src);
+    uint16_t cls64 = (uint16_t)(g_rcp.gp_eq64[src] | dbit);
+    for (int k = 0; k < 16; k++) {
+        if (cls64 & (uint16_t)(1u << k))
+            g_rcp.gp_eq64[k] = cls64;
+    }
+    uint16_t cls32 = (uint16_t)(g_rcp.gp_eq32[src] | dbit);
+    for (int k = 0; k < 16; k++) {
+        if (cls32 & (uint16_t)(1u << k))
+            g_rcp.gp_eq32[k] = cls32;
+    }
+    if (g_rcp.gp_zext32 & sbit)
+        g_rcp.gp_zext32 |= dbit;
+    else
+        g_rcp.gp_zext32 &= (uint16_t)(~dbit);
+    g_rcp.gp_age[dst] = ++g_rcp.tick;
+}
+static  void rcp_note_copy32(const Buffer *b, int dst, int src, uint16_t saved_eq32) {
+    if (!g_codegen_o1_mode) return;
+    if (dst < 0 || dst >= 16 || src < 0 || src >= 16) return;
+    if (dst == REG_RSP || src == REG_RSP) return;
+    rcp_activate(b);
+    uint16_t dbit = (uint16_t)(1u << dst);
+    uint16_t cls32;
+    if (dst == src) {
+        cls32 = (uint16_t)(saved_eq32 | dbit);
+    } else {
+        rcp_clobber_gp(dst);
+        cls32 = (uint16_t)(g_rcp.gp_eq32[src] | dbit);
+    }
+    for (int k = 0; k < 16; k++) {
+        if (cls32 & (uint16_t)(1u << k))
+            g_rcp.gp_eq32[k] = cls32;
+    }
+    g_rcp.gp_zext32 |= dbit;
+    uint16_t cls64 = dbit;
+    for (int k = 0; k < 16; k++) {
+        uint16_t kbit = (uint16_t)(1u << k);
+        if ((cls32 & kbit) && (g_rcp.gp_zext32 & kbit))
+            cls64 |= g_rcp.gp_eq64[k];
+    }
+    for (int k = 0; k < 16; k++) {
+        if (cls64 & (uint16_t)(1u << k))
+            g_rcp.gp_eq64[k] = cls64;
+    }
+    g_rcp.gp_age[dst] = ++g_rcp.tick;
+}
+static int rcp_is_eq64(const Buffer *b, int a, int c) {
+    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return 0;
+    if (a < 0 || a >= 16 || c < 0 || c >= 16) return 0;
+    if (a == REG_RSP || c == REG_RSP) return 0;
+    return (g_rcp.gp_eq64[a] & (uint16_t)(1u << c)) != 0;
+}
+static int rcp_is_eq32(const Buffer *b, int a, int c) {
+    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return 0;
+    if (a < 0 || a >= 16 || c < 0 || c >= 16) return 0;
+    if (a == REG_RSP || c == REG_RSP) return 0;
+    return (g_rcp.gp_eq32[a] & (uint16_t)(1u << c)) != 0;
+}
+static int rcp_is_zext32(const Buffer *b, int r) {
+    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return 0;
+    if (r < 0 || r >= 16 || r == REG_RSP) return 0;
+    return (g_rcp.gp_zext32 & (uint16_t)(1u << r)) != 0;
+}
+static  int rcp_oldest_gp(const Buffer *b, int r, int width,
+                         int is_mem_base, int is_mem_index) {
+    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return r;
+    if (r < 0 || r >= 16 || r == REG_RSP) return r;
+    uint16_t mask = (width > 0 && width <= 4) ? g_rcp.gp_eq32[r] : g_rcp.gp_eq64[r];
+    mask &= (uint16_t)(~(1u << REG_RSP));
+    if (mask == (uint16_t)(1u << r)) return r;
+    int best = r;
+    uint32_t best_age = g_rcp.gp_age[r];
+    for (int k = 0; k < 16; k++) {
+        if (k == r || !(mask & (uint16_t)(1u << k))) continue;
+        if (is_mem_base) {
+            if ((k & 7) == 4 && (r & 7) != 4) continue;
+            if ((k & 7) == 5 && (r & 7) != 5) continue;
+            if (k >= 8 && r < 8) continue;
+        } else if (is_mem_index) {
+            if ((k & 7) == 4) continue;
+            if (k >= 8 && r < 8) continue;
+        } else if (width == 1) {
+            if (k >= 4 && r < 4) continue;
+        } else if (width > 0 && width <= 4) {
+            if (k >= 8 && r < 8) continue;
+        }
+        uint32_t ka = g_rcp.gp_age[k];
+        if (ka < best_age || (ka == best_age && k < 8 && best >= 8)) {
+            best = k;
+            best_age = ka;
+        }
+    }
+    return best;
+}
+static  void rcp_clobber_xmm(int r) {
+    if (!g_rcp.active || r < 0 || r >= 16) return;
+    uint16_t bit = (uint16_t)(1u << r);
+    uint16_t m = (uint16_t)(g_rcp.xmm_eq[r] & (uint16_t)(~bit));
+    if (m) {
+        for (int k = 0; k < 16; k++) {
+            if (m & (uint16_t)(1u << k))
+                g_rcp.xmm_eq[k] &= (uint16_t)(~bit);
+        }
+    }
+    g_rcp.xmm_eq[r] = bit;
+    g_rcp.xmm_age[r] = ++g_rcp.tick;
+}
+static  void rcp_note_xmm_copy(const Buffer *b, int dst, int src) {
+    if (!g_codegen_o1_mode || dst == src) return;
+    if (dst < 0 || dst >= 16 || src < 0 || src >= 16) return;
+    rcp_activate(b);
+    rcp_clobber_xmm(dst);
+    uint16_t dbit = (uint16_t)(1u << dst);
+    uint16_t cls = (uint16_t)(g_rcp.xmm_eq[src] | dbit);
+    for (int k = 0; k < 16; k++) {
+        if (cls & (uint16_t)(1u << k))
+            g_rcp.xmm_eq[k] = cls;
+    }
+    g_rcp.xmm_age[dst] = ++g_rcp.tick;
+}
+static int rcp_is_xmm_eq(const Buffer *b, int a, int c) {
+    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return 0;
+    if (a < 0 || a >= 16 || c < 0 || c >= 16) return 0;
+    return (g_rcp.xmm_eq[a] & (uint16_t)(1u << c)) != 0;
+}
+static  int rcp_oldest_xmm(const Buffer *b, int r) {
+    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return r;
+    if (r < 0 || r >= 16) return r;
+    uint16_t mask = g_rcp.xmm_eq[r];
+    if (mask == (uint16_t)(1u << r)) return r;
+    int best = r;
+    uint32_t best_age = g_rcp.xmm_age[r];
+    for (int k = 0; k < 16; k++) {
+        if (k == r || !(mask & (uint16_t)(1u << k))) continue;
+        if (k >= 8 && r < 8) continue;
+        uint32_t ka = g_rcp.xmm_age[k];
+        if (ka < best_age || (ka == best_age && k < 8 && best >= 8)) {
+            best = k;
+            best_age = ka;
+        }
+    }
+    return best;
+}
 static void spill_fwd_clear(void) {
-    if (!spill_fwd_hold) spill_fwd_reg = -1;
+    if (!spill_fwd_hold) spill_fwd_n = 0;
     if (!last_mov_hold) last_mov_dst = -1;
+    rcp_clear();
+}
+static void spill_fwd_clobber(int reg) {
+    rcp_clobber_gp(reg);
+    if (reg < 0 || spill_fwd_n <= 0) return;
+    int w = 0;
+    for (int i = 0; i < spill_fwd_n; i++) {
+        if (spill_fwd[i].reg != reg)
+            spill_fwd[w++] = spill_fwd[i];
+    }
+    spill_fwd_n = w;
+}
+static void spill_fwd_note_store(int reg, int off) {
+    for (int i = 0; i < spill_fwd_n; i++) {
+        if (spill_fwd[i].off == off) {
+            spill_fwd[i].reg = reg;
+            return;
+        }
+    }
+    if (spill_fwd_n < 8) {
+        spill_fwd[spill_fwd_n].reg = reg;
+        spill_fwd[spill_fwd_n].off = off;
+        spill_fwd_n++;
+    } else {
+        for (int i = 1; i < 8; i++)
+            spill_fwd[i - 1] = spill_fwd[i];
+        spill_fwd[8 - 1].reg = reg;
+        spill_fwd[8 - 1].off = off;
+    }
+}
+static int spill_fwd_find(int off) {
+    for (int i = 0; i < spill_fwd_n; i++) {
+        if (spill_fwd[i].off == off)
+            return spill_fwd[i].reg;
+    }
+    return -1;
+}
+static int spill_fwd_begin_dst(int dst) {
+    (void)dst;
+    int saved = spill_fwd_hold;
+    if (spill_fwd_n > 0) spill_fwd_hold = 1;
+    g_rcp.hold++;
+    return saved;
+}
+static void spill_fwd_end_dst(int saved, int dst) {
+    spill_fwd_hold = saved;
+    if (g_rcp.hold > 0) g_rcp.hold--;
+    spill_fwd_clobber(dst);
+}
+static int spill_fwd_begin_keep(void) {
+    int saved = spill_fwd_hold;
+    if (spill_fwd_n > 0) spill_fwd_hold = 1;
+    g_rcp.hold++;
+    return saved;
+}
+static void spill_fwd_end_keep(int saved) {
+    spill_fwd_hold = saved;
+    if (g_rcp.hold > 0) g_rcp.hold--;
+}
+enum {
+    X64_EV_BARRIER = 0,
+    X64_EV_SP_ADJ,
+    X64_EV_PRIV_STORE,
+    X64_EV_PRIV_LOAD,
+    X64_EV_REG_DEF,
+};
+struct X64PrivSlot {
+    int32_t off;
+    int32_t size;
+};typedef struct X64PrivSlot X64PrivSlot;
+struct X64PostEv {
+    int kind;
+    size_t start;
+    size_t end;
+    int32_t delta_or_off;
+    int32_t size;
+    int reg;
+    int is_xmm;
+    int flags;
+    int slot;
+    int deleted;
+};typedef struct X64PostEv X64PostEv;
+struct X64FlagsSpan {
+    size_t start;
+    size_t end;
+    uint32_t use_gp;
+    int reads_mem;
+};typedef struct X64FlagsSpan X64FlagsSpan;
+struct X64PostState {
+    int active;
+    int hold;
+    const Buffer *buf;
+    X64PostEv *evs;
+    size_t nevs;
+    size_t cap_evs;
+    X64PrivSlot *slots;
+    size_t nslots;
+    X64FlagsSpan *flags_spans;
+    size_t nflags_spans;
+    size_t cap_flags_spans;
+};typedef struct X64PostState X64PostState;
+static X64PostState g_x64_post;
+static void x64_post_clear(void) {
+    g_x64_post.active = 0;
+    g_x64_post.hold = 0;
+    g_x64_post.buf = ((void*)0);
+    runtime.free(g_x64_post.evs);
+    g_x64_post.evs = ((void*)0);
+    g_x64_post.nevs = g_x64_post.cap_evs = 0;
+    runtime.free(g_x64_post.slots);
+    g_x64_post.slots = ((void*)0);
+    g_x64_post.nslots = 0;
+    runtime.free(g_x64_post.flags_spans);
+    g_x64_post.flags_spans = ((void*)0);
+    g_x64_post.nflags_spans = g_x64_post.cap_flags_spans = 0;
+}
+static void x64_post_note_flags_set(const Buffer *b, size_t start, size_t end,
+                                    uint32_t use_gp, int reads_mem) {
+    if (!g_x64_post.active || b != g_x64_post.buf || end <= start) return;
+    if (g_x64_post.nflags_spans >= g_x64_post.cap_flags_spans) {
+        g_x64_post.cap_flags_spans = g_x64_post.cap_flags_spans
+            ? g_x64_post.cap_flags_spans * 2 : 32;
+        g_x64_post.flags_spans = xrealloc(
+            g_x64_post.flags_spans,
+            g_x64_post.cap_flags_spans * sizeof(X64FlagsSpan));
+    }
+    X64FlagsSpan *fs = &g_x64_post.flags_spans[g_x64_post.nflags_spans++];
+    fs->start = start;
+    fs->end = end;
+    fs->use_gp = use_gp;
+    fs->reads_mem = reads_mem ? 1 : 0;
+}
+static void x64_post_begin(const Buffer *buf, X64PrivSlot *slots, size_t nslots) {
+    x64_post_clear();
+    g_x64_post.active = 1;
+    g_x64_post.hold = 0;
+    g_x64_post.buf = buf;
+    g_x64_post.slots = slots;
+    g_x64_post.nslots = nslots;
+}
+static void x64_post_push(const X64PostEv *ev) {
+    if (g_x64_post.nevs >= g_x64_post.cap_evs) {
+        g_x64_post.cap_evs = g_x64_post.cap_evs ? g_x64_post.cap_evs * 2 : 64;
+        g_x64_post.evs = xrealloc(g_x64_post.evs,
+                                  g_x64_post.cap_evs * sizeof(X64PostEv));
+    }
+    g_x64_post.evs[g_x64_post.nevs++] = *ev;
+}
+static void x64_post_note_barrier(size_t at) {
+    if (!g_x64_post.active) return;
+    if (g_x64_post.nevs > 0 &&
+        g_x64_post.evs[g_x64_post.nevs - 1].kind == X64_EV_BARRIER) {
+        g_x64_post.evs[g_x64_post.nevs - 1].end = at;
+        return;
+    }
+    X64PostEv ev;
+    runtime.memset(&ev, 0, sizeof ev);
+    ev.kind = X64_EV_BARRIER;
+    ev.start = at;
+    ev.end = at;
+    x64_post_push(&ev);
+}
+static void x64_post_rewind(size_t new_len) {
+    if (!g_x64_post.active) return;
+    while (g_x64_post.nevs > 0 &&
+           g_x64_post.evs[g_x64_post.nevs - 1].start >= new_len) {
+        g_x64_post.nevs--;
+    }
+    x64_post_note_barrier(new_len);
+}
+static int x64_post_find_priv_slot(int32_t off, int32_t size) {
+    if (!g_x64_post.active || size <= 0) return -1;
+    for (size_t i = 0; i < g_x64_post.nslots; i++) {
+        if (off >= g_x64_post.slots[i].off &&
+            off + size <= g_x64_post.slots[i].off + g_x64_post.slots[i].size)
+            return (int)i;
+    }
+    return -1;
+}
+static void x64_post_note_sp_adj(const Buffer *b, size_t start, size_t end,
+                                 int32_t delta, int preserves_flags) {
+    if (!g_x64_post.active || b != g_x64_post.buf || end <= start) return;
+    X64PostEv ev;
+    runtime.memset(&ev, 0, sizeof ev);
+    ev.kind = X64_EV_SP_ADJ;
+    ev.start = start;
+    ev.end = end;
+    ev.delta_or_off = delta;
+    ev.flags = preserves_flags;
+    x64_post_push(&ev);
+}
+static void x64_post_note_priv_mem(const Buffer *b, size_t start, size_t end,
+                                   int is_store, int slot, int32_t off,
+                                   int32_t size, int reg, int is_xmm,
+                                   int uses_rsp) {
+    if (!g_x64_post.active || b != g_x64_post.buf || end <= start) return;
+    if (slot < 0) {
+        x64_post_note_barrier(end);
+        return;
+    }
+    X64PostEv ev;
+    runtime.memset(&ev, 0, sizeof ev);
+    ev.kind = is_store ? X64_EV_PRIV_STORE : X64_EV_PRIV_LOAD;
+    ev.start = start;
+    ev.end = end;
+    ev.delta_or_off = off;
+    ev.size = size;
+    ev.reg = reg;
+    ev.is_xmm = is_xmm;
+    ev.flags = uses_rsp;
+    ev.slot = slot;
+    x64_post_push(&ev);
+}
+static void x64_post_note_reg_def(const Buffer *b, size_t start, size_t end,
+                                  int reg, int is_xmm) {
+    if (!g_x64_post.active || b != g_x64_post.buf) return;
+    X64PostEv ev;
+    runtime.memset(&ev, 0, sizeof ev);
+    ev.kind = X64_EV_REG_DEF;
+    ev.start = start;
+    ev.end = end;
+    ev.reg = reg;
+    ev.is_xmm = is_xmm;
+    x64_post_push(&ev);
 }
 static void emit_byte(Buffer *b, uint8_t val) {
     spill_fwd_clear();
-    buffer_append(b, (const char *)&val, 1);
+    if (g_x64_post.active && !g_x64_post.hold && b == g_x64_post.buf)
+        x64_post_note_barrier(b->len);
+    buffer_putc(b, val);
 }
 static void emit_int32(Buffer *b, int32_t val) {
     spill_fwd_clear();
-    buffer_append(b, (const char *)&val, 4);
+    if (g_x64_post.active && !g_x64_post.hold && b == g_x64_post.buf)
+        x64_post_note_barrier(b->len);
+    buffer_put_u32(b, (uint32_t)val);
 }
 static void emit_modrm(Buffer *b, int mod, int reg, int rm) {
     emit_byte(b, (uint8_t)(((mod & 3) << 6) | ((reg & 7) << 3) | (rm & 7)));
 }
 static void emit_modrm_disp(Buffer *b, int reg_field, int base, int off);
+static int frame_addr_off(int rbp_off);
+static void frame_base_off(int *base, int *off);
 static void emit_modrm_indirect(Buffer *b, int reg_field, int base);
 static int g_code_model_kernel = 0;
-static int g_codegen_o1_mode = 0;
 void codegen_set_code_model(int kernel) {
     g_code_model_kernel = kernel ? 1 : 0;
 }
@@ -1387,6 +2062,110 @@ int codegen_code_model_is_kernel(void) {
 }
 void codegen_set_o1_mode(int on) {
     g_codegen_o1_mode = on ? 1 : 0;
+}
+int codegen_is_o1_mode(void) {
+    return g_codegen_o1_mode;
+}
+void codegen_set_auto_inc_dec(int mode) {
+    g_auto_inc_dec_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int codegen_auto_inc_dec_enabled(void) {
+    if (g_auto_inc_dec_override >= 0) return g_auto_inc_dec_override;
+    return g_codegen_o1_mode;
+}
+static int g_opt_shrink_wrap_override = -1;
+static int g_sw_prolog_lbl = -1;
+void opt_set_shrink_wrap(int mode) {
+    g_opt_shrink_wrap_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_shrink_wrap_enabled(void) {
+    if (!g_codegen_o1_mode) return 0;
+    if (g_opt_shrink_wrap_override >= 0) return g_opt_shrink_wrap_override;
+    return 1;
+}
+static int g_opt_shrink_wrap_separate_override = -1;
+void opt_set_shrink_wrap_separate(int mode) {
+    g_opt_shrink_wrap_separate_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_shrink_wrap_separate_enabled(void) {
+    if (!opt_shrink_wrap_enabled()) return 0;
+    if (g_opt_shrink_wrap_separate_override >= 0)
+        return g_opt_shrink_wrap_separate_override;
+    return 1;
+}
+static int g_opt_compare_elim_override = -1;
+static int g_opt_cprop_registers_override = -1;
+static int g_opt_omit_frame_pointer_override = -1;
+void opt_set_compare_elim(int mode) {
+    g_opt_compare_elim_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_compare_elim_enabled(void) {
+    if (g_opt_compare_elim_override >= 0) return g_opt_compare_elim_override;
+    return g_codegen_o1_mode;
+}
+void opt_set_cprop_registers(int mode) {
+    g_opt_cprop_registers_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_cprop_registers_enabled(void) {
+    if (g_opt_cprop_registers_override >= 0) return g_opt_cprop_registers_override;
+    return g_codegen_o1_mode;
+}
+void opt_set_omit_frame_pointer(int mode) {
+    g_opt_omit_frame_pointer_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_omit_frame_pointer_enabled(void) {
+    if (g_opt_omit_frame_pointer_override >= 0) return g_opt_omit_frame_pointer_override;
+    return g_codegen_o1_mode;
+}
+static int g_opt_combine_stack_adjustments_override = -1;
+static int g_opt_dse_override = -1;
+static int g_opt_if_conversion2_override = -1;
+void opt_set_combine_stack_adjustments(int mode) {
+    g_opt_combine_stack_adjustments_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_combine_stack_adjustments_enabled(void) {
+    if (g_opt_combine_stack_adjustments_override >= 0)
+        return g_opt_combine_stack_adjustments_override;
+    return g_codegen_o1_mode;
+}
+void opt_set_dse(int mode) {
+    g_opt_dse_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_dse_enabled(void) {
+    if (g_opt_dse_override >= 0) return g_opt_dse_override;
+    return g_codegen_o1_mode;
+}
+void opt_set_if_conversion2(int mode) {
+    g_opt_if_conversion2_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_if_conversion2_enabled(void) {
+    if (g_opt_if_conversion2_override >= 0) return g_opt_if_conversion2_override;
+    return g_codegen_o1_mode;
+}
+static int g_opt_fold_mem_offsets_override = -1;
+void opt_set_fold_mem_offsets(int mode) {
+    g_opt_fold_mem_offsets_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_fold_mem_offsets_enabled(void) {
+    if (g_opt_fold_mem_offsets_override >= 0)
+        return g_opt_fold_mem_offsets_override;
+    return g_codegen_o1_mode;
+}
+static int g_opt_defer_pop_override = -1;
+static int g_opt_schedule_fusion_override = -1;
+void opt_set_defer_pop(int mode) {
+    g_opt_defer_pop_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_defer_pop_enabled(void) {
+    if (g_opt_defer_pop_override >= 0) return g_opt_defer_pop_override;
+    return g_codegen_o1_mode;
+}
+void opt_set_schedule_fusion(int mode) {
+    g_opt_schedule_fusion_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+int opt_schedule_fusion_enabled(void) {
+    if (g_opt_schedule_fusion_override >= 0) return g_opt_schedule_fusion_override;
+    return g_codegen_o1_mode;
 }
 static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra);
 static void emit_rex_wrb(Buffer *b, int w, int r_reg, int rm_reg) {
@@ -1397,61 +2176,140 @@ static void emit_rex_wrb(Buffer *b, int w, int r_reg, int rm_reg) {
 static void emit_rex_w(Buffer *b) { emit_byte(b, 0x48); }
 static void emit_mov_rr(Buffer *b, int dst, int src) {
     if (dst == src) return;
+    rcp_ensure_buf(b);
+    if (g_codegen_o1_mode && rcp_is_eq64(b, dst, src)) {
+        last_mov_dst = -1;
+        return;
+    }
+    if (g_codegen_o1_mode)
+        src = rcp_oldest_gp(b, src, 8, 0, 0);
+    if (dst == src) {
+        last_mov_dst = -1;
+        return;
+    }
     if (last_mov_dst == dst && last_mov_src == src) return;
+    if (trunc_fwd_reg == dst) trunc_fwd_v = -1;
+    last_mov_at = b->len;
     last_mov_hold = 1;
+    int sf = spill_fwd_begin_dst(dst);
+    int xp_ok = (dst != REG_RSP && src != REG_RSP);
+    if (xp_ok) g_x64_post.hold++;
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x89);
     emit_modrm(b, 3, src, dst);
+    if (xp_ok) {
+        g_x64_post.hold--;
+        x64_post_note_reg_def(b, last_mov_at, b->len, dst, 0);
+    }
+    spill_fwd_end_dst(sf, dst);
+    for (int i = 0; i < spill_fwd_n; i++) {
+        if (spill_fwd[i].reg == src)
+            spill_fwd[i].reg = dst;
+    }
+    if (g_codegen_o1_mode)
+        rcp_note_copy64(b, dst, src);
     last_mov_hold = 0;
     last_mov_dst = dst;
     last_mov_src = src;
 }
+static int peep_narrow_store_src(Buffer *b, int src, int width) {
+    if ((width != 1 && width != 2) || last_mov_dst < 0 || src != last_mov_dst
+        || last_mov_src < 0 || last_mov_src == src)
+        return src;
+    if (last_mov_at <= b->len) {
+        b->len = last_mov_at;
+        x64_post_rewind(b->len);
+    }
+    spill_fwd_hold = 0;
+    spill_fwd_n = 0;
+    rcp_force_clear();
+    src = last_mov_src;
+    last_mov_dst = -1;
+    last_mov_src = -1;
+    return src;
+}
 static void emit_add_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 8, 0, 0);
+    size_t st = b->len;
+    int sf = spill_fwd_begin_dst(dst);
+    int xp_ok = (dst != REG_RSP && src != REG_RSP);
+    if (xp_ok) g_x64_post.hold++;
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x01);
     emit_modrm(b, 3, src, dst);
+    if (xp_ok) {
+        g_x64_post.hold--;
+        x64_post_note_reg_def(b, st, b->len, dst, 0);
+    }
+    spill_fwd_end_dst(sf, dst);
 }
 static void emit_sub_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 8, 0, 0);
+    size_t st = b->len;
+    int sf = spill_fwd_begin_dst(dst);
+    int xp_ok = (dst != REG_RSP && src != REG_RSP);
+    if (xp_ok) g_x64_post.hold++;
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x29);
     emit_modrm(b, 3, src, dst);
+    if (xp_ok) {
+        g_x64_post.hold--;
+        x64_post_note_reg_def(b, st, b->len, dst, 0);
+    }
+    spill_fwd_end_dst(sf, dst);
 }
 static void emit_imul_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 8, 0, 0);
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, dst, src);
     emit_byte(b, 0x0F);
     emit_byte(b, 0xAF);
     emit_modrm(b, 3, dst, src);
+    spill_fwd_end_dst(sf, dst);
 }
 static void emit_mov_imm(Buffer *b, int dst_reg, int32_t imm) {
+    int sf = spill_fwd_begin_dst(dst_reg);
     emit_rex_wrb(b, 1, 0, dst_reg);
     emit_byte(b, 0xC7);
     emit_modrm(b, 3, 0, dst_reg);
     emit_int32(b, imm);
+    spill_fwd_end_dst(sf, dst_reg);
 }
 static void emit_mov_imm64(Buffer *b, int dst_reg, int64_t imm) {
     if (imm == (int64_t)(int32_t)imm) {
         emit_mov_imm(b, dst_reg, (int32_t)imm);
         return;
     }
+    int sf = spill_fwd_begin_dst(dst_reg);
     emit_rex_wrb(b, 1, 0, dst_reg);
     emit_byte(b, (uint8_t)(0xB8 + (dst_reg & 7)));
     for (int i = 0; i < 8; i++)
         emit_byte(b, (uint8_t)(imm >> (i * 8)));
+    spill_fwd_end_dst(sf, dst_reg);
 }
 static void emit_and_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 8, 0, 0);
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x21);
     emit_modrm(b, 3, src, dst);
+    spill_fwd_end_dst(sf, dst);
 }
 static void emit_or_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 8, 0, 0);
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x09);
     emit_modrm(b, 3, src, dst);
+    spill_fwd_end_dst(sf, dst);
 }
 static void emit_bitxor_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 8, 0, 0);
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, src, dst);
     emit_byte(b, 0x31);
     emit_modrm(b, 3, src, dst);
+    spill_fwd_end_dst(sf, dst);
 }
 static void emit_rex_if(Buffer *b, int w, int r_reg, int index, int rm_reg) {
     int R = (r_reg >> 3) & 1;
@@ -1461,12 +2319,31 @@ static void emit_rex_if(Buffer *b, int w, int r_reg, int index, int rm_reg) {
         emit_byte(b, (uint8_t)(0x40 | (w << 3) | (R << 2) | (X << 1) | B));
 }
 static int alu_w64(int width) { return width >= 8 ? 1 : 0; }
+static void emit_movl_rr(Buffer *b, int dst, int src) {
+    if (dst == src) return;
+    rcp_ensure_buf(b);
+    if (g_codegen_o1_mode && rcp_is_zext32(b, dst) && rcp_is_eq32(b, dst, src)) {
+        last_mov_dst = -1;
+        return;
+    }
+    if (g_codegen_o1_mode)
+        src = rcp_oldest_gp(b, src, 4, 0, 0);
+    int sf = spill_fwd_begin_dst(dst);
+    emit_rex_if(b, 0, src, 0, dst);
+    emit_byte(b, 0x89);
+    emit_modrm(b, 3, src, dst);
+    spill_fwd_end_dst(sf, dst);
+    if (g_codegen_o1_mode)
+        rcp_note_copy32(b, dst, src, 0);
+}
 static void emit_rol_rcx(Buffer *b, int dst, int width) {
+    int sf = spill_fwd_begin_dst(dst);
     if (width == 1) {
         uint8_t rex = 0x40 | ((dst & 8) >> 3);
         emit_byte(b, rex);
         emit_byte(b, 0xD2);
         emit_modrm(b, 3, 0, dst);
+        spill_fwd_end_dst(sf, dst);
         return;
     }
     if (width == 2) emit_byte(b, 0x66);
@@ -1474,14 +2351,34 @@ static void emit_rol_rcx(Buffer *b, int dst, int width) {
     emit_rex_if(b, w64, 0, 0, dst);
     emit_byte(b, 0xD3);
     emit_modrm(b, 3, 0, dst);
+    spill_fwd_end_dst(sf, dst);
 }
 static void emit_arith_rr_w(Buffer *b, uint8_t op, int dst, int src, int width) {
-    emit_rex_if(b, alu_w64(width), src, 0, dst);
+    int w64 = alu_w64(width);
+    src = rcp_oldest_gp(b, src, w64 ? 8 : 4, 0, 0);
+    int sf = spill_fwd_begin_dst(dst);
+    emit_rex_if(b, w64, src, 0, dst);
     emit_byte(b, op);
     emit_modrm(b, 3, src, dst);
+    spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_arith_imm_w(Buffer *b, int ext, int dst, int32_t imm, int width) {
-    emit_rex_if(b, alu_w64(width), 0, 0, dst);
+    int sf = spill_fwd_begin_dst(dst);
+    if ((ext == 6 || ext == 1) && width >= 4
+        && (uint32_t)imm <= 0xffu) {
+        if (dst >= 8)
+            emit_rex_if(b, 0, 0, 0, dst);
+        else if (dst >= 4)
+            emit_byte(b, 0x40);
+        emit_byte(b, 0x80);
+        emit_modrm(b, 3, ext, dst);
+        emit_byte(b, (uint8_t)imm);
+        spill_fwd_end_dst(sf, dst);
+        return;
+    }
+    int w64 = alu_w64(width);
+    emit_rex_if(b, w64, 0, 0, dst);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
         emit_modrm(b, 3, ext, dst);
@@ -1491,15 +2388,25 @@ static void emit_arith_imm_w(Buffer *b, int ext, int dst, int32_t imm, int width
         emit_modrm(b, 3, ext, dst);
         emit_int32(b, imm);
     }
+    spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_imul_rr_w(Buffer *b, int dst, int src, int width) {
-    emit_rex_if(b, alu_w64(width), dst, 0, src);
+    int w64 = alu_w64(width);
+    src = rcp_oldest_gp(b, src, w64 ? 8 : 4, 0, 0);
+    int sf = spill_fwd_begin_dst(dst);
+    emit_rex_if(b, w64, dst, 0, src);
     emit_byte(b, 0x0F);
     emit_byte(b, 0xAF);
     emit_modrm(b, 3, dst, src);
+    spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_imul_rri_w(Buffer *b, int dst, int src, int32_t imm, int width) {
-    emit_rex_if(b, alu_w64(width), dst, 0, src);
+    int w64 = alu_w64(width);
+    src = rcp_oldest_gp(b, src, w64 ? 8 : 4, 0, 0);
+    int sf = spill_fwd_begin_dst(dst);
+    emit_rex_if(b, w64, dst, 0, src);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x6B);
         emit_modrm(b, 3, dst, src);
@@ -1509,23 +2416,35 @@ static void emit_imul_rri_w(Buffer *b, int dst, int src, int32_t imm, int width)
         emit_modrm(b, 3, dst, src);
         emit_int32(b, imm);
     }
+    spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_imul_imm_w(Buffer *b, int dst, int32_t imm, int width) {
     emit_imul_rri_w(b, dst, dst, imm, width);
 }
 static void emit_unary_f7_w(Buffer *b, int ext, int dst, int width) {
-    emit_rex_if(b, alu_w64(width), 0, 0, dst);
+    int w64 = alu_w64(width);
+    int sf = spill_fwd_begin_dst(dst);
+    emit_rex_if(b, w64, 0, 0, dst);
     emit_byte(b, 0xF7);
     emit_modrm(b, 3, ext, dst);
+    spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_shift_cl_w(Buffer *b, int ext, int dst, int width) {
-    emit_rex_if(b, alu_w64(width), 0, 0, dst);
+    int w64 = alu_w64(width);
+    int sf = spill_fwd_begin_dst(dst);
+    emit_rex_if(b, w64, 0, 0, dst);
     emit_byte(b, 0xD3);
     emit_modrm(b, 3, ext, dst);
+    spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_shift_imm_w(Buffer *b, int ext, int dst, int imm, int width) {
-    emit_rex_if(b, alu_w64(width), 0, 0, dst);
-    int mask = alu_w64(width) ? 63 : 31;
+    int w64 = alu_w64(width);
+    int sf = spill_fwd_begin_dst(dst);
+    emit_rex_if(b, w64, 0, 0, dst);
+    int mask = w64 ? 63 : 31;
     imm &= mask;
     if (imm == 1) {
         emit_byte(b, 0xD1);
@@ -1535,24 +2454,61 @@ static void emit_shift_imm_w(Buffer *b, int ext, int dst, int imm, int width) {
         emit_modrm(b, 3, ext, dst);
         emit_byte(b, (uint8_t)imm);
     }
+    spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_cmp_rr_w(Buffer *b, int dst, int src, int width) {
-    emit_rex_if(b, alu_w64(width), src, 0, dst);
+    int w64 = alu_w64(width);
+    dst = rcp_oldest_gp(b, dst, w64 ? 8 : 4, 0, 0);
+    src = rcp_oldest_gp(b, src, w64 ? 8 : 4, 0, 0);
+    int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
+    emit_rex_if(b, w64, src, 0, dst);
     emit_byte(b, 0x39);
     emit_modrm(b, 3, src, dst);
+    x64_post_note_flags_set(b, st, b->len,
+                            (1u << (unsigned)(dst & 15)) | (1u << (unsigned)(src & 15)),
+                            0);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_cmp_r_disp(Buffer *b, int reg, int base, int off, int width) {
-    emit_rex_if(b, alu_w64(width), reg, 0, base);
+    int w64 = alu_w64(width);
+    reg = rcp_oldest_gp(b, reg, w64 ? 8 : 4, 0, 0);
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
+    frame_base_off(&base, &off);
+    int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
+    emit_rex_if(b, w64, reg, 0, base);
     emit_byte(b, 0x3B);
     emit_modrm_disp(b, reg, base, off);
+    x64_post_note_flags_set(b, st, b->len,
+                            (1u << (unsigned)(reg & 15)) | (1u << (unsigned)(base & 15)),
+                            1);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_cmp_disp_r(Buffer *b, int base, int off, int reg, int width) {
-    emit_rex_if(b, alu_w64(width), reg, 0, base);
+    int w64 = alu_w64(width);
+    reg = rcp_oldest_gp(b, reg, w64 ? 8 : 4, 0, 0);
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
+    frame_base_off(&base, &off);
+    int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
+    emit_rex_if(b, w64, reg, 0, base);
     emit_byte(b, 0x39);
     emit_modrm_disp(b, reg, base, off);
+    x64_post_note_flags_set(b, st, b->len,
+                            (1u << (unsigned)(reg & 15)) | (1u << (unsigned)(base & 15)),
+                            1);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_cmp_imm_w(Buffer *b, int dst, int32_t imm, int width) {
-    emit_rex_if(b, alu_w64(width), 0, 0, dst);
+    int w64 = alu_w64(width);
+    dst = rcp_oldest_gp(b, dst, w64 ? 8 : 4, 0, 0);
+    int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
+    emit_rex_if(b, w64, 0, 0, dst);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
         emit_modrm(b, 3, 7, dst);
@@ -1562,46 +2518,96 @@ static void emit_cmp_imm_w(Buffer *b, int dst, int32_t imm, int width) {
         emit_modrm(b, 3, 7, dst);
         emit_int32(b, imm);
     }
+    x64_post_note_flags_set(b, st, b->len, 1u << (unsigned)(dst & 15), 0);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_test_r_w(Buffer *b, int r, int width) {
-    emit_rex_if(b, alu_w64(width), r, 0, r);
+    int w64 = alu_w64(width);
+    r = rcp_oldest_gp(b, r, w64 ? 8 : 4, 0, 0);
+    int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
+    emit_rex_if(b, w64, r, 0, r);
     emit_byte(b, 0x85);
     emit_modrm(b, 3, r, r);
+    x64_post_note_flags_set(b, st, b->len, 1u << (unsigned)(r & 15), 0);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_test_imm_w(Buffer *b, int r, int32_t imm, int width) {
-    emit_rex_if(b, alu_w64(width), 0, 0, r);
+    int sfk = spill_fwd_begin_keep();
+    if (width >= 4 && imm >= 0 && imm <= 0xff) {
+        r = rcp_oldest_gp(b, r, 1, 0, 0);
+        size_t st = b->len;
+        if (r >= 8)
+            emit_rex_if(b, 0, 0, 0, r);
+        else if (r >= 4)
+            emit_byte(b, 0x40);
+        emit_byte(b, 0xF6);
+        emit_modrm(b, 3, 0, r);
+        emit_byte(b, (uint8_t)imm);
+        x64_post_note_flags_set(b, st, b->len, 1u << (unsigned)(r & 15), 0);
+        spill_fwd_end_keep(sfk);
+        return;
+    }
+    int w64 = alu_w64(width);
+    r = rcp_oldest_gp(b, r, w64 ? 8 : 4, 0, 0);
+    size_t st = b->len;
+    emit_rex_if(b, w64, 0, 0, r);
     emit_byte(b, 0xF7);
     emit_modrm(b, 3, 0, r);
     emit_int32(b, imm);
+    x64_post_note_flags_set(b, st, b->len, 1u << (unsigned)(r & 15), 0);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_cmov_rr_w(Buffer *b, uint8_t cc, int dst, int src, int width) {
-    emit_rex_if(b, alu_w64(width), dst, 0, src);
+    int w64 = alu_w64(width);
+    src = rcp_oldest_gp(b, src, w64 ? 8 : 4, 0, 0);
+    int sf = spill_fwd_begin_dst(dst);
+    emit_rex_if(b, w64, dst, 0, src);
     emit_byte(b, 0x0F);
     emit_byte(b, (uint8_t)(0x40 | (cc & 0x0F)));
     emit_modrm(b, 3, dst, src);
+    spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
 }
 static void emit_mov_imm32(Buffer *b, int dst, int32_t imm) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, 0, 0, 0, dst);
     emit_byte(b, (uint8_t)(0xB8 + (dst & 7)));
     emit_int32(b, imm);
+    spill_fwd_end_dst(sf, dst);
+    rcp_mark_zext32(b, dst);
 }
-static void emit_cqto(Buffer *b) { emit_rex_w(b); emit_byte(b, 0x99); }
+static void emit_cqto(Buffer *b) {
+    int sf = spill_fwd_begin_dst(REG_RDX);
+    emit_rex_w(b); emit_byte(b, 0x99);
+    spill_fwd_end_dst(sf, REG_RDX);
+}
 static void emit_idiv_rcx(Buffer *b) {
+    int sf = spill_fwd_begin_dst(REG_RAX);
     emit_rex_w(b);
     emit_byte(b, 0xF7);
     emit_byte(b, 0xF9);
+    spill_fwd_end_dst(sf, REG_RAX);
+    spill_fwd_clobber(REG_RDX);
 }
 static void emit_cmp_imm32(Buffer *b, int reg, int32_t imm) {
+    reg = rcp_oldest_gp(b, reg, 8, 0, 0);
+    int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
     emit_rex_wrb(b, 1, 0, reg);
     emit_byte(b, 0x81);
     emit_modrm(b, 3, 7, reg);
     emit_int32(b, imm);
+    x64_post_note_flags_set(b, st, b->len, 1u << (unsigned)(reg & 15), 0);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_add_imm32(Buffer *b, int reg, int32_t imm) {
+    int sf = spill_fwd_begin_dst(reg);
     emit_rex_wrb(b, 1, 0, reg);
     emit_byte(b, 0x81);
     emit_modrm(b, 3, 0, reg);
     emit_int32(b, imm);
+    spill_fwd_end_dst(sf, reg);
 }
 static void emit_mov_fs0_reg(Buffer *b, int dst) {
     emit_byte(b, 0x64);
@@ -1719,32 +2725,145 @@ static size_t emit_add_rip(Buffer *b, int dst) {
     emit_int32(b, 0);
     return patch;
 }
+struct RelLocal {
+    size_t patch_off;
+    size_t target_off;
+};typedef struct RelLocal RelLocal;
+static RelLocal *g_rel_locals;
+static size_t g_n_rel_locals;
+static size_t g_cap_rel_locals;
+static int g_track_rel_locals;
+static void rel_locals_clear(void) {
+    runtime.free(g_rel_locals);
+    g_rel_locals = ((void*)0);
+    g_n_rel_locals = g_cap_rel_locals = 0;
+}
+static void rel_local_note(size_t patch_off, size_t target_off) {
+    if (!g_track_rel_locals) return;
+    if (g_n_rel_locals >= g_cap_rel_locals) {
+        g_cap_rel_locals = g_cap_rel_locals ? g_cap_rel_locals * 2 : 16;
+        g_rel_locals = xrealloc(g_rel_locals,
+                                g_cap_rel_locals * sizeof(RelLocal));
+    }
+    g_rel_locals[g_n_rel_locals].patch_off = patch_off;
+    g_rel_locals[g_n_rel_locals].target_off = target_off;
+    g_n_rel_locals++;
+}
 static void patch_rel32(Buffer *b, size_t patch_off, size_t target_off) {
     int32_t rel = (int32_t)((int64_t)target_off - (int64_t)(patch_off + 4));
     runtime.memcpy(b->data + patch_off, &rel, 4);
+    rel_local_note(patch_off, target_off);
 }
 static void emit_test_rr(Buffer *b, int r) {
+    r = rcp_oldest_gp(b, r, 8, 0, 0);
+    int sfk = spill_fwd_begin_keep();
+    size_t st = b->len;
     emit_rex_wrb(b, 1, r, r);
     emit_byte(b, 0x85);
     emit_modrm(b, 3, r, r);
+    x64_post_note_flags_set(b, st, b->len, 1u << (unsigned)(r & 15), 0);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_setcc_r(Buffer *b, uint8_t cc_opcode, int r) {
+    int sf = spill_fwd_begin_dst(r);
     uint8_t rex = 0x40 | ((r & 8) >> 3);
     emit_byte(b, rex);
     emit_byte(b, 0x0F);
     emit_byte(b, cc_opcode);
     emit_modrm(b, 3, 0, r & 7);
+    spill_fwd_end_dst(sf, r);
+}
+struct CcState {
+    IRValue val;
+    IRValue alias;
+    int width;
+    int zf_sf;
+    int of_zero;
+};typedef struct CcState CcState;
+static CcState *g_emit_cc;
+static void cc_kill(CcState *cc) {
+    if (!cc) return;
+    cc->val = -1;
+    cc->alias = -1;
+    cc->width = 0;
+    cc->zf_sf = 0;
+    cc->of_zero = 0;
+}
+static void cc_set_alu(CcState *cc, IRValue v, int width, int of_zero) {
+    if (!cc || v < 0) return;
+    cc->val = v;
+    cc->alias = -1;
+    cc->width = width > 0 ? width : 8;
+    cc->zf_sf = 1;
+    cc->of_zero = of_zero ? 1 : 0;
+}
+static int cc_matches_val(const CcState *cc, IRValue v) {
+    return cc && cc->zf_sf && v >= 0
+           && (v == cc->val || (cc->alias >= 0 && v == cc->alias));
+}
+static uint8_t cc_jcc_vs0(const CcState *cc, IRValue v, int width,
+                          int cmp_op, int is_unsigned, int invert) {
+    if (!cc_matches_val(cc, v)) return 0;
+    int w = width > 0 ? width : 8;
+    if (cc->width != w) return 0;
+    uint8_t op = 0;
+    if (cmp_op < 0) {
+        op = 0x85;
+    } else if (cmp_op == IR_EQ) {
+        op = 0x84;
+    } else if (cmp_op == IR_NE) {
+        op = 0x85;
+    } else if (is_unsigned) {
+        return 0;
+    } else if (cmp_op == IR_LT) {
+        op = 0x88;
+    } else if (cmp_op == IR_GE) {
+        op = 0x89;
+    } else if (cmp_op == IR_LE) {
+        if (!cc->of_zero) return 0;
+        op = 0x8E;
+    } else if (cmp_op == IR_GT) {
+        if (!cc->of_zero) return 0;
+        op = 0x8F;
+    } else {
+        return 0;
+    }
+    if (invert) op ^= 1;
+    return op;
 }
 static void emit_xor_rr(Buffer *b, int r) {
+    int sf = spill_fwd_begin_dst(r);
     emit_rex_wrb(b, 1, r, r);
     emit_byte(b, 0x31);
     emit_modrm(b, 3, r, r);
+    spill_fwd_end_dst(sf, r);
+    rcp_mark_zext32(b, r);
+    if (g_emit_cc) cc_kill(g_emit_cc);
+}
+static void emit_xor8_rr(Buffer *b, int dst, int src) {
+    int sf = spill_fwd_begin_dst(dst);
+    uint8_t rex = 0x40 | ((src & 8) ? 4 : 0) | ((dst & 8) ? 1 : 0);
+    emit_byte(b, rex);
+    emit_byte(b, 0x30);
+    emit_modrm(b, 3, src & 7, dst & 7);
+    spill_fwd_end_dst(sf, dst);
+    if (g_emit_cc) cc_kill(g_emit_cc);
 }
 static void emit_sse_mov_rr(Buffer *b, int dst, int src) {
+    if (dst == src) return;
+    rcp_ensure_buf(b);
+    if (g_codegen_o1_mode && rcp_is_xmm_eq(b, dst, src)) return;
+    if (g_codegen_o1_mode)
+        src = rcp_oldest_xmm(b, src);
+    if (dst == src) return;
+    int sfk = spill_fwd_begin_keep();
     emit_rex_wrb(b, 0, dst, src);
     emit_byte(b, 0x0F);
     emit_byte(b, 0x28);
     emit_modrm(b, 3, dst & 7, src & 7);
+    spill_fwd_end_keep(sfk);
+    if (g_codegen_o1_mode)
+        rcp_note_xmm_copy(b, dst, src);
 }
 static void emit_vex_0f(Buffer *b, int xmm, int base, int L) {
     int R = (xmm >> 3) & 1;
@@ -1813,61 +2932,80 @@ static void emit_vmovaps_rr(Buffer *b, int dst, int src) {
     emit_modrm(b, 3, dst & 7, src & 7);
 }
 static void emit_sse_load_spill(Buffer *b, int dst, int off) {
-    emit_rex_wrb(b, 0, dst, REG_RBP);
+    int base = REG_RBP;
+    frame_base_off(&base, &off);
+    int sfk = spill_fwd_begin_keep();
+    emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
     emit_byte(b, 0x10);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, dst & 7, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, dst & 7, REG_RBP);
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, dst, base, off);
+    spill_fwd_end_keep(sfk);
+    rcp_clobber_xmm(dst);
 }
 static void emit_sse_store_spill(Buffer *b, int src, int off) {
-    emit_rex_wrb(b, 0, src, REG_RBP);
+    src = rcp_oldest_xmm(b, src);
+    int base = REG_RBP;
+    frame_base_off(&base, &off);
+    int sfk = spill_fwd_begin_keep();
+    emit_rex_wrb(b, 0, src, base);
     emit_byte(b, 0x0F);
     emit_byte(b, 0x11);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, src & 7, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, src & 7, REG_RBP);
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, src, base, off);
+    spill_fwd_end_keep(sfk);
 }
 static void emit_sse_arith(Buffer *b, int op, int dst, int src, int is_float) {
+    src = rcp_oldest_xmm(b, src);
+    int sfk = spill_fwd_begin_keep();
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_wrb(b, 0, dst, src);
     emit_byte(b, 0x0F);
     emit_byte(b, op);
     emit_modrm(b, 3, dst & 7, src & 7);
+    spill_fwd_end_keep(sfk);
+    rcp_clobber_xmm(dst);
 }
 static void emit_sse_arith_disp(Buffer *b, int op, int dst, int base, int off,
                                 int is_float) {
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
+    frame_base_off(&base, &off);
+    int sfk = spill_fwd_begin_keep();
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
     emit_byte(b, op);
     emit_modrm_disp(b, dst, base, off);
+    spill_fwd_end_keep(sfk);
+    rcp_clobber_xmm(dst);
 }
 static void emit_modrm_sib_disp(Buffer *b, int reg_field, int base, int index,
                                 int scale2, int disp);
 static void emit_sse_arith_sib(Buffer *b, int op, int dst, int base, int idx,
                                int scale2, int disp, int is_float) {
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
+    idx = rcp_oldest_gp(b, idx, 8, 0, 1);
+    frame_base_off(&base, &disp);
+    int sfk = spill_fwd_begin_keep();
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_if(b, 0, dst, idx, base);
     emit_byte(b, 0x0F);
     emit_byte(b, op);
     emit_modrm_sib_disp(b, dst, base, idx, scale2, disp);
+    spill_fwd_end_keep(sfk);
+    rcp_clobber_xmm(dst);
 }
 static void emit_sse_arith_via_ptr(Buffer *b, int op, int dst, int ptr,
                                    int is_float) {
+    ptr = rcp_oldest_gp(b, ptr, 8, 1, 0);
+    int sfk = spill_fwd_begin_keep();
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_wrb(b, 0, dst, ptr);
     emit_byte(b, 0x0F);
     emit_byte(b, op);
     emit_modrm_indirect(b, dst, ptr);
+    spill_fwd_end_keep(sfk);
+    rcp_clobber_xmm(dst);
 }
 static size_t emit_arith_rm_abs32(Buffer *b, uint8_t op, int dst,
                                   int index, int scale2, int width) {
@@ -2023,6 +3161,7 @@ static void emit_sse_store_rsp_off(Buffer *b, int dst, int off) {
     }
 }
 static void emit_sse_load_base_off(Buffer *b, int dst, int base, int off) {
+    frame_base_off(&base, &off);
     emit_byte(b, 0xF2);
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
@@ -2068,13 +3207,16 @@ static size_t emit_jmp_rel32(Buffer *b) {
     return patch;
 }
 static size_t emit_jcc_rel32(Buffer *b, uint8_t cc_opcode) {
+    int sfk = spill_fwd_begin_keep();
     emit_byte(b, 0x0F);
     emit_byte(b, cc_opcode);
     size_t patch = b->len;
     emit_int32(b, 0);
+    spill_fwd_end_keep(sfk);
     return patch;
 }
 static int emit_jmp_short_to(Buffer *b, size_t target) {
+    if (g_codegen_o1_mode) return 0;
     size_t after = b->len + 2;
     int64_t rel = (int64_t)target - (int64_t)after;
     if (rel < -128 || rel > 127) return 0;
@@ -2083,6 +3225,7 @@ static int emit_jmp_short_to(Buffer *b, size_t target) {
     return 1;
 }
 static int emit_jcc_short_to(Buffer *b, uint8_t cc_opcode, size_t target) {
+    if (g_codegen_o1_mode) return 0;
     size_t after = b->len + 2;
     int64_t rel = (int64_t)target - (int64_t)after;
     if (rel < -128 || rel > 127) return 0;
@@ -2090,15 +3233,26 @@ static int emit_jcc_short_to(Buffer *b, uint8_t cc_opcode, size_t target) {
     emit_byte(b, (uint8_t)rel);
     return 1;
 }
+static int curr_omit_fp = 0;
+static int curr_prologue_stack = 0;
+static int curr_rsp_delta = 0;
 static void emit_push_r(Buffer *b, int r) {
     if (r >= 8) emit_byte(b, 0x41);
     emit_byte(b, (uint8_t)(0x50 | (r & 7)));
+    curr_rsp_delta += 8;
 }
 static void emit_pop_r(Buffer *b, int r) {
+    int sf = spill_fwd_begin_dst(r);
     if (r >= 8) emit_byte(b, 0x41);
     emit_byte(b, (uint8_t)(0x58 | (r & 7)));
+    spill_fwd_end_dst(sf, r);
+    curr_rsp_delta -= 8;
 }
 static void emit_sub_rsp_imm32(Buffer *b, int32_t imm) {
+    if (imm == 0) return;
+    curr_rsp_delta += imm;
+    size_t st = b->len;
+    g_x64_post.hold++;
     emit_rex_w(b);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -2109,8 +3263,33 @@ static void emit_sub_rsp_imm32(Buffer *b, int32_t imm) {
         emit_byte(b, 0xEC);
         emit_int32(b, imm);
     }
+    g_x64_post.hold--;
+    x64_post_note_sp_adj(b, st, b->len, -imm, 0);
+}
+static void emit_lea_add_rsp_imm32(Buffer *b, int32_t imm) {
+    if (imm == 0) return;
+    curr_rsp_delta -= imm;
+    size_t st = b->len;
+    g_x64_post.hold++;
+    emit_rex_w(b);
+    emit_byte(b, 0x8D);
+    if (imm >= -128 && imm <= 127) {
+        emit_byte(b, 0x64);
+        emit_byte(b, 0x24);
+        emit_byte(b, (uint8_t)imm);
+    } else {
+        emit_byte(b, 0xA4);
+        emit_byte(b, 0x24);
+        emit_int32(b, imm);
+    }
+    g_x64_post.hold--;
+    x64_post_note_sp_adj(b, st, b->len, imm, 1);
 }
 static void emit_add_rsp_imm32(Buffer *b, int32_t imm) {
+    if (imm == 0) return;
+    curr_rsp_delta -= imm;
+    size_t st = b->len;
+    g_x64_post.hold++;
     emit_rex_w(b);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -2121,6 +3300,8 @@ static void emit_add_rsp_imm32(Buffer *b, int32_t imm) {
         emit_byte(b, 0xC4);
         emit_int32(b, imm);
     }
+    g_x64_post.hold--;
+    x64_post_note_sp_adj(b, st, b->len, imm, 0);
 }
 static void emit_xmm_push(Buffer *b, int xmm, int nbytes) {
     int n = nbytes >= 64 ? 64 : nbytes >= 32 ? 32 : nbytes >= 16 ? 16 : 8;
@@ -2139,12 +3320,22 @@ static void emit_xmm_pop(Buffer *b, int xmm, int nbytes) {
     emit_add_rsp_imm32(b, n);
 }
 static size_t emit_call_rel32(Buffer *b) {
+    spill_fwd_hold = 0;
+    spill_fwd_n = 0;
+    rcp_force_clear();
     emit_byte(b, 0xE8);
     size_t patch = b->len;
     emit_int32(b, 0);
     return patch;
 }
 static void emit_indirect_call(Buffer *b, int reg) {
+    {
+        int cand = rcp_oldest_gp(b, reg, 8, 0, 0);
+        if (cand < 8 || reg >= 8) reg = cand;
+    }
+    spill_fwd_hold = 0;
+    spill_fwd_n = 0;
+    rcp_force_clear();
     if (reg >= 8) emit_byte(b, 0x41);
     emit_byte(b, 0xFF);
     emit_modrm(b, 3, 2, reg & 7);
@@ -2206,6 +3397,7 @@ static void emit_load_base_off(Buffer *b, int dst, int base, int off);
 static void emit_x87_fldt_disp(Buffer *b, int base, int off);
 static void emit_x87_fstpt_disp(Buffer *b, int base, int off);
 static int value_is_ld(const IRFunction *fn, int v);
+static int value_is_float_class(const IRFunction *fn, int v);
 static size_t emit_x87_fldt_rip(Buffer *b) {
     emit_byte(b, 0xDB);
     emit_modrm(b, 0, 5, 5);
@@ -2505,16 +3697,20 @@ static void emit_lea_rsp0(Buffer *b, int dst) {
     emit_byte(b, 0x24);
 }
 static void emit_shr_imm8(Buffer *b, int dst, uint8_t imm) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, 0, dst);
     emit_byte(b, 0xC1);
     emit_modrm(b, 3, 5, dst);
     emit_byte(b, imm);
+    spill_fwd_end_dst(sf, dst);
 }
 static void emit_and_imm32(Buffer *b, int dst, int32_t imm) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, 0, dst);
     emit_byte(b, 0x81);
     emit_modrm(b, 3, 4, dst);
     emit_int32(b, imm);
+    spill_fwd_end_dst(sf, dst);
 }
 static void emit_ld_from_gp_int_st0(Buffer *b, int src, int dst, const int *ld_off,
                                    int src_w, int src_u) {
@@ -2548,56 +3744,101 @@ static const int WIN64_ARG_REGS[4] = {
 };
 static int curr_cs_count = 0;
 static const IRFunction *curr_fn = ((void*)0);
+static int *xmm_fwd = ((void*)0);
+static int xmm_fwd_n = 0;
+static EmitModule *curr_out = ((void*)0);
 static int curr_xmm_spill = 16;
 static int spill_offset(int slot) { return -8 * (slot + 1 + curr_cs_count); }
-static void emit_store_spill(Buffer *b, int reg, int off) {
-    spill_fwd_hold = 1;
-    emit_rex_wrb(b, 1, reg, REG_RBP);
-    emit_byte(b, 0x89);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, reg, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, reg, REG_RBP);
-        emit_int32(b, off);
+static int frame_addr_off(int rbp_off) {
+    if (!curr_omit_fp) return rbp_off;
+    int o = rbp_off + 8 * curr_cs_count + curr_prologue_stack
+          + curr_rsp_delta - 8;
+    return o;
+}
+static void frame_base_off(int *base, int *off) {
+    if (curr_omit_fp && *base == REG_RBP) {
+        *off = frame_addr_off(*off);
+        *base = REG_RSP;
     }
-    spill_fwd_hold = 0;
-    spill_fwd_reg = reg;
-    spill_fwd_off = off;
+}
+static int frame_reg_for(int *off) {
+    int base = REG_RBP;
+    frame_base_off(&base, off);
+    return base;
+}
+static void emit_store_spill(Buffer *b, int reg, int off) {
+    reg = rcp_oldest_gp(b, reg, 8, 0, 0);
+    int base = REG_RBP, aoff = off;
+    frame_base_off(&base, &aoff);
+    size_t st = b->len;
+    int pslot = (reg != REG_RSP) ? x64_post_find_priv_slot(off, 8) : -1;
+    int sf = spill_fwd_begin_keep();
+    if (pslot >= 0) g_x64_post.hold++;
+    emit_rex_wrb(b, 1, reg, base);
+    emit_byte(b, 0x89);
+    emit_modrm_disp(b, reg, base, aoff);
+    if (pslot >= 0) {
+        g_x64_post.hold--;
+        x64_post_note_priv_mem(b, st, b->len, 1, pslot, off, 8, reg, 0,
+                               base == REG_RSP);
+    }
+    spill_fwd_end_keep(sf);
+    spill_fwd_note_store(reg, off);
 }
 static void emit_load_spill(Buffer *b, int reg, int off) {
-    if (spill_fwd_reg >= 0 && spill_fwd_off == off) {
-        int src = spill_fwd_reg;
+    int src = spill_fwd_find(off);
+    if (src >= 0) {
         if (reg != src) {
-            spill_fwd_reg = -1;
             emit_mov_rr(b, reg, src);
+            spill_fwd_note_store(reg, off);
         }
         return;
     }
-    emit_rex_wrb(b, 1, reg, REG_RBP);
+    int base = REG_RBP, aoff = off;
+    frame_base_off(&base, &aoff);
+    size_t st = b->len;
+    int pslot = (reg != REG_RSP) ? x64_post_find_priv_slot(off, 8) : -1;
+    int sf = spill_fwd_begin_dst(reg);
+    if (pslot >= 0) g_x64_post.hold++;
+    emit_rex_wrb(b, 1, reg, base);
     emit_byte(b, 0x8B);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, reg, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, reg, REG_RBP);
-        emit_int32(b, off);
+    emit_modrm_disp(b, reg, base, aoff);
+    if (pslot >= 0) {
+        g_x64_post.hold--;
+        x64_post_note_priv_mem(b, st, b->len, 0, pslot, off, 8, reg, 0,
+                               base == REG_RSP);
     }
+    spill_fwd_end_dst(sf, reg);
+    spill_fwd_note_store(reg, off);
+}
+static void emit_cs_save_slot(Buffer *b, int reg, int rbp_off) {
+    int base = REG_RBP, aoff = rbp_off;
+    frame_base_off(&base, &aoff);
+    emit_rex_wrb(b, 1, reg, base);
+    emit_byte(b, 0x89);
+    emit_modrm_disp(b, reg, base, aoff);
+}
+static void emit_cs_restore_slot(Buffer *b, int reg, int rbp_off) {
+    int base = REG_RBP, aoff = rbp_off;
+    frame_base_off(&base, &aoff);
+    emit_rex_wrb(b, 1, reg, base);
+    emit_byte(b, 0x8B);
+    emit_modrm_disp(b, reg, base, aoff);
 }
 static void emit_lea_rbp(Buffer *b, int dst, int off) {
-    emit_rex_wrb(b, 1, dst, REG_RBP);
+    int base = REG_RBP;
+    frame_base_off(&base, &off);
+    int sf = spill_fwd_begin_dst(dst);
+    emit_rex_wrb(b, 1, dst, base);
     emit_byte(b, 0x8D);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, dst, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, dst, REG_RBP);
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, dst, base, off);
+    spill_fwd_end_dst(sf, dst);
 }
 static int emit_lea_reg_disp(Buffer *b, int dst, int base, int32_t disp, int width) {
     if (base == REG_RSP || base == REG_RBP) return 0;
     int w64 = alu_w64(width);
+    base = rcp_oldest_gp(b, base, w64 ? 8 : 4, 1, 0);
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, w64, dst, 0, base);
     emit_byte(b, 0x8D);
     if ((base & 7) == 4) {
@@ -2613,6 +3854,8 @@ static int emit_lea_reg_disp(Buffer *b, int dst, int base, int32_t disp, int wid
             emit_byte(b, 0x24);
             emit_int32(b, disp);
         }
+        spill_fwd_end_dst(sf, dst);
+        if (!w64) rcp_mark_zext32(b, dst);
         return 1;
     }
     if (disp == 0 && (base & 7) != 5) {
@@ -2624,12 +3867,17 @@ static int emit_lea_reg_disp(Buffer *b, int dst, int base, int32_t disp, int wid
         emit_modrm(b, 2, dst, base);
         emit_int32(b, disp);
     }
+    spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
     return 1;
 }
 static int emit_lea_reg_reg(Buffer *b, int dst, int r1, int r2, int width) {
     if (r1 == REG_RSP || r2 == REG_RSP) return 0;
-    if ((r1 & 7) == 5 && (r2 & 7) != 5) { int t = r1; r1 = r2; r2 = t; }
     int w64 = alu_w64(width);
+    r1 = rcp_oldest_gp(b, r1, w64 ? 8 : 4, 1, 0);
+    r2 = rcp_oldest_gp(b, r2, w64 ? 8 : 4, 0, 1);
+    if ((r1 & 7) == 5 && (r2 & 7) != 5) { int t = r1; r1 = r2; r2 = t; }
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, w64, dst, r2, r1);
     emit_byte(b, 0x8D);
     if ((r1 & 7) == 5) {
@@ -2640,27 +3888,42 @@ static int emit_lea_reg_reg(Buffer *b, int dst, int r1, int r2, int width) {
         emit_modrm(b, 0, dst, 4);
         emit_byte(b, (uint8_t)(((r2 & 7) << 3) | (r1 & 7)));
     }
+    spill_fwd_end_dst(sf, dst);
+    if (!w64) rcp_mark_zext32(b, dst);
     return 1;
 }
 static int emit_lea_sib(Buffer *b, int dst, int base, int index, int scale2,
                         int32_t disp, int width) {
     if (index == REG_RSP || scale2 < 0 || scale2 > 3) return 0;
-    if (base == REG_RSP) return 0;
+    if (base >= 0 && base == REG_RSP) return 0;
     int w64 = alu_w64(width);
-    int addr32 = (width == 4);
-    if (addr32)
-        emit_byte(b, 0x67);
+    if (base >= 0 && base != REG_RBP)
+        base = rcp_oldest_gp(b, base, w64 ? 8 : 4, 1, 0);
+    index = rcp_oldest_gp(b, index, w64 ? 8 : 4, 0, 1);
+    int sf = spill_fwd_begin_dst(dst);
+    if (base < 0) {
+        emit_rex_if(b, w64, dst, index, 0);
+        emit_byte(b, 0x8D);
+        emit_modrm(b, 0, dst, 4);
+        emit_byte(b, (uint8_t)(((scale2 & 3) << 6) | ((index & 7) << 3) | 5));
+        emit_int32(b, (int)disp);
+        spill_fwd_end_dst(sf, dst);
+        return 1;
+    }
     emit_rex_if(b, w64, dst, index, base);
     emit_byte(b, 0x8D);
     emit_modrm_sib_disp(b, dst, base, index, scale2, (int)disp);
+    spill_fwd_end_dst(sf, dst);
     return 1;
 }
 static size_t emit_lea_rip(Buffer *b, int dst) {
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, dst, 0 );
     emit_byte(b, 0x8D);
     emit_modrm(b, 0, dst & 7, 5);
     size_t patch = b->len;
     emit_int32(b, 0);
+    spill_fwd_end_dst(sf, dst);
     return patch;
 }
 static size_t emit_load_rip(Buffer *b, int dst) {
@@ -2829,6 +4092,10 @@ static void emit_sse_psrlw8(Buffer *b, int xmm) {
     emit_byte(b, 8);
 }
 static void emit_store_via_ptr(Buffer *b, int ptr, int src, int width) {
+    src = peep_narrow_store_src(b, src, width);
+    ptr = rcp_oldest_gp(b, ptr, 8, 1, 0);
+    src = rcp_oldest_gp(b, src, width, 0, 0);
+    int sfk = spill_fwd_begin_keep();
     switch (width) {
     case 1: {
         uint8_t rex = 0x40 | ((src & 8) >> 1) | ((ptr & 8) >> 3);
@@ -2855,6 +4122,7 @@ static void emit_store_via_ptr(Buffer *b, int ptr, int src, int width) {
         emit_modrm_indirect(b, src, ptr);
         break;
     }
+    spill_fwd_end_keep(sfk);
 }
 static void emit_modrm_disp(Buffer *b, int reg_field, int base, int off) {
     int rm = base & 7;
@@ -2869,6 +4137,16 @@ static void emit_modrm_disp(Buffer *b, int reg_field, int base, int off) {
     else emit_int32(b, off);
 }
 static void emit_load_disp(Buffer *b, int dst, int base, int off, int width, int is_unsigned) {
+    int orig_base = base, orig_off = off;
+    int eff_w = (width == 1 || width == 2 || width == 4) ? width : 8;
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
+    frame_base_off(&base, &off);
+    size_t st = b->len;
+    int pslot = (orig_base == REG_RBP && dst != REG_RSP)
+        ? x64_post_find_priv_slot(orig_off, eff_w) : -1;
+    int sf = spill_fwd_begin_dst(dst);
+    if (pslot >= 0) g_x64_post.hold++;
     switch (width) {
     case 1:
         emit_rex_wrb(b, 1, dst, base);
@@ -2894,8 +4172,28 @@ static void emit_load_disp(Buffer *b, int dst, int base, int off, int width, int
         emit_modrm_disp(b, dst, base, off);
         break;
     }
+    if (pslot >= 0) {
+        g_x64_post.hold--;
+        x64_post_note_priv_mem(b, st, b->len, 0, pslot, orig_off, eff_w, dst, 0,
+                               base == REG_RSP);
+    }
+    spill_fwd_end_dst(sf, dst);
+    if (width == 4 || ((width == 1 || width == 2) && is_unsigned))
+        rcp_mark_zext32(b, dst);
 }
 static void emit_store_disp(Buffer *b, int base, int src, int off, int width) {
+    src = peep_narrow_store_src(b, src, width);
+    int orig_base = base, orig_off = off;
+    int eff_w = (width == 1 || width == 2 || width == 4) ? width : 8;
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
+    src = rcp_oldest_gp(b, src, width, 0, 0);
+    frame_base_off(&base, &off);
+    size_t st = b->len;
+    int pslot = (orig_base == REG_RBP && src != REG_RSP)
+        ? x64_post_find_priv_slot(orig_off, eff_w) : -1;
+    int sfk = spill_fwd_begin_keep();
+    if (pslot >= 0) g_x64_post.hold++;
     switch (width) {
     case 1: {
         uint8_t rex = 0x40 | ((src & 8) >> 1) | ((base & 8) >> 3);
@@ -2922,9 +4220,17 @@ static void emit_store_disp(Buffer *b, int base, int src, int off, int width) {
         emit_modrm_disp(b, src, base, off);
         break;
     }
+    if (pslot >= 0) {
+        g_x64_post.hold--;
+        x64_post_note_priv_mem(b, st, b->len, 1, pslot, orig_off, eff_w, src, 0,
+                               base == REG_RSP);
+    }
+    spill_fwd_end_keep(sfk);
 }
 static void emit_arith_imm32_disp(Buffer *b, int ext, int base, int32_t imm,
                                   int off) {
+    frame_base_off(&base, &off);
+    int sfk = spill_fwd_begin_keep();
     if (base >= 8) emit_byte(b, 0x41);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -2935,14 +4241,17 @@ static void emit_arith_imm32_disp(Buffer *b, int ext, int base, int32_t imm,
         emit_modrm_disp(b, ext, base, off);
         emit_int32(b, imm);
     }
+    spill_fwd_end_keep(sfk);
 }
 static void emit_arith_r32_disp(Buffer *b, int op, int base, int src, int off) {
+    frame_base_off(&base, &off);
     if (src >= 8 || base >= 8) emit_rex_wrb(b, 0, src, base);
     emit_byte(b, (uint8_t)op);
     emit_modrm_disp(b, src, base, off);
 }
 static void emit_arith_rm_disp(Buffer *b, uint8_t op, int dst, int base,
                                int off, int width) {
+    frame_base_off(&base, &off);
     emit_rex_if(b, alu_w64(width), dst, 0, base);
     emit_byte(b, (uint8_t)(op + 2));
     emit_modrm_disp(b, dst, base, off);
@@ -2953,20 +4262,149 @@ static void emit_arith_rm_via_ptr(Buffer *b, uint8_t op, int dst, int ptr,
     emit_byte(b, (uint8_t)(op + 2));
     emit_modrm_indirect(b, dst, ptr);
 }
+static size_t emit_arith_rm_rip(Buffer *b, uint8_t op, int dst, int width) {
+    emit_rex_if(b, alu_w64(width), dst, 0, 0);
+    emit_byte(b, (uint8_t)(op + 2));
+    emit_modrm(b, 0, dst & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
 static void emit_arith_r_via_ptr(Buffer *b, uint8_t op, int ptr, int src,
                                  int width) {
     emit_rex_if(b, alu_w64(width), src, 0, ptr);
     emit_byte(b, op);
     emit_modrm_indirect(b, src, ptr);
 }
+static void emit_lock_prefix(Buffer *b) {
+    emit_byte(b, 0xF0);
+}
+static void emit_lock_arith_r_via_ptr(Buffer *b, uint8_t op, int ptr, int src,
+                                      int width) {
+    emit_lock_prefix(b);
+    if (width == 1) {
+        int need_rex = (src >= 4 && src <= 7) || src >= 8 || ptr >= 8;
+        if (need_rex) emit_rex_wrb(b, 0, src, ptr);
+        emit_byte(b, (uint8_t)(op & ~1));
+        emit_modrm_indirect(b, src, ptr);
+        return;
+    }
+    if (width == 2) emit_byte(b, 0x66);
+    emit_rex_if(b, alu_w64(width), src, 0, ptr);
+    emit_byte(b, op);
+    emit_modrm_indirect(b, src, ptr);
+}
+static void emit_lock_xadd_via_ptr(Buffer *b, int reg, int ptr, int width) {
+    emit_lock_prefix(b);
+    if (width == 1) {
+        int need_rex = (reg >= 4 && reg <= 7) || reg >= 8 || ptr >= 8;
+        if (need_rex) emit_rex_wrb(b, 0, reg, ptr);
+        emit_byte(b, 0x0F);
+        emit_byte(b, 0xC0);
+        emit_modrm_indirect(b, reg, ptr);
+        return;
+    }
+    if (width == 2) emit_byte(b, 0x66);
+    emit_rex_if(b, alu_w64(width), reg, 0, ptr);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0xC1);
+    emit_modrm_indirect(b, reg, ptr);
+}
+static void emit_lock_cmpxchg_via_ptr(Buffer *b, int reg, int ptr, int width) {
+    emit_lock_prefix(b);
+    if (width == 1) {
+        int need_rex = (reg >= 4 && reg <= 7) || reg >= 8 || ptr >= 8;
+        if (need_rex) emit_rex_wrb(b, 0, reg, ptr);
+        emit_byte(b, 0x0F);
+        emit_byte(b, 0xB0);
+        emit_modrm_indirect(b, reg, ptr);
+        return;
+    }
+    if (width == 2) emit_byte(b, 0x66);
+    emit_rex_if(b, alu_w64(width), reg, 0, ptr);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0xB1);
+    emit_modrm_indirect(b, reg, ptr);
+}
+static void emit_lock_or0_rsp(Buffer *b) {
+    emit_lock_prefix(b);
+    emit_byte(b, 0x48);
+    emit_byte(b, 0x83);
+    emit_byte(b, 0x0C);
+    emit_byte(b, 0x24);
+    emit_byte(b, 0x00);
+}
+static size_t emit_lock_arith_r_rip(Buffer *b, uint8_t op, int src, int width) {
+    emit_lock_prefix(b);
+    if (width == 1) {
+        int need_rex = (src >= 4 && src <= 7) || src >= 8;
+        if (need_rex) emit_rex_wrb(b, 0, src, 0);
+        emit_byte(b, (uint8_t)(op & ~1));
+        emit_modrm(b, 0, src & 7, 5);
+        size_t patch = b->len;
+        emit_int32(b, 0);
+        return patch;
+    }
+    if (width == 2) emit_byte(b, 0x66);
+    emit_rex_if(b, alu_w64(width), src, 0, 0);
+    emit_byte(b, op);
+    emit_modrm(b, 0, src & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
+static size_t emit_lock_xadd_rip(Buffer *b, int reg, int width) {
+    emit_lock_prefix(b);
+    if (width == 1) {
+        int need_rex = (reg >= 4 && reg <= 7) || reg >= 8;
+        if (need_rex) emit_rex_wrb(b, 0, reg, 0);
+        emit_byte(b, 0x0F);
+        emit_byte(b, 0xC0);
+        emit_modrm(b, 0, reg & 7, 5);
+        size_t patch = b->len;
+        emit_int32(b, 0);
+        return patch;
+    }
+    if (width == 2) emit_byte(b, 0x66);
+    emit_rex_if(b, alu_w64(width), reg, 0, 0);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0xC1);
+    emit_modrm(b, 0, reg & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
+static size_t emit_lock_cmpxchg_rip(Buffer *b, int reg, int width) {
+    emit_lock_prefix(b);
+    if (width == 1) {
+        int need_rex = (reg >= 4 && reg <= 7) || reg >= 8;
+        if (need_rex) emit_rex_wrb(b, 0, reg, 0);
+        emit_byte(b, 0x0F);
+        emit_byte(b, 0xB0);
+        emit_modrm(b, 0, reg & 7, 5);
+        size_t patch = b->len;
+        emit_int32(b, 0);
+        return patch;
+    }
+    if (width == 2) emit_byte(b, 0x66);
+    emit_rex_if(b, alu_w64(width), reg, 0, 0);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0xB1);
+    emit_modrm(b, 0, reg & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
 static void emit_arith_imm8_disp(Buffer *b, int ext, int base, int32_t imm,
                                  int off) {
+    frame_base_off(&base, &off);
     if (base >= 8) emit_byte(b, 0x41);
     emit_byte(b, 0x80);
     emit_modrm_disp(b, ext, base, off);
     emit_byte(b, (uint8_t)imm);
 }
 static void emit_arith_r8_disp(Buffer *b, int op, int base, int src, int off) {
+    frame_base_off(&base, &off);
     int need_rex = (src >= 4 && src <= 7) || src >= 8 || base >= 8;
     if (need_rex) emit_rex_wrb(b, 0, src, base);
     else if (base >= 8) emit_byte(b, 0x41);
@@ -3009,6 +4447,63 @@ static size_t emit_arith_r8_abs32(Buffer *b, int op, int src, int index,
         emit_modrm(b, 0, src & 7, 4);
         emit_byte(b, (uint8_t)((sc << 6) | ((idx & 7) << 3) | 5));
     }
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
+static void emit_test_r8_disp(Buffer *b, int base, int src, int off) {
+    frame_base_off(&base, &off);
+    int need_rex = (src >= 4 && src <= 7) || src >= 8 || base >= 8;
+    if (need_rex) emit_rex_wrb(b, 0, src, base);
+    emit_byte(b, 0x84);
+    emit_modrm_disp(b, src, base, off);
+}
+static void emit_test_r8_via_ptr(Buffer *b, int ptr, int src) {
+    int need_rex = (src >= 4 && src <= 7) || src >= 8 || ptr >= 8;
+    if (need_rex) emit_rex_wrb(b, 0, src, ptr);
+    emit_byte(b, 0x84);
+    emit_modrm_indirect(b, src, ptr);
+}
+static void emit_test_r8_sib(Buffer *b, int base, int index, int scale2, int src,
+                             int off) {
+    frame_base_off(&base, &off);
+    int need_rex = (src >= 4 && src <= 7) || src >= 8 || base >= 8 || index >= 8;
+    if (need_rex)
+        emit_byte(b, (uint8_t)(0x40 | ((src & 8) >> 1) | ((index & 8) >> 2)
+                               | ((base & 8) >> 3)));
+    emit_byte(b, 0x84);
+    int mod = (off == 0 && (base & 7) != 5) ? 0 : (off >= -128 && off <= 127) ? 1 : 2;
+    emit_modrm(b, mod, src & 7, 4);
+    emit_byte(b, (uint8_t)(((scale2 & 3) << 6) | ((index & 7) << 3) | (base & 7)));
+    if (mod == 1) emit_byte(b, (uint8_t)off);
+    else if (mod == 2) emit_int32(b, off);
+}
+static size_t emit_test_r8_abs32(Buffer *b, int src, int index, int scale2) {
+    if (index >= 0 && scale2 == 0 && (index & 7) != 4) {
+        int need_rex = (src >= 4 && src <= 7) || src >= 8 || index >= 8;
+        if (need_rex)
+            emit_byte(b, (uint8_t)(0x40 | ((src & 8) >> 1) | ((index & 8) >> 3)));
+        emit_byte(b, 0x84);
+        emit_modrm(b, 2, src & 7, index & 7);
+    } else {
+        int idx = index < 0 ? 4 : index;
+        int sc = index < 0 ? 0 : (scale2 & 3);
+        int need_rex = (src >= 4 && src <= 7) || src >= 8 || idx >= 8;
+        if (need_rex)
+            emit_byte(b, (uint8_t)(0x40 | ((src & 8) >> 1) | ((idx & 8) >> 2)));
+        emit_byte(b, 0x84);
+        emit_modrm(b, 0, src & 7, 4);
+        emit_byte(b, (uint8_t)((sc << 6) | ((idx & 7) << 3) | 5));
+    }
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
+static size_t emit_test_r8_rip(Buffer *b, int src) {
+    int need_rex = (src >= 4 && src <= 7) || src >= 8;
+    if (need_rex) emit_rex_if(b, 0, src, 0, 0);
+    emit_byte(b, 0x84);
+    emit_modrm(b, 0, src & 7, 5);
     size_t patch = b->len;
     emit_int32(b, 0);
     return patch;
@@ -3086,6 +4581,7 @@ static size_t emit_arith_r_abs32(Buffer *b, int op, int src, int index,
 }
 static void emit_arith_imm16_disp(Buffer *b, int ext, int base, int32_t imm,
                                   int off) {
+    frame_base_off(&base, &off);
     int imm8 = (imm >= -128 && imm <= 127);
     emit_byte(b, 0x66);
     if (base >= 8) emit_byte(b, 0x41);
@@ -3099,6 +4595,7 @@ static void emit_arith_imm16_disp(Buffer *b, int ext, int base, int32_t imm,
     }
 }
 static void emit_arith_r16_disp(Buffer *b, int op, int base, int src, int off) {
+    frame_base_off(&base, &off);
     emit_byte(b, 0x66);
     if (src >= 8 || base >= 8) emit_rex_wrb(b, 0, src, base);
     emit_byte(b, (uint8_t)op);
@@ -3130,6 +4627,7 @@ static size_t emit_arith_r16_rip(Buffer *b, int op, int src) {
 }
 static void emit_arith_imm64_disp(Buffer *b, int ext, int base, int32_t imm,
                                   int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 1, 0, base);
     if (imm >= -128 && imm <= 127) {
         emit_byte(b, 0x83);
@@ -3143,6 +4641,7 @@ static void emit_arith_imm64_disp(Buffer *b, int ext, int base, int32_t imm,
 }
 static void emit_arith_imm_disp_w(Buffer *b, int ext, int base, int32_t imm,
                                   int off, int width) {
+    frame_base_off(&base, &off);
     if (width == 1)
         emit_arith_imm8_disp(b, ext, base, imm, off);
     else if (width == 2)
@@ -3153,12 +4652,14 @@ static void emit_arith_imm_disp_w(Buffer *b, int ext, int base, int32_t imm,
         emit_arith_imm32_disp(b, ext, base, imm, off);
 }
 static void emit_arith_r64_disp(Buffer *b, int op, int base, int src, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 1, src, base);
     emit_byte(b, (uint8_t)op);
     emit_modrm_disp(b, src, base, off);
 }
 static void emit_arith_r_disp_w(Buffer *b, int op, int base, int src, int off,
                                 int width) {
+    frame_base_off(&base, &off);
     if (width == 1)
         emit_arith_r8_disp(b, op, base, src, off);
     else if (width == 2)
@@ -3212,6 +4713,7 @@ static size_t emit_arith_r32_rip(Buffer *b, int op, int src) {
 }
 static void emit_store_imm_disp(Buffer *b, int base, int32_t imm, int off,
                                 int width) {
+    frame_base_off(&base, &off);
     switch (width) {
     case 1: {
         if (base >= 8) emit_byte(b, 0x41);
@@ -3243,7 +4745,40 @@ static void emit_store_imm_disp(Buffer *b, int base, int32_t imm, int off,
         break;
     }
 }
+static void emit_store_imm_via_ptr(Buffer *b, int ptr, int32_t imm, int width) {
+    switch (width) {
+    case 1: {
+        if (ptr >= 8) emit_byte(b, 0x41);
+        emit_byte(b, 0xC6);
+        emit_modrm_indirect(b, 0, ptr);
+        emit_byte(b, (uint8_t)imm);
+        break;
+    }
+    case 2:
+        emit_byte(b, 0x66);
+        if (ptr >= 8) emit_byte(b, 0x41);
+        emit_byte(b, 0xC7);
+        emit_modrm_indirect(b, 0, ptr);
+        emit_byte(b, (uint8_t)imm);
+        emit_byte(b, (uint8_t)(imm >> 8));
+        break;
+    case 4:
+        if (ptr >= 8) emit_byte(b, 0x41);
+        emit_byte(b, 0xC7);
+        emit_modrm_indirect(b, 0, ptr);
+        emit_int32(b, imm);
+        break;
+    case 8:
+    default:
+        emit_rex_wrb(b, 1, 0, ptr);
+        emit_byte(b, 0xC7);
+        emit_modrm_indirect(b, 0, ptr);
+        emit_int32(b, imm);
+        break;
+    }
+}
 static void emit_sse_load_disp(Buffer *b, int dst, int base, int off, int is_float) {
+    frame_base_off(&base, &off);
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
@@ -3251,18 +4786,21 @@ static void emit_sse_load_disp(Buffer *b, int dst, int base, int off, int is_flo
     emit_modrm_disp(b, dst, base, off);
 }
 static void emit_movups_load_disp(Buffer *b, int dst, int base, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
     emit_byte(b, 0x10);
     emit_modrm_disp(b, dst, base, off);
 }
 static void emit_movups_store_disp(Buffer *b, int base, int src, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 0, src, base);
     emit_byte(b, 0x0F);
     emit_byte(b, 0x11);
     emit_modrm_disp(b, src, base, off);
 }
 static void emit_sse_store_disp(Buffer *b, int base, int src, int off, int is_float) {
+    frame_base_off(&base, &off);
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_wrb(b, 0, src, base);
     emit_byte(b, 0x0F);
@@ -3270,14 +4808,18 @@ static void emit_sse_store_disp(Buffer *b, int base, int src, int off, int is_fl
     emit_modrm_disp(b, src, base, off);
 }
 static void emit_x87_fldt_disp(Buffer *b, int base, int off) {
+    frame_base_off(&base, &off);
     emit_byte(b, 0xDB);
     emit_modrm_disp(b, 5, base, off);
 }
 static void emit_x87_fstpt_disp(Buffer *b, int base, int off) {
+    frame_base_off(&base, &off);
     emit_byte(b, 0xDB);
     emit_modrm_disp(b, 7, base, off);
 }
 static void emit_load_via_ptr(Buffer *b, int dst, int ptr, int width, int is_unsigned) {
+    ptr = rcp_oldest_gp(b, ptr, 8, 1, 0);
+    int sf = spill_fwd_begin_dst(dst);
     switch (width) {
     case 1:
         emit_rex_wrb(b, 1, dst, ptr);
@@ -3303,6 +4845,9 @@ static void emit_load_via_ptr(Buffer *b, int dst, int ptr, int width, int is_uns
         emit_modrm_indirect(b, dst, ptr);
         break;
     }
+    spill_fwd_end_dst(sf, dst);
+    if (width == 4 || ((width == 1 || width == 2) && is_unsigned))
+        rcp_mark_zext32(b, dst);
 }
 static void emit_modrm_sib_disp(Buffer *b, int reg_field, int base, int index,
                                 int scale2, int off) {
@@ -3318,6 +4863,11 @@ static void emit_modrm_sib_disp(Buffer *b, int reg_field, int base, int index,
 }
 static void emit_load_sib(Buffer *b, int dst, int base, int index, int scale2,
                           int off, int width, int is_unsigned) {
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
+    index = rcp_oldest_gp(b, index, 8, 0, 1);
+    frame_base_off(&base, &off);
+    int sf = spill_fwd_begin_dst(dst);
     switch (width) {
     case 1:
         emit_rex_if(b, 1, dst, index, base);
@@ -3343,9 +4893,19 @@ static void emit_load_sib(Buffer *b, int dst, int base, int index, int scale2,
         emit_modrm_sib_disp(b, dst, base, index, scale2, off);
         break;
     }
+    spill_fwd_end_dst(sf, dst);
+    if (width == 4 || ((width == 1 || width == 2) && is_unsigned))
+        rcp_mark_zext32(b, dst);
 }
 static void emit_store_sib(Buffer *b, int base, int index, int scale2,
                            int off, int src, int width) {
+    src = peep_narrow_store_src(b, src, width);
+    if (base != REG_RBP && base != REG_RSP)
+        base = rcp_oldest_gp(b, base, 8, 1, 0);
+    index = rcp_oldest_gp(b, index, 8, 0, 1);
+    src = rcp_oldest_gp(b, src, width, 0, 0);
+    frame_base_off(&base, &off);
+    int sfk = spill_fwd_begin_keep();
     switch (width) {
     case 1: {
         uint8_t rex = 0x40 | ((src & 8) >> 1) | ((index & 8) >> 2) | ((base & 8) >> 3);
@@ -3372,9 +4932,11 @@ static void emit_store_sib(Buffer *b, int base, int index, int scale2,
         emit_modrm_sib_disp(b, src, base, index, scale2, off);
         break;
     }
+    spill_fwd_end_keep(sfk);
 }
 static void emit_sse_load_sib(Buffer *b, int dst, int base, int index, int scale2,
                               int off, int is_float) {
+    frame_base_off(&base, &off);
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_if(b, 0, dst, index, base);
     emit_byte(b, 0x0F);
@@ -3383,6 +4945,7 @@ static void emit_sse_load_sib(Buffer *b, int dst, int base, int index, int scale
 }
 static void emit_sse_store_sib(Buffer *b, int base, int index, int scale2,
                                int off, int src, int is_float) {
+    frame_base_off(&base, &off);
     emit_byte(b, is_float ? 0xF3 : 0xF2);
     emit_rex_if(b, 0, src, index, base);
     emit_byte(b, 0x0F);
@@ -3432,6 +4995,7 @@ static size_t emit_sse_store_abs32(Buffer *b, int src, int index, int scale2,
     return patch;
 }
 static size_t emit_lea_abs32(Buffer *b, int dst, int index, int scale2) {
+    int sf = spill_fwd_begin_dst(dst);
     if (index >= 0 && scale2 == 0 && (index & 7) != 4) {
         emit_rex_if(b, 1, dst, 0, index);
         emit_byte(b, 0x8D);
@@ -3446,10 +5010,12 @@ static size_t emit_lea_abs32(Buffer *b, int dst, int index, int scale2) {
     }
     size_t patch = b->len;
     emit_int32(b, 0);
+    spill_fwd_end_dst(sf, dst);
     return patch;
 }
 static size_t emit_load_abs32(Buffer *b, int dst, int index, int scale2,
                               int width, int is_unsigned) {
+    int sf = spill_fwd_begin_dst(dst);
     int op_w = (width == 1 || width == 2) ? (is_unsigned ? 0 : 1)
                                           : (width >= 8 ? 1 : 0);
     uint8_t op = 0x8B;
@@ -3481,6 +5047,7 @@ static size_t emit_load_abs32(Buffer *b, int dst, int index, int scale2,
     }
     size_t patch = b->len;
     emit_int32(b, 0);
+    spill_fwd_end_dst(sf, dst);
     return patch;
 }
 static size_t emit_store_imm_abs32(Buffer *b, int32_t imm, int index,
@@ -3527,6 +5094,7 @@ static size_t emit_store_imm_abs32(Buffer *b, int32_t imm, int index,
 }
 static size_t emit_store_abs32(Buffer *b, int src, int index, int scale2,
                                int width) {
+    src = peep_narrow_store_src(b, src, width);
     if (index >= 0 && scale2 == 0 && (index & 7) != 4) {
         switch (width) {
         case 1: {
@@ -3593,49 +5161,70 @@ static size_t emit_store_abs32(Buffer *b, int src, int index, int scale2,
     return patch;
 }
 static void emit_movsxd_disp(Buffer *b, int dst, int base, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 1, dst, base);
     emit_byte(b, 0x63);
     emit_modrm_disp(b, dst, base, off);
 }
 static void emit_movsx_rr(Buffer *b, int dst, int src, int src_w) {
-    if (src_w == 4) {
-        emit_rex_wrb(b, 1, dst, src);
-        emit_byte(b, 0x63);
-        emit_modrm(b, 3, dst, src);
-    } else if (src_w == 2) {
-        emit_rex_wrb(b, 1, dst, src);
-        emit_byte(b, 0x0F);
-        emit_byte(b, 0xBF);
-        emit_modrm(b, 3, dst, src);
-    } else if (src_w == 1) {
-        emit_rex_wrb(b, 1, dst, src);
-        emit_byte(b, 0x0F);
-        emit_byte(b, 0xBE);
-        emit_modrm(b, 3, dst, src);
+    if (src_w == 4 || src_w == 2 || src_w == 1) {
+        src = rcp_oldest_gp(b, src, src_w, 0, 0);
+        int sf = spill_fwd_begin_dst(dst);
+        if (src_w == 4) {
+            emit_rex_wrb(b, 1, dst, src);
+            emit_byte(b, 0x63);
+            emit_modrm(b, 3, dst, src);
+        } else if (src_w == 2) {
+            emit_rex_wrb(b, 1, dst, src);
+            emit_byte(b, 0x0F);
+            emit_byte(b, 0xBF);
+            emit_modrm(b, 3, dst, src);
+        } else {
+            emit_rex_wrb(b, 1, dst, src);
+            emit_byte(b, 0x0F);
+            emit_byte(b, 0xBE);
+            emit_modrm(b, 3, dst, src);
+        }
+        spill_fwd_end_dst(sf, dst);
     } else {
         if (dst != src) emit_mov_rr(b, dst, src);
     }
 }
 static void emit_movzx_rr(Buffer *b, int dst, int src, int src_w) {
     if (src_w == 4) {
+        rcp_ensure_buf(b);
+        if (g_codegen_o1_mode && rcp_is_zext32(b, dst) && rcp_is_eq32(b, dst, src)) {
+            last_mov_dst = -1;
+            return;
+        }
+        if (g_codegen_o1_mode)
+            src = rcp_oldest_gp(b, src, 4, 0, 0);
+        uint16_t saved_eq32 = (g_rcp.active && dst >= 0 && dst < 16)
+                                  ? g_rcp.gp_eq32[dst]
+                                  : (uint16_t)(1u << (dst & 15));
+        int sf = spill_fwd_begin_dst(dst);
         if (dst >= 8 || src >= 8) emit_rex_wrb(b, 0, src, dst);
         emit_byte(b, 0x89);
         emit_modrm(b, 3, src, dst);
-    } else if (src_w == 2) {
+        spill_fwd_end_dst(sf, dst);
+        if (g_codegen_o1_mode)
+            rcp_note_copy32(b, dst, src, saved_eq32);
+    } else if (src_w == 2 || src_w == 1) {
+        src = rcp_oldest_gp(b, src, src_w, 0, 0);
+        int sf = spill_fwd_begin_dst(dst);
         emit_rex_wrb(b, 1, dst, src);
         emit_byte(b, 0x0F);
-        emit_byte(b, 0xB7);
+        emit_byte(b, src_w == 2 ? 0xB7 : 0xB6);
         emit_modrm(b, 3, dst, src);
-    } else if (src_w == 1) {
-        emit_rex_wrb(b, 1, dst, src);
-        emit_byte(b, 0x0F);
-        emit_byte(b, 0xB6);
-        emit_modrm(b, 3, dst, src);
+        spill_fwd_end_dst(sf, dst);
+        rcp_mark_zext32(b, dst);
     } else {
         if (dst != src) emit_mov_rr(b, dst, src);
     }
 }
 static void emit_movzbl_rr(Buffer *b, int dst, int src, int src_w) {
+    src = rcp_oldest_gp(b, src, src_w == 2 ? 2 : 1, 0, 0);
+    int sf = spill_fwd_begin_dst(dst);
     if (src_w == 2) {
         emit_rex_if(b, 0, dst, 0, src);
         emit_byte(b, 0x0F);
@@ -3650,6 +5239,8 @@ static void emit_movzbl_rr(Buffer *b, int dst, int src, int src_w) {
         emit_byte(b, 0xB6);
         emit_modrm(b, 3, dst, src);
     }
+    spill_fwd_end_dst(sf, dst);
+    rcp_mark_zext32(b, dst);
 }
 static void mask_to_width(Buffer *b, int reg, int width, int is_unsigned) {
     if (width >= 8 || width <= 0) return;
@@ -3665,27 +5256,19 @@ static void mask_after_alu(Buffer *b, int reg, int width, int is_unsigned) {
 static int old_slot(int v) { return -(8 * (v + 1)); }
 static void old_load(Buffer *b, int v, int reg) {
     int off = old_slot(v);
-    emit_rex_wrb(b, 1, reg, REG_RBP);
+    int base = REG_RBP;
+    frame_base_off(&base, &off);
+    emit_rex_wrb(b, 1, reg, base);
     emit_byte(b, 0x8B);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, reg, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, reg, REG_RBP);
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, reg, base, off);
 }
 static void old_store(Buffer *b, int v, int reg) {
     int off = old_slot(v);
-    emit_rex_wrb(b, 1, reg, REG_RBP);
+    int base = REG_RBP;
+    frame_base_off(&base, &off);
+    emit_rex_wrb(b, 1, reg, base);
     emit_byte(b, 0x89);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, reg, REG_RBP);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, reg, REG_RBP);
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, reg, base, off);
 }
 static int value_is_float_class(const IRFunction *fn, int v) {
     if (v < 0) return 0;
@@ -3779,21 +5362,74 @@ static void emit_memcpy_to_addr(Buffer *b, int dst_base, int dst_off,
 static void emit_ld_addr(Buffer *b, int reg, int ld_off) {
     emit_lea_rbp(b, reg, ld_off);
 }
+static int g_rax_holder = -1;
+static int *g_param_arrival = ((void*)0);
+static int g_param_arrival_n = 0;
+static int param_arrival_reg(IRValue v) {
+    if (!g_param_arrival || v < 0 || v >= g_param_arrival_n) return -1;
+    return g_param_arrival[v];
+}
 static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
     if (!ra || v < 0 || v >= ra->num_values) {
         old_load(b, v, dst_reg);
         return;
     }
+    if (v == g_rax_holder) {
+        if (dst_reg == REG_RAX) return;
+        emit_mov_rr(b, dst_reg, REG_RAX);
+        return;
+    }
+    if (v == trunc_fwd_v && trunc_fwd_reg >= 0) {
+        if (dst_reg == trunc_fwd_reg) return;
+        emit_mov_rr(b, dst_reg, trunc_fwd_reg);
+        return;
+    }
+    {
+        int arr = param_arrival_reg(v);
+        if (arr >= 0) {
+            if (dst_reg != arr) emit_mov_rr(b, dst_reg, arr);
+            return;
+        }
+    }
     int vr = ra->reg[v];
     if (vr == dst_reg) return;
     if (vr >= 0 && vr < 16) {
         emit_mov_rr(b, dst_reg, vr);
+    } else if (ra->remat && ra->remat[v] == 2 && ra->remat_base
+               && curr_fn && curr_out) {
+        int di = ra->remat_base[v];
+        if (di >= 0 && (size_t)di < curr_fn->insts.len) {
+            const IRInst *d = &curr_fn->insts.data[di];
+            if (d->op == IR_GADDR && d->call_name) {
+                int gsym = emit_module_find_symbol(curr_out, d->call_name);
+                int defined_here = (gsym >= 0
+                                    && curr_out->syms[gsym].shndx != 0);
+                if (defined_here) {
+                    size_t patch = emit_lea_rip(b, dst_reg);
+                    emit_module_add_reloc(curr_out, patch, 2,
+                                          gsym, -4);
+                } else {
+                    if (gsym < 0)
+                        gsym = emit_module_add_undefined(curr_out, d->call_name);
+                    size_t patch = emit_load_rip(b, dst_reg);
+                    emit_module_add_reloc(curr_out, patch, 9,
+                                          gsym, -4);
+                }
+            }
+        }
+    } else if (ra->remat && ra->remat[v] == 1 && ra->remat_base) {
+        int base_v = ra->remat_base[v];
+        int ph = (base_v >= 0 && base_v < ra->num_values) ? ra->reg[base_v] : -1;
+        if (ph >= 0 && ph < 16)
+            emit_lea_reg_disp(b, dst_reg, ph, (int32_t)ra->remat_imm[v], 8);
+    } else if (ra->remat && ra->remat[v] == 3) {
+        emit_load_disp(b, dst_reg, REG_RBP, (int)ra->remat_imm[v], 8, 1);
     } else if (ra->remat && ra->remat[v]) {
         if (ra->remat[v] <= 4)
             emit_mov_imm32(b, dst_reg, (int32_t)ra->remat_imm[v]);
         else
             emit_mov_imm64(b, dst_reg, ra->remat_imm[v]);
-    } else {
+    } else if (ra->spill_slot[v] >= 0) {
         emit_load_spill(b, dst_reg, spill_offset(ra->spill_slot[v]));
     }
 }
@@ -3807,9 +5443,67 @@ static void spill_if_needed(Buffer *b, int v, int src_reg, const RAResult *ra) {
     emit_store_spill(b, src_reg, spill_offset(ra->spill_slot[v]));
 }
 static int gp_home(const RAResult *ra, IRValue v) {
+    if (v >= 0 && v == g_rax_holder) return REG_RAX;
     if (!ra || v < 0 || v >= ra->num_values) return -1;
     int r = ra->reg[v];
     return (r >= 0 && r < 16) ? r : -1;
+}
+static int gp_home_raw(const RAResult *ra, IRValue v) {
+    if (!ra || v < 0 || v >= ra->num_values) return -1;
+    int r = ra->reg[v];
+    return (r >= 0 && r < 16) ? r : -1;
+}
+static int chase_identity_br_label(const IRFunction *fn, const RAResult *ra,
+                                   char *fused_skip, int *label_alias,
+                                   int nlabels, int lab, int depth) {
+    if (!fn || lab < 0 || depth > 8) return lab;
+    if (g_sw_prolog_lbl >= 0 && lab == g_sw_prolog_lbl) return lab;
+    if (label_alias && lab < nlabels && label_alias[lab] >= 0)
+        return chase_identity_br_label(fn, ra, fused_skip, label_alias, nlabels,
+                                       label_alias[lab], depth + 1);
+    size_t at = (size_t)-1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_LABEL && (int)in->imm == lab) {
+            at = i;
+            break;
+        }
+    }
+    if (at == (size_t)-1) return lab;
+    size_t i = at + 1;
+    while (i < fn->insts.len) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_DBG_VALUE) { i++; continue; }
+        if (fused_skip && fused_skip[i]) { i++; continue; }
+        if (in->op == IR_COPY) {
+            int dh = gp_home(ra, in->dst);
+            int sh = gp_home(ra, in->a);
+            if (dh >= 0 && sh >= 0 && dh == sh) { i++; continue; }
+            if (ra && in->dst >= 0 && in->a >= 0
+                && in->dst < ra->num_values && in->a < ra->num_values
+                && ra->reg[in->dst] < 0 && ra->reg[in->a] < 0
+                && ra->spill_slot[in->dst] >= 0
+                && ra->spill_slot[in->dst] == ra->spill_slot[in->a]) {
+                i++; continue;
+            }
+            return lab;
+        }
+        if (in->op == IR_BR) {
+            int dest = (int)in->imm;
+            if (dest < 0 || dest == lab) return lab;
+            if (label_alias && lab >= 0 && lab < nlabels)
+                label_alias[lab] = dest;
+            return chase_identity_br_label(fn, ra, fused_skip, label_alias,
+                                          nlabels, dest, depth + 1);
+        }
+        return lab;
+    }
+    return lab;
+}
+static int store_val_reg(const RAResult *ra, IRValue v) {
+    if (v == trunc_fwd_v && trunc_fwd_reg >= 0 && trunc_fwd_reg != REG_RSP)
+        return trunc_fwd_reg;
+    return gp_home(ra, v);
 }
 static int gp_reg_is_home(const RAResult *ra, int r) {
     if (!ra || r < 0) return 0;
@@ -3832,6 +5526,7 @@ static int pick_gp_scratch(const RAResult *ra, int a, int b, int c) {
     return fallback >= 0 ? fallback : REG_RAX;
 }
 static void emit_movq_xmm_mem_disp(Buffer *b, int dst, int base, int off) {
+    frame_base_off(&base, &off);
     emit_byte(b, 0xF3);
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x0F);
@@ -3839,6 +5534,7 @@ static void emit_movq_xmm_mem_disp(Buffer *b, int dst, int base, int off) {
     emit_modrm_disp(b, dst, base, off);
 }
 static void emit_movq_mem_xmm_disp(Buffer *b, int base, int src, int off) {
+    frame_base_off(&base, &off);
     emit_byte(b, 0x66);
     emit_rex_wrb(b, 0, src, base);
     emit_byte(b, 0x0F);
@@ -3849,6 +5545,7 @@ static void emit_vec_load_xmm_disp(Buffer *b, int xmm, int base, int off, int ve
     if (vec_sz >= 16) emit_movups_load_disp(b, xmm, base, off);
     else if (vec_sz >= 8) emit_movq_xmm_mem_disp(b, xmm, base, off);
     else {
+        frame_base_off(&base, &off);
         emit_byte(b, 0x66);
         emit_rex_wrb(b, 0, xmm, base);
         emit_byte(b, 0x0F);
@@ -3860,6 +5557,7 @@ static void emit_vec_store_xmm_disp(Buffer *b, int base, int xmm, int off, int v
     if (vec_sz >= 16) emit_movups_store_disp(b, base, xmm, off);
     else if (vec_sz >= 8) emit_movq_mem_xmm_disp(b, base, xmm, off);
     else {
+        frame_base_off(&base, &off);
         emit_byte(b, 0x66);
         emit_rex_wrb(b, 0, xmm, base);
         emit_byte(b, 0x0F);
@@ -4012,15 +5710,90 @@ static void emit_modrm_sib_disp(Buffer *b, int reg_field, int base, int index,
                                 int scale2, int off);
 static void emit_arith_rm_sib(Buffer *b, uint8_t op, int dst, int base,
                               int index, int scale2, int off, int width) {
+    frame_base_off(&base, &off);
     emit_rex_if(b, alu_w64(width), dst, index, base);
     emit_byte(b, (uint8_t)(op + 2));
     emit_modrm_sib_disp(b, dst, base, index, scale2, off);
 }
+static void emit_arith_r8_sib(Buffer *b, int op, int base, int index,
+                              int scale2, int off, int src) {
+    frame_base_off(&base, &off);
+    int need_rex = (src >= 4 && src <= 7) || src >= 8 || base >= 8 || index >= 8;
+    if (need_rex)
+        emit_byte(b, (uint8_t)(0x40 | ((src & 8) >> 1) | ((index & 8) >> 2)
+                               | ((base & 8) >> 3)));
+    emit_byte(b, (uint8_t)(op & ~1));
+    emit_modrm_sib_disp(b, src, base, index, scale2, off);
+}
+static void emit_arith_r16_sib(Buffer *b, int op, int base, int index,
+                               int scale2, int off, int src) {
+    frame_base_off(&base, &off);
+    emit_byte(b, 0x66);
+    emit_rex_if(b, 0, src, index, base);
+    emit_byte(b, (uint8_t)op);
+    emit_modrm_sib_disp(b, src, base, index, scale2, off);
+}
 static void emit_arith_r_sib(Buffer *b, uint8_t op, int base, int index,
                              int scale2, int off, int src, int width) {
+    if (width == 1) {
+        emit_arith_r8_sib(b, (int)op, base, index, scale2, off, src);
+        return;
+    }
+    if (width == 2) {
+        emit_arith_r16_sib(b, (int)op, base, index, scale2, off, src);
+        return;
+    }
+    frame_base_off(&base, &off);
     emit_rex_if(b, alu_w64(width), src, index, base);
     emit_byte(b, op);
     emit_modrm_sib_disp(b, src, base, index, scale2, off);
+}
+static void emit_arith_imm8_sib(Buffer *b, int ext, int base, int index,
+                                int scale2, int off, int32_t imm) {
+    frame_base_off(&base, &off);
+    if (base >= 8 || index >= 8)
+        emit_byte(b, (uint8_t)(0x40 | ((index & 8) >> 2) | ((base & 8) >> 3)));
+    emit_byte(b, 0x80);
+    emit_modrm_sib_disp(b, ext, base, index, scale2, off);
+    emit_byte(b, (uint8_t)imm);
+}
+static void emit_arith_imm16_sib(Buffer *b, int ext, int base, int index,
+                                 int scale2, int off, int32_t imm) {
+    frame_base_off(&base, &off);
+    int imm8 = (imm >= -128 && imm <= 127);
+    emit_byte(b, 0x66);
+    if (base >= 8 || index >= 8)
+        emit_byte(b, (uint8_t)(0x40 | ((index & 8) >> 2) | ((base & 8) >> 3)));
+    emit_byte(b, imm8 ? 0x83 : 0x81);
+    emit_modrm_sib_disp(b, ext, base, index, scale2, off);
+    if (imm8)
+        emit_byte(b, (uint8_t)imm);
+    else {
+        emit_byte(b, (uint8_t)imm);
+        emit_byte(b, (uint8_t)(imm >> 8));
+    }
+}
+static void emit_arith_imm32_sib(Buffer *b, int ext, int base, int index,
+                                 int scale2, int off, int32_t imm) {
+    frame_base_off(&base, &off);
+    int imm8 = (imm >= -128 && imm <= 127);
+    if (base >= 8 || index >= 8)
+        emit_byte(b, (uint8_t)(0x40 | ((index & 8) >> 2) | ((base & 8) >> 3)));
+    emit_byte(b, imm8 ? 0x83 : 0x81);
+    emit_modrm_sib_disp(b, ext, base, index, scale2, off);
+    if (imm8)
+        emit_byte(b, (uint8_t)imm);
+    else
+        emit_int32(b, imm);
+}
+static void emit_arith_imm_sib_w(Buffer *b, int ext, int base, int index,
+                                int scale2, int off, int32_t imm, int width) {
+    if (width == 1)
+        emit_arith_imm8_sib(b, ext, base, index, scale2, off, imm);
+    else if (width == 2)
+        emit_arith_imm16_sib(b, ext, base, index, scale2, off, imm);
+    else
+        emit_arith_imm32_sib(b, ext, base, index, scale2, off, imm);
 }
 static int ensure_ptr(Buffer *b, IRValue v, const RAResult *ra, int allow_high) {
     int home = gp_home(ra, v);
@@ -4123,6 +5896,24 @@ static int remat_sole_frame_load(Buffer *b, const IRFunction *fn, const int *def
     }
     return 0;
 }
+static int ssa_is_cas_bool01(const IRFunction *fn, const int *def, IRValue v) {
+    if (!fn || !def || v < 0 || v >= fn->next_value_id || def[v] < 0)
+        return 0;
+    if (!value_unique_def(fn, v)) return 0;
+    const IRInst *d = &fn->insts.data[def[v]];
+    for (int hop = 0; hop < 6; hop++) {
+        if ((d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+             || d->op == IR_TRUNC)
+            && d->a >= 0 && d->a < fn->next_value_id && def[d->a] >= 0
+            && value_unique_def(fn, d->a)) {
+            d = &fn->insts.data[def[d->a]];
+            continue;
+        }
+        break;
+    }
+    return d->op == IR_CALL && d->call_name
+        && runtime.strcmp(d->call_name, "__fakecc_cas_bool") == 0;
+}
 static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
                        const int *def, const RAResult *ra, const int *alloca_off,
                        int dr, int is_mul, int need_flags) {
@@ -4150,8 +5941,30 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
         else if (inst->op == IR_BOR) { rr_op = 0x09; imm_ext = 1; }
         else if (inst->op == IR_BXOR) { rr_op = 0x31; imm_ext = 6; }
     }
+    if (g_codegen_o1_mode && opt_pass_flag_enabled(OPT_PF_PEEPHOLE) && !is_mul && !need_flags && inst->op == IR_BXOR
+        && !inst->is_float) {
+        int bool_is_b = 0;
+        IRValue bv = -1, ov = -1;
+        if (ssa_is_cas_bool01(fn, def, inst->b)) {
+            bool_is_b = 1; bv = inst->b; ov = inst->a;
+        } else if (ssa_is_cas_bool01(fn, def, inst->a)) {
+            bv = inst->a; ov = inst->b;
+        }
+        if (bv >= 0 && ov >= 0) {
+            int bh = gp_home(ra, bv);
+            int oh = gp_home(ra, ov);
+            int dst = dr >= 0 ? dr : oh;
+            if (bh >= 0 && bh != REG_RSP && oh >= 0 && oh != REG_RSP
+                && dst == oh && bh != oh) {
+                emit_xor8_rr(b, oh, bh);
+                spill_if_needed(b, inst->dst, oh, ra);
+                return;
+            }
+        }
+        (void)bool_is_b;
+    }
     if (fb) {
-        if (g_codegen_o1_mode && !is_mul && !need_flags && inst->op == IR_BAND
+        if (g_codegen_o1_mode && opt_pass_flag_enabled(OPT_PF_PEEPHOLE) && !is_mul && !need_flags && inst->op == IR_BAND
             && (imm_b == 0xff || imm_b == 0xffff)
             && (width == 4 || width == 8)) {
             int sh = gp_home(ra, inst->a);
@@ -4257,6 +6070,12 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
         IRValue op_a = inst->a, op_b = inst->b;
         int ahome = gp_home(ra, op_a);
         int bhome = gp_home(ra, op_b);
+        if (bitwise && g_codegen_o1_mode) {
+            int aa = param_arrival_reg(op_a);
+            int ba = param_arrival_reg(op_b);
+            if (aa >= 0) ahome = aa;
+            if (ba >= 0) bhome = ba;
+        }
         if (!is_mul && !need_flags && inst->op == IR_ADD && dr >= 0 && ahome >= 0 && bhome >= 0
             && dr != ahome && dr != bhome
             && (width == 4 || width == 8)
@@ -4267,13 +6086,40 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
             IRValue tv = op_a; op_a = op_b; op_b = tv;
             int th = ahome; ahome = bhome; bhome = th;
         }
+        if (bitwise && g_codegen_o1_mode && ra && ra->remat && !is_mul) {
+            int mem_off = -1;
+            IRValue reg_op = -1;
+            if (op_b >= 0 && op_b < ra->num_values && ra->remat[op_b] == 3) {
+                mem_off = (int)ra->remat_imm[op_b];
+                reg_op = op_a;
+            } else if (inst->op != IR_SUB
+                       && op_a >= 0 && op_a < ra->num_values
+                       && ra->remat[op_a] == 3) {
+                mem_off = (int)ra->remat_imm[op_a];
+                reg_op = op_b;
+            }
+            if (mem_off > 0 && reg_op >= 0) {
+                int mw = width;
+                if (mw != 1 && mw != 2 && mw != 4 && mw != 8) mw = 4;
+                if (mw == 8) mw = 4;
+                acc = pick_alu_acc(dr, -1);
+                ensure_reg(b, reg_op, acc, ra);
+                emit_arith_rm_disp(b, rr_op, acc, REG_RBP, mem_off, mw);
+                finish_gp_dst(b, acc, dr, inst->dst, ra, width,
+                              inst->is_unsigned);
+                return;
+            }
+        }
         acc = pick_alu_acc(dr, bhome);
         if (bitwise
             && remat_sole_frame_load(b, fn, def, alloca_off, op_a, acc));
         else
             ensure_reg(b, op_a, acc, ra);
-        int br = bhome >= 0 ? bhome : REG_RCX;
-        if (bhome < 0) ensure_reg(b, op_b, br, ra);
+        int br = (bhome >= 0 && bhome != acc) ? bhome : REG_RCX;
+        if (bitwise
+            && remat_sole_frame_load(b, fn, def, alloca_off, op_b, br));
+        else if (bhome < 0 || br != bhome)
+            ensure_reg(b, op_b, br, ra);
         if (is_mul) emit_imul_rr_w(b, acc, br, width);
         else emit_arith_rr_w(b, rr_op, acc, br, width);
     }
@@ -4374,6 +6220,25 @@ static void isel_shift(Buffer *b, const IRInst *inst, const IRFunction *fn,
     int64_t imm = 0;
     int acc;
     if (ssa_const_imm_chain(fn, def, inst->b, &imm) && imm >= 0 && imm < 64) {
+        if (g_codegen_o1_mode && ext == 4 && imm >= 1 && imm <= 3
+            && (width == 4 || width == 8)) {
+            int src = gp_home(ra, inst->a);
+            int dst = dr >= 0 ? dr : pick_alu_acc(-1, -1);
+            if (src < 0) {
+                src = pick_alu_acc(dst == REG_RAX ? REG_RCX : REG_RAX, -1);
+                if (!remat_sole_frame_load(b, fn, def, alloca_off, inst->a, src))
+                    ensure_reg(b, inst->a, src, ra);
+            }
+            int ok = 0;
+            if (imm == 1)
+                ok = emit_lea_sib(b, dst, src, src, 0, 0, width);
+            else
+                ok = emit_lea_sib(b, dst, -1, src, (int)imm, 0, width);
+            if (ok) {
+                finish_gp_dst(b, dst, dr, inst->dst, ra, width, inst->is_unsigned);
+                return;
+            }
+        }
         acc = pick_alu_acc(dr, -1);
         if (!remat_sole_frame_load(b, fn, def, alloca_off, inst->a, acc))
             ensure_reg(b, inst->a, acc, ra);
@@ -4407,14 +6272,36 @@ static void emit_xmm_copy(Buffer *b, int dst, int src, int nbytes) {
     else emit_sse_mov_rr(b, dst, src);
 }
 static void emit_xmm_load_spill(Buffer *b, int dst, int off, int nbytes) {
-    if (nbytes >= 64) emit_evex_vmovups_mem(b, dst, REG_RBP, off, 0);
-    else if (nbytes >= 32) emit_vmovups_mem(b, dst, REG_RBP, off, 0);
+    int base = REG_RBP, aoff = off;
+    frame_base_off(&base, &aoff);
+    int sz = nbytes >= 64 ? 64 : nbytes >= 32 ? 32 : 16;
+    size_t st = b->len;
+    int pslot = x64_post_find_priv_slot(off, sz);
+    if (pslot >= 0) g_x64_post.hold++;
+    if (nbytes >= 64) emit_evex_vmovups_mem(b, dst, base, aoff, 0);
+    else if (nbytes >= 32) emit_vmovups_mem(b, dst, base, aoff, 0);
     else emit_sse_load_spill(b, dst, off);
+    if (pslot >= 0) {
+        g_x64_post.hold--;
+        x64_post_note_priv_mem(b, st, b->len, 0, pslot, off, sz, dst, 1,
+                               base == REG_RSP);
+    }
 }
 static void emit_xmm_store_spill(Buffer *b, int src, int off, int nbytes) {
-    if (nbytes >= 64) emit_evex_vmovups_mem(b, src, REG_RBP, off, 1);
-    else if (nbytes >= 32) emit_vmovups_mem(b, src, REG_RBP, off, 1);
+    int base = REG_RBP, aoff = off;
+    frame_base_off(&base, &aoff);
+    int sz = nbytes >= 64 ? 64 : nbytes >= 32 ? 32 : 16;
+    size_t st = b->len;
+    int pslot = x64_post_find_priv_slot(off, sz);
+    if (pslot >= 0) g_x64_post.hold++;
+    if (nbytes >= 64) emit_evex_vmovups_mem(b, src, base, aoff, 1);
+    else if (nbytes >= 32) emit_vmovups_mem(b, src, base, aoff, 1);
     else emit_sse_store_spill(b, src, off);
+    if (pslot >= 0) {
+        g_x64_post.hold--;
+        x64_post_note_priv_mem(b, st, b->len, 1, pslot, off, sz, src, 1,
+                               base == REG_RSP);
+    }
 }
 static void ensure_reg_xmm(Buffer *b, int v, int dst_xmm, const RAResult *ra_xmm,
                            int gp_spill_area) {
@@ -4423,6 +6310,8 @@ static void ensure_reg_xmm(Buffer *b, int v, int dst_xmm, const RAResult *ra_xmm
         runtime.exit(1);
     }
     int vr = ra_xmm->reg[v];
+    if (xmm_fwd && v >= 0 && v < xmm_fwd_n && xmm_fwd[v] >= 0)
+        vr = xmm_fwd[v];
     int nbytes = curr_fn ? value_vec_bytes(curr_fn, v) : 0;
     if (vr == dst_xmm) return;
     if (vr >= 0 && vr < 16) {
@@ -4442,13 +6331,70 @@ static void spill_if_needed_xmm(Buffer *b, int v, int src_xmm,
                          spill_offset_xmm(ra_xmm->spill_slot[v], gp_spill_area),
                          nbytes);
 }
-static void emit_float_const(Buffer *b, int xmm_dst, int64_t bits) {
+static int emit_rodata_fp_sym(EmitModule *out, uint64_t bits, int nbytes) {
+    char sname[40];
+    runtime.snprintf(sname, sizeof(sname), "__fp_%d_%016llx", nbytes,
+             (unsigned long long)bits);
+    int gsym = emit_module_find_symbol(out, sname);
+    if (gsym >= 0) return gsym;
+    while (out->rodata.len % (size_t)nbytes) {
+        char z = 0;
+        buffer_append(&out->rodata, &z, 1);
+    }
+    size_t off = out->rodata.len;
+    buffer_append(&out->rodata, (const char *)&bits, (size_t)nbytes);
+    if (out->rodata_align < (size_t)nbytes) out->rodata_align = (size_t)nbytes;
+    return emit_module_add_symbol(out, sname, 0 , 1, 2,
+                                  off, (uint64_t)nbytes);
+}
+static size_t emit_sse_arith_rip(Buffer *b, int op, int dst, int is_float) {
+    emit_byte(b, is_float ? 0xF3 : 0xF2);
+    emit_rex_if(b, 0, dst, 0, 0);
+    emit_byte(b, 0x0F);
+    emit_byte(b, op);
+    emit_modrm(b, 0, dst & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
+static size_t emit_sse_load_rip(Buffer *b, int dst, int is_float) {
+    emit_byte(b, is_float ? 0xF3 : 0xF2);
+    emit_rex_if(b, 0, dst, 0, 0);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0x10);
+    emit_modrm(b, 0, dst & 7, 5);
+    size_t patch = b->len;
+    emit_int32(b, 0);
+    return patch;
+}
+static int value_is_plus_zero_fp(const IRFunction *fn, const int *ssa_def, int v) {
+    for (int hop = 0; hop < 4; hop++) {
+        if (!ssa_def || v < 0 || v >= fn->next_value_id || ssa_def[v] < 0) return 0;
+        const IRInst *d = &fn->insts.data[ssa_def[v]];
+        if (d->op == IR_COPY && d->a >= 0) { v = d->a; continue; }
+        if (d->op != IR_CONST || !d->is_float) return 0;
+        if (d->width == 16) return 0;
+        return d->float_imm == 0;
+    }
+    return 0;
+}
+static void emit_float_const(Buffer *b, EmitModule *out, int xmm_dst,
+                             int64_t bits, int is_float) {
     if (bits == 0) {
         emit_byte(b, 0x66);
         emit_rex_wrb(b, 0, xmm_dst, xmm_dst);
         emit_byte(b, 0x0F);
         emit_byte(b, 0xEF);
         emit_modrm(b, 3, xmm_dst & 7, xmm_dst & 7);
+        return;
+    }
+    if (out) {
+        int nbytes = is_float ? 4 : 8;
+        uint64_t stored = (uint64_t)bits;
+        if (is_float) stored &= 0xffffffffu;
+        int sym = emit_rodata_fp_sym(out, stored, nbytes);
+        size_t patch = emit_sse_load_rip(b, xmm_dst, is_float);
+        emit_module_add_reloc(out, patch, 2, sym, -4);
         return;
     }
     emit_rex_w(b);
@@ -4501,7 +6447,2107 @@ struct DbgObs {
     size_t pc;
     int is_const;
     int64_t const_imm;
+    int rsp_delta;
 };typedef struct DbgObs DbgObs;
+struct RelBr {
+    size_t insn_off;
+    size_t old_len;
+    int is_jcc;
+    uint8_t cc;
+    size_t target;
+    int make_short;
+    int patch_idx;
+};typedef struct RelBr RelBr;
+struct RelPad {
+    size_t old_at;
+    int old_len;
+    int label;
+};typedef struct RelPad RelPad;
+struct RelSpan {
+    size_t old_at;
+    size_t old_len;
+    size_t new_len;
+    int kind;
+    size_t idx;
+};typedef struct RelSpan RelSpan;
+static int rel_span_cmp(const void *a, const void *b) {
+    const RelSpan *x = (const RelSpan *)a, *y = (const RelSpan *)b;
+    if (x->old_at < y->old_at) return -1;
+    if (x->old_at > y->old_at) return 1;
+    if (x->kind != y->kind) return x->kind == 1 ? -1 : 1;
+    return 0;
+}
+static size_t rel_compute_remap(size_t fn_start, size_t fn_end,
+                                const RelBr *brs, size_t nbrs,
+                                const RelPad *pads, size_t npads,
+                                size_t *remap) {
+    size_t old_size = fn_end - fn_start;
+    size_t nsp = nbrs + npads;
+    RelSpan *sp = nsp ? xmalloc(nsp * sizeof(RelSpan)) : ((void*)0);
+    size_t ns = 0;
+    for (size_t i = 0; i < nbrs; i++) {
+        sp[ns].old_at = brs[i].insn_off;
+        sp[ns].old_len = brs[i].old_len;
+        sp[ns].new_len = brs[i].make_short ? 2 : brs[i].old_len;
+        sp[ns].kind = 0;
+        sp[ns].idx = i;
+        ns++;
+    }
+    for (size_t i = 0; i < npads; i++) {
+        if (pads[i].old_len <= 0) continue;
+        sp[ns].old_at = pads[i].old_at;
+        sp[ns].old_len = (size_t)pads[i].old_len;
+        sp[ns].new_len = (size_t)pads[i].old_len;
+        sp[ns].kind = 1;
+        sp[ns].idx = i;
+        ns++;
+    }
+    if (ns > 1) runtime.qsort(sp, ns, sizeof(RelSpan), rel_span_cmp);
+    size_t new_at = fn_start;
+    size_t old_at = fn_start;
+    size_t si = 0;
+    while (old_at < fn_end) {
+        if (si < ns && sp[si].old_at == old_at) {
+            size_t ol = sp[si].old_len, nl = sp[si].new_len;
+            for (size_t k = 0; k < ol; k++) {
+                size_t slot = (nl == 0) ? new_at
+                            : (k < nl ? new_at + k : new_at + nl);
+                remap[old_at + k - fn_start] = slot;
+            }
+            new_at += nl;
+            old_at += ol;
+            si++;
+            continue;
+        }
+        size_t lim = (si < ns && sp[si].old_at > old_at) ? sp[si].old_at : fn_end;
+        while (old_at < lim) {
+            remap[old_at - fn_start] = new_at;
+            new_at++;
+            old_at++;
+        }
+    }
+    remap[old_size] = new_at;
+    runtime.free(sp);
+    return new_at - fn_start;
+}
+static size_t rel_map(const size_t *remap, size_t fn_start, size_t fn_end,
+                      size_t off) {
+    if (off < fn_start) return off;
+    if (off > fn_end) {
+        size_t old_size = fn_end - fn_start;
+        size_t new_size = remap[old_size] - fn_start;
+        return off - old_size + new_size;
+    }
+    return remap[off - fn_start];
+}
+static int rel_decode_br(const Buffer *text, size_t patch_off, size_t fn_start,
+                         size_t fn_end, RelBr *out_br, size_t target) {
+    if (patch_off < fn_start || patch_off + 4 > fn_end) return 0;
+    const unsigned char *d = (const unsigned char *)text->data;
+    if (patch_off >= 1 && d[patch_off - 1] == 0xE9) {
+        out_br->insn_off = patch_off - 1;
+        out_br->old_len = 5;
+        out_br->is_jcc = 0;
+        out_br->cc = 0;
+        out_br->target = target;
+        out_br->make_short = 0;
+        return 1;
+    }
+    if (patch_off >= 2 && d[patch_off - 2] == 0x0F
+        && (d[patch_off - 1] & 0xF0) == 0x80) {
+        out_br->insn_off = patch_off - 2;
+        out_br->old_len = 6;
+        out_br->is_jcc = 1;
+        out_br->cc = d[patch_off - 1];
+        out_br->target = target;
+        out_br->make_short = 0;
+        return 1;
+    }
+    return 0;
+}
+static int rel_resolve_lab(const int *label_alias, int nlabels, int lab) {
+    if (!label_alias || lab < 0 || lab >= nlabels) return lab;
+    int guard = 0;
+    while (label_alias[lab] >= 0 && guard++ < 8)
+        lab = label_alias[lab];
+    return lab;
+}
+static void relax_fn_branches(
+    EmitModule *out, size_t fn_start,
+    size_t *label_off, int *label_alias, int nlabels,
+    size_t *align_pad_at, int *align_pad_len,
+    Patch **patches_io, size_t *num_patches_io,
+    CallPatch *call_patches, size_t num_call_patches,
+    FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t *prologue_end_pc,
+    size_t *after_push_rbp_pc, size_t *after_mov_rbp_pc,
+    size_t *after_sub_rsp_pc,
+    size_t reloc_base, size_t line_base,
+    int dbg_func_idx) {
+    size_t fn_end = out->text.len;
+    if (fn_end <= fn_start) return;
+    Patch *patches = *patches_io;
+    size_t num_patches = *num_patches_io;
+    RelBr *brs = ((void*)0);
+    size_t nbrs = 0, cbrs = 0;
+    for (size_t i = 0; i < num_patches; i++) {
+        int lab = rel_resolve_lab(label_alias, nlabels, patches[i].label);
+        if (lab < 0 || lab >= nlabels || !label_off
+            || label_off[lab] == (size_t)-1)
+            continue;
+        RelBr br;
+        if (!rel_decode_br(&out->text, patches[i].patch_off, fn_start, fn_end,
+                           &br, label_off[lab]))
+            continue;
+        if (nbrs >= cbrs) {
+            cbrs = cbrs ? cbrs * 2 : 16;
+            brs = xrealloc(brs, cbrs * sizeof(RelBr));
+        }
+        br.patch_idx = (int)i;
+        brs[nbrs++] = br;
+    }
+    for (size_t i = 0; i < g_n_rel_locals; i++) {
+        RelBr br;
+        if (!rel_decode_br(&out->text, g_rel_locals[i].patch_off, fn_start,
+                           fn_end, &br, g_rel_locals[i].target_off))
+            continue;
+        int dup = 0;
+        for (size_t k = 0; k < nbrs; k++) {
+            if (brs[k].insn_off == br.insn_off) { dup = 1; break; }
+        }
+        if (dup) continue;
+        if (nbrs >= cbrs) {
+            cbrs = cbrs ? cbrs * 2 : 16;
+            brs = xrealloc(brs, cbrs * sizeof(RelBr));
+        }
+        br.patch_idx = -1;
+        brs[nbrs++] = br;
+    }
+    RelPad *pads = ((void*)0);
+    size_t npads = 0;
+    if (nlabels > 0 && align_pad_at && align_pad_len) {
+        pads = xmalloc((size_t)nlabels * sizeof(RelPad));
+        for (int L = 0; L < nlabels; L++) {
+            if (align_pad_at[L] == (size_t)-1) continue;
+            if (align_pad_len[L] <= 0) continue;
+            pads[npads].old_at = align_pad_at[L];
+            pads[npads].old_len = align_pad_len[L];
+            pads[npads].label = L;
+            npads++;
+        }
+    }
+    if (nbrs == 0) {
+        runtime.free(brs);
+        runtime.free(pads);
+        return;
+    }
+    size_t old_size = fn_end - fn_start;
+    size_t *remap = xmalloc((old_size + 1) * sizeof(size_t));
+    for (int round = 0; round < 64; round++) {
+        rel_compute_remap(fn_start, fn_end, brs, nbrs, pads, npads, remap);
+        int changed = 0;
+        for (size_t i = 0; i < nbrs; i++) {
+            if (brs[i].make_short) continue;
+            size_t ni = rel_map(remap, fn_start, fn_end, brs[i].insn_off);
+            size_t save = brs[i].old_len - 2;
+            size_t na = ni + 2;
+            size_t nt = rel_map(remap, fn_start, fn_end, brs[i].target);
+            if (brs[i].target >= brs[i].insn_off + brs[i].old_len)
+                nt -= save;
+            int64_t disp = (int64_t)nt - (int64_t)na;
+            if (disp >= -128 && disp <= 127) {
+                brs[i].make_short = 1;
+                changed = 1;
+            }
+        }
+        if (!changed) break;
+    }
+    for (int guard = 0; guard < 8; guard++) {
+        rel_compute_remap(fn_start, fn_end, brs, nbrs, pads, npads, remap);
+        int bad = 0;
+        for (size_t i = 0; i < nbrs; i++) {
+            if (!brs[i].make_short) continue;
+            size_t ni = rel_map(remap, fn_start, fn_end, brs[i].insn_off);
+            size_t na = ni + 2;
+            size_t nt = rel_map(remap, fn_start, fn_end, brs[i].target);
+            int64_t disp = (int64_t)nt - (int64_t)na;
+            if (disp < -128 || disp > 127) {
+                brs[i].make_short = 0;
+                bad = 1;
+            }
+        }
+        if (!bad) break;
+    }
+    rel_compute_remap(fn_start, fn_end, brs, nbrs, pads, npads, remap);
+    size_t new_size = remap[old_size] - fn_start;
+    int any_short = 0;
+    for (size_t i = 0; i < nbrs; i++) if (brs[i].make_short) any_short = 1;
+    if (!any_short) {
+        runtime.free(remap);
+        runtime.free(brs);
+        runtime.free(pads);
+        return;
+    }
+    unsigned char *nb = xmalloc(new_size ? new_size : 1);
+    size_t nsp = nbrs + npads;
+    RelSpan *sp = nsp ? xmalloc(nsp * sizeof(RelSpan)) : ((void*)0);
+    size_t ns = 0;
+    for (size_t i = 0; i < nbrs; i++) {
+        sp[ns].old_at = brs[i].insn_off;
+        sp[ns].old_len = brs[i].old_len;
+        sp[ns].new_len = brs[i].make_short ? 2 : brs[i].old_len;
+        sp[ns].kind = 0;
+        sp[ns].idx = i;
+        ns++;
+    }
+    for (size_t i = 0; i < npads; i++) {
+        if (pads[i].old_len <= 0) continue;
+        sp[ns].old_at = pads[i].old_at;
+        sp[ns].old_len = (size_t)pads[i].old_len;
+        sp[ns].new_len = (size_t)pads[i].old_len;
+        sp[ns].kind = 1;
+        sp[ns].idx = i;
+        ns++;
+    }
+    if (ns > 1) runtime.qsort(sp, ns, sizeof(RelSpan), rel_span_cmp);
+    size_t out_at = 0;
+    size_t old_at = fn_start;
+    size_t si = 0;
+    const unsigned char *od = (const unsigned char *)out->text.data;
+    while (old_at < fn_end) {
+        if (si < ns && sp[si].old_at == old_at) {
+            if (sp[si].kind == 1) {
+                for (size_t k = 0; k < sp[si].new_len; k++)
+                    nb[out_at++] = 0x90;
+            } else {
+                RelBr *br = &brs[sp[si].idx];
+                size_t ni = fn_start + out_at;
+                if (br->make_short) {
+                    size_t na = ni + 2;
+                    size_t nt = rel_map(remap, fn_start, fn_end, br->target);
+                    int64_t disp = (int64_t)nt - (int64_t)na;
+                    if (disp < -128 || disp > 127) {
+                        runtime.fprintf(runtime.stderr, "fakecc: rel8 relaxation overflow\n");
+                        runtime.exit(1);
+                    }
+                    if (br->is_jcc)
+                        nb[out_at++] = (unsigned char)(0x70 | (br->cc & 0x0F));
+                    else
+                        nb[out_at++] = 0xEB;
+                    nb[out_at++] = (unsigned char)disp;
+                } else {
+                    size_t na = ni + br->old_len;
+                    size_t nt = rel_map(remap, fn_start, fn_end, br->target);
+                    int32_t rel32 = 0;
+                    if (br->patch_idx < 0) {
+                        int64_t disp = (int64_t)nt - (int64_t)na;
+                        if (disp < (-2147483647-1) || disp > 2147483647) {
+                            runtime.fprintf(runtime.stderr,
+                                    "fakecc: rel32 displacement out of range\n");
+                            runtime.exit(1);
+                        }
+                        rel32 = (int32_t)disp;
+                    }
+                    if (br->is_jcc) {
+                        nb[out_at++] = 0x0F;
+                        nb[out_at++] = br->cc;
+                    } else {
+                        nb[out_at++] = 0xE9;
+                    }
+                    runtime.memcpy(nb + out_at, &rel32, 4);
+                    out_at += 4;
+                }
+            }
+            old_at += sp[si].old_len;
+            si++;
+            continue;
+        }
+        size_t lim = (si < ns && sp[si].old_at > old_at) ? sp[si].old_at : fn_end;
+        while (old_at < lim) {
+            nb[out_at++] = od[old_at];
+            old_at++;
+        }
+    }
+    if (out_at != new_size) {
+        runtime.fprintf(runtime.stderr, "fakecc: rel8 rebuild size mismatch\n");
+        runtime.exit(1);
+    }
+    if (new_size > old_size) {
+        size_t need = fn_start + new_size;
+        if (need > out->text.cap) {
+            size_t nc = out->text.cap ? out->text.cap : 64;
+            while (nc < need) nc *= 2;
+            out->text.data = xrealloc(out->text.data, nc);
+            out->text.cap = nc;
+        }
+    }
+    runtime.memcpy(out->text.data + fn_start, nb, new_size);
+    out->text.len = fn_start + new_size;
+    runtime.free(nb);
+    runtime.free(sp);
+    if (label_off) {
+        for (int L = 0; L < nlabels; L++) {
+            if (label_off[L] != (size_t)-1)
+                label_off[L] = rel_map(remap, fn_start, fn_end, label_off[L]);
+        }
+    }
+    if (align_pad_at && align_pad_len) {
+        for (size_t i = 0; i < npads; i++) {
+            int L = pads[i].label;
+            align_pad_at[L] = rel_map(remap, fn_start, fn_end, pads[i].old_at);
+        }
+    }
+    {
+        size_t w = 0;
+        for (size_t i = 0; i < num_patches; i++) {
+            int shortened = 0;
+            for (size_t k = 0; k < nbrs; k++) {
+                if (brs[k].patch_idx == (int)i && brs[k].make_short) {
+                    shortened = 1;
+                    break;
+                }
+            }
+            if (shortened) continue;
+            patches[w] = patches[i];
+            patches[w].patch_off =
+                rel_map(remap, fn_start, fn_end, patches[w].patch_off);
+            patches[w].after_off =
+                rel_map(remap, fn_start, fn_end, patches[w].after_off);
+            w++;
+        }
+        *num_patches_io = w;
+        *patches_io = patches;
+    }
+    for (size_t i = 0; i < num_call_patches; i++) {
+        CallPatch *cp = &call_patches[i];
+        if (cp->patch_off >= fn_start && cp->patch_off < fn_end) {
+            cp->patch_off = rel_map(remap, fn_start, fn_end, cp->patch_off);
+            cp->after_off = rel_map(remap, fn_start, fn_end, cp->after_off);
+        }
+    }
+    for (size_t i = 0; i < num_fnaddr_patches; i++) {
+        FnAddrPatch *fp = &fnaddr_patches[i];
+        if (fp->patch_off >= fn_start && fp->patch_off < fn_end)
+            fp->patch_off = rel_map(remap, fn_start, fn_end, fp->patch_off);
+    }
+    for (size_t i = reloc_base; i < out->num_relocs; i++) {
+        if (out->relocs[i].offset >= fn_start && out->relocs[i].offset < fn_end)
+            out->relocs[i].offset =
+                rel_map(remap, fn_start, fn_end, out->relocs[i].offset);
+    }
+    for (size_t i = line_base; i < out->num_dbg_lines; i++) {
+        if (out->dbg_lines[i].pc_off >= fn_start
+            && out->dbg_lines[i].pc_off < fn_end)
+            out->dbg_lines[i].pc_off =
+                rel_map(remap, fn_start, fn_end, out->dbg_lines[i].pc_off);
+    }
+    for (size_t i = 0; i < num_dbg_obs; i++) {
+        if (dbg_obs[i].pc >= fn_start && dbg_obs[i].pc < fn_end)
+            dbg_obs[i].pc = rel_map(remap, fn_start, fn_end, dbg_obs[i].pc);
+    }
+    if (prologue_end_pc && *prologue_end_pc >= fn_start
+        && *prologue_end_pc <= fn_end)
+        *prologue_end_pc = rel_map(remap, fn_start, fn_end, *prologue_end_pc);
+    if (after_push_rbp_pc && *after_push_rbp_pc >= fn_start
+        && *after_push_rbp_pc <= fn_end)
+        *after_push_rbp_pc =
+            rel_map(remap, fn_start, fn_end, *after_push_rbp_pc);
+    if (after_mov_rbp_pc && *after_mov_rbp_pc >= fn_start
+        && *after_mov_rbp_pc <= fn_end)
+        *after_mov_rbp_pc =
+            rel_map(remap, fn_start, fn_end, *after_mov_rbp_pc);
+    if (after_sub_rsp_pc && *after_sub_rsp_pc >= fn_start
+        && *after_sub_rsp_pc <= fn_end)
+        *after_sub_rsp_pc =
+            rel_map(remap, fn_start, fn_end, *after_sub_rsp_pc);
+    if (dbg_func_idx >= 0 && (size_t)dbg_func_idx < out->num_dbg_funcs) {
+        DebugFunc *df = &out->dbg_funcs[dbg_func_idx];
+        if (df->after_push_rbp_pc >= fn_start && df->after_push_rbp_pc <= fn_end)
+            df->after_push_rbp_pc =
+                rel_map(remap, fn_start, fn_end, df->after_push_rbp_pc);
+        if (df->after_mov_rbp_pc >= fn_start && df->after_mov_rbp_pc <= fn_end)
+            df->after_mov_rbp_pc =
+                rel_map(remap, fn_start, fn_end, df->after_mov_rbp_pc);
+    }
+    runtime.free(remap);
+    runtime.free(brs);
+    runtime.free(pads);
+}
+struct X64CodeEdit {
+    size_t old_off;
+    size_t old_len;
+    uint8_t new_bytes[24];
+    size_t new_len;
+};typedef struct X64CodeEdit X64CodeEdit;
+static int x64_edit_cmp(const void *a, const void *b) {
+    const X64CodeEdit *x = (const X64CodeEdit *)a;
+    const X64CodeEdit *y = (const X64CodeEdit *)b;
+    if (x->old_off < y->old_off) return -1;
+    if (x->old_off > y->old_off) return 1;
+    return 0;
+}
+static int x64_span_is_pinned(
+    size_t off, size_t len,
+    const EmitModule *out, size_t reloc_base,
+    const CallPatch *call_patches, size_t num_call_patches,
+    const FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    const size_t *align_pad_at, const int *align_pad_len, int nlabels,
+    size_t after_sub_rsp_pc, size_t prologue_end_pc, int want_debug) {
+    size_t end = off + len;
+    if (want_debug) {
+        if (after_sub_rsp_pc > off && after_sub_rsp_pc <= end) return 1;
+        if (prologue_end_pc > off && prologue_end_pc <= end) return 1;
+    }
+    for (size_t i = reloc_base; i < out->num_relocs; i++) {
+        size_t ro = out->relocs[i].offset;
+        if (ro < end && ro + 4 > off) return 1;
+    }
+    for (size_t i = 0; i < num_call_patches; i++) {
+        size_t po = call_patches[i].patch_off;
+        if (po < end && po + 4 > off) return 1;
+    }
+    for (size_t i = 0; i < num_fnaddr_patches; i++) {
+        size_t po = fnaddr_patches[i].patch_off;
+        if (po < end && po + 4 > off) return 1;
+    }
+    for (size_t i = 0; i < g_n_rel_locals; i++) {
+        size_t po = g_rel_locals[i].patch_off;
+        size_t st = (po >= 2) ? po - 2 : 0;
+        if (st < end && po + 4 > off) return 1;
+    }
+    if (align_pad_at && align_pad_len) {
+        for (int L = 0; L < nlabels; L++) {
+            if (align_pad_len[L] > 0 && align_pad_at[L] != (size_t)-1) {
+                size_t ps = align_pad_at[L];
+                size_t pe = ps + (size_t)align_pad_len[L];
+                if (ps < end && pe > off) return 1;
+            }
+        }
+    }
+    return 0;
+}
+static void x64_apply_code_edits(
+    EmitModule *out, size_t fn_start,
+    X64CodeEdit *edits, size_t nedits,
+    const uint8_t *drop_patch,
+    size_t *label_off, int nlabels,
+    size_t *align_pad_at, int *align_pad_len,
+    Patch **patches_io, size_t *num_patches_io,
+    CallPatch *call_patches, size_t num_call_patches,
+    FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t *prologue_end_pc,
+    size_t *after_push_rbp_pc, size_t *after_mov_rbp_pc,
+    size_t *after_sub_rsp_pc,
+    size_t reloc_base, size_t line_base,
+    int dbg_func_idx) {
+    if (nedits == 0) return;
+    size_t fn_end = out->text.len;
+    if (fn_end <= fn_start) return;
+    size_t old_size = fn_end - fn_start;
+    runtime.qsort(edits, nedits, sizeof(X64CodeEdit), x64_edit_cmp);
+    size_t *remap = xmalloc((old_size + 1) * sizeof(size_t));
+    size_t cur = fn_start;
+    size_t new_at = fn_start;
+    for (size_t i = 0; i < nedits; i++) {
+        size_t eo = edits[i].old_off;
+        size_t el = edits[i].old_len;
+        while (cur < eo) {
+            remap[cur - fn_start] = new_at++;
+            cur++;
+        }
+        for (size_t k = 0; k < el; k++) {
+            remap[cur - fn_start] = new_at;
+            cur++;
+        }
+        new_at += edits[i].new_len;
+    }
+    while (cur < fn_end) {
+        remap[cur - fn_start] = new_at++;
+        cur++;
+    }
+    remap[old_size] = new_at;
+    size_t new_size = new_at - fn_start;
+    unsigned char *nb = xmalloc(new_size ? new_size : 1);
+    size_t wpos = 0;
+    cur = fn_start;
+    for (size_t i = 0; i < nedits; i++) {
+        size_t eo = edits[i].old_off;
+        if (eo > cur) {
+            runtime.memcpy(nb + wpos, out->text.data + cur, eo - cur);
+            wpos += eo - cur;
+        }
+        if (edits[i].new_len > 0) {
+            runtime.memcpy(nb + wpos, edits[i].new_bytes, edits[i].new_len);
+            wpos += edits[i].new_len;
+        }
+        cur = eo + edits[i].old_len;
+    }
+    if (cur < fn_end) {
+        runtime.memcpy(nb + wpos, out->text.data + cur, fn_end - cur);
+        wpos += fn_end - cur;
+    }
+    if (fn_start + new_size > out->text.cap) {
+        size_t nc = out->text.cap ? out->text.cap : 64;
+        while (nc < fn_start + new_size) nc *= 2;
+        out->text.data = xrealloc(out->text.data, nc);
+        out->text.cap = nc;
+    }
+    runtime.memcpy(out->text.data + fn_start, nb, new_size);
+    out->text.len = fn_start + new_size;
+    runtime.free(nb);
+    for (size_t i = 0; i < g_n_rel_locals; i++) {
+        size_t np = rel_map(remap, fn_start, fn_end, g_rel_locals[i].patch_off);
+        size_t nt = rel_map(remap, fn_start, fn_end, g_rel_locals[i].target_off);
+        g_rel_locals[i].patch_off = np;
+        g_rel_locals[i].target_off = nt;
+        if (np >= fn_start && np + 4 <= out->text.len) {
+            int32_t rel32 = (int32_t)((int64_t)nt - (int64_t)(np + 4));
+            runtime.memcpy(out->text.data + np, &rel32, 4);
+        }
+    }
+    if (label_off) {
+        for (int L = 0; L < nlabels; L++) {
+            if (label_off[L] != (size_t)-1)
+                label_off[L] = rel_map(remap, fn_start, fn_end, label_off[L]);
+        }
+    }
+    if (align_pad_at && align_pad_len) {
+        for (int L = 0; L < nlabels; L++) {
+            if (align_pad_len[L] > 0 && align_pad_at[L] != (size_t)-1)
+                align_pad_at[L] = rel_map(remap, fn_start, fn_end, align_pad_at[L]);
+        }
+    }
+    {
+        Patch *patches = *patches_io;
+        size_t num_patches = *num_patches_io;
+        size_t w = 0;
+        for (size_t i = 0; i < num_patches; i++) {
+            if (drop_patch && drop_patch[i]) continue;
+            patches[w] = patches[i];
+            patches[w].patch_off =
+                rel_map(remap, fn_start, fn_end, patches[w].patch_off);
+            patches[w].after_off =
+                rel_map(remap, fn_start, fn_end, patches[w].after_off);
+            w++;
+        }
+        *num_patches_io = w;
+    }
+    for (size_t i = 0; i < num_call_patches; i++) {
+        CallPatch *cp = &call_patches[i];
+        if (cp->patch_off >= fn_start && cp->patch_off < fn_end) {
+            cp->patch_off = rel_map(remap, fn_start, fn_end, cp->patch_off);
+            cp->after_off = rel_map(remap, fn_start, fn_end, cp->after_off);
+        }
+    }
+    for (size_t i = 0; i < num_fnaddr_patches; i++) {
+        FnAddrPatch *fp = &fnaddr_patches[i];
+        if (fp->patch_off >= fn_start && fp->patch_off < fn_end)
+            fp->patch_off = rel_map(remap, fn_start, fn_end, fp->patch_off);
+    }
+    for (size_t i = reloc_base; i < out->num_relocs; i++) {
+        if (out->relocs[i].offset >= fn_start && out->relocs[i].offset < fn_end)
+            out->relocs[i].offset =
+                rel_map(remap, fn_start, fn_end, out->relocs[i].offset);
+    }
+    for (size_t i = line_base; i < out->num_dbg_lines; i++) {
+        if (out->dbg_lines[i].pc_off >= fn_start &&
+            out->dbg_lines[i].pc_off < fn_end)
+            out->dbg_lines[i].pc_off =
+                rel_map(remap, fn_start, fn_end, out->dbg_lines[i].pc_off);
+    }
+    for (size_t i = 0; i < num_dbg_obs; i++) {
+        if (dbg_obs[i].pc >= fn_start && dbg_obs[i].pc < fn_end)
+            dbg_obs[i].pc = rel_map(remap, fn_start, fn_end, dbg_obs[i].pc);
+    }
+    if (prologue_end_pc && *prologue_end_pc >= fn_start &&
+        *prologue_end_pc <= fn_end)
+        *prologue_end_pc = rel_map(remap, fn_start, fn_end, *prologue_end_pc);
+    if (after_push_rbp_pc && *after_push_rbp_pc >= fn_start &&
+        *after_push_rbp_pc <= fn_end)
+        *after_push_rbp_pc = rel_map(remap, fn_start, fn_end, *after_push_rbp_pc);
+    if (after_mov_rbp_pc && *after_mov_rbp_pc >= fn_start &&
+        *after_mov_rbp_pc <= fn_end)
+        *after_mov_rbp_pc = rel_map(remap, fn_start, fn_end, *after_mov_rbp_pc);
+    if (after_sub_rsp_pc && *after_sub_rsp_pc >= fn_start &&
+        *after_sub_rsp_pc <= fn_end)
+        *after_sub_rsp_pc = rel_map(remap, fn_start, fn_end, *after_sub_rsp_pc);
+    if (dbg_func_idx >= 0 && (size_t)dbg_func_idx < out->num_dbg_funcs) {
+        DebugFunc *df = &out->dbg_funcs[dbg_func_idx];
+        if (df->after_push_rbp_pc >= fn_start && df->after_push_rbp_pc <= fn_end)
+            df->after_push_rbp_pc =
+                rel_map(remap, fn_start, fn_end, df->after_push_rbp_pc);
+        if (df->after_mov_rbp_pc >= fn_start && df->after_mov_rbp_pc <= fn_end)
+            df->after_mov_rbp_pc =
+                rel_map(remap, fn_start, fn_end, df->after_mov_rbp_pc);
+    }
+    for (size_t i = 0; i < g_x64_post.nevs; i++) {
+        if (g_x64_post.evs[i].start >= fn_start && g_x64_post.evs[i].start <= fn_end)
+            g_x64_post.evs[i].start =
+                rel_map(remap, fn_start, fn_end, g_x64_post.evs[i].start);
+        if (g_x64_post.evs[i].end >= fn_start && g_x64_post.evs[i].end <= fn_end)
+            g_x64_post.evs[i].end =
+                rel_map(remap, fn_start, fn_end, g_x64_post.evs[i].end);
+    }
+    for (size_t i = 0; i < g_x64_post.nflags_spans; i++) {
+        X64FlagsSpan *fs = &g_x64_post.flags_spans[i];
+        if (fs->end <= fs->start) continue;
+        int overlap = 0;
+        for (size_t ei = 0; ei < nedits; ei++) {
+            size_t es = edits[ei].old_off;
+            size_t ee = es + edits[ei].old_len;
+            if (es < fs->end && ee > fs->start) { overlap = 1; break; }
+        }
+        if (overlap) {
+            fs->start = fs->end = 0;
+        } else if (fs->start >= fn_start && fs->end <= fn_end) {
+            fs->start = rel_map(remap, fn_start, fn_end, fs->start);
+            fs->end = rel_map(remap, fn_start, fn_end, fs->end);
+        }
+    }
+    runtime.free(remap);
+}
+static size_t x64_encode_sp_adj(int32_t delta, int preserves_flags,
+                                uint8_t *out_bytes) {
+    if (delta == 0) return 0;
+    if (preserves_flags) {
+        out_bytes[0] = 0x48;
+        out_bytes[1] = 0x8D;
+        if (delta >= -128 && delta <= 127) {
+            out_bytes[2] = 0x64;
+            out_bytes[3] = 0x24;
+            out_bytes[4] = (uint8_t)delta;
+            return 5;
+        } else {
+            out_bytes[2] = 0xA4;
+            out_bytes[3] = 0x24;
+            runtime.memcpy(out_bytes + 4, &delta, 4);
+            return 8;
+        }
+    }
+    int is_sub = delta < 0;
+    int32_t mag = is_sub ? -delta : delta;
+    uint8_t modrm = is_sub ? 0xEC : 0xC4;
+    out_bytes[0] = 0x48;
+    if (mag >= -128 && mag <= 127) {
+        out_bytes[1] = 0x83;
+        out_bytes[2] = modrm;
+        out_bytes[3] = (uint8_t)mag;
+        return 4;
+    } else {
+        out_bytes[1] = 0x81;
+        out_bytes[2] = modrm;
+        runtime.memcpy(out_bytes + 3, &mag, 4);
+        return 7;
+    }
+}
+static void x64_post_combine_stack_adjustments(
+    EmitModule *out, size_t fn_start,
+    size_t *label_off, int nlabels,
+    size_t *align_pad_at, int *align_pad_len,
+    Patch **patches_io, size_t *num_patches_io,
+    CallPatch *call_patches, size_t num_call_patches,
+    FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t *prologue_end_pc,
+    size_t *after_push_rbp_pc, size_t *after_mov_rbp_pc,
+    size_t *after_sub_rsp_pc,
+    size_t reloc_base, size_t line_base,
+    int dbg_func_idx, int want_debug) {
+    if (g_x64_post.nevs == 0) return;
+    X64CodeEdit *edits = ((void*)0);
+    size_t nedits = 0, cap_edits = 0;
+    size_t i = 0;
+    while (i < g_x64_post.nevs) {
+        X64PostEv *e1 = &g_x64_post.evs[i];
+        if (e1->deleted || e1->kind != X64_EV_SP_ADJ) { i++; continue; }
+        if (x64_span_is_pinned(e1->start, e1->end - e1->start, out, reloc_base,
+                               call_patches, num_call_patches,
+                               fnaddr_patches, num_fnaddr_patches,
+                               align_pad_at, align_pad_len, nlabels,
+                               after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                               prologue_end_pc ? *prologue_end_pc : 0,
+                               want_debug)) {
+            i++;
+            continue;
+        }
+        size_t chain_idx[16];
+        int nchain = 0;
+        chain_idx[nchain++] = i;
+        int64_t total_delta = e1->delta_or_off;
+        int need_flags = e1->flags;
+        size_t j = i + 1;
+        while (j < g_x64_post.nevs && nchain < 16) {
+            X64PostEv *ej = &g_x64_post.evs[j];
+            if (ej->deleted) { j++; continue; }
+            if (ej->kind == X64_EV_BARRIER) break;
+            if ((ej->kind == X64_EV_PRIV_STORE || ej->kind == X64_EV_PRIV_LOAD) &&
+                ej->flags )
+                break;
+            if (ej->kind == X64_EV_SP_ADJ) {
+                if (x64_span_is_pinned(ej->start, ej->end - ej->start, out,
+                                       reloc_base, call_patches, num_call_patches,
+                                       fnaddr_patches, num_fnaddr_patches,
+                                       align_pad_at, align_pad_len, nlabels,
+                                       after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                                       prologue_end_pc ? *prologue_end_pc : 0,
+                                       want_debug))
+                    break;
+                size_t prev_end = g_x64_post.evs[chain_idx[nchain - 1]].end;
+                int blocked = 0;
+                if (label_off) {
+                    for (int L = 0; L < nlabels; L++) {
+                        if (label_off[L] >= prev_end && label_off[L] <= ej->start) {
+                            blocked = 1;
+                            break;
+                        }
+                    }
+                }
+                for (size_t r = 0; !blocked && r < g_n_rel_locals; r++) {
+                    size_t to = g_rel_locals[r].target_off;
+                    if (to >= prev_end && to <= ej->start) blocked = 1;
+                }
+                for (size_t d = 0; !blocked && d < num_dbg_obs; d++) {
+                    if (dbg_obs[d].pc > prev_end && dbg_obs[d].pc < ej->start)
+                        blocked = 1;
+                }
+                if (blocked) break;
+                total_delta += ej->delta_or_off;
+                need_flags |= ej->flags;
+                chain_idx[nchain++] = j;
+            }
+            j++;
+        }
+        if (nchain == 1 && total_delta == 0) {
+            do { if (nedits >= cap_edits) { cap_edits = cap_edits ? cap_edits * 2 : 16; edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit)); } edits[nedits].old_off = (e1->start); edits[nedits].old_len = (e1->end - e1->start); edits[nedits].new_len = 0; nedits++; } while (0);
+            e1->deleted = 1;
+            i++;
+            continue;
+        }
+        if (nchain >= 2 && total_delta >= (-2147483647-1) + 1 && total_delta <= 2147483647) {
+            uint8_t enc[16];
+            size_t enc_len = x64_encode_sp_adj((int32_t)total_delta, need_flags, enc);
+            int keep_pos = (total_delta < 0) ? 0 : (nchain - 1);
+            for (int c = 0; c < nchain; c++) {
+                X64PostEv *ec = &g_x64_post.evs[chain_idx[c]];
+                if (total_delta == 0 || c != keep_pos) {
+                    do { if (nedits >= cap_edits) { cap_edits = cap_edits ? cap_edits * 2 : 16; edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit)); } edits[nedits].old_off = (ec->start); edits[nedits].old_len = (ec->end - ec->start); edits[nedits].new_len = 0; nedits++; } while (0);
+                    ec->deleted = 1;
+                } else {
+                    do { if (nedits >= cap_edits) { cap_edits = cap_edits ? cap_edits * 2 : 16; edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit)); } edits[nedits].old_off = (ec->start); edits[nedits].old_len = (ec->end - ec->start); edits[nedits].new_len = (enc_len); if ((enc_len) > 0) runtime.memcpy(edits[nedits].new_bytes, (enc), (enc_len)); nedits++; } while (0);
+                    ec->delta_or_off = (int32_t)total_delta;
+                    ec->flags = need_flags;
+                }
+            }
+            i = chain_idx[nchain - 1] + 1;
+            continue;
+        }
+        i++;
+    }
+    if (nedits > 0) {
+        x64_apply_code_edits(out, fn_start, edits, nedits, ((void*)0),
+                             label_off, nlabels, align_pad_at, align_pad_len,
+                             patches_io, num_patches_io,
+                             call_patches, num_call_patches,
+                             fnaddr_patches, num_fnaddr_patches,
+                             dbg_obs, num_dbg_obs,
+                             prologue_end_pc, after_push_rbp_pc,
+                             after_mov_rbp_pc, after_sub_rsp_pc,
+                             reloc_base, line_base, dbg_func_idx);
+    }
+    runtime.free(edits);
+}
+static uint64_t x64_slot_byte_mask(int32_t rel_off, int32_t size) {
+    if (rel_off < 0 || size <= 0 || rel_off + size > 64) return 0;
+    if (size == 64) return ~0ULL;
+    return (((1ULL << (unsigned)size) - 1ULL) << (unsigned)rel_off);
+}
+struct X64DseFact {
+    int slot;
+    int32_t off;
+    int32_t size;
+    int is_xmm;
+    int reg;
+};typedef struct X64DseFact X64DseFact;
+static void x64_post_dse(
+    EmitModule *out, size_t fn_start,
+    size_t *label_off, int nlabels,
+    size_t *align_pad_at, int *align_pad_len,
+    Patch **patches_io, size_t *num_patches_io,
+    CallPatch *call_patches, size_t num_call_patches,
+    FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t *prologue_end_pc,
+    size_t *after_push_rbp_pc, size_t *after_mov_rbp_pc,
+    size_t *after_sub_rsp_pc,
+    size_t reloc_base, size_t line_base,
+    int dbg_func_idx, int want_debug) {
+    if (g_x64_post.nevs == 0 || g_x64_post.nslots == 0) return;
+    X64CodeEdit *edits = ((void*)0);
+    size_t nedits = 0, cap_edits = 0;
+    uint64_t *killed = xmalloc(g_x64_post.nslots * sizeof(uint64_t));
+    {
+        X64DseFact facts[32];
+        int nfacts = 0;
+        size_t prev_end = fn_start;
+        for (size_t i = 0; i < g_x64_post.nevs; i++) {
+            X64PostEv *ev = &g_x64_post.evs[i];
+            if (ev->deleted) continue;
+            for (size_t r = 0; nfacts > 0 && r < g_n_rel_locals; r++) {
+                size_t to = g_rel_locals[r].target_off;
+                if (to >= prev_end && to <= ev->start) { nfacts = 0; break; }
+            }
+            prev_end = ev->end;
+            if (ev->kind == X64_EV_BARRIER) {
+                nfacts = 0;
+                continue;
+            }
+            if (ev->kind == X64_EV_REG_DEF) {
+                int nw = 0;
+                for (int f = 0; f < nfacts; f++) {
+                    if (facts[f].is_xmm == ev->is_xmm && facts[f].reg == ev->reg)
+                        continue;
+                    facts[nw++] = facts[f];
+                }
+                nfacts = nw;
+                continue;
+            }
+            if (ev->kind == X64_EV_PRIV_LOAD) {
+                int nw = 0;
+                for (int f = 0; f < nfacts; f++) {
+                    if (facts[f].is_xmm == ev->is_xmm && facts[f].reg == ev->reg)
+                        continue;
+                    facts[nw++] = facts[f];
+                }
+                nfacts = nw;
+                if (ev->slot >= 0 && nfacts < 32) {
+                    facts[nfacts].slot = ev->slot;
+                    facts[nfacts].off = ev->delta_or_off;
+                    facts[nfacts].size = ev->size;
+                    facts[nfacts].is_xmm = ev->is_xmm;
+                    facts[nfacts].reg = ev->reg;
+                    nfacts++;
+                }
+                continue;
+            }
+            if (ev->kind == X64_EV_PRIV_STORE && ev->slot >= 0) {
+                int redundant = 0;
+                for (int f = 0; f < nfacts; f++) {
+                    if (facts[f].slot == ev->slot &&
+                        facts[f].off == ev->delta_or_off &&
+                        facts[f].size == ev->size &&
+                        facts[f].is_xmm == ev->is_xmm &&
+                        facts[f].reg == ev->reg) {
+                        redundant = 1;
+                        break;
+                    }
+                }
+                if (redundant &&
+                    !x64_span_is_pinned(ev->start, ev->end - ev->start, out,
+                                        reloc_base, call_patches, num_call_patches,
+                                        fnaddr_patches, num_fnaddr_patches,
+                                        align_pad_at, align_pad_len, nlabels,
+                                        after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                                        prologue_end_pc ? *prologue_end_pc : 0,
+                                        want_debug)) {
+                    do { if (nedits >= cap_edits) { cap_edits = cap_edits ? cap_edits * 2 : 16; edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit)); } edits[nedits].old_off = (ev)->start; edits[nedits].old_len = (ev)->end - (ev)->start; edits[nedits].new_len = 0; nedits++; (ev)->deleted = 1; } while (0);
+                    continue;
+                }
+                int nw = 0;
+                for (int f = 0; f < nfacts; f++) {
+                    if (facts[f].slot == ev->slot &&
+                        !(ev->delta_or_off + ev->size <= facts[f].off ||
+                          facts[f].off + facts[f].size <= ev->delta_or_off))
+                        continue;
+                    facts[nw++] = facts[f];
+                }
+                nfacts = nw;
+                if (nfacts < 32) {
+                    facts[nfacts].slot = ev->slot;
+                    facts[nfacts].off = ev->delta_or_off;
+                    facts[nfacts].size = ev->size;
+                    facts[nfacts].is_xmm = ev->is_xmm;
+                    facts[nfacts].reg = ev->reg;
+                    nfacts++;
+                }
+            }
+        }
+    }
+    runtime.memset(killed, 0, g_x64_post.nslots * sizeof(uint64_t));
+    size_t next_start = out->text.len;
+    for (size_t idx = g_x64_post.nevs; idx > 0; idx--) {
+        X64PostEv *ev = &g_x64_post.evs[idx - 1];
+        if (ev->deleted) continue;
+        for (size_t r = 0; r < g_n_rel_locals; r++) {
+            size_t to = g_rel_locals[r].target_off;
+            if (to >= ev->end && to <= next_start) {
+                runtime.memset(killed, 0, g_x64_post.nslots * sizeof(uint64_t));
+                break;
+            }
+        }
+        next_start = ev->start;
+        if (ev->kind == X64_EV_BARRIER) {
+            runtime.memset(killed, 0, g_x64_post.nslots * sizeof(uint64_t));
+            continue;
+        }
+        if (ev->kind == X64_EV_PRIV_LOAD && ev->slot >= 0 &&
+            (size_t)ev->slot < g_x64_post.nslots) {
+            const X64PrivSlot *ps = &g_x64_post.slots[ev->slot];
+            if (ps->size <= 64) {
+                uint64_t m = x64_slot_byte_mask(ev->delta_or_off - ps->off, ev->size);
+                killed[ev->slot] &= ~m;
+            }
+        } else if (ev->kind == X64_EV_PRIV_STORE && ev->slot >= 0 &&
+                   (size_t)ev->slot < g_x64_post.nslots) {
+            const X64PrivSlot *ps = &g_x64_post.slots[ev->slot];
+            if (ps->size <= 64) {
+                uint64_t m = x64_slot_byte_mask(ev->delta_or_off - ps->off, ev->size);
+                if (m != 0 && (killed[ev->slot] & m) == m &&
+                    !x64_span_is_pinned(ev->start, ev->end - ev->start, out,
+                                        reloc_base, call_patches, num_call_patches,
+                                        fnaddr_patches, num_fnaddr_patches,
+                                        align_pad_at, align_pad_len, nlabels,
+                                        after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                                        prologue_end_pc ? *prologue_end_pc : 0,
+                                        want_debug)) {
+                    do { if (nedits >= cap_edits) { cap_edits = cap_edits ? cap_edits * 2 : 16; edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit)); } edits[nedits].old_off = (ev)->start; edits[nedits].old_len = (ev)->end - (ev)->start; edits[nedits].new_len = 0; nedits++; (ev)->deleted = 1; } while (0);
+                } else {
+                    killed[ev->slot] |= m;
+                }
+            }
+        }
+    }
+    runtime.free(killed);
+    if (nedits > 0) {
+        x64_apply_code_edits(out, fn_start, edits, nedits, ((void*)0),
+                             label_off, nlabels, align_pad_at, align_pad_len,
+                             patches_io, num_patches_io,
+                             call_patches, num_call_patches,
+                             fnaddr_patches, num_fnaddr_patches,
+                             dbg_obs, num_dbg_obs,
+                             prologue_end_pc, after_push_rbp_pc,
+                             after_mov_rbp_pc, after_sub_rsp_pc,
+                             reloc_base, line_base, dbg_func_idx);
+    }
+    runtime.free(edits);
+}
+struct X64SimpleInsn {
+    int kind;
+    int dst;
+    int src;
+    int is64;
+    int reads_dst;
+};typedef struct X64SimpleInsn X64SimpleInsn;
+static int x64_decode_simple_insn(const uint8_t *p, size_t len,
+                                  X64SimpleInsn *out) {
+    if (len < 2 || len > 10) return 0;
+    runtime.memset(out, 0, sizeof *out);
+    size_t idx = 0;
+    uint8_t rex = 0;
+    if ((p[idx] & 0xF0) == 0x40) {
+        rex = p[idx++];
+        if (idx >= len) return 0;
+    }
+    int w = (rex >> 3) & 1;
+    int r = (rex >> 2) & 1;
+    int x = (rex >> 1) & 1;
+    int b = rex & 1;
+    uint8_t op = p[idx++];
+    if ((op == 0x89 || op == 0x8B) && idx + 1 == len && !x) {
+        uint8_t modrm = p[idx];
+        if ((modrm >> 6) != 3) return 0;
+        int reg = ((modrm >> 3) & 7) | (r << 3);
+        int rm = (modrm & 7) | (b << 3);
+        int dst = (op == 0x89) ? rm : reg;
+        int src = (op == 0x89) ? reg : rm;
+        if (dst == REG_RSP || src == REG_RSP) return 0;
+        out->kind = 1;
+        out->dst = dst;
+        out->src = src;
+        out->is64 = w;
+        out->reads_dst = (dst == src);
+        return 1;
+    }
+    if ((op & 0xF8) == 0xB8 && !w && !r && !x && idx + 4 == len) {
+        int dst = (op & 7) | (b << 3);
+        if (dst == REG_RSP) return 0;
+        out->kind = 2;
+        out->dst = dst;
+        out->is64 = 0;
+        return 1;
+    }
+    if (op == 0xC7 && w && !r && !x && idx + 5 == len) {
+        uint8_t modrm = p[idx];
+        if ((modrm & 0xF8) != 0xC0) return 0;
+        int dst = (modrm & 7) | (b << 3);
+        if (dst == REG_RSP) return 0;
+        out->kind = 2;
+        out->dst = dst;
+        out->is64 = 1;
+        return 1;
+    }
+    if (op == 0x8D && !x && idx < len) {
+        uint8_t modrm = p[idx++];
+        int mod = modrm >> 6;
+        int reg = ((modrm >> 3) & 7) | (r << 3);
+        int rm = (modrm & 7) | (b << 3);
+        if (reg == REG_RSP || rm == REG_RSP || (rm & 7) == 4) return 0;
+        if (mod == 1 && idx + 1 == len) {
+            out->kind = 3;
+            out->dst = reg;
+            out->is64 = w;
+            out->reads_dst = (reg == rm);
+            return 1;
+        }
+        if (mod == 2 && idx + 4 == len) {
+            out->kind = 3;
+            out->dst = reg;
+            out->is64 = w;
+            out->reads_dst = (reg == rm);
+            return 1;
+        }
+    }
+    return 0;
+}
+static size_t x64_encode_cmov(uint8_t cc, int dst, int src, int is64,
+                              uint8_t *out_bytes) {
+    size_t n = 0;
+    uint8_t rex = (uint8_t)((is64 ? 0x48 : 0x40) |
+                            ((dst & 8) ? 0x04 : 0) |
+                            ((src & 8) ? 0x01 : 0));
+    if (is64 || dst >= 8 || src >= 8)
+        out_bytes[n++] = rex;
+    out_bytes[n++] = 0x0F;
+    out_bytes[n++] = (uint8_t)(0x40 | (cc & 0x0F));
+    out_bytes[n++] = (uint8_t)(0xC0 | ((dst & 7) << 3) | (src & 7));
+    return n;
+}
+static size_t x64_encode_mov_rr(int dst, int src, int is64,
+                                uint8_t *out_bytes) {
+    size_t n = 0;
+    uint8_t rex = (uint8_t)((is64 ? 0x48 : 0x40) |
+                            ((src & 8) ? 0x04 : 0) |
+                            ((dst & 8) ? 0x01 : 0));
+    if (is64 || dst >= 8 || src >= 8)
+        out_bytes[n++] = rex;
+    out_bytes[n++] = 0x89;
+    out_bytes[n++] = (uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7));
+    return n;
+}
+static size_t x64_decode_nonflag_insn(const uint8_t *p, size_t rem,
+                                      uint32_t *out_def_gp, int *out_writes_mem) {
+    if (rem == 0) return 0;
+    *out_def_gp = 0;
+    *out_writes_mem = 0;
+    size_t idx = 0;
+    uint8_t rex = 0;
+    if ((p[idx] & 0xF0) == 0x40) {
+        rex = p[idx++];
+        if (idx >= rem) return 0;
+    }
+    int w = (rex >> 3) & 1;
+    int r = (rex >> 2) & 1;
+    int b = rex & 1;
+    uint8_t op = p[idx++];
+    if ((op & 0xF8) == 0xB8) {
+        size_t imm_len = w ? 8 : 4;
+        if (idx + imm_len > rem) return 0;
+        int dst = (op & 7) | (b << 3);
+        *out_def_gp = 1u << (unsigned)dst;
+        return idx + imm_len;
+    }
+    int is_two_byte = 0;
+    uint8_t op2 = 0;
+    if (op == 0x0F) {
+        if (idx >= rem) return 0;
+        op2 = p[idx++];
+        if (op2 != 0xB6 && op2 != 0xB7) return 0;
+        is_two_byte = 1;
+    } else if (op != 0x89 && op != 0x8B && op != 0x8D && op != 0xC7 && op != 0x63) {
+        return 0;
+    }
+    if (idx >= rem) return 0;
+    uint8_t modrm = p[idx++];
+    int mod = modrm >> 6;
+    int reg = ((modrm >> 3) & 7) | (r << 3);
+    int rm = (modrm & 7) | (b << 3);
+    if (op == 0x8D && mod == 3) return 0;
+    if (op == 0xC7 && ((modrm >> 3) & 7) != 0) return 0;
+    if (mod != 3) {
+        if ((rm & 7) == 4) {
+            if (idx >= rem) return 0;
+            uint8_t sib = p[idx++];
+            int base_low = sib & 7;
+            if (mod == 0 && base_low == 5) idx += 4;
+        } else if (mod == 0 && (rm & 7) == 5) {
+            return 0;
+        }
+        if (mod == 1) idx += 1;
+        else if (mod == 2) idx += 4;
+    }
+    if (op == 0xC7) idx += 4;
+    if (idx > rem) return 0;
+    if (is_two_byte || op == 0x8B || op == 0x8D || op == 0x63) {
+        *out_def_gp = 1u << (unsigned)reg;
+    } else if (op == 0x89) {
+        if (mod == 3) *out_def_gp = 1u << (unsigned)rm;
+        else *out_writes_mem = 1;
+    } else if (op == 0xC7) {
+        if (mod == 3) *out_def_gp = 1u << (unsigned)rm;
+        else *out_writes_mem = 1;
+    }
+    return idx;
+}
+static void x64_post_schedule_fusion(
+    EmitModule *out, size_t fn_start,
+    const size_t *label_off, int nlabels,
+    const size_t *align_pad_at, const int *align_pad_len,
+    const Patch *patches, size_t num_patches,
+    const CallPatch *call_patches, size_t num_call_patches,
+    const FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    const DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t prologue_end_pc, size_t after_sub_rsp_pc,
+    size_t reloc_base, int want_debug) {
+    if (num_patches == 0 || g_x64_post.nflags_spans == 0) return;
+    size_t fn_end = out->text.len;
+    uint8_t *d = (uint8_t *)out->text.data;
+    for (size_t pi = 0; pi < num_patches; pi++) {
+        size_t po = patches[pi].patch_off;
+        size_t jcc_end = patches[pi].after_off;
+        if (po < fn_start + 2 || jcc_end > fn_end || po + 4 != jcc_end)
+            continue;
+        size_t jcc_off = po - 2;
+        if (d[jcc_off] != 0x0F || (d[jcc_off + 1] & 0xF0) != 0x80)
+            continue;
+        int best = -1;
+        for (size_t fi = 0; fi < g_x64_post.nflags_spans; fi++) {
+            const X64FlagsSpan *fs = &g_x64_post.flags_spans[fi];
+            if (fs->end <= fs->start || fs->start < fn_start || fs->end > jcc_off)
+                continue;
+            if (best < 0 || fs->end > g_x64_post.flags_spans[best].end)
+                best = (int)fi;
+        }
+        if (best < 0) continue;
+        X64FlagsSpan *fs = &g_x64_post.flags_spans[best];
+        if (fs->end == jcc_off) continue;
+        size_t cmp_len = fs->end - fs->start;
+        size_t mid_len = jcc_off - fs->end;
+        if (cmp_len == 0 || mid_len == 0 || cmp_len + mid_len > 48)
+            continue;
+        int blocked = 0;
+        if (label_off) {
+            for (int L = 0; L < nlabels; L++) {
+                if (label_off[L] > fs->start && label_off[L] <= jcc_off) {
+                    blocked = 1; break;
+                }
+            }
+        }
+        for (size_t r = 0; !blocked && r < g_n_rel_locals; r++) {
+            size_t to = g_rel_locals[r].target_off;
+            if (to > fs->start && to <= jcc_off) blocked = 1;
+        }
+        for (size_t pk = 0; !blocked && pk < num_patches; pk++) {
+            if (patches[pk].patch_off >= fs->start && patches[pk].patch_off < jcc_off)
+                blocked = 1;
+        }
+        if (want_debug) {
+            for (size_t di = 0; !blocked && di < num_dbg_obs; di++) {
+                if (dbg_obs[di].pc > fs->start && dbg_obs[di].pc < jcc_off)
+                    blocked = 1;
+            }
+        }
+        if (blocked) continue;
+        if (x64_span_is_pinned(fs->start, cmp_len + mid_len, out, reloc_base,
+                               call_patches, num_call_patches,
+                               fnaddr_patches, num_fnaddr_patches,
+                               align_pad_at, align_pad_len, nlabels,
+                               after_sub_rsp_pc, prologue_end_pc, want_debug))
+            continue;
+        size_t cur = fs->end;
+        uint32_t mid_defs = 0;
+        int mid_writes_mem = 0;
+        int ok = 1;
+        while (cur < jcc_off) {
+            uint32_t dg = 0;
+            int wm = 0;
+            size_t ilen = x64_decode_nonflag_insn(d + cur, jcc_off - cur, &dg, &wm);
+            if (ilen == 0) { ok = 0; break; }
+            mid_defs |= dg;
+            if (wm) mid_writes_mem = 1;
+            cur += ilen;
+        }
+        if (!ok || cur != jcc_off) continue;
+        if ((mid_defs & fs->use_gp) != 0) continue;
+        if (fs->reads_mem && mid_writes_mem) continue;
+        uint8_t tmp[48];
+        runtime.memcpy(tmp, d + fs->end, mid_len);
+        runtime.memcpy(tmp + mid_len, d + fs->start, cmp_len);
+        runtime.memcpy(d + fs->start, tmp, cmp_len + mid_len);
+        fs->start = jcc_off - cmp_len;
+        fs->end = jcc_off;
+    }
+}
+static void x64_post_if_conversion2(
+    EmitModule *out, size_t fn_start,
+    const IRFunction *fn,
+    size_t *label_off, int *label_alias, int nlabels,
+    size_t *align_pad_at, int *align_pad_len,
+    Patch **patches_io, size_t *num_patches_io,
+    CallPatch *call_patches, size_t num_call_patches,
+    FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t *prologue_end_pc,
+    size_t *after_push_rbp_pc, size_t *after_mov_rbp_pc,
+    size_t *after_sub_rsp_pc,
+    size_t reloc_base, size_t line_base,
+    int dbg_func_idx, int want_debug) {
+    Patch *patches = *patches_io;
+    size_t num_patches = *num_patches_io;
+    if (num_patches == 0 || nlabels <= 0 || !label_off) return;
+    size_t fn_end = out->text.len;
+    const uint8_t *d = (const uint8_t *)out->text.data;
+    int *lbl_refs = xmalloc((size_t)nlabels * sizeof(int));
+    runtime.memset(lbl_refs, 0, (size_t)nlabels * sizeof(int));
+    for (size_t i = 0; i < num_patches; i++) {
+        int L = rel_resolve_lab(label_alias, nlabels, patches[i].label);
+        if (L >= 0 && L < nlabels) lbl_refs[L]++;
+    }
+    for (size_t ji = 0; ji < fn->insts.len; ji++) {
+        const IRInst *ins = &fn->insts.data[ji];
+        if (ins->op == IR_BR_TABLE) {
+            for (int k = 0; k < ins->call_nargs; k++) {
+                int L = rel_resolve_lab(label_alias, nlabels, ins->call_args[k]);
+                if (L >= 0 && L < nlabels) lbl_refs[L] += 2;
+            }
+        }
+    }
+    uint8_t *drop_patch = xmalloc(num_patches);
+    runtime.memset(drop_patch, 0, num_patches);
+    X64CodeEdit *edits = ((void*)0);
+    size_t nedits = 0, cap_edits = 0;
+    size_t last_edit_end = fn_start;
+    for (size_t pi = 0; pi < num_patches; pi++) {
+        if (drop_patch[pi]) continue;
+        size_t po = patches[pi].patch_off;
+        size_t jcc_end = patches[pi].after_off;
+        if (po < fn_start + 2 || jcc_end > fn_end || po + 4 != jcc_end)
+            continue;
+        size_t jcc_off = po - 2;
+        if (jcc_off < last_edit_end) continue;
+        if (d[jcc_off] != 0x0F || (d[jcc_off + 1] & 0xF0) != 0x80) continue;
+        int L0 = rel_resolve_lab(label_alias, nlabels, patches[pi].label);
+        if (L0 < 0 || L0 >= nlabels || label_off[L0] == (size_t)-1) continue;
+        size_t t0 = label_off[L0];
+        if (t0 <= jcc_end || t0 > fn_end) continue;
+        uint8_t inv_cc = (uint8_t)(d[jcc_off + 1] & 0x0F);
+        uint8_t cc = (uint8_t)(inv_cc ^ 1);
+        if (t0 - jcc_end <= 10) {
+            int blocked = x64_span_is_pinned(jcc_off, t0 - jcc_off, out, reloc_base,
+                                             call_patches, num_call_patches,
+                                             fnaddr_patches, num_fnaddr_patches,
+                                             align_pad_at, align_pad_len, nlabels,
+                                             after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                                             prologue_end_pc ? *prologue_end_pc : 0,
+                                             want_debug);
+            for (int L = 0; !blocked && L < nlabels; L++) {
+                if (label_off[L] > jcc_off && label_off[L] < t0) blocked = 1;
+            }
+            for (size_t r = 0; !blocked && r < g_n_rel_locals; r++) {
+                size_t to = g_rel_locals[r].target_off;
+                if (to > jcc_off && to < t0) blocked = 1;
+            }
+            for (size_t k = 0; !blocked && k < num_patches; k++) {
+                if (k == pi) continue;
+                if (patches[k].patch_off >= jcc_off && patches[k].patch_off < t0)
+                    blocked = 1;
+            }
+            if (!blocked) {
+                X64SimpleInsn si;
+                if (x64_decode_simple_insn(d + jcc_end, t0 - jcc_end, &si) &&
+                    si.kind == 1 && si.dst != si.src) {
+                    uint8_t rep[16];
+                    size_t rlen = x64_encode_cmov(cc, si.dst, si.src, si.is64, rep);
+                    if (nedits >= cap_edits) {
+                        cap_edits = cap_edits ? cap_edits * 2 : 16;
+                        edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit));
+                    }
+                    edits[nedits].old_off = jcc_off;
+                    edits[nedits].old_len = t0 - jcc_off;
+                    edits[nedits].new_len = rlen;
+                    runtime.memcpy(edits[nedits].new_bytes, rep, rlen);
+                    nedits++;
+                    drop_patch[pi] = 1;
+                    last_edit_end = t0;
+                    continue;
+                }
+            }
+        }
+        if (lbl_refs[L0] == 1 && t0 >= jcc_end + 7 && t0 - jcc_end <= 20 &&
+            d[t0 - 5] == 0xE9) {
+            size_t jmp_off = t0 - 5;
+            size_t jmp_patch_off = jmp_off + 1;
+            int pj = -1;
+            for (size_t k = 0; k < num_patches; k++) {
+                if (patches[k].patch_off == jmp_patch_off &&
+                    patches[k].after_off == t0) {
+                    pj = (int)k;
+                    break;
+                }
+            }
+            if (pj < 0 || drop_patch[pj]) continue;
+            int Ljoin = rel_resolve_lab(label_alias, nlabels, patches[pj].label);
+            if (Ljoin < 0 || Ljoin >= nlabels || label_off[Ljoin] == (size_t)-1)
+                continue;
+            size_t tjoin = label_off[Ljoin];
+            if (tjoin <= t0 || tjoin > fn_end || tjoin - t0 > 10) continue;
+            int blocked = x64_span_is_pinned(jcc_off, tjoin - jcc_off, out, reloc_base,
+                                             call_patches, num_call_patches,
+                                             fnaddr_patches, num_fnaddr_patches,
+                                             align_pad_at, align_pad_len, nlabels,
+                                             after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                                             prologue_end_pc ? *prologue_end_pc : 0,
+                                             want_debug);
+            for (int L = 0; !blocked && L < nlabels; L++) {
+                if (label_off[L] == (size_t)-1) continue;
+                if (label_off[L] > jcc_off && label_off[L] < tjoin &&
+                    label_off[L] != t0)
+                    blocked = 1;
+            }
+            for (size_t r = 0; !blocked && r < g_n_rel_locals; r++) {
+                size_t to = g_rel_locals[r].target_off;
+                if (to > jcc_off && to < tjoin) blocked = 1;
+            }
+            for (size_t k = 0; !blocked && k < num_patches; k++) {
+                if (k == pi || k == (size_t)pj) continue;
+                if (patches[k].patch_off >= jcc_off && patches[k].patch_off < tjoin)
+                    blocked = 1;
+            }
+            if (blocked) continue;
+X64SimpleInsn top;
+X64SimpleInsn eop;
+            size_t tlen = jmp_off - jcc_end;
+            size_t elen = tjoin - t0;
+            if (!x64_decode_simple_insn(d + jcc_end, tlen, &top) ||
+                !x64_decode_simple_insn(d + t0, elen, &eop))
+                continue;
+            if (top.dst != eop.dst || top.is64 != eop.is64) continue;
+            uint8_t rep[24];
+            size_t rlen = 0;
+            if (top.kind == 1 && eop.kind == 1) {
+                if (top.src == top.dst) {
+                    rlen = x64_encode_cmov(inv_cc, top.dst, eop.src, top.is64, rep);
+                } else if (eop.src == eop.dst) {
+                    rlen = x64_encode_cmov(cc, top.dst, top.src, top.is64, rep);
+                } else {
+                    rlen = x64_encode_mov_rr(top.dst, eop.src, top.is64, rep);
+                    rlen += x64_encode_cmov(cc, top.dst, top.src, top.is64, rep + rlen);
+                }
+            } else if (eop.kind == 1 && eop.src != top.dst && !top.reads_dst) {
+                runtime.memcpy(rep, d + jcc_end, tlen);
+                rlen = tlen;
+                rlen += x64_encode_cmov(inv_cc, top.dst, eop.src, top.is64, rep + rlen);
+            } else if (top.kind == 1 && top.src != eop.dst && !eop.reads_dst) {
+                runtime.memcpy(rep, d + t0, elen);
+                rlen = elen;
+                rlen += x64_encode_cmov(cc, top.dst, top.src, top.is64, rep + rlen);
+            } else {
+                continue;
+            }
+            if (nedits >= cap_edits) {
+                cap_edits = cap_edits ? cap_edits * 2 : 16;
+                edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit));
+            }
+            edits[nedits].old_off = jcc_off;
+            edits[nedits].old_len = tjoin - jcc_off;
+            edits[nedits].new_len = rlen;
+            runtime.memcpy(edits[nedits].new_bytes, rep, rlen);
+            nedits++;
+            drop_patch[pi] = 1;
+            drop_patch[pj] = 1;
+            last_edit_end = tjoin;
+        }
+    }
+    if (nedits > 0) {
+        x64_apply_code_edits(out, fn_start, edits, nedits, drop_patch,
+                             label_off, nlabels, align_pad_at, align_pad_len,
+                             patches_io, num_patches_io,
+                             call_patches, num_call_patches,
+                             fnaddr_patches, num_fnaddr_patches,
+                             dbg_obs, num_dbg_obs,
+                             prologue_end_pc, after_push_rbp_pc,
+                             after_mov_rbp_pc, after_sub_rsp_pc,
+                             reloc_base, line_base, dbg_func_idx);
+    }
+    runtime.free(edits);
+    runtime.free(drop_patch);
+    runtime.free(lbl_refs);
+}
+enum {
+    X64_FMO_OTHER = 0,
+    X64_FMO_OFF,
+    X64_FMO_MEM,
+};
+struct X64FmoInsn {
+    size_t off;
+    size_t len;
+    uint8_t kind;
+    uint8_t sets_flags;
+    uint8_t reads_flags;
+    uint8_t ends_bb;
+    uint8_t is_ret;
+    uint8_t is_mov64;
+    uint8_t is_load;
+    uint8_t is_xmm;
+    uint8_t legacy_pfx;
+    uint8_t has_rex;
+    uint8_t rex;
+    uint8_t op_len;
+    uint8_t op_bytes[2];
+    int8_t dst;
+    int8_t base;
+    int64_t imm;
+    uint16_t use_gp;
+    uint16_t def_gp;
+};typedef struct X64FmoInsn X64FmoInsn;
+static int x64_fmo_read_i32(const uint8_t *p) {
+    uint32_t u = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                 ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return (int32_t)u;
+}
+static int x64_fmo_decode(const uint8_t *p, size_t max_len, X64FmoInsn *out) {
+    if (max_len == 0) return 0;
+    runtime.memset(out, 0, sizeof *out);
+    out->dst = -1;
+    out->base = -1;
+    size_t i = 0;
+    uint8_t lpfx = 0;
+    if (p[i] == 0x66 || p[i] == 0xF2 || p[i] == 0xF3) {
+        lpfx = p[i++];
+        if (i >= max_len) return 0;
+    }
+    uint8_t rex = 0;
+    int has_rex = 0;
+    if ((p[i] & 0xF0) == 0x40) {
+        rex = p[i++];
+        has_rex = 1;
+        if (i >= max_len) return 0;
+    }
+    int rex_w = (rex >> 3) & 1;
+    int rex_r = (rex >> 2) & 1;
+    int rex_x = (rex >> 1) & 1;
+    int rex_b = rex & 1;
+    uint8_t op = p[i++];
+    if (!has_rex && op == 0x90 && (lpfx == 0 || lpfx == 0x66)) {
+        out->kind = X64_FMO_OTHER;
+        out->len = i;
+        return 1;
+    }
+    if (!lpfx && !has_rex && op == 0xC3) {
+        out->kind = X64_FMO_OTHER;
+        out->is_ret = 1;
+        out->ends_bb = 1;
+        out->len = i;
+        return 1;
+    }
+    if (!lpfx && !has_rex && op == 0xEB && i + 1 <= max_len) {
+        out->kind = X64_FMO_OTHER;
+        out->ends_bb = 1;
+        out->len = i + 1;
+        return 1;
+    }
+    if (!lpfx && !has_rex && op == 0xE9 && i + 4 <= max_len) {
+        out->kind = X64_FMO_OTHER;
+        out->ends_bb = 1;
+        out->len = i + 4;
+        return 1;
+    }
+    if (!lpfx && !has_rex && (op & 0xF0) == 0x70 && i + 1 <= max_len) {
+        out->kind = X64_FMO_OTHER;
+        out->reads_flags = 1;
+        out->ends_bb = 1;
+        out->len = i + 1;
+        return 1;
+    }
+    if (!lpfx && has_rex && rex_w && !rex_r && !rex_x && !rex_b &&
+        (op == 0x05 || op == 0x2D) && i + 4 <= max_len) {
+        int32_t imm32 = x64_fmo_read_i32(p + i);
+        out->kind = X64_FMO_OFF;
+        out->dst = REG_RAX;
+        out->base = REG_RAX;
+        out->imm = (op == 0x05) ? (int64_t)imm32 : -(int64_t)imm32;
+        out->sets_flags = 1;
+        out->use_gp = (uint16_t)(1u << REG_RAX);
+        out->def_gp = (uint16_t)(1u << REG_RAX);
+        out->len = i + 4;
+        return 1;
+    }
+    if (!lpfx && !rex_r && !rex_x && (op & 0xF8) == 0xB8) {
+        int rd = (op & 7) | (rex_b << 3);
+        size_t imm_len = rex_w ? 8u : 4u;
+        if (i + imm_len <= max_len) {
+            out->kind = X64_FMO_OTHER;
+            out->def_gp = (uint16_t)(1u << rd);
+            out->len = i + imm_len;
+            return 1;
+        }
+        return 0;
+    }
+    if (!lpfx && !rex_r && !rex_x && op == 0xC7 && i + 5 <= max_len) {
+        uint8_t modrm = p[i];
+        if ((modrm & 0xF8) == 0xC0) {
+            int rm = (modrm & 7) | (rex_b << 3);
+            out->kind = X64_FMO_OTHER;
+            out->def_gp = (uint16_t)(1u << rm);
+            out->len = i + 5;
+            return 1;
+        }
+        return 0;
+    }
+    if (!lpfx && !rex_r && !rex_x && (op == 0x83 || op == 0x81) && i < max_len) {
+        uint8_t modrm = p[i];
+        if ((modrm >> 6) == 3) {
+            int subop = (modrm >> 3) & 7;
+            int rm = (modrm & 7) | (rex_b << 3);
+            size_t ilen = (op == 0x83) ? 1u : 4u;
+            if (i + 1 + ilen <= max_len &&
+                (subop == 0 || subop == 1 || subop == 4 || subop == 5 ||
+                 subop == 6 || subop == 7)) {
+                int64_t imm = (op == 0x83) ? (int64_t)(int8_t)p[i + 1]
+                                           : (int64_t)x64_fmo_read_i32(p + i + 1);
+                if (rex_w && rm != REG_RSP && (subop == 0 || subop == 5)) {
+                    out->kind = X64_FMO_OFF;
+                    out->dst = (int8_t)rm;
+                    out->base = (int8_t)rm;
+                    out->imm = (subop == 0) ? imm : -imm;
+                } else {
+                    out->kind = X64_FMO_OTHER;
+                }
+                out->sets_flags = 1;
+                out->use_gp = (uint16_t)(1u << rm);
+                out->def_gp = (subop == 7) ? 0u : (uint16_t)(1u << rm);
+                out->len = i + 1 + ilen;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (op == 0x0F) {
+        if (i >= max_len) return 0;
+        uint8_t op2 = p[i++];
+        if (!lpfx && !has_rex && (op2 & 0xF0) == 0x80 && i + 4 <= max_len) {
+            out->kind = X64_FMO_OTHER;
+            out->reads_flags = 1;
+            out->ends_bb = 1;
+            out->len = i + 4;
+            return 1;
+        }
+        if (!lpfx && !rex_r && !rex_x && (op2 & 0xF0) == 0x90 && i < max_len) {
+            uint8_t modrm = p[i];
+            if ((modrm >> 6) == 3) {
+                int rm = (modrm & 7) | (rex_b << 3);
+                if (!has_rex && rm >= 4) return 0;
+                out->kind = X64_FMO_OTHER;
+                out->reads_flags = 1;
+                out->use_gp = (uint16_t)(1u << rm);
+                out->def_gp = (uint16_t)(1u << rm);
+                out->len = i + 1;
+                return 1;
+            }
+            return 0;
+        }
+        if (!lpfx && !rex_x && (op2 & 0xF0) == 0x40 && i < max_len) {
+            uint8_t modrm = p[i];
+            if ((modrm >> 6) == 3) {
+                int reg = ((modrm >> 3) & 7) | (rex_r << 3);
+                int rm = (modrm & 7) | (rex_b << 3);
+                out->kind = X64_FMO_OTHER;
+                out->reads_flags = 1;
+                out->use_gp = (uint16_t)((1u << reg) | (1u << rm));
+                out->def_gp = (uint16_t)(1u << reg);
+                out->len = i + 1;
+                return 1;
+            }
+            return 0;
+        }
+        int is_zx_sx = (!lpfx && (op2 == 0xB6 || op2 == 0xB7 ||
+                                  op2 == 0xBE || op2 == 0xBF));
+        int is_fp_ls = ((lpfx == 0xF2 || lpfx == 0xF3) &&
+                        (op2 == 0x10 || op2 == 0x11));
+        if ((is_zx_sx || is_fp_ls) && !rex_x && i < max_len) {
+            uint8_t modrm = p[i++];
+            int mod = modrm >> 6;
+            int reg = ((modrm >> 3) & 7) | (rex_r << 3);
+            int rm = (modrm & 7) | (rex_b << 3);
+            if (mod == 3) {
+                out->kind = X64_FMO_OTHER;
+                if (is_zx_sx) {
+                    if (!has_rex && (op2 == 0xB6 || op2 == 0xBE) && rm >= 4)
+                        return 0;
+                    out->use_gp = (uint16_t)(1u << rm);
+                    out->def_gp = (uint16_t)(1u << reg);
+                }
+                out->len = i;
+                return 1;
+            }
+            if ((rm & 7) == 4) {
+                if (i >= max_len || p[i] != 0x24) return 0;
+                i++;
+            }
+            if (mod == 0 && (rm & 7) == 5) return 0;
+            int32_t disp = 0;
+            if (mod == 1) {
+                if (i + 1 > max_len) return 0;
+                disp = (int8_t)p[i++];
+            } else if (mod == 2) {
+                if (i + 4 > max_len) return 0;
+                disp = x64_fmo_read_i32(p + i);
+                i += 4;
+            }
+            int is_load = is_zx_sx ? 1 : (op2 == 0x10);
+            out->kind = X64_FMO_MEM;
+            out->is_load = (uint8_t)is_load;
+            out->is_xmm = (uint8_t)is_fp_ls;
+            out->legacy_pfx = lpfx;
+            out->has_rex = (uint8_t)has_rex;
+            out->rex = rex;
+            out->op_len = 2;
+            out->op_bytes[0] = 0x0F;
+            out->op_bytes[1] = op2;
+            out->dst = (int8_t)reg;
+            out->base = (int8_t)rm;
+            out->imm = (int64_t)disp;
+            out->use_gp = (uint16_t)(1u << rm);
+            out->def_gp = (is_load && !is_fp_ls) ? (uint16_t)(1u << reg) : 0u;
+            out->len = i;
+            return 1;
+        }
+        return 0;
+    }
+    if (!lpfx && has_rex && rex_w && !rex_x && op == 0x8D && i < max_len) {
+        uint8_t modrm = p[i++];
+        int mod = modrm >> 6;
+        int reg = ((modrm >> 3) & 7) | (rex_r << 3);
+        int rm = (modrm & 7) | (rex_b << 3);
+        if (mod == 3) return 0;
+        if ((rm & 7) == 4) {
+            if (i >= max_len || p[i] != 0x24) return 0;
+            i++;
+        }
+        if (mod == 0 && (rm & 7) == 5) return 0;
+        int32_t disp = 0;
+        if (mod == 1) {
+            if (i + 1 > max_len) return 0;
+            disp = (int8_t)p[i++];
+        } else if (mod == 2) {
+            if (i + 4 > max_len) return 0;
+            disp = x64_fmo_read_i32(p + i);
+            i += 4;
+        }
+        out->kind = (reg == REG_RSP) ? X64_FMO_OTHER : X64_FMO_OFF;
+        out->dst = (int8_t)reg;
+        out->base = (int8_t)rm;
+        out->imm = (int64_t)disp;
+        out->use_gp = (uint16_t)(1u << rm);
+        out->def_gp = (uint16_t)(1u << reg);
+        out->len = i;
+        return 1;
+    }
+    int is_mov_mem = 0;
+    int is_load = 0;
+    if (!rex_x && i < max_len) {
+        if ((lpfx == 0 || lpfx == 0x66) && (op == 0x89 || op == 0x8B)) {
+            is_mov_mem = 1;
+            is_load = (op == 0x8B);
+        } else if (lpfx == 0 && (op == 0x88 || op == 0x8A)) {
+            is_mov_mem = 1;
+            is_load = (op == 0x8A);
+        } else if (lpfx == 0 && has_rex && rex_w && op == 0x63) {
+            is_mov_mem = 1;
+            is_load = 1;
+        }
+    }
+    if (is_mov_mem) {
+        uint8_t modrm = p[i++];
+        int mod = modrm >> 6;
+        int reg = ((modrm >> 3) & 7) | (rex_r << 3);
+        int rm = (modrm & 7) | (rex_b << 3);
+        if (mod == 3) {
+            if ((op == 0x88 || op == 0x8A) && !has_rex && (reg >= 4 || rm >= 4))
+                return 0;
+            int dreg = is_load ? reg : rm;
+            int sreg = is_load ? rm : reg;
+            out->kind = X64_FMO_OTHER;
+            if (!lpfx && has_rex && rex_w && (op == 0x89 || op == 0x8B)) {
+                out->is_mov64 = 1;
+                out->dst = (int8_t)dreg;
+                out->base = (int8_t)sreg;
+            }
+            out->use_gp = (uint16_t)(1u << sreg);
+            out->def_gp = (uint16_t)(1u << dreg);
+            out->len = i;
+            return 1;
+        }
+        if ((op == 0x88 || op == 0x8A) && !has_rex && reg >= 4) return 0;
+        if ((rm & 7) == 4) {
+            if (i >= max_len || p[i] != 0x24) return 0;
+            i++;
+        }
+        if (mod == 0 && (rm & 7) == 5) return 0;
+        int32_t disp = 0;
+        if (mod == 1) {
+            if (i + 1 > max_len) return 0;
+            disp = (int8_t)p[i++];
+        } else if (mod == 2) {
+            if (i + 4 > max_len) return 0;
+            disp = x64_fmo_read_i32(p + i);
+            i += 4;
+        }
+        out->kind = X64_FMO_MEM;
+        out->is_load = (uint8_t)is_load;
+        out->is_xmm = 0;
+        out->legacy_pfx = lpfx;
+        out->has_rex = (uint8_t)has_rex;
+        out->rex = rex;
+        out->op_len = 1;
+        out->op_bytes[0] = op;
+        out->dst = (int8_t)reg;
+        out->base = (int8_t)rm;
+        out->imm = (int64_t)disp;
+        out->use_gp = (uint16_t)((1u << rm) | (is_load ? 0u : (1u << reg)));
+        out->def_gp = is_load ? (uint16_t)(1u << reg) : 0u;
+        out->len = i;
+        return 1;
+    }
+    if (!lpfx && !rex_x && i < max_len &&
+        (op == 0x01 || op == 0x03 || op == 0x09 || op == 0x0B ||
+         op == 0x21 || op == 0x23 || op == 0x29 || op == 0x2B ||
+         op == 0x31 || op == 0x33 || op == 0x39 || op == 0x3B ||
+         op == 0x85)) {
+        uint8_t modrm = p[i];
+        if ((modrm >> 6) == 3) {
+            int reg = ((modrm >> 3) & 7) | (rex_r << 3);
+            int rm = (modrm & 7) | (rex_b << 3);
+            int is_cmp_test = (op == 0x39 || op == 0x3B || op == 0x85);
+            int dreg = (op & 2) ? reg : rm;
+            int is_zero_idiom = ((op == 0x31 || op == 0x33 ||
+                                  op == 0x29 || op == 0x2B) && reg == rm);
+            out->kind = X64_FMO_OTHER;
+            out->sets_flags = 1;
+            out->use_gp = is_zero_idiom ? 0u : (uint16_t)((1u << reg) | (1u << rm));
+            out->def_gp = is_cmp_test ? 0u : (uint16_t)(1u << dreg);
+            out->len = i + 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+static size_t x64_fmo_encode_mem(const X64FmoInsn *m, int new_base,
+                                 int32_t new_disp, uint8_t *out) {
+    size_t n = 0;
+    if (m->legacy_pfx) out[n++] = m->legacy_pfx;
+    uint8_t nrex = (uint8_t)((m->has_rex ? (m->rex & ~1u) : 0x40u) |
+                             ((new_base >= 8) ? 1u : 0u));
+    if (m->has_rex || new_base >= 8) out[n++] = nrex;
+    for (uint8_t k = 0; k < m->op_len; k++) out[n++] = m->op_bytes[k];
+    int mod;
+    if (new_disp == 0 && (new_base & 7) != 5) mod = 0;
+    else if (new_disp >= -128 && new_disp <= 127) mod = 1;
+    else mod = 2;
+    out[n++] = (uint8_t)((mod << 6) | ((m->dst & 7) << 3) | (new_base & 7));
+    if ((new_base & 7) == 4) out[n++] = 0x24;
+    if (mod == 1) {
+        out[n++] = (uint8_t)(int8_t)new_disp;
+    } else if (mod == 2) {
+        uint32_t u = (uint32_t)new_disp;
+        out[n++] = (uint8_t)(u & 0xFFu);
+        out[n++] = (uint8_t)((u >> 8) & 0xFFu);
+        out[n++] = (uint8_t)((u >> 16) & 0xFFu);
+        out[n++] = (uint8_t)((u >> 24) & 0xFFu);
+    }
+    return n;
+}
+static int x64_size_cmp(const void *a, const void *b) {
+    size_t x = *(const size_t *)a, y = *(const size_t *)b;
+    return (x < y) ? -1 : (x > y) ? 1 : 0;
+}
+static void x64_post_fold_mem_offsets(
+    EmitModule *out, size_t fn_start,
+    size_t *label_off, int nlabels,
+    size_t *align_pad_at, int *align_pad_len,
+    Patch **patches_io, size_t *num_patches_io,
+    CallPatch *call_patches, size_t num_call_patches,
+    FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
+    DbgObs *dbg_obs, size_t num_dbg_obs,
+    size_t *prologue_end_pc,
+    size_t *after_push_rbp_pc, size_t *after_mov_rbp_pc,
+    size_t *after_sub_rsp_pc,
+    size_t reloc_base, size_t line_base,
+    int dbg_func_idx, int want_debug) {
+    size_t fn_end = out->text.len;
+    if (fn_end <= fn_start) return;
+    const uint8_t *d = (const uint8_t *)out->text.data;
+    size_t cap_b = 32 + (size_t)(nlabels > 0 ? nlabels : 0) +
+                   (*num_patches_io) + g_n_rel_locals;
+    size_t *bounds = xmalloc(cap_b * sizeof(size_t));
+    size_t nb = 0;
+    do { size_t _o = (fn_start); if (_o >= fn_start && _o <= fn_end) { if (nb >= cap_b) { cap_b *= 2; bounds = xrealloc(bounds, cap_b * sizeof(size_t)); } bounds[nb++] = _o; } } while (0);
+    do { size_t _o = (fn_end); if (_o >= fn_start && _o <= fn_end) { if (nb >= cap_b) { cap_b *= 2; bounds = xrealloc(bounds, cap_b * sizeof(size_t)); } bounds[nb++] = _o; } } while (0);
+    if (prologue_end_pc && *prologue_end_pc > fn_start) do { size_t _o = (*prologue_end_pc); if (_o >= fn_start && _o <= fn_end) { if (nb >= cap_b) { cap_b *= 2; bounds = xrealloc(bounds, cap_b * sizeof(size_t)); } bounds[nb++] = _o; } } while (0);
+    if (label_off) {
+        for (int L = 0; L < nlabels; L++) {
+            if (label_off[L] != (size_t)-1) do { size_t _o = (label_off[L]); if (_o >= fn_start && _o <= fn_end) { if (nb >= cap_b) { cap_b *= 2; bounds = xrealloc(bounds, cap_b * sizeof(size_t)); } bounds[nb++] = _o; } } while (0);
+        }
+    }
+    if (align_pad_at && align_pad_len) {
+        for (int L = 0; L < nlabels; L++) {
+            if (align_pad_len[L] > 0) {
+                do { size_t _o = (align_pad_at[L]); if (_o >= fn_start && _o <= fn_end) { if (nb >= cap_b) { cap_b *= 2; bounds = xrealloc(bounds, cap_b * sizeof(size_t)); } bounds[nb++] = _o; } } while (0);
+                do { size_t _o = (align_pad_at[L] + (size_t)align_pad_len[L]); if (_o >= fn_start && _o <= fn_end) { if (nb >= cap_b) { cap_b *= 2; bounds = xrealloc(bounds, cap_b * sizeof(size_t)); } bounds[nb++] = _o; } } while (0);
+            }
+        }
+    }
+    for (size_t i = 0; i < *num_patches_io; i++)
+        do { size_t _o = ((*patches_io)[i].after_off); if (_o >= fn_start && _o <= fn_end) { if (nb >= cap_b) { cap_b *= 2; bounds = xrealloc(bounds, cap_b * sizeof(size_t)); } bounds[nb++] = _o; } } while (0);
+    for (size_t i = 0; i < g_n_rel_locals; i++)
+        do { size_t _o = (g_rel_locals[i].target_off); if (_o >= fn_start && _o <= fn_end) { if (nb >= cap_b) { cap_b *= 2; bounds = xrealloc(bounds, cap_b * sizeof(size_t)); } bounds[nb++] = _o; } } while (0);
+    runtime.qsort(bounds, nb, sizeof(size_t), x64_size_cmp);
+    size_t ub = 0;
+    for (size_t i = 0; i < nb; i++) {
+        if (ub == 0 || bounds[i] != bounds[ub - 1]) bounds[ub++] = bounds[i];
+    }
+    X64CodeEdit *edits = ((void*)0);
+    size_t nedits = 0, cap_edits = 0;
+    X64FmoInsn *insns = ((void*)0);
+    size_t cap_insns = 0;
+    uint8_t *pinned = ((void*)0);
+    uint8_t *deleted = ((void*)0);
+    uint8_t *modified = ((void*)0);
+    uint8_t (*mod_bytes)[16] = ((void*)0);
+    uint8_t *mod_len = ((void*)0);
+    for (size_t bi = 0; bi + 1 < ub; bi++) {
+        size_t bs = bounds[bi], be = bounds[bi + 1];
+        if (bs >= be) continue;
+        size_t ni = 0;
+        size_t pos = bs;
+        int ended_with_ret = 0;
+        while (pos < be) {
+            if (ni >= cap_insns) {
+                cap_insns = cap_insns ? cap_insns * 2 : 64;
+                insns = xrealloc(insns, cap_insns * sizeof(X64FmoInsn));
+                pinned = xrealloc(pinned, cap_insns);
+                deleted = xrealloc(deleted, cap_insns);
+                modified = xrealloc(modified, cap_insns);
+                mod_bytes = xrealloc(mod_bytes, cap_insns * sizeof(*mod_bytes));
+                mod_len = xrealloc(mod_len, cap_insns);
+            }
+            X64FmoInsn ins;
+            if (!x64_fmo_decode(d + pos, be - pos, &ins)) break;
+            ins.off = pos;
+            insns[ni] = ins;
+            pinned[ni] = (uint8_t)x64_span_is_pinned(
+                ins.off, ins.len, out, reloc_base,
+                call_patches, num_call_patches,
+                fnaddr_patches, num_fnaddr_patches,
+                align_pad_at, align_pad_len, nlabels,
+                after_sub_rsp_pc ? *after_sub_rsp_pc : 0,
+                prologue_end_pc ? *prologue_end_pc : 0,
+                want_debug);
+            deleted[ni] = 0;
+            modified[ni] = 0;
+            mod_len[ni] = 0;
+            ni++;
+            pos += ins.len;
+            if (ins.is_ret) { ended_with_ret = 1; break; }
+            if (ins.ends_bb) break;
+        }
+        if (ni < 2) continue;
+        uint16_t live_out_gp = ended_with_ret
+            ? (uint16_t)((1u << REG_RAX) | (1u << REG_RDX) | (1u << REG_RBX) |
+                         (1u << REG_RBP) | (1u << REG_RSP) | (1u << REG_R12) |
+                         (1u << REG_R13) | (1u << REG_R14) | (1u << REG_R15))
+            : 0xFFFFu;
+        int live_out_flags = ended_with_ret ? 0 : 1;
+        uint8_t valid[16];
+        int8_t obase[16];
+        int64_t odisp[16];
+        runtime.memset(valid, 0, sizeof valid);
+        for (size_t i = 0; i < ni; i++) {
+            X64FmoInsn *in = &insns[i];
+            if (in->kind == X64_FMO_MEM && !pinned[i] &&
+                in->base >= 0 && in->base < 16 && valid[in->base]) {
+                int nb_reg = obase[in->base];
+                int64_t nd = in->imm + odisp[in->base];
+                if (nd >= (-2147483647-1) && nd <= 2147483647) {
+                    size_t nlen = x64_fmo_encode_mem(in, nb_reg, (int32_t)nd,
+                                                     mod_bytes[i]);
+                    if (nlen > 0 && nlen <= 16) {
+                        in->base = (int8_t)nb_reg;
+                        in->imm = nd;
+                        in->use_gp = (uint16_t)((1u << nb_reg) |
+                            ((!in->is_load && !in->is_xmm) ? (1u << in->dst) : 0u));
+                        modified[i] = 1;
+                        mod_len[i] = (uint8_t)nlen;
+                    }
+                }
+            }
+            if (in->kind == X64_FMO_OFF && !pinned[i] && in->dst != in->base) {
+                int eb = in->base;
+                int64_t eo = in->imm;
+                if (valid[in->base]) {
+                    int64_t sum = odisp[in->base] + in->imm;
+                    if (sum >= (-2147483647-1) && sum <= 2147483647) {
+                        eb = obase[in->base];
+                        eo = sum;
+                    }
+                }
+                valid[in->dst] = 0;
+                for (int r = 0; r < 16; r++) {
+                    if (valid[r] && obase[r] == in->dst) valid[r] = 0;
+                }
+                if (eb != in->dst) {
+                    valid[in->dst] = 1;
+                    obase[in->dst] = (int8_t)eb;
+                    odisp[in->dst] = eo;
+                }
+            } else if (in->is_mov64 && !pinned[i] && in->dst != in->base) {
+                uint8_t sv = valid[in->base];
+                int8_t sb = obase[in->base];
+                int64_t so = odisp[in->base];
+                valid[in->dst] = 0;
+                for (int r = 0; r < 16; r++) {
+                    if (valid[r] && obase[r] == in->dst) valid[r] = 0;
+                }
+                if (sv && sb != in->dst) {
+                    valid[in->dst] = 1;
+                    obase[in->dst] = sb;
+                    odisp[in->dst] = so;
+                }
+            } else {
+                for (int r = 0; r < 16; r++) {
+                    if (in->def_gp & (1u << r)) {
+                        valid[r] = 0;
+                        for (int k = 0; k < 16; k++) {
+                            if (valid[k] && obase[k] == r) valid[k] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < ni; i++) {
+            X64FmoInsn *in = &insns[i];
+            if (deleted[i] || pinned[i] || in->kind != X64_FMO_OFF) continue;
+            if (in->dst != in->base) continue;
+            int r = in->dst;
+            uint16_t rbit = (uint16_t)(1u << r);
+            if (in->sets_flags) {
+                int fl = -1;
+                for (size_t k = i + 1; k < ni; k++) {
+                    if (deleted[k]) continue;
+                    if (insns[k].reads_flags) { fl = 1; break; }
+                    if (insns[k].sets_flags) { fl = 0; break; }
+                }
+                if (fl < 0) fl = live_out_flags;
+                if (fl) continue;
+            }
+            size_t fidx[32];
+            int64_t fdisp[32];
+            int nf = 0;
+            int ok = 1, dead = 0;
+            for (size_t j = i + 1; j < ni; j++) {
+                if (deleted[j]) continue;
+                X64FmoInsn *ij = &insns[j];
+                int uses_r = (ij->use_gp & rbit) != 0;
+                int defs_r = (ij->def_gp & rbit) != 0;
+                if (uses_r) {
+                    int nonbase = (ij->kind == X64_FMO_MEM && !ij->is_load &&
+                                   !ij->is_xmm && ij->dst == r);
+                    int64_t nd = ij->imm + in->imm;
+                    if (pinned[j] || nf >= 32 || ij->kind != X64_FMO_MEM ||
+                        ij->base != r || nonbase ||
+                        nd < (-2147483647-1) || nd > 2147483647) {
+                        ok = 0;
+                        break;
+                    }
+                    fidx[nf] = j;
+                    fdisp[nf] = nd;
+                    nf++;
+                }
+                if (defs_r) { dead = 1; break; }
+            }
+            if (!dead) {
+                if (live_out_gp & rbit) ok = 0;
+                else dead = 1;
+            }
+            if (ok && dead && nf > 0) {
+                for (int k = 0; k < nf; k++) {
+                    size_t ji = fidx[k];
+                    size_t nlen = x64_fmo_encode_mem(&insns[ji], r,
+                                                     (int32_t)fdisp[k],
+                                                     mod_bytes[ji]);
+                    if (nlen > 0 && nlen <= 16) {
+                        insns[ji].imm = fdisp[k];
+                        modified[ji] = 1;
+                        mod_len[ji] = (uint8_t)nlen;
+                    }
+                }
+                deleted[i] = 1;
+            }
+        }
+        uint16_t live_gp = live_out_gp;
+        int live_fl = live_out_flags;
+        for (size_t ii = ni; ii > 0; ii--) {
+            size_t i = ii - 1;
+            if (deleted[i]) continue;
+            X64FmoInsn *in = &insns[i];
+            if (!pinned[i] && in->kind == X64_FMO_OFF) {
+                if ((live_gp & (1u << in->dst)) == 0 &&
+                    (!in->sets_flags || !live_fl)) {
+                    deleted[i] = 1;
+                    continue;
+                }
+            }
+            live_gp = (uint16_t)((live_gp & ~in->def_gp) | in->use_gp);
+            if (in->sets_flags) live_fl = 0;
+            if (in->reads_flags) live_fl = 1;
+        }
+        for (size_t i = 0; i < ni; i++) {
+            if (!deleted[i] && !modified[i]) continue;
+            if (nedits >= cap_edits) {
+                cap_edits = cap_edits ? cap_edits * 2 : 16;
+                edits = xrealloc(edits, cap_edits * sizeof(X64CodeEdit));
+            }
+            edits[nedits].old_off = insns[i].off;
+            edits[nedits].old_len = insns[i].len;
+            if (deleted[i]) {
+                edits[nedits].new_len = 0;
+            } else {
+                edits[nedits].new_len = mod_len[i];
+                runtime.memcpy(edits[nedits].new_bytes, mod_bytes[i], mod_len[i]);
+            }
+            nedits++;
+        }
+    }
+    if (nedits > 0) {
+        x64_apply_code_edits(out, fn_start, edits, nedits, ((void*)0),
+                             label_off, nlabels, align_pad_at, align_pad_len,
+                             patches_io, num_patches_io,
+                             call_patches, num_call_patches,
+                             fnaddr_patches, num_fnaddr_patches,
+                             dbg_obs, num_dbg_obs,
+                             prologue_end_pc, after_push_rbp_pc,
+                             after_mov_rbp_pc, after_sub_rsp_pc,
+                             reloc_base, line_base, dbg_func_idx);
+    }
+    runtime.free(mod_len);
+    runtime.free(mod_bytes);
+    runtime.free(modified);
+    runtime.free(deleted);
+    runtime.free(pinned);
+    runtime.free(insns);
+    runtime.free(edits);
+    runtime.free(bounds);
+}
 static void collect_callee_saved(const RAResult *ra, const IRFunction *fn,
                                  int used[7],
                                  const char *skip_body, const char *fused_skip,
@@ -4567,81 +8613,32 @@ static void collect_callee_saved(const RAResult *ra, const IRFunction *fn,
     runtime.free(skip);
 }
 static void emit_store_base_off(Buffer *b, int base, int reg, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 1, reg, base);
     emit_byte(b, 0x89);
-    if (off >= -128 && off <= 127) {
-        emit_modrm(b, 1, reg, base);
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        emit_modrm(b, 2, reg, base);
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, reg, base, off);
 }
 static void emit_load_base_off(Buffer *b, int dst, int base, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 1, dst, base);
     emit_byte(b, 0x8B);
-    if (off >= -128 && off <= 127) {
-        if ((base & 7) == 4) {
-            emit_modrm(b, 1, dst, 4);
-            emit_byte(b, 0x24);
-        } else {
-            emit_modrm(b, 1, dst, base);
-        }
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        if ((base & 7) == 4) {
-            emit_modrm(b, 2, dst, 4);
-            emit_byte(b, 0x24);
-        } else {
-            emit_modrm(b, 2, dst, base);
-        }
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, dst, base, off);
 }
 static void emit_store_base_off32(Buffer *b, int base, int reg, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 0, reg, base);
     emit_byte(b, 0x89);
-    if (off >= -128 && off <= 127) {
-        if ((base & 7) == 4) {
-            emit_modrm(b, 1, reg, 4);
-            emit_byte(b, 0x24);
-        } else {
-            emit_modrm(b, 1, reg, base);
-        }
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        if ((base & 7) == 4) {
-            emit_modrm(b, 2, reg, 4);
-            emit_byte(b, 0x24);
-        } else {
-            emit_modrm(b, 2, reg, base);
-        }
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, reg, base, off);
 }
 static void emit_load_base_off32(Buffer *b, int dst, int base, int off) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 0, dst, base);
     emit_byte(b, 0x8B);
-    if (off >= -128 && off <= 127) {
-        if ((base & 7) == 4) {
-            emit_modrm(b, 1, dst, 4);
-            emit_byte(b, 0x24);
-        } else {
-            emit_modrm(b, 1, dst, base);
-        }
-        emit_byte(b, (uint8_t)(off & 0xFF));
-    } else {
-        if ((base & 7) == 4) {
-            emit_modrm(b, 2, dst, 4);
-            emit_byte(b, 0x24);
-        } else {
-            emit_modrm(b, 2, dst, base);
-        }
-        emit_int32(b, off);
-    }
+    emit_modrm_disp(b, dst, base, off);
 }
-static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7], int has_dyn_alloca);
+static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7], int has_dyn_alloca, int omit_fp);
 static void emit_sse_movaps_base_off(Buffer *b, int xmm, int base, int off, int store) {
+    frame_base_off(&base, &off);
     emit_rex_wrb(b, 0, xmm, base);
     emit_byte(b, 0x0F);
     emit_byte(b, store ? 0x29 : 0x28);
@@ -4776,7 +8773,8 @@ static void emit_builtin_apply(Buffer *b, const IRInst *inst, const RAResult *ra
         spill_if_needed(b, inst->dst, REG_RAX, ra);
 }
 static void emit_builtin_return(Buffer *b, const IRInst *inst, const RAResult *ra,
-                                int stack_size, const int cs_used[7], int has_dyn_alloca) {
+                                int stack_size, const int cs_used[7], int has_dyn_alloca,
+                                int omit_fp) {
     ensure_reg(b, inst->call_args[0], REG_R10, ra);
     emit_load_base_off(b, REG_RAX, REG_R10, 0);
     emit_load_base_off(b, REG_RDX, REG_R10, 8);
@@ -4784,7 +8782,7 @@ static void emit_builtin_return(Buffer *b, const IRInst *inst, const RAResult *r
     emit_load_base_off(b, REG_RDI, REG_R10, 24);
     emit_sse_movaps_base_off(b, 0, REG_R10, 32, 0);
     emit_sse_movaps_base_off(b, 1, REG_R10, 48, 0);
-    emit_epilogue(b, stack_size, cs_used, has_dyn_alloca);
+    emit_epilogue(b, stack_size, cs_used, has_dyn_alloca, omit_fp);
 }
 static int va_field_base(int ap_reg, int ap_frame_off) {
     return ap_frame_off ? REG_RBP : ap_reg;
@@ -5133,8 +9131,13 @@ static int reg_to_dwarf(int r) {
     if (r >= 0 && r < 16) return map[r];
     return -1;
 }
+static int dbg_fbreg_off(int rbp_off, int rsp_delta) {
+    if (!curr_omit_fp) return rbp_off;
+    int o = rbp_off + 8 * curr_cs_count + curr_prologue_stack + rsp_delta - 8;
+    return o;
+}
 static void value_home(const IRFunction *fn, int v, int gp_spill_area,
-                       const int *def, const int *alloca_off,
+                       const int *def, const int *alloca_off, int rsp_delta,
                        DebugLocKind *kind, int *rbp_offset, int *dwarf_reg) {
     *kind = DBG_LOC_NONE;
     *rbp_offset = 0;
@@ -5144,7 +9147,7 @@ static void value_home(const IRFunction *fn, int v, int gp_spill_area,
         int off = 0;
         if (fold_ptr_off(fn, def, alloca_off, v, &off, 0) && off != 0) {
             *kind = DBG_LOC_FBREG_VALUE;
-            *rbp_offset = off;
+            *rbp_offset = dbg_fbreg_off(off, rsp_delta);
             return;
         }
     }
@@ -5156,7 +9159,7 @@ static void value_home(const IRFunction *fn, int v, int gp_spill_area,
             *dwarf_reg = 17 + ra_xmm->reg[v];
         } else {
             *kind = DBG_LOC_FBREG;
-            *rbp_offset = spill_offset_xmm(ra_xmm->spill_slot[v], gp_spill_area);
+            *rbp_offset = dbg_fbreg_off(spill_offset_xmm(ra_xmm->spill_slot[v], gp_spill_area), rsp_delta);
         }
         return;
     }
@@ -5170,7 +9173,7 @@ static void value_home(const IRFunction *fn, int v, int gp_spill_area,
         *kind = DBG_LOC_NONE;
     } else if (ra->spill_slot[v] >= 0) {
         *kind = DBG_LOC_FBREG;
-        *rbp_offset = spill_offset(ra->spill_slot[v]);
+        *rbp_offset = dbg_fbreg_off(spill_offset(ra->spill_slot[v]), rsp_delta);
     }
 }
 static void dbg_var_add_range(DebugVar *dv, size_t pc_start, size_t pc_end,
@@ -5190,7 +9193,9 @@ static void dbg_var_add_range(DebugVar *dv, size_t pc_start, size_t pc_end,
     r->dwarf_reg = dwarf_reg;
     r->const_imm = const_imm;
 }
-static void cv_u8(Buffer *b, uint8_t v) { buffer_append(b, (const char *)&v, 1); }
+static void cv_u8(Buffer *b, uint8_t v) {
+    buffer_putc(b, v);
+}
 static void cv_uleb(Buffer *b, uint64_t v) {
     do {
         uint8_t byte = v & 0x7f;
@@ -5366,7 +9371,763 @@ DebugTypeTag ir_type_tag(int type_kind, int is_bool) {
     default: return DBG_TY_INT;
     }
 }
-static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7], int has_dyn_alloca) {
+static int *codegen_build_defs(const IRFunction *fn);
+static int sw_dom_lca(const DomTree *dt, const int *depth, int a, int b) {
+    while (a != b) {
+        if (depth[a] > depth[b]) a = dt->idom[a];
+        else b = dt->idom[b];
+    }
+    return a;
+}
+static int sw_block_in_cycle(const CFG *cfg, int P, int *q, char *vis) {
+    int n = (int)cfg->num;
+    runtime.memset(vis, 0, (size_t)n);
+    int qh = 0, qt = 0;
+    const CFGBlock *bp = &cfg->blocks[P];
+    for (size_t k = 0; k < bp->num_succs; k++) {
+        int s = bp->succs[k];
+        if (s == P) return 1;
+        if (s >= 0 && s < n && !vis[s]) {
+            vis[s] = 1;
+            q[qt++] = s;
+        }
+    }
+    while (qh < qt) {
+        int u = q[qh++];
+        const CFGBlock *bu = &cfg->blocks[u];
+        for (size_t k = 0; k < bu->num_succs; k++) {
+            int v = bu->succs[k];
+            if (v == P) return 1;
+            if (v >= 0 && v < n && !vis[v]) {
+                vis[v] = 1;
+                q[qt++] = v;
+            }
+        }
+    }
+    return 0;
+}
+int shrink_wrap_solve(const CFG *cfg, const DomTree *dt,
+                      const char *need, const char *has_ret,
+                      int *out_prolog_block, char *in_wrap) {
+    int n = (int)cfg->num;
+    if (n < 2) return 0;
+    int *depth = xmalloc((size_t)n * sizeof(int));
+    for (int b = 0; b < n; b++) {
+        if (b == 0) {
+            depth[b] = 0;
+        } else if (dt->idom[b] < 0) {
+            depth[b] = -1;
+        } else {
+            int d = 0, x = b;
+            while (x != 0 && x >= 0 && d <= n) {
+                x = dt->idom[x];
+                d++;
+            }
+            depth[b] = (x == 0) ? d : -1;
+        }
+    }
+    int P = -1;
+    for (int b = 0; b < n; b++) {
+        if (depth[b] < 0 || !need[b]) continue;
+        if (P < 0) P = b;
+        else P = sw_dom_lca(dt, depth, P, b);
+    }
+    if (P <= 0) {
+        runtime.free(depth);
+        return 0;
+    }
+    int *q = xmalloc((size_t)n * sizeof(int));
+    char *vis = xmalloc((size_t)n);
+    for (;;) {
+        while (P > 0 && sw_block_in_cycle(cfg, P, q, vis)) {
+            P = dt->idom[P];
+        }
+        if (P <= 0) {
+            runtime.free(vis); runtime.free(q); runtime.free(depth);
+            return 0;
+        }
+        runtime.memset(in_wrap, 0, (size_t)n);
+        int qh = 0, qt = 0;
+        in_wrap[P] = 1;
+        q[qt++] = P;
+        while (qh < qt) {
+            int u = q[qh++];
+            const CFGBlock *bu = &cfg->blocks[u];
+            for (size_t k = 0; k < bu->num_succs; k++) {
+                int v = bu->succs[k];
+                if (v >= 0 && v < n && !in_wrap[v]) {
+                    in_wrap[v] = 1;
+                    q[qt++] = v;
+                }
+            }
+        }
+        int hoisted = 0;
+        for (int b = 0; b < n; b++) {
+            if (!in_wrap[b]) continue;
+            if (depth[b] < 0) continue;
+            if (!domtree_dominates(dt, P, b)) {
+                P = sw_dom_lca(dt, depth, P, b);
+                hoisted = 1;
+                break;
+            }
+        }
+        if (hoisted) {
+            if (P <= 0) {
+                runtime.free(vis); runtime.free(q); runtime.free(depth);
+                return 0;
+            }
+            continue;
+        }
+        break;
+    }
+    int has_early_ret = 0;
+    for (int b = 0; b < n; b++) {
+        if (depth[b] >= 0 && !in_wrap[b] && has_ret[b]) {
+            has_early_ret = 1;
+            break;
+        }
+    }
+    if (!has_early_ret) {
+        runtime.free(vis); runtime.free(q); runtime.free(depth);
+        return 0;
+    }
+    runtime.memset(vis, 0, (size_t)n);
+    {
+        int qh = 0, qt = 0;
+        vis[0] = 1;
+        q[qt++] = 0;
+        while (qh < qt) {
+            int u = q[qh++];
+            if (in_wrap[u]) {
+                runtime.free(vis); runtime.free(q); runtime.free(depth);
+                return 0;
+            }
+            const CFGBlock *bu = &cfg->blocks[u];
+            for (size_t k = 0; k < bu->num_succs; k++) {
+                int v = bu->succs[k];
+                if (v == P) continue;
+                if (v >= 0 && v < n && !vis[v]) {
+                    vis[v] = 1;
+                    q[qt++] = v;
+                }
+            }
+        }
+    }
+    runtime.free(vis);
+    runtime.free(q);
+    runtime.free(depth);
+    *out_prolog_block = P;
+    return 1;
+}
+enum {
+    SW_PARAM_UNUSED = 0,
+    SW_PARAM_ENTRY = 1,
+    SW_PARAM_DEFER = 2
+};
+struct X64SWPlan {
+    int active;
+    int prolog_block;
+    int prolog_inst;
+    int prolog_lbl;
+    CFG cfg;
+    char *in_wrap;
+    int *inst_block;
+    int nparams;
+    int *param_class;
+    int *param_can_alias;
+    int *orig_reg;
+    int *alias_reg;
+    int *alias_is_xmm;
+    int *alias_val;
+};typedef struct X64SWPlan X64SWPlan;
+static void x64_sw_plan_free(X64SWPlan *pl) {
+    if (!pl) return;
+    if (pl->cfg.blocks) cfg_free(&pl->cfg);
+    runtime.free(pl->in_wrap);
+    runtime.free(pl->inst_block);
+    runtime.free(pl->param_class);
+    runtime.free(pl->param_can_alias);
+    runtime.free(pl->orig_reg);
+    runtime.free(pl->alias_reg);
+    runtime.free(pl->alias_is_xmm);
+    runtime.free(pl->alias_val);
+    runtime.memset(pl, 0, sizeof(*pl));
+    pl->prolog_block = -1;
+    pl->prolog_inst = -1;
+    pl->prolog_lbl = -1;
+}
+static int x64_sysv_is_callee_saved_gp(int r) {
+    return r == REG_RBX || r == REG_RBP
+        || r == REG_R12 || r == REG_R13
+        || r == REG_R14 || r == REG_R15;
+}
+static void x64_sw_set_wrap(const X64SWPlan *pl, RAResult *ra,
+                            RAResult *ra_xmm, int wrapped) {
+    if (!pl || !pl->active) return;
+    for (int p = 0; p < pl->nparams; p++) {
+        if (!pl->param_can_alias[p]) continue;
+        int v = pl->alias_val[p];
+        int reg = wrapped ? pl->orig_reg[p] : pl->alias_reg[p];
+        if (pl->alias_is_xmm[p]) {
+            if (ra_xmm && v >= 0 && v < ra_xmm->num_values)
+                ra_xmm->reg[v] = reg;
+        } else {
+            if (ra && v >= 0 && v < ra->num_values)
+                ra->reg[v] = reg;
+        }
+    }
+}
+static int x64_sw_val_needs_prolog(const IRFunction *fn, const RAResult *ra,
+                                   const RAResult *ra_xmm,
+                                   const int *alloca_off, const int *ld_off,
+                                   const int *val_param_idx,
+                                   const X64SWPlan *pl, int v, int is_def) {
+    if (v < 0 || v >= fn->next_value_id) return 0;
+    if (alloca_off && alloca_off[v] != 0) return 1;
+    if (ld_off && ld_off[v] != 0) return 1;
+    if (value_is_ld(fn, v)) return 1;
+    if (value_vec_bytes(fn, v) >= 16) return 1;
+    int pi = val_param_idx ? val_param_idx[v] : -1;
+    if (pi >= 0 && pl->param_class[pi] == SW_PARAM_DEFER) {
+        if (!is_def && pl->param_can_alias[pi])
+            return 0;
+        return 1;
+    }
+    if (value_is_float_class(fn, v)) {
+        if (!ra_xmm || v >= ra_xmm->num_values) return 1;
+        if (ra_xmm->reg[v] < 0) return 1;
+        return 0;
+    }
+    if (!ra || v >= ra->num_values) return 1;
+    if (ra->remat && ra->remat[v] != 0) {
+        if (ra->remat[v] == 3) return 1;
+        return 0;
+    }
+    int r = ra->reg[v];
+    if (r < 0) return 1;
+    if (x64_sysv_is_callee_saved_gp(r)) return 1;
+    return 0;
+}
+static void x64_plan_shrink_wrap(X64SWPlan *pl, const IRFunction *fn,
+                                 const RAResult *ra, const RAResult *ra_xmm,
+                                 const int *alloca_off, const int *ld_off,
+                                 const int *param_home_off, int nparams,
+                                 const int *arrive_reg, const int *arrive_is_xmm,
+                                 int use_direct_reg_params,
+                                 const int *raw_uses,
+                                 const char *skip_body, const char *fused_skip,
+                                 const int *fused_cmp_at, const int *fused_test_at,
+                                 const int *ssa_def, const char *ret_only,
+                                 const int *fused_cmp_mem_off,
+                                 const int *alu_mem_off,
+                                 const int *ovf_wrap_off,
+                                 int omit_fp, int cs_count, int prologue_stack) {
+    runtime.memset(pl, 0, sizeof(*pl));
+    pl->prolog_block = -1;
+    pl->prolog_inst = -1;
+    pl->prolog_lbl = -1;
+    if (!opt_shrink_wrap_enabled()) return;
+    if (!fn || fn->is_naked || fn->is_variadic || fn->has_dyn_alloca
+        || fn->needs_apply || fn->needs_apply_args)
+        return;
+    if (!use_direct_reg_params) return;
+    if (target_current()->os == TOS_WINDOWS) return;
+    if (omit_fp && cs_count == 0 && prologue_stack == 0) return;
+    for (size_t j = 0; j < fn->insts.len; j++) {
+        IROpcode op = fn->insts.data[j].op;
+        if (op == IR_JMP_PTR || op == IR_LADDR || op == IR_DYN_ALLOCA)
+            return;
+    }
+    cfg_build(&pl->cfg, &fn->insts);
+    if (pl->cfg.num < 2) {
+        x64_sw_plan_free(pl);
+        return;
+    }
+    int nblocks = (int)pl->cfg.num;
+    int nv = fn->next_value_id > 0 ? fn->next_value_id : 1;
+    pl->inst_block = xmalloc((fn->insts.len ? fn->insts.len : 1) * sizeof(int));
+    for (size_t j = 0; j < fn->insts.len; j++) pl->inst_block[j] = -1;
+    for (int b = 0; b < nblocks; b++) {
+        for (size_t j = pl->cfg.blocks[b].start; j < pl->cfg.blocks[b].end; j++)
+            pl->inst_block[j] = b;
+    }
+    int *val_param_idx = xmalloc((size_t)nv * sizeof(int));
+    char *val_written_in_body = xmalloc((size_t)nv);
+    for (int v = 0; v < nv; v++) {
+        val_param_idx[v] = -1;
+        val_written_in_body[v] = 0;
+    }
+    for (int p = 0; p < nparams; p++) {
+        int dv = fn->insts.data[p].dst;
+        if (dv >= 0 && dv < nv) val_param_idx[dv] = p;
+    }
+    for (size_t j = (size_t)nparams; j < fn->insts.len; j++) {
+        const IRInst *in = &fn->insts.data[j];
+        if (in->dst >= 0 && in->dst < nv) val_written_in_body[in->dst] = 1;
+        if (in->op == IR_STORE && in->a >= 0 && in->a < nv)
+            val_written_in_body[in->a] = 1;
+    }
+    pl->nparams = nparams;
+    int np_alloc = nparams > 0 ? nparams : 1;
+    pl->param_class = xmalloc((size_t)np_alloc * sizeof(int));
+    pl->param_can_alias = xmalloc((size_t)np_alloc * sizeof(int));
+    pl->orig_reg = xmalloc((size_t)np_alloc * sizeof(int));
+    pl->alias_reg = xmalloc((size_t)np_alloc * sizeof(int));
+    pl->alias_is_xmm = xmalloc((size_t)np_alloc * sizeof(int));
+    pl->alias_val = xmalloc((size_t)np_alloc * sizeof(int));
+    unsigned defer_gp_mask = 0, defer_xmm_mask = 0;
+    unsigned entry_dst_gp_mask = 0, entry_dst_xmm_mask = 0;
+    for (int p = 0; p < nparams; p++) {
+        const IRInst *pi = &fn->insts.data[p];
+        int v = pi->dst;
+        pl->param_class[p] = SW_PARAM_UNUSED;
+        pl->param_can_alias[p] = 0;
+        pl->orig_reg[p] = -1;
+        pl->alias_reg[p] = -1;
+        pl->alias_is_xmm[p] = arrive_is_xmm ? arrive_is_xmm[p] : 0;
+        pl->alias_val[p] = v;
+        int pinned = (param_home_off && param_home_off[p] != 0);
+        int is_float = (v >= 0 && v < nv && value_is_float_class(fn, v));
+        int is_ld = (v >= 0 && v < nv && value_is_ld(fn, v));
+        int vecb = (v >= 0 && v < nv && is_float) ? value_vec_bytes(fn, v) : 0;
+        if (!vecb && is_float && (pi->width == 16 || pi->width == 32 || pi->width == 64))
+            vecb = pi->width;
+        if (!pinned && arrive_reg[p] >= 0 && v >= 0 && v < nv
+            && raw_uses && raw_uses[v] == 0) {
+            pl->param_class[p] = SW_PARAM_UNUSED;
+            continue;
+        }
+        if (pinned || arrive_reg[p] < 0 || is_ld || vecb >= 16) {
+            pl->param_class[p] = SW_PARAM_DEFER;
+            if (arrive_reg[p] >= 0) {
+                if (arrive_is_xmm[p]) defer_xmm_mask |= (1u << arrive_reg[p]);
+                else defer_gp_mask |= (1u << arrive_reg[p]);
+            }
+            continue;
+        }
+        if (arrive_is_xmm[p]) {
+            int hr = (ra_xmm && v >= 0 && v < ra_xmm->num_values) ? ra_xmm->reg[v] : -1;
+            pl->orig_reg[p] = hr;
+            if (hr < 0) {
+                pl->param_class[p] = SW_PARAM_DEFER;
+                defer_xmm_mask |= (1u << arrive_reg[p]);
+                if (v >= 0 && v < nv && !val_written_in_body[v]) {
+                    pl->param_can_alias[p] = 1;
+                    pl->alias_reg[p] = arrive_reg[p];
+                }
+            } else {
+                pl->param_class[p] = SW_PARAM_ENTRY;
+                if (hr != arrive_reg[p])
+                    entry_dst_xmm_mask |= (1u << hr);
+            }
+        } else {
+            int hr = (ra && v >= 0 && v < ra->num_values) ? ra->reg[v] : -1;
+            pl->orig_reg[p] = hr;
+            if (hr < 0 || x64_sysv_is_callee_saved_gp(hr)) {
+                pl->param_class[p] = SW_PARAM_DEFER;
+                defer_gp_mask |= (1u << arrive_reg[p]);
+                if (v >= 0 && v < nv && !val_written_in_body[v]
+                    && !(ra && ra->remat && ra->remat[v] != 0)) {
+                    pl->param_can_alias[p] = 1;
+                    pl->alias_reg[p] = arrive_reg[p];
+                }
+            } else {
+                pl->param_class[p] = SW_PARAM_ENTRY;
+                if (hr != arrive_reg[p])
+                    entry_dst_gp_mask |= (1u << hr);
+            }
+        }
+    }
+    if ((entry_dst_gp_mask & defer_gp_mask) != 0
+        || (entry_dst_xmm_mask & defer_xmm_mask) != 0) {
+        runtime.free(val_param_idx);
+        runtime.free(val_written_in_body);
+        x64_sw_plan_free(pl);
+        return;
+    }
+    DomTree dt;
+    domtree_build_idom(&dt, &pl->cfg);
+    char *need = xmalloc((size_t)nblocks);
+    char *has_ret = xmalloc((size_t)nblocks);
+    runtime.memset(need, 0, (size_t)nblocks);
+    runtime.memset(has_ret, 0, (size_t)nblocks);
+    for (int b = 0; b < nblocks; b++) {
+        if (b != 0 && dt.idom[b] < 0) continue;
+        for (size_t j = pl->cfg.blocks[b].start; j < pl->cfg.blocks[b].end; j++) {
+            const IRInst *in = &fn->insts.data[j];
+            if (in->op == IR_PARAM || in->op == IR_LABEL || in->op == IR_DBG_VALUE)
+                continue;
+            if (in->op == IR_RETURN)
+                has_ret[b] = 1;
+            if ((skip_body && skip_body[j]) || (fused_skip && fused_skip[j])) {
+                if ((fused_cmp_mem_off && fused_cmp_mem_off[j] != 0)
+                    || (alu_mem_off && alu_mem_off[j] != 0)
+                    || (ovf_wrap_off && ovf_wrap_off[j] != 0))
+                    need[b] = 1;
+                continue;
+            }
+            if ((fused_cmp_mem_off && fused_cmp_mem_off[j] != 0)
+                || (alu_mem_off && alu_mem_off[j] != 0)
+                || (ovf_wrap_off && ovf_wrap_off[j] != 0)) {
+                need[b] = 1;
+                continue;
+            }
+            switch (in->op) {
+            case IR_CALL:
+            case IR_ASM:
+            case IR_ALLOCA:
+            case IR_DYN_ALLOCA:
+            case IR_FRAME_ADDR:
+            case IR_RETURN_ADDR:
+            case IR_ADDR:
+            case IR_STACK_SAVE:
+            case IR_STACK_RESTORE:
+            case IR_LONGJMP:
+            case IR_GADDR_TLS:
+                need[b] = 1;
+                continue;
+            default:
+                break;
+            }
+            if (in->dst >= 0) {
+                int skip_const_dst = (in->op == IR_CONST && !in->is_float
+                    && in->dst < nv
+                    && ((raw_uses && raw_uses[in->dst] == 0)
+                        || (ret_only && ret_only[in->dst])
+                        || (ra && ra->remat && ra->remat[in->dst] != 0)));
+                if (!skip_const_dst
+                    && x64_sw_val_needs_prolog(fn, ra, ra_xmm, alloca_off, ld_off,
+                                               val_param_idx, pl, in->dst, 1)) {
+                    need[b] = 1;
+                    continue;
+                }
+            }
+            if (in->op == IR_CBR && ((fused_cmp_at && fused_cmp_at[j] >= 0)
+                                     || (fused_test_at && fused_test_at[j] >= 0))) {
+                int ci = (fused_cmp_at && fused_cmp_at[j] >= 0)
+                         ? fused_cmp_at[j] : fused_test_at[j];
+                const IRInst *cmp = &fn->insts.data[ci];
+                if (cmp->a >= 0 && !(ssa_def && cmp->a < nv && ssa_def[cmp->a] >= 0
+                                     && fn->insts.data[ssa_def[cmp->a]].op == IR_CONST
+                                     && !fn->insts.data[ssa_def[cmp->a]].is_float)
+                    && x64_sw_val_needs_prolog(fn, ra, ra_xmm, alloca_off, ld_off,
+                                               val_param_idx, pl, cmp->a, 0)) {
+                    need[b] = 1;
+                    continue;
+                }
+                if (cmp->b >= 0 && !(ssa_def && cmp->b < nv && ssa_def[cmp->b] >= 0
+                                     && fn->insts.data[ssa_def[cmp->b]].op == IR_CONST
+                                     && !fn->insts.data[ssa_def[cmp->b]].is_float)
+                    && x64_sw_val_needs_prolog(fn, ra, ra_xmm, alloca_off, ld_off,
+                                               val_param_idx, pl, cmp->b, 0)) {
+                    need[b] = 1;
+                    continue;
+                }
+            } else if (in->a >= 0 && in->op != IR_BR && in->op != IR_LABEL) {
+                int a_is_def = (in->op == IR_STORE);
+                int skip_ret_const = (in->op == IR_RETURN && ssa_def && in->a < nv
+                    && ssa_def[in->a] >= 0
+                    && fn->insts.data[ssa_def[in->a]].op == IR_CONST
+                    && !fn->insts.data[ssa_def[in->a]].is_float
+                    && !value_is_ld(fn, in->a));
+                if (!skip_ret_const
+                    && x64_sw_val_needs_prolog(fn, ra, ra_xmm, alloca_off, ld_off,
+                                               val_param_idx, pl, in->a, a_is_def)) {
+                    need[b] = 1;
+                    continue;
+                }
+            }
+            if (in->b >= 0 && in->op != IR_CBR && in->op != IR_BR && in->op != IR_LABEL) {
+                if (x64_sw_val_needs_prolog(fn, ra, ra_xmm, alloca_off, ld_off,
+                                            val_param_idx, pl, in->b, 0)) {
+                    need[b] = 1;
+                    continue;
+                }
+            }
+            if ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c >= 0) {
+                if (x64_sw_val_needs_prolog(fn, ra, ra_xmm, alloca_off, ld_off,
+                                            val_param_idx, pl, in->c, 0)) {
+                    need[b] = 1;
+                    continue;
+                }
+            }
+            if (in->op == IR_RETURN && in->d >= 0) {
+                if (x64_sw_val_needs_prolog(fn, ra, ra_xmm, alloca_off, ld_off,
+                                            val_param_idx, pl, in->d, 0)) {
+                    need[b] = 1;
+                    continue;
+                }
+            }
+        }
+    }
+    if (fn->insts.len > 0) {
+        IROpcode lastop = fn->insts.data[fn->insts.len - 1].op;
+        if (lastop != IR_RETURN && lastop != IR_BR && lastop != IR_CBR
+            && lastop != IR_BR_TABLE && lastop != IR_JMP_PTR) {
+            has_ret[nblocks - 1] = 1;
+        }
+    }
+    pl->in_wrap = xmalloc((size_t)nblocks);
+    int P = -1;
+    for (;;) {
+        if (!shrink_wrap_solve(&pl->cfg, &dt, need, has_ret, &P, pl->in_wrap)) {
+            P = -1;
+            break;
+        }
+        int clob = 0;
+        if (defer_gp_mask || defer_xmm_mask) {
+            for (int b = 0; b < nblocks; b++) {
+                if (pl->in_wrap[b] || (b != 0 && dt.idom[b] < 0)) continue;
+                unsigned bgp = 0, bxmm = 0;
+                for (size_t j = pl->cfg.blocks[b].start; j < pl->cfg.blocks[b].end; j++) {
+                    const IRInst *in = &fn->insts.data[j];
+                    if (in->op == IR_PARAM || in->op == IR_LABEL || in->op == IR_DBG_VALUE)
+                        continue;
+                    if ((skip_body && skip_body[j]) || (fused_skip && fused_skip[j]))
+                        continue;
+                    if (in->dst >= 0 && in->dst < nv
+                        && !(in->op == IR_CONST && !in->is_float && ret_only && ret_only[in->dst])) {
+                        if (value_is_float_class(fn, in->dst)) {
+                            if (ra_xmm && in->dst < ra_xmm->num_values
+                                && ra_xmm->reg[in->dst] >= 0)
+                                bxmm |= (1u << ra_xmm->reg[in->dst]);
+                        } else {
+                            if (ra && in->dst < ra->num_values && ra->reg[in->dst] >= 0)
+                                bgp |= (1u << ra->reg[in->dst]);
+                        }
+                    }
+                    if (in->op == IR_STORE && in->a >= 0 && in->a < nv) {
+                        if (value_is_float_class(fn, in->a)) {
+                            if (ra_xmm && in->a < ra_xmm->num_values
+                                && ra_xmm->reg[in->a] >= 0)
+                                bxmm |= (1u << ra_xmm->reg[in->a]);
+                        } else {
+                            if (ra && in->a < ra->num_values && ra->reg[in->a] >= 0)
+                                bgp |= (1u << ra->reg[in->a]);
+                        }
+                    }
+                    if (!in->is_float) {
+                        if (in->op == IR_DIV || in->op == IR_MOD)
+                            bgp |= (1u << REG_RDX);
+                        else if (in->op == IR_SHL || in->op == IR_SHR)
+                            bgp |= (1u << REG_RCX);
+                        else if (in->op == IR_MUL && in->width >= 8)
+                            bgp |= (1u << REG_RDX);
+                    }
+                }
+                if ((bgp & defer_gp_mask) != 0 || (bxmm & defer_xmm_mask) != 0) {
+                    need[b] = 1;
+                    clob = 1;
+                }
+            }
+        }
+        if (!clob) break;
+    }
+    runtime.free(need);
+    runtime.free(has_ret);
+    runtime.free(val_param_idx);
+    runtime.free(val_written_in_body);
+    domtree_free(&dt);
+    if (P <= 0 || pl->cfg.blocks[P].start >= fn->insts.len) {
+        x64_sw_plan_free(pl);
+        return;
+    }
+    pl->active = 1;
+    pl->prolog_block = P;
+    pl->prolog_inst = (int)pl->cfg.blocks[P].start;
+    if (fn->insts.data[pl->prolog_inst].op == IR_LABEL)
+        pl->prolog_lbl = (int)fn->insts.data[pl->prolog_inst].imm;
+}
+struct X64SepSWPlan {
+    int active;
+    int nblocks;
+    int n_sep;
+    int comp_cs_idx[7];
+    int comp_hw_reg[7];
+    int comp_rbp_off[7];
+    int comp_save_block[7];
+    int comp_save_inst[7];
+    char comp_saved[7];
+    char *comp_in[7];
+    int *inst_block;
+};typedef struct X64SepSWPlan X64SepSWPlan;
+static void x64_sep_sw_free(X64SepSWPlan *sp) {
+    for (int k = 0; k < 7; k++) {
+        runtime.free(sp->comp_in[k]);
+        sp->comp_in[k] = ((void*)0);
+    }
+    runtime.free(sp->inst_block);
+    sp->inst_block = ((void*)0);
+    sp->active = 0;
+    sp->n_sep = 0;
+}
+static void x64_sep_emit_saves_at(Buffer *b, X64SepSWPlan *sp, int inst_idx) {
+    if (!sp->active) return;
+    for (int k = 0; k < sp->n_sep; k++) {
+        if (!sp->comp_saved[k] && sp->comp_save_inst[k] == inst_idx) {
+            emit_cs_save_slot(b, sp->comp_hw_reg[k], sp->comp_rbp_off[k]);
+            sp->comp_saved[k] = 1;
+        }
+    }
+}
+static void x64_sep_emit_restores(Buffer *b, const X64SepSWPlan *sp, int blk) {
+    if (!sp->active || blk < 0 || blk >= sp->nblocks) return;
+    int any = 0;
+    for (int k = sp->n_sep - 1; k >= 0; k--) {
+        if (sp->comp_in[k] && sp->comp_in[k][blk]) {
+            emit_cs_restore_slot(b, sp->comp_hw_reg[k], sp->comp_rbp_off[k]);
+            any = 1;
+        }
+    }
+    if (any) rcp_force_clear();
+}
+static void x64_plan_shrink_wrap_separate(X64SepSWPlan *sp,
+                                          const IRFunction *fn,
+                                          const RAResult *ra,
+                                          const X64SWPlan *sw_plan,
+                                          const int *param_home_off,
+                                          int nparams,
+                                          int cs_used[7],
+                                          int prologue_stack,
+                                          int *out_prologue_stack_emit) {
+    runtime.memset(sp, 0, sizeof(*sp));
+    *out_prologue_stack_emit = prologue_stack;
+    int sep_omit_uncompensated = 0;
+    if (!opt_shrink_wrap_separate_enabled()) return;
+    if (!fn || !ra || fn->is_naked || fn->is_variadic || fn->has_dyn_alloca
+        || fn->needs_apply || fn->needs_apply_args)
+        return;
+    if (target_current()->os == TOS_WINDOWS) return;
+    int cur_cs = cs_used[0] + cs_used[1] + cs_used[2] + cs_used[3]
+               + cs_used[4] + cs_used[5] + cs_used[6];
+    if (cur_cs == 0) return;
+    for (size_t j = 0; j < fn->insts.len; j++) {
+        IROpcode op = fn->insts.data[j].op;
+        if (op == IR_JMP_PTR || op == IR_LADDR || op == IR_DYN_ALLOCA
+            || op == IR_ASM)
+            return;
+    }
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int nblocks = (int)cfg.num;
+    if (nblocks < 2) {
+        cfg_free(&cfg);
+        return;
+    }
+    DomTree dt;
+    domtree_build_idom(&dt, &cfg);
+    char *has_ret = xmalloc((size_t)nblocks);
+    runtime.memset(has_ret, 0, (size_t)nblocks);
+    for (int b = 0; b < nblocks; b++) {
+        for (size_t j = cfg.blocks[b].start; j < cfg.blocks[b].end; j++) {
+            if (fn->insts.data[j].op == IR_RETURN) {
+                has_ret[b] = 1;
+                break;
+            }
+        }
+    }
+    if (fn->insts.len > 0) {
+        IROpcode lastop = fn->insts.data[fn->insts.len - 1].op;
+        if (lastop != IR_RETURN && lastop != IR_BR && lastop != IR_CBR
+            && lastop != IR_BR_TABLE && lastop != IR_JMP_PTR)
+            has_ret[nblocks - 1] = 1;
+    }
+    static const int cs_hw[7] = {
+        REG_RBX, REG_R12, REG_R13, REG_RSI, REG_RDI, REG_R14, REG_R15
+    };
+    char *need_c = xmalloc((size_t)nblocks);
+    char *in_c = xmalloc((size_t)nblocks);
+    for (int ci = 0; ci < 7; ci++) {
+        if (!cs_used[ci]) continue;
+        int hw = cs_hw[ci];
+        runtime.memset(need_c, 0, (size_t)nblocks);
+        for (int p = 0; p < nparams; p++) {
+            if (param_home_off && param_home_off[p] != 0) continue;
+            int dv = fn->insts.data[p].dst;
+            if (dv >= 0 && dv < ra->num_values
+                && !value_is_float_class(fn, dv) && ra->reg[dv] == hw) {
+                int pb = (sw_plan->active && sw_plan->param_class
+                          && sw_plan->param_class[p] == SW_PARAM_DEFER)
+                         ? sw_plan->prolog_block : 0;
+                if (pb >= 0 && pb < nblocks) need_c[pb] = 1;
+            }
+        }
+        for (int b = 0; b < nblocks; b++) {
+            if (need_c[b]) continue;
+            for (size_t j = cfg.blocks[b].start; j < cfg.blocks[b].end; j++) {
+                const IRInst *in = &fn->insts.data[j];
+                if (in->op == IR_PARAM || in->op == IR_LABEL
+                    || in->op == IR_DBG_VALUE)
+                    continue;
+                int hit = 0;
+                if (in->dst >= 0) do { int _v = (in->dst); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
+                if (!hit && in->op != IR_BR && in->a >= 0) do { int _v = (in->a); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
+                if (!hit && in->op != IR_BR && in->op != IR_CBR && in->b >= 0)
+                    do { int _v = (in->b); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
+                if (!hit && (in->op == IR_RETURN || in->op == IR_SELECT
+                             || ir_op_with_overflow(in->op)) && in->c >= 0)
+                    do { int _v = (in->c); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
+                if (!hit && in->op == IR_RETURN && in->d >= 0) do { int _v = (in->d); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
+                if (!hit && in->op == IR_CALL && in->call_args) {
+                    for (int ak = 0; ak < in->call_nargs && !hit; ak++)
+                        do { int _v = (in->call_args[ak]); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
+                }
+                if (hit) { need_c[b] = 1; break; }
+            }
+        }
+        int P_c = -1;
+        if (!shrink_wrap_solve(&cfg, &dt, need_c, has_ret, &P_c, in_c))
+            continue;
+        if (P_c <= 0 || cfg.blocks[P_c].start >= fn->insts.len)
+            continue;
+        if (sw_plan->active) {
+            if (!sw_plan->in_wrap[P_c] || P_c == sw_plan->prolog_block)
+                continue;
+            int has_wrapped_skip = 0;
+            for (int b = 0; b < nblocks; b++) {
+                if ((b == 0 || dt.idom[b] >= 0) && has_ret[b]
+                    && sw_plan->in_wrap[b] && !in_c[b]) {
+                    has_wrapped_skip = 1;
+                    break;
+                }
+            }
+            if (!has_wrapped_skip) continue;
+        }
+        int k = sp->n_sep++;
+        sp->comp_cs_idx[k] = ci;
+        sp->comp_hw_reg[k] = hw;
+        sep_omit_uncompensated = (curr_omit_fp && prologue_stack == 0);
+        sp->comp_save_block[k] = P_c;
+        sp->comp_save_inst[k] = (int)cfg.blocks[P_c].start;
+        sp->comp_in[k] = xmalloc((size_t)nblocks);
+        runtime.memcpy(sp->comp_in[k], in_c, (size_t)nblocks);
+    }
+    runtime.free(in_c);
+    runtime.free(need_c);
+    runtime.free(has_ret);
+    domtree_free(&dt);
+    if (sp->n_sep > 0) {
+        int n_keep = cur_cs - sp->n_sep;
+        for (int k = 0; k < sp->n_sep; k++) {
+            cs_used[sp->comp_cs_idx[k]] = 0;
+            sp->comp_rbp_off[k] = -8 * (n_keep + 1 + k)
+                                 + (sep_omit_uncompensated ? 8 : 0);
+        }
+        *out_prologue_stack_emit = prologue_stack + 8 * sp->n_sep;
+        sp->nblocks = nblocks;
+        sp->inst_block = xmalloc((fn->insts.len ? fn->insts.len : 1) * sizeof(int));
+        for (size_t j = 0; j < fn->insts.len; j++) sp->inst_block[j] = -1;
+        for (int b = 0; b < nblocks; b++) {
+            for (size_t j = cfg.blocks[b].start; j < cfg.blocks[b].end; j++)
+                sp->inst_block[j] = b;
+        }
+        sp->active = 1;
+    }
+    cfg_free(&cfg);
+}
+static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7],
+                            int has_dyn_alloca, int omit_fp) {
+    int saved_rsp_delta = curr_rsp_delta;
     if (has_dyn_alloca) {
         int cs_count = (cs_used[0]?1:0) + (cs_used[1]?1:0) + (cs_used[2]?1:0)
                      + (cs_used[3]?1:0) + (cs_used[4]?1:0)
@@ -5392,8 +10153,10 @@ static void emit_epilogue(Buffer *b, int stack_size, const int cs_used[7], int h
     if (cs_used[2]) emit_pop_r(b, REG_R13);
     if (cs_used[1]) emit_pop_r(b, REG_R12);
     if (cs_used[0]) emit_pop_r(b, REG_RBX);
-    emit_byte(b, 0x5D);
+    if (!omit_fp)
+        emit_byte(b, 0x5D);
     emit_byte(b, 0xC3);
+    curr_rsp_delta = saved_rsp_delta;
 }
 static int *codegen_build_defs(const IRFunction *fn) {
     int nv = fn->next_value_id;
@@ -5568,6 +10331,20 @@ static int fold_ptr_off(const IRFunction *fn, const int *def, const int *alloca_
                 && fold_ptr_off(fn, def, alloca_off, d->b, &base_off, depth + 1)) {
                 *out_off = base_off + (int)imm->imm;
                 return 1;
+            }
+        }
+    }
+    if (d->op == IR_SUB && !d->is_float && opt_fold_mem_offsets_enabled()) {
+        int base_off = 0;
+        if (d->b >= 0 && d->b < fn->next_value_id && def[d->b] >= 0) {
+            const IRInst *imm = &fn->insts.data[def[d->b]];
+            if (imm->op == IR_CONST && !imm->is_float && imm->imm != (-9223372036854775807-1)
+                && fold_ptr_off(fn, def, alloca_off, d->a, &base_off, depth + 1)) {
+                int64_t noff = (int64_t)base_off - imm->imm;
+                if (noff >= (-2147483647-1) && noff <= 2147483647) {
+                    *out_off = (int)noff;
+                    return 1;
+                }
             }
         }
     }
@@ -5823,6 +10600,34 @@ static int value_unique_def(const IRFunction *fn, IRValue v) {
     }
     return n == 1;
 }
+static int remat_call_src_reg(const IRFunction *fn, const int *def,
+                              const RAResult *ra, IRValue v) {
+    if (!fn || !def || v < 0 || v >= fn->next_value_id || def[v] < 0)
+        return -1;
+    if (ra && v < ra->num_values && ra->remat && ra->remat[v] == 1
+        && ra->remat_base) {
+        int bv = ra->remat_base[v];
+        if (bv >= 0 && bv < ra->num_values) return gp_home(ra, bv);
+        return -1;
+    }
+    const IRInst *d = &fn->insts.data[def[v]];
+    if (d->op != IR_ADD || d->is_float) return -1;
+    IRValue base = -1;
+    int64_t imm = 0;
+    if (ssa_const_imm(fn, def, d->b, &imm)) base = d->a;
+    else if (ssa_const_imm(fn, def, d->a, &imm)) base = d->b;
+    else return -1;
+    if (base < 0 || base >= fn->next_value_id || def[base] < 0) return -1;
+    IRValue bcur = base;
+    const IRInst *bd = &fn->insts.data[def[bcur]];
+    for (int peel = 0; peel < 4 && bd->op == IR_COPY && bd->a >= 0
+         && bd->a < fn->next_value_id && def[bd->a] >= 0; peel++) {
+        bcur = bd->a;
+        bd = &fn->insts.data[def[bcur]];
+    }
+    if (bd->op == IR_PARAM && !bd->force_stack) return gp_home(ra, bcur);
+    return -1;
+}
 static int remat_add_imm(Buffer *b, const IRFunction *fn, const int *def,
                          const RAResult *ra, const int *alloca_off,
                          IRValue v, int dst) {
@@ -5840,18 +10645,40 @@ static int remat_add_imm(Buffer *b, const IRFunction *fn, const int *def,
         base = d->b;
     else
         return 0;
-    if (!alloca_off || base < 0 || base >= fn->next_value_id || def[base] < 0
+    if (base < 0 || base >= fn->next_value_id || def[base] < 0
         || !value_unique_def(fn, base))
         return 0;
-    const IRInst *ld = &fn->insts.data[def[base]];
-    int off = 0;
-    if ((ld->op != IR_LOAD && ld->op != IR_LOAD_PTR)
-        || !fold_ptr_off(fn, def, alloca_off, ld->a, &off, 0) || off == 0)
-        return 0;
-    int lw = ld->width > 0 ? ld->width : width;
-    emit_load_disp(b, dst, REG_RBP, off, lw, ld->is_unsigned);
-    if (imm == 0) return 1;
-    return emit_lea_reg_disp(b, dst, dst, (int32_t)imm, width);
+    if (alloca_off) {
+        const IRInst *ld = &fn->insts.data[def[base]];
+        int off = 0;
+        if ((ld->op == IR_LOAD || ld->op == IR_LOAD_PTR)
+            && fold_ptr_off(fn, def, alloca_off, ld->a, &off, 0) && off != 0) {
+            int lw = ld->width > 0 ? ld->width : width;
+            emit_load_disp(b, dst, REG_RBP, off, lw, ld->is_unsigned);
+            if (imm == 0) return 1;
+            return emit_lea_reg_disp(b, dst, dst, (int32_t)imm, width);
+        }
+    }
+    {
+        IRValue bcur = base;
+        const IRInst *bd = &fn->insts.data[def[bcur]];
+        for (int peel = 0; peel < 4 && bd->op == IR_COPY && bd->a >= 0
+             && bd->a < fn->next_value_id && def[bd->a] >= 0
+             && value_unique_def(fn, bd->a); peel++) {
+            bcur = bd->a;
+            bd = &fn->insts.data[def[bcur]];
+        }
+        if (bd->op == IR_PARAM && !bd->force_stack) {
+            int ph = gp_home(ra, bcur);
+            if (ph < 0) return 0;
+            if (imm == 0) {
+                if (dst != ph) emit_mov_rr(b, dst, ph);
+                return 1;
+            }
+            return emit_lea_reg_disp(b, dst, ph, (int32_t)imm, width);
+        }
+    }
+    return 0;
 }
 static int materialize_stack_arg_gp(Buffer *b, const IRFunction *fn,
                                     const int *def, const RAResult *ra,
@@ -5861,6 +10688,18 @@ static int materialize_stack_arg_gp(Buffer *b, const IRFunction *fn,
     if (remat_add_imm(b, fn, def, ra, alloca_off, v, REG_RAX)) return REG_RAX;
     ensure_reg(b, v, REG_RAX, ra);
     return REG_RAX;
+}
+static int is_lock_rmw_atomic_call(const IRInst *u) {
+    if (!u || u->op != IR_CALL || !u->call_name || u->call_nargs < 1)
+        return 0;
+    const char *n = u->call_name;
+    return runtime.strcmp(n, "__fakecc_ldadd") == 0
+        || runtime.strcmp(n, "__fakecc_ldclr") == 0
+        || runtime.strcmp(n, "__fakecc_ldeor") == 0
+        || runtime.strcmp(n, "__fakecc_ldset") == 0
+        || runtime.strcmp(n, "__fakecc_cas") == 0
+        || runtime.strcmp(n, "__fakecc_cas_bool") == 0
+        || runtime.strcmp(n, "__fakecc_cas_old") == 0;
 }
 static const char *peel_gaddr_name_unique(const IRFunction *fn, const int *def,
                                           IRValue v) {
@@ -5977,6 +10816,18 @@ static int fold_gep(const IRFunction *fn, const int *def,
             return 0;
         }
         const IRInst *d = &fn->insts.data[cp];
+        if (d->op == IR_SUB && !d->is_float && opt_fold_mem_offsets_enabled()) {
+            int64_t sc_imm = 0;
+            if (ssa_const_imm(fn, def, d->b, &sc_imm) && sc_imm != (-9223372036854775807-1)) {
+                int64_t nd = (int64_t)disp - sc_imm;
+                if (imm_fits_i32(nd)) {
+                    disp = (int)nd;
+                    cur = d->a;
+                    expect = cp - 1;
+                    continue;
+                }
+            }
+        }
         if (d->op != IR_ADD) {
             if (disp == 0) return 0;
             if (d->op == IR_CONST || d->op == IR_MUL) return 0;
@@ -6226,6 +11077,36 @@ int64_t cb;
     }
     return 0;
 }
+static int af_live_ptr_disp(const IRFunction *fn, const int *def,
+                            const RAResult *ra, IRValue addr,
+                            IRValue *ptr_out, int *disp_out) {
+    if (!g_codegen_o1_mode || !fn || !def || !ra || addr < 0) return 0;
+    if (addr >= fn->next_value_id) return 0;
+    IRValue cur = addr;
+    int disp = 0;
+    for (int depth = 0; depth < 8; depth++) {
+        if (cur < 0 || cur >= fn->next_value_id || def[cur] < 0) break;
+        if (!value_unique_def(fn, cur)) break;
+        const IRInst *d = &fn->insts.data[def[cur]];
+        if (d->op != IR_ADD || d->is_float) break;
+        int64_t c = 0;
+        IRValue inner = -1;
+        if (ssa_const_imm(fn, def, d->b, &c))
+            inner = d->a;
+        else if (ssa_const_imm(fn, def, d->a, &c))
+            inner = d->b;
+        else
+            break;
+        if (!imm_fits_i32((int64_t)disp + c)) break;
+        disp += (int)c;
+        cur = inner;
+    }
+    int h = gp_home(ra, cur);
+    if (h < 0 || h == REG_RSP || h == REG_RBP) return 0;
+    *ptr_out = cur;
+    *disp_out = disp;
+    return 1;
+}
 static int af_sib_base_reg(Buffer *b, IRValue af_base, int idx_r,
                            const RAResult *ra) {
     int base_r = gp_home(ra, af_base);
@@ -6269,7 +11150,7 @@ static int classify_ptr_addr(const IRFunction *fn, const int *def,
 }
 static int af_disp_only_ok(const IRFunction *fn, const int *def,
                            IRValue ptr, IRValue base, IRValue idx) {
-    if (!g_codegen_o1_mode) return 0;
+    if (!opt_fold_mem_offsets_enabled()) return 0;
     if (idx >= 0 || base < 0 || ptr < 0) return 0;
     if (ptr >= fn->next_value_id || base >= fn->next_value_id) return 0;
     if (!def || def[ptr] < 0) return 0;
@@ -6610,6 +11491,7 @@ static void fused_skip_remat_tree(char *fused_skip, const IRFunction *fn,
         return;
     case IR_LOAD:
     case IR_LOAD_PTR: {
+        if (d->is_volatile) return;
         int off = 0;
         if (!fold_ptr_off(fn, def, alloca_off, d->a, &off, 0) || off == 0)
             return;
@@ -6790,9 +11672,12 @@ static int can_remat_rmw_operand(const IRFunction *fn, const int *def,
     return remat_rmw_operand(((void*)0), fn, def, ra, alloca_off, v, REG_RAX, 0);
 }
 static void emit_movsxd_rr(Buffer *b, int dst, int src) {
+    src = rcp_oldest_gp(b, src, 4, 0, 0);
+    int sf = spill_fwd_begin_dst(dst);
     emit_rex_wrb(b, 1, dst, src);
     emit_byte(b, 0x63);
     emit_modrm(b, 3, dst & 7, src & 7);
+    spill_fwd_end_dst(sf, dst);
 }
 static int remat_sib_index(Buffer *b, const IRFunction *fn, const int *def,
                            const RAResult *ra, const int *alloca_off,
@@ -6903,12 +11788,226 @@ static int can_remat_sib_index(const IRFunction *fn, const int *def,
                                IRValue v) {
     return remat_sib_index(((void*)0), fn, def, ra, alloca_off, v, REG_RCX, 0);
 }
+static int remat_testmem_index(Buffer *b, const IRFunction *fn, const int *def,
+                               const RAResult *ra, const int *alloca_off,
+                               IRValue v, int dst, int depth) {
+    int need_sext = 0;
+    if (depth > 10 || !fn || !def || !ra || v < 0 || v >= fn->next_value_id)
+        return 0;
+    if (def[v] < 0 || !value_unique_def(fn, v)) {
+        if (b) ensure_reg(b, v, dst, ra);
+        return 1;
+    }
+    {
+        IRValue cur = v;
+        int peel;
+        for (peel = 0; peel < 8 && cur >= 0 && cur < fn->next_value_id
+             && def[cur] >= 0 && value_unique_def(fn, cur); peel++) {
+            const IRInst *p = &fn->insts.data[def[cur]];
+            if (p->op == IR_COPY || p->op == IR_ZEXT || p->op == IR_TRUNC) {
+                cur = p->a;
+                continue;
+            }
+            if (p->op == IR_SEXT) {
+                need_sext = 1;
+                cur = p->a;
+                continue;
+            }
+            break;
+        }
+        v = cur;
+    }
+    if (v < 0 || v >= fn->next_value_id) return 0;
+    if (def[v] < 0 || !value_unique_def(fn, v)) {
+        if (b) {
+            ensure_reg(b, v, dst, ra);
+            if (need_sext) emit_movsxd_rr(b, dst, dst);
+        }
+        return 1;
+    }
+    {
+        const IRInst *d = &fn->insts.data[def[v]];
+        int width = d->width > 0 ? d->width : 4;
+        if (d->op == IR_CONST && !d->is_float && imm_fits_i32(d->imm)) {
+            if (b) {
+                if (d->imm == 0) emit_xor_rr(b, dst);
+                else emit_mov_imm32(b, dst, (int32_t)d->imm);
+                if (need_sext) emit_movsxd_rr(b, dst, dst);
+            }
+            return 1;
+        }
+        if (d->op == IR_LOAD || d->op == IR_LOAD_PTR) {
+            int off = 0;
+            if (!fold_ptr_off(fn, def, alloca_off, d->a, &off, 0) || off == 0)
+                goto live_leaf;
+            if (b) {
+                emit_load_disp(b, dst, REG_RBP, off, d->width > 0 ? d->width : width,
+                               d->is_unsigned);
+                if (need_sext) emit_movsxd_rr(b, dst, dst);
+            }
+            return 1;
+        }
+        {
+            int64_t imm = 0;
+            IRValue base = -1;
+            if (ssa_const_imm(fn, def, d->b, &imm))
+                base = d->a;
+            else if (d->op != IR_SHL && d->op != IR_SHR && d->op != IR_SUB
+                     && d->op != IR_ROL
+                     && ssa_const_imm(fn, def, d->a, &imm))
+                base = d->b;
+            if (base >= 0 && (d->op == IR_BAND || d->op == IR_BOR
+                              || d->op == IR_BXOR)
+                && (imm_fits_i32(imm) || imm_fits_bitwise_u32(imm))) {
+                if (!remat_testmem_index(b, fn, def, ra, alloca_off, base, dst,
+                                         depth + 1))
+                    return 0;
+                int ew = width;
+                int32_t enc = (int32_t)imm;
+                int ext = (d->op == IR_BAND) ? 4 : (d->op == IR_BOR) ? 1 : 6;
+                if (!imm_fits_i32(imm) && imm_fits_bitwise_u32(imm)) {
+                    ew = 4;
+                    enc = (int32_t)(uint32_t)imm;
+                }
+                if (b) emit_arith_imm_w(b, ext, dst, enc, ew);
+                if (b && need_sext) emit_movsxd_rr(b, dst, dst);
+                return 1;
+            }
+            if (base >= 0 && (d->op == IR_SHL || d->op == IR_SHR)
+                && imm >= 0 && imm < 64) {
+                if (!remat_testmem_index(b, fn, def, ra, alloca_off, base, dst,
+                                         depth + 1))
+                    return 0;
+                if (b) {
+                    int ext = 4;
+                    if (d->op == IR_SHR)
+                        ext = d->is_unsigned ? 5 : 7;
+                    emit_shift_imm_w(b, ext, dst, (uint8_t)imm, width);
+                    if (need_sext) emit_movsxd_rr(b, dst, dst);
+                }
+                return 1;
+            }
+        }
+    }
+live_leaf:
+    if (b) {
+        ensure_reg(b, v, dst, ra);
+        if (need_sext) emit_movsxd_rr(b, dst, dst);
+    }
+    return 1;
+}
+static void fused_skip_testmem_index_tree(char *fused_skip, char *needed,
+                                         const IRFunction *fn, const int *def,
+                                         const int *raw_uses, const char *skip_body,
+                                         const RAResult *ra, const int *alloca_off,
+                                         int nvals, IRValue v, int depth) {
+    if (depth > 12 || !fn || !def || !fused_skip || v < 0 || v >= nvals)
+        return;
+    if (!raw_uses || raw_uses[v] != 1 || def[v] < 0 || !value_unique_def(fn, v))
+        return;
+    int di = def[v];
+    if ((skip_body && skip_body[di]) || fused_skip[di]) return;
+    const IRInst *d = &fn->insts.data[di];
+    if (d->op == IR_ALLOCA || d->op == IR_ADDR || d->op == IR_GADDR
+        || d->op == IR_GADDR_TLS || d->op == IR_FADDR || d->op == IR_PARAM
+        || d->op == IR_LOAD || d->op == IR_LOAD_PTR || d->op == IR_CONST)
+        return;
+    if (!ra || !remat_testmem_index(((void*)0), fn, def, ra, alloca_off, v, REG_RCX, 0))
+        return;
+    if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_TRUNC
+        || d->op == IR_SEXT) {
+        fused_skip[di] = 1;
+        if (needed) needed[v] = 0;
+        fused_skip_testmem_index_tree(fused_skip, needed, fn, def, raw_uses,
+                                      skip_body, ra, alloca_off, nvals, d->a,
+                                      depth + 1);
+        return;
+    }
+    if (d->op == IR_BAND || d->op == IR_BOR || d->op == IR_BXOR
+        || d->op == IR_SHL || d->op == IR_SHR) {
+        int64_t imm = 0;
+        IRValue base = -1;
+        if (ssa_const_imm(fn, def, d->b, &imm))
+            base = d->a;
+        else if (d->op != IR_SHL && d->op != IR_SHR && d->op != IR_SUB
+                 && d->op != IR_ROL
+                 && ssa_const_imm(fn, def, d->a, &imm))
+            base = d->b;
+        if (base < 0) return;
+        if (d->op == IR_SHL || d->op == IR_SHR) {
+            if (imm < 0 || imm >= 64) return;
+        } else if (!imm_fits_i32(imm) && !imm_fits_bitwise_u32(imm)) {
+            return;
+        }
+        fused_skip[di] = 1;
+        if (needed) needed[v] = 0;
+        fused_skip_testmem_index_tree(fused_skip, needed, fn, def, raw_uses,
+                                      skip_body, ra, alloca_off, nvals, base,
+                                      depth + 1);
+        return;
+    }
+}
+static int remat_testmem_mask(Buffer *b, const IRFunction *fn, const int *def,
+                              const RAResult *ra, const int *alloca_off,
+                              IRValue v, int dst) {
+    if (remat_sib_index(b, fn, def, ra, alloca_off, v, dst, 0))
+        return 1;
+    if (!fn || !def || !ra || v < 0 || v >= fn->next_value_id || dst == REG_RCX)
+        return 0;
+    if (def[v] < 0 || !value_unique_def(fn, v))
+        return 0;
+    {
+        IRValue cur = v;
+        int peel;
+        for (peel = 0; peel < 6 && cur >= 0 && cur < fn->next_value_id
+             && def[cur] >= 0 && value_unique_def(fn, cur); peel++) {
+            const IRInst *p = &fn->insts.data[def[cur]];
+            if (p->op == IR_COPY || p->op == IR_ZEXT || p->op == IR_TRUNC) {
+                cur = p->a;
+                continue;
+            }
+            break;
+        }
+        v = cur;
+    }
+    if (v < 0 || v >= fn->next_value_id || def[v] < 0
+        || !value_unique_def(fn, v))
+        return 0;
+    {
+        const IRInst *d = &fn->insts.data[def[v]];
+        int64_t base_imm = 0;
+        IRValue cnt;
+        int width;
+        if (d->op != IR_SHL) return 0;
+        if (!ssa_const_imm(fn, def, d->a, &base_imm) || base_imm != 1)
+            return 0;
+        cnt = d->b;
+        if (cnt < 0) return 0;
+        width = d->width > 0 ? d->width : 4;
+        if (!b) return 1;
+        if (!remat_sib_index(b, fn, def, ra, alloca_off, cnt, REG_RCX, 0)
+            && !remat_testmem_index(b, fn, def, ra, alloca_off, cnt, REG_RCX, 0))
+            ensure_reg(b, cnt, REG_RCX, ra);
+        emit_mov_imm32(b, dst, 1);
+        emit_shift_cl_w(b, 4, dst, width);
+        return 1;
+    }
+}
 static int cg_real_delta(const IRFunction *fn, int earlier, size_t later) {
     if (!fn || earlier < 0 || (size_t)earlier >= later) return -1;
     int n = 0;
     for (size_t k = (size_t)earlier + 1; k < later; k++)
         if (fn->insts.data[k].op != IR_DBG_VALUE) n++;
     return n;
+}
+static int cg_lea_gap_ok(const IRFunction *fn, int earlier, size_t later) {
+    if (!fn || earlier < 0 || (size_t)earlier >= later) return 0;
+    for (size_t k = (size_t)earlier + 1; k < later; k++) {
+        IROpcode op = fn->insts.data[k].op;
+        if (op == IR_DBG_VALUE || op == IR_CONST) continue;
+        return 0;
+    }
+    return 1;
 }
 static IRValue memop_folded_sib_idx(const IRModule *ir, const IRFunction *fn,
                                     const int *def, const int *alloca_off,
@@ -7508,6 +12607,18 @@ static void codegen_mark_inst_roots(char *needed, int *uses,
             mark_reg(needed, uses, nv, inst->call_args[k]);
         return;
     }
+    if (g_codegen_o1_mode && inst->op == IR_CALL
+        && is_lock_rmw_atomic_call(inst)
+        && inst->call_args && inst->call_nargs >= 1) {
+        const char *gn = peel_gaddr_name_unique(fn, def, inst->call_args[0]);
+        if (gn && gaddr_is_local_abs(ir, gn)) {
+            if (inst->call_callee >= 0)
+                mark_reg(needed, uses, nv, inst->call_callee);
+            for (int k = 1; k < inst->call_nargs; k++)
+                mark_reg(needed, uses, nv, inst->call_args[k]);
+            return;
+        }
+    }
     mark_inst_uses_needed(inst, needed, uses, nv);
 }
 static void codegen_mark_needed_and_uses(const IRModule *ir,
@@ -7522,28 +12633,67 @@ static void codegen_mark_needed_and_uses(const IRModule *ir,
                                 fn, def, alloca_off, &fn->insts.data[i], i);
     }
 }
-static int match_i128_carry(const IRFunction *fn, const int *uses, size_t i,
+static int match_i128_carry(const IRFunction *fn, const int *ssa_def,
+                            const int *uses, size_t i,
                             int *is_sub, int *zero_hi) {
-    if (!fn || i + 3 >= fn->insts.len) return -1;
+    if (!fn || i + 2 >= fn->insts.len) return -1;
     const IRInst *lo = &fn->insts.data[i];
+    if (lo->width != 8 || lo->is_float || lo->dst < 0) return -1;
+    if (lo->op == IR_NEG) {
+        if (i + 4 >= fn->insts.len) return -1;
+        const IRInst *lt = &fn->insts.data[i + 1];
+        const IRInst *zx = &fn->insts.data[i + 2];
+        const IRInst *mid = &fn->insts.data[i + 3];
+        const IRInst *hi = &fn->insts.data[i + 4];
+        if (lt->dst < 0 || zx->dst < 0 || mid->dst < 0 || hi->dst < 0) return -1;
+        int borrow_ok = 0;
+        if (lt->op == IR_LT && lt->is_unsigned && lt->b == lo->a) {
+            int64_t zc = 1;
+            if (ssa_const_imm(fn, ssa_def, lt->a, &zc) && zc == 0)
+                borrow_ok = 1;
+        } else if (lt->op == IR_NE) {
+            int64_t zc = 1;
+            if (lt->a == lo->a && ssa_const_imm(fn, ssa_def, lt->b, &zc) && zc == 0)
+                borrow_ok = 1;
+            else if (lt->b == lo->a && ssa_const_imm(fn, ssa_def, lt->a, &zc) && zc == 0)
+                borrow_ok = 1;
+        }
+        if (!borrow_ok) return -1;
+        if ((zx->op != IR_ZEXT && zx->op != IR_SEXT) || zx->a != lt->dst)
+            return -1;
+        if (!uses || lt->dst >= fn->next_value_id || zx->dst >= fn->next_value_id
+            || mid->dst >= fn->next_value_id)
+            return -1;
+        if (uses[lt->dst] != 1 || uses[zx->dst] != 1 || uses[mid->dst] != 1)
+            return -1;
+        if (mid->op != IR_NEG || mid->width != 8 || mid->is_float
+            || mid->a < 0 || mid->a == lo->a)
+            return -1;
+        if (hi->op != IR_SUB || hi->width != 8 || hi->is_float
+            || hi->a != mid->dst || hi->b != zx->dst)
+            return -1;
+        *is_sub = 2;
+        *zero_hi = 0;
+        return (int)(i + 4);
+    }
     int sub = lo->op == IR_SUB;
-    if ((lo->op != IR_ADD && !sub) || lo->width != 8 || lo->is_float)
+    if (lo->op != IR_ADD && !sub)
         return -1;
     const IRInst *lt = &fn->insts.data[i + 1];
     const IRInst *zx = &fn->insts.data[i + 2];
     if (lt->op != IR_LT || !lt->is_unsigned || lt->dst < 0) return -1;
     if (sub) {
         if (lt->a != lo->a || lt->b != lo->b) return -1;
-    } else if (lt->a != lo->dst || lt->b != lo->a) {
+    } else if (lt->a != lo->dst || (lt->b != lo->a && lt->b != lo->b)) {
         return -1;
     }
     if ((zx->op != IR_ZEXT && zx->op != IR_SEXT) || zx->a != lt->dst || zx->dst < 0)
         return -1;
     if (!uses || lt->dst >= fn->next_value_id || zx->dst >= fn->next_value_id)
         return -1;
-    if (uses[lt->dst] != 1 || uses[zx->dst] != 1)
+    if (uses[lt->dst] != 1)
         return -1;
-    if (i + 4 < fn->insts.len) {
+    if (uses[zx->dst] == 1 && i + 4 < fn->insts.len) {
         const IRInst *mid = &fn->insts.data[i + 3];
         const IRInst *hi = &fn->insts.data[i + 4];
         if (mid->op == lo->op && mid->width == 8 && !mid->is_float && mid->dst >= 0
@@ -7559,16 +12709,24 @@ static int match_i128_carry(const IRFunction *fn, const int *uses, size_t i,
             }
         }
     }
-    const IRInst *hi = &fn->insts.data[i + 3];
-    if (hi->op != lo->op || hi->width != 8 || hi->is_float || hi->dst < 0)
-        return -1;
-    int zx_a = hi->a == zx->dst;
-    int zx_b = hi->b == zx->dst;
-    if (zx_a == zx_b) return -1;
-    if (sub && !zx_b) return -1;
-    *is_sub = sub;
-    *zero_hi = 1;
-    return (int)(i + 3);
+    if (uses[zx->dst] == 1 && i + 3 < fn->insts.len) {
+        const IRInst *hi = &fn->insts.data[i + 3];
+        if (hi->op == lo->op && hi->width == 8 && !hi->is_float && hi->dst >= 0) {
+            int zx_a = hi->a == zx->dst;
+            int zx_b = hi->b == zx->dst;
+            if (zx_a != zx_b && (!sub || zx_b)) {
+                *is_sub = sub;
+                *zero_hi = 1;
+                return (int)(i + 3);
+            }
+        }
+    }
+    if (!sub && zx->width == 8) {
+        *is_sub = 0;
+        *zero_hi = 2;
+        return (int)(i + 2);
+    }
+    return -1;
 }
 static int asm_constr_hardreg(const char *c) {
     if (!c) return -1;
@@ -7995,8 +13153,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         const RAResult *ra = (const RAResult *)fn->ra;
         const RAResult *ra_xmm = (const RAResult *)fn->ra_xmm;
         curr_fn = fn;
-        spill_fwd_reg = -1;
+        curr_out = out;
+        spill_fwd_n = 0;
+        spill_fwd_hold = 0;
+        rcp_force_clear();
         last_mov_dst = -1;
+        trunc_fwd_v = -1;
+        trunc_fwd_reg = -1;
         curr_xmm_spill = host_has_avx512f() ? 64 : 32;
         size_t start_offset = out->text.len;
         int dbg_func_idx = -1;
@@ -8010,6 +13173,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 emit_module_add_dbg_line(out, fn->loc.file, fn->loc.line,
                                          fn->loc.col, start_offset);
         }
+        runtime.free(g_param_arrival);
+        g_param_arrival = ((void*)0);
+        g_param_arrival_n = 0;
         int nparams = 0;
         for (size_t j = 0; j < fn->insts.len; j++) {
             if (fn->insts.data[j].op == IR_PARAM) nparams++;
@@ -8067,14 +13233,42 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 ld_off[inst->dst] = -(cs_save_area + gp_spill_area + xmm_spill_area + pinned_area + ld_area);
             }
         }
+        int fn_has_any_call = 0;
+        int fn_has_align16_slot = 0;
+        for (size_t cai = 0; cai < fn->insts.len; cai++) {
+            const IRInst *ci = &fn->insts.data[cai];
+            if (ci->op == IR_CALL || ci->op == IR_DYN_ALLOCA || ci->op == IR_ASM)
+                fn_has_any_call = 1;
+            if (ci->op == IR_ALLOCA && ci->imm >= 16)
+                fn_has_align16_slot = 1;
+        }
+        int ipa_req_align = (opt_ipa_stack_alignment_enabled()
+                             && target_current()->os != TOS_WINDOWS
+                             && fn->is_static && !fn->is_weak
+                             && !fn_has_any_call && !fn_has_align16_slot
+                             && !fn->is_variadic && !fn->has_dyn_alloca
+                             && !fn->needs_apply && !fn->needs_apply_args
+                             && xmm_spill_area == 0 && ld_area == 0)
+            ? ipa_fn_required_stack_align(fn->name) : 16;
+        int frame_align = (ipa_req_align > 0 && ipa_req_align <= 8) ? 8 : 16;
         int stack_size = gp_spill_area + xmm_spill_area + pinned_area + ld_area;
         if (!ra && stack_size == 0) stack_size = 8 * fn->next_value_id;
-        if (stack_size % 16 != 0) stack_size += 16 - (stack_size % 16);
+        if (stack_size % frame_align != 0) stack_size += frame_align - (stack_size % frame_align);
         int apply_args_rsp_off = -1, apply_result_rsp_off = -1, apply_saved_sp_rsp_off = -1;
         int aligned_call_saved_sp_rsp_off = -1;
         int bottom_extra = 0;
-        if (fn->is_variadic && target_current()->os != TOS_WINDOWS)
-            bottom_extra = 176;
+        if (fn->is_variadic && target_current()->os != TOS_WINDOWS) {
+            if (!fn->va_opt_done) {
+                bottom_extra = 176;
+            } else if (!fn->va_needs_save_area
+                       || (fn->va_gpr_needed == 0 && fn->va_fpr_needed == 0)) {
+                bottom_extra = 0;
+            } else if (fn->va_fpr_needed == 0) {
+                bottom_extra = 48;
+            } else {
+                bottom_extra = 176;
+            }
+        }
         if (fn->needs_apply_args) {
             apply_args_rsp_off = bottom_extra;
             bottom_extra += 192;
@@ -8090,9 +13284,100 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             bottom_extra += 8;
         }
         stack_size += bottom_extra;
-        if (stack_size % 16 != 0) stack_size += 16 - (stack_size % 16);
+        if (stack_size % frame_align != 0) stack_size += frame_align - (stack_size % frame_align);
         curr_cs_count = cs_count;
-        if (((cs_count) & 1) != 0) stack_size += 8;
+        int omit_fp = 0;
+        int stack_params = 0;
+        int needs_frame_addr = 0;
+        if (target_current()->os == TOS_WINDOWS) {
+            if (nparams > 4) stack_params = 1;
+        } else {
+            int gi = 0, xi = 0;
+            int scalar_stack = 0;
+            for (int p = 0; p < nparams; p++) {
+                const IRInst *pi = &fn->insts.data[p];
+                int is_ld = (pi->dst >= 0 && pi->dst < fn->next_value_id &&
+                             value_is_ld(fn, pi->dst));
+                if (pi->force_stack || is_ld || param_is_mem_blob(pi)) {
+                    stack_params = 1;
+                    break;
+                }
+                int is_f = !is_ld && (pi->dst >= 0 && pi->dst < fn->next_value_id &&
+                            value_is_float_class(fn, pi->dst));
+                if (is_f) {
+                    if (xi < 8) xi++;
+                    else {
+                        stack_params = 1;
+                        break;
+                    }
+                } else {
+                    if (gi < 6) gi++;
+                    else scalar_stack = 1;
+                }
+            }
+            if (scalar_stack)
+                stack_params = 2;
+        }
+        int has_calls = 0;
+        int has_even_stack_call = 0;
+        for (size_t ji = 0; ji < fn->insts.len; ji++) {
+            const IRInst *ci = &fn->insts.data[ji];
+            if (ci->op == IR_FRAME_ADDR || ci->op == IR_RETURN_ADDR
+                || ci->op == IR_STACK_SAVE)
+                needs_frame_addr = 1;
+            if (ci->op == IR_CALL || ci->op == IR_ASM) {
+                has_calls = 1;
+                int ng = 0, nx = 0, ns = 0;
+                int is_win = (target_current()->os == TOS_WINDOWS);
+                for (int k = 0; k < ci->call_nargs; k++) {
+                    IRValue av = ci->call_args[k];
+                    int is_ld = (av >= 0 && av < fn->next_value_id
+                                 && value_is_ld(fn, av));
+                    int is_f = !is_ld && av >= 0 && av < fn->next_value_id
+                               && value_is_float_class(fn, av);
+                    unsigned char flags = (ci->call_arg_on_stack
+                                           && ci->call_arg_on_stack[k])
+                                          ? ci->call_arg_on_stack[k] : 0;
+                    if (flags & 1) { ns++; continue; }
+                    if (is_win) {
+                        if (k >= 4 || is_ld) ns++;
+                        else if (is_f) { }
+                        else { }
+                    } else if (is_ld || is_f) {
+                        if (is_f && nx < 8) nx++;
+                        else ns++;
+                    } else {
+                        if (ng < 6) ng++;
+                        else ns++;
+                    }
+                }
+                if ((ns & 1) == 0) has_even_stack_call = 1;
+            }
+        }
+        if (stack_params == 2)
+            stack_params = has_calls ? 1 : 0;
+        int has_align16_alloca = 0;
+        for (size_t ai2 = 0; ai2 < fn->insts.len; ai2++) {
+            const IRInst *ai = &fn->insts.data[ai2];
+            if (ai->op == IR_ALLOCA && ai->imm >= 16) has_align16_alloca = 1;
+        }
+        if (opt_omit_frame_pointer_enabled() && !fn->is_naked
+            && !fn->has_dyn_alloca && !fn->is_variadic
+            && !fn->needs_apply && !fn->needs_apply_args
+            && ld_area == 0 && !has_align16_alloca
+            && bottom_extra == 0 && !stack_params && !needs_frame_addr
+            && target_current()->arch == TARGET_ARCH_X86_64) {
+            omit_fp = 1;
+        }
+        if (omit_fp) {
+            if (stack_size > 0)
+                stack_size += 8;
+            if (has_calls && has_even_stack_call
+                && ((cs_count * 8 + stack_size) & 15) == 0)
+                stack_size += 8;
+        } else {
+            if (frame_align >= 16 && (cs_count & 1) != 0) stack_size += 8;
+        }
         int frame_down = cs_save_area + stack_size;
         int apply_args_rbp_off = (apply_args_rsp_off >= 0)
             ? -(frame_down - apply_args_rsp_off) : 0;
@@ -8105,19 +13390,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         int prologue_stack = stack_size;
         int naked = fn->is_naked;
         if (naked) prologue_stack = 0;
+        curr_omit_fp = omit_fp && !naked;
+        curr_prologue_stack = prologue_stack;
+        curr_rsp_delta = 0;
         size_t after_push_rbp_pc = out->text.len;
         size_t after_mov_rbp_pc = out->text.len;
-        if (!naked) {
-        emit_byte(&out->text, 0x55);
-        after_push_rbp_pc = out->text.len;
-        emit_rex_w(&out->text);
-        emit_byte(&out->text, 0x89);
-        emit_byte(&out->text, 0xE5);
-        after_mov_rbp_pc = out->text.len;
-        if (want_debug && dbg_func_idx >= 0)
-            emit_module_dbg_func_frame(out, dbg_func_idx, after_push_rbp_pc,
-                                       after_mov_rbp_pc);
-        }
         int8_t win_pushed[8];
         int win_npushed = 0;
         runtime.memset(win_pushed, -1, sizeof win_pushed);
@@ -8374,18 +13651,36 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
         }
         char *fused_skip = xmalloc(ninst_f);
+        runtime.free(xmm_fwd);
+        xmm_fwd = xmalloc((size_t)(nvals_f ? nvals_f : 1) * sizeof(int));
+        xmm_fwd_n = nvals_f;
+        for (int fi = 0; fi < nvals_f; fi++) xmm_fwd[fi] = -1;
+        char *gaddr_lea_at_copy = xmalloc(ninst_f);
+        runtime.memset(gaddr_lea_at_copy, 0, ninst_f);
         char *mask_nop = xmalloc(ninst_f);
         IRValue *arith_lea_base = xmalloc(ninst_f * sizeof(IRValue));
         IRValue *arith_lea_idx = xmalloc(ninst_f * sizeof(IRValue));
         int *arith_lea_sc = xmalloc(ninst_f * sizeof(int));
         int32_t *arith_lea_disp = xmalloc(ninst_f * sizeof(int32_t));
+        char *div_lea_rax = xmalloc(nvals_f ? (size_t)nvals_f : 1);
+        runtime.memset(div_lea_rax, 0, nvals_f ? (size_t)nvals_f : 1);
         int *fused_cmp_at = xmalloc(ninst_f * sizeof(int));
+        char *fcmp_flags_only = xmalloc(ninst_f);
+        runtime.memset(fcmp_flags_only, 0, ninst_f);
         int *fused_test_at = xmalloc(ninst_f * sizeof(int));
+        int *fused_test_ld = xmalloc(ninst_f * sizeof(int));
+        IRValue *fused_test_mask = xmalloc(ninst_f * sizeof(IRValue));
+        char *fused_test_flags_only = xmalloc(ninst_f);
         char *fused_inv_at = xmalloc(ninst_f);
         char *fused_cmp_mem = xmalloc(ninst_f);
         int *fused_cmp_mem_off = xmalloc(ninst_f * sizeof(int));
         int *fused_ovf_at = xmalloc(ninst_f * sizeof(int));
         int *alu_setcc_at = xmalloc(ninst_f * sizeof(int));
+        int *alu_cbr_at = xmalloc(ninst_f * sizeof(int));
+        char *alu_need_flags = xmalloc(ninst_f ? ninst_f : 1);
+        runtime.memset(alu_need_flags, 0, ninst_f ? ninst_f : 1);
+        char *call_arg_add_skip = xmalloc(ninst_f ? ninst_f : 1);
+        runtime.memset(call_arg_add_skip, 0, ninst_f ? ninst_f : 1);
         int *alu_mem_off = xmalloc(ninst_f * sizeof(int));
         char *alu_mem_side = xmalloc(ninst_f);
         char *ovf_keep_flags = xmalloc(ninst_f);
@@ -8397,6 +13692,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         int *mul_hi_at = xmalloc(ninst_f * sizeof(int));
         int *divmod_at = xmalloc(ninst_f * sizeof(int));
         int *alu_ld_at = xmalloc(ninst_f * sizeof(int));
+        int *acc_lea_bxor_at = xmalloc(ninst_f * sizeof(int));
         uint8_t *ptr_rmw_op = xmalloc(ninst_f ? ninst_f : 1);
         IRValue *ptr_rmw_val = xmalloc(ninst_f * sizeof(IRValue));
         runtime.memset(ptr_rmw_op, 0, ninst_f ? ninst_f : 1);
@@ -8410,16 +13706,21 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         for (size_t uj = 0; uj < ninst_f; uj++) {
             fused_cmp_at[uj] = -1;
             fused_test_at[uj] = -1;
+            fused_test_ld[uj] = -1;
+            fused_test_mask[uj] = -1;
+            fused_test_flags_only[uj] = 0;
             fused_cmp_mem[uj] = 0;
             fused_cmp_mem_off[uj] = 0;
             fused_ovf_at[uj] = -1;
             alu_setcc_at[uj] = -1;
+            alu_cbr_at[uj] = -1;
             alu_mem_off[uj] = 0;
             alu_mem_side[uj] = 0;
             carry_hi_at[uj] = -1;
             mul_hi_at[uj] = -1;
             divmod_at[uj] = -1;
             alu_ld_at[uj] = -1;
+            acc_lea_bxor_at[uj] = -1;
             ptr_rmw_val[uj] = -1;
             arith_lea_base[uj] = -1;
             arith_lea_idx[uj] = -1;
@@ -8437,7 +13738,34 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int is_int_cmp = (w->op == IR_EQ || w->op == IR_NE || w->op == IR_LT
                               || w->op == IR_LE || w->op == IR_GT || w->op == IR_GE);
             int ci = -1, invert = 0;
-            if (is_int_cmp && cg_real_delta(fn, wi, uj) == 0 && ssa_uses_f[w->dst] == 1) {
+            int cmp_gap_ok = 0;
+            if (is_int_cmp && ssa_uses_f[w->dst] == 1) {
+                cmp_gap_ok = 1;
+                for (size_t gk = (size_t)wi + 1; gk < uj; gk++) {
+                    const IRInst *gi = &fn->insts.data[gk];
+                    if (gi->op == IR_DBG_VALUE)
+                        continue;
+                    if (gi->op != IR_COPY && gi->op != IR_CONST
+                        && gi->op != IR_LABEL) {
+                        cmp_gap_ok = 0;
+                        break;
+                    }
+                    if (gi->dst == w->a || gi->dst == w->b
+                        || gi->dst == w->dst) {
+                        cmp_gap_ok = 0;
+                        break;
+                    }
+                    if (gi->op == IR_COPY && gi->dst >= 0) {
+                        int dh = gp_home(ra, gi->dst);
+                        if (dh >= 0 && (dh == gp_home(ra, w->a)
+                                        || dh == gp_home(ra, w->b))) {
+                            cmp_gap_ok = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (is_int_cmp && cmp_gap_ok && ssa_uses_f[w->dst] == 1) {
                 ci = wi;
             } else if ((w->op == IR_EQ || w->op == IR_NE)
                        && cg_real_delta(fn, wi, uj) == 0 && ssa_uses_f[w->dst] == 1
@@ -8455,12 +13783,59 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     invert = (w->op == IR_EQ);
                 }
             }
+            if (ci < 0 && (w->op == IR_COPY || w->op == IR_ZEXT || w->op == IR_TRUNC)
+                && w->a >= 0 && w->a < nvals_f && ssa_def[w->a] >= 0) {
+                const IRInst *src = &fn->insts.data[ssa_def[w->a]];
+                if (src->op == IR_FCMP
+                    && src->dst >= 0 && src->dst < nvals_f
+                    && ssa_uses_f[src->dst] == 1
+                    && w->dst >= 0 && w->dst < nvals_f
+                    && ssa_uses_f[w->dst] == 1
+                    && src->is_unsigned <= 3
+                    && !value_is_ld(fn, src->a) && !value_is_ld(fn, src->b)) {
+                    int gap_ok = 1;
+                    for (size_t gk = (size_t)ssa_def[w->a] + 1; gk < uj; gk++) {
+                        if (skip_body[gk] || fused_skip[gk]) continue;
+                        IROpcode gop = fn->insts.data[gk].op;
+                        if (gop == IR_DBG_VALUE || gop == IR_COPY
+                            || gop == IR_CONST || gop == IR_LABEL)
+                            continue;
+                        gap_ok = 0;
+                        break;
+                    }
+                    if (gap_ok) {
+                        ci = ssa_def[w->a];
+                        fused_skip[wi] = 1;
+                    }
+                }
+            }
+            if (ci < 0 && w->op == IR_FCMP
+                && w->dst >= 0 && w->dst < nvals_f
+                && ssa_uses_f[w->dst] == 1
+                && w->is_unsigned <= 3
+                && !value_is_ld(fn, w->a) && !value_is_ld(fn, w->b)) {
+                int gap_ok = 1;
+                for (size_t gk = (size_t)wi + 1; gk < uj; gk++) {
+                    if (skip_body[gk] || fused_skip[gk]) continue;
+                    IROpcode gop = fn->insts.data[gk].op;
+                    if (gop == IR_DBG_VALUE || gop == IR_COPY
+                        || gop == IR_CONST || gop == IR_LABEL)
+                        continue;
+                    gap_ok = 0;
+                    break;
+                }
+                if (gap_ok)
+                    ci = wi;
+            }
             if (ci < 0) continue;
             const IRInst *cmp = &fn->insts.data[ci];
             if (skip_body[ci]) continue;
             fused_cmp_at[uj] = ci;
             fused_inv_at[uj] = (char)invert;
-            fused_skip[ci] = 1;
+            if (fn->insts.data[ci].op == IR_FCMP)
+                fcmp_flags_only[ci] = 1;
+            else
+                fused_skip[ci] = 1;
             if (wi != ci) fused_skip[wi] = 1;
             mark_reg(needed, ssa_uses_f, nvals_f, cmp->a);
             int64_t cimm = 0;
@@ -8556,7 +13931,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int ai = -1;
             int inv = 0;
             if (fused_cmp_at[uj] < 0) {
-                if (cb->a >= 0 && cb->a < nvals_f && raw_uses[cb->a] == 1
+                if (cb->a >= 0 && cb->a < nvals_f && raw_uses[cb->a] >= 1
                     && value_unique_def(fn, cb->a) && ssa_def[cb->a] >= 0) {
                     int cand_ai = ssa_def[cb->a];
                     int real_gap = 0;
@@ -8626,7 +14001,431 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             fused_cmp_at[uj] = -1;
             fused_test_at[uj] = ai;
             fused_inv_at[uj] = (char)inv;
-            fused_skip[ai] = 1;
+            if (band->dst >= 0 && band->dst < nvals_f
+                && raw_uses[band->dst] == 1)
+                fused_skip[ai] = 1;
+        }
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            const IRInst *sel = &fn->insts.data[uj];
+            if (sel->op != IR_SELECT || skip_body[uj]) continue;
+            if (fused_test_at[uj] >= 0 || fused_cmp_at[uj] >= 0) continue;
+            IRValue cv = sel->c;
+            if (cv < 0 || cv >= nvals_f || ssa_def[cv] < 0) continue;
+            if (raw_uses[cv] != 1) continue;
+            int bi = ssa_def[cv];
+            const IRInst *band = &fn->insts.data[bi];
+            if (band->op != IR_BAND || band->is_float || band->is_volatile)
+                continue;
+            if (band->width != 4 && band->width != 8) continue;
+            if (skip_body[bi] || fused_skip[bi]) continue;
+            int64_t bimm = 0;
+            int ok = 0;
+            if (ssa_const_imm_chain(fn, ssa_def, band->b, &bimm)
+                && (imm_fits_i32(bimm) || imm_fits_bitwise_u32(bimm)))
+                ok = 1;
+            else if (ssa_const_imm_chain(fn, ssa_def, band->a, &bimm)
+                     && (imm_fits_i32(bimm) || imm_fits_bitwise_u32(bimm)))
+                ok = 1;
+            if (!ok) continue;
+            {
+                int64_t d2 = 0;
+                if (ssa_const_imm_chain(fn, ssa_def, band->a, &d2)
+                    && ssa_const_imm_chain(fn, ssa_def, band->b, &d2))
+                    continue;
+            }
+            fused_test_at[uj] = bi;
+            fused_test_ld[uj] = -1;
+            fused_inv_at[uj] = 0;
+            fused_skip[bi] = 1;
+        }
+        if (g_codegen_o1_mode) {
+            int *tm_band_li = xmalloc(ninst_f * sizeof(int));
+            IRValue *tm_band_mask = xmalloc(ninst_f * sizeof(IRValue));
+            char *tm_band_done = xmalloc(ninst_f);
+            int *tm_band_last = xmalloc(ninst_f * sizeof(int));
+            for (size_t zj = 0; zj < ninst_f; zj++) {
+                tm_band_li[zj] = -1;
+                tm_band_mask[zj] = -1;
+                tm_band_done[zj] = 0;
+                tm_band_last[zj] = -1;
+            }
+            for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                const IRInst *cb = &fn->insts.data[uj];
+                int is_sel = (cb->op == IR_SELECT && !cb->is_float);
+                if (cb->op != IR_CBR && !is_sel) continue;
+                if (skip_body[uj] || fused_test_at[uj] >= 0) continue;
+                int ai = -1;
+                int inv = 0;
+                int cmp_skip = -1;
+                if (is_sel) {
+                    IRValue cond = cb->c;
+                    if (cond < 0 || cond >= nvals_f) continue;
+                    IRValue cur = cond;
+                    for (int depth = 0; depth < 4 && cur >= 0 && cur < nvals_f;
+                         depth++) {
+                        if (!value_unique_def(fn, cur) || ssa_def[cur] < 0)
+                            break;
+                        int di = ssa_def[cur];
+                        if (skip_body[di]) break;
+                        const IRInst *d = &fn->insts.data[di];
+                        if (d->op == IR_COPY) {
+                            cur = d->a;
+                            continue;
+                        }
+                        if (d->op == IR_BAND && !d->is_float) {
+                            ai = di;
+                            inv = 0;
+                            break;
+                        }
+                        if ((d->op == IR_EQ || d->op == IR_NE)
+                            && !fused_skip[di]) {
+                            int64_t cz = 1;
+                            if (!ssa_const_imm(fn, ssa_def, d->b, &cz)
+                                || cz != 0)
+                                break;
+                            if (d->a < 0 || d->a >= nvals_f
+                                || !value_unique_def(fn, d->a)
+                                || ssa_def[d->a] < 0)
+                                break;
+                            int bi = ssa_def[d->a];
+                            if (skip_body[bi] || fused_skip[bi]) break;
+                            if (fn->insts.data[bi].op != IR_BAND
+                                || fn->insts.data[bi].is_float)
+                                break;
+                            IRValue bcur = d->a;
+                            int bdi = bi;
+                            for (int pd = 0; pd < 3; pd++) {
+                                if (fn->insts.data[bdi].op == IR_BAND) break;
+                                if (fn->insts.data[bdi].op != IR_COPY) {
+                                    bdi = -1; break;
+                                }
+                                bcur = fn->insts.data[bdi].a;
+                                if (bcur < 0 || bcur >= nvals_f
+                                    || ssa_def[bcur] < 0) {
+                                    bdi = -1; break;
+                                }
+                                bdi = ssa_def[bcur];
+                            }
+                            if (bdi < 0 || fn->insts.data[bdi].op != IR_BAND)
+                                break;
+                            ai = bdi;
+                            cmp_skip = di;
+                            inv = (d->op == IR_EQ) ? 1 : 0;
+                            break;
+                        }
+                        break;
+                    }
+                } else if (fused_cmp_at[uj] < 0) {
+                    if (cb->a >= 0 && cb->a < nvals_f && raw_uses[cb->a] == 1
+                        && value_unique_def(fn, cb->a) && ssa_def[cb->a] >= 0) {
+                        int cand_ai = ssa_def[cb->a];
+                        int real_gap = 0;
+                        for (int gk = cand_ai + 1; gk < (int)uj; gk++)
+                            if (fn->insts.data[gk].op != IR_DBG_VALUE) real_gap++;
+                        if (cand_ai < (int)uj && real_gap <= 4) {
+                            const IRInst *b0 = &fn->insts.data[cand_ai];
+                            int gap_ok = (b0->op == IR_BAND && !b0->is_float);
+                            if (gap_ok && cand_ai + 1 < (int)uj) {
+                                for (int gk = cand_ai + 1; gk < (int)uj && gap_ok; gk++) {
+                                    if (skip_body[gk] || fused_skip[gk]) continue;
+                                    const IRInst *gi = &fn->insts.data[gk];
+                                    if (gi->op != IR_COPY && gi->op != IR_CONST
+                                        && gi->op != IR_DBG_VALUE) {
+                                        gap_ok = 0; break;
+                                    }
+                                }
+                            }
+                            if (gap_ok) { ai = cand_ai; inv = 0; }
+                        }
+                    }
+                } else if (!fused_cmp_mem[uj]) {
+                    int ci = fused_cmp_at[uj];
+                    const IRInst *cmp = &fn->insts.data[ci];
+                    int64_t cz = 1;
+                    if ((cmp->op == IR_EQ || cmp->op == IR_NE)
+                        && ssa_const_imm(fn, ssa_def, cmp->b, &cz) && cz == 0
+                        && cmp->a >= 0 && cmp->a < nvals_f && raw_uses[cmp->a] == 1
+                        && value_unique_def(fn, cmp->a) && ssa_def[cmp->a] >= 0) {
+                        int bi = ssa_def[cmp->a];
+                        int gap_ok = (bi >= 0 && !skip_body[bi] && !fused_skip[bi]
+                                      && fn->insts.data[bi].op == IR_BAND
+                                      && !fn->insts.data[bi].is_float);
+                        for (int gk = bi + 1; gk < ci && gap_ok; gk++) {
+                            if (skip_body[gk] || fused_skip[gk]) continue;
+                            const IRInst *gi = &fn->insts.data[gk];
+                            if (gi->op == IR_DBG_VALUE || gi->op == IR_COPY
+                                || gi->op == IR_CONST || gi->op == IR_ZEXT)
+                                continue;
+                            gap_ok = 0;
+                        }
+                        if (gap_ok) {
+                            ai = bi;
+                            inv = ((cmp->op == IR_EQ) ? 1 : 0) ^ (fused_inv_at[uj] ? 1 : 0);
+                        }
+                    }
+                }
+                if (ai < 0 || skip_body[ai]) continue;
+                if (tm_band_done[ai]) {
+                    int flags_ok = 0;
+                    if (is_sel && tm_band_last[ai] >= 0
+                        && (int)uj > tm_band_last[ai]) {
+                        flags_ok = 1;
+                        for (int gk = tm_band_last[ai] + 1; gk < (int)uj;
+                             gk++) {
+                            if (skip_body[gk] || fused_skip[gk]) continue;
+                            IROpcode gop = fn->insts.data[gk].op;
+                            if (gop == IR_DBG_VALUE || gop == IR_COPY
+                                || gop == IR_CONST)
+                                continue;
+                            if (gop == IR_SELECT && fused_test_at[gk] == ai)
+                                continue;
+                            flags_ok = 0;
+                            break;
+                        }
+                        if (flags_ok
+                            && fused_inv_at[tm_band_last[ai]] != (char)inv)
+                            flags_ok = 0;
+                    }
+                    fused_cmp_at[uj] = -1;
+                    fused_test_at[uj] = ai;
+                    fused_test_ld[uj] = tm_band_li[ai];
+                    fused_test_mask[uj] = tm_band_mask[ai];
+                    fused_inv_at[uj] = (char)inv;
+                    fused_test_flags_only[uj] = (char)flags_ok;
+                    if (cmp_skip >= 0) fused_skip[cmp_skip] = 1;
+                    if (is_sel) tm_band_last[ai] = (int)uj;
+                    continue;
+                }
+                if (fused_skip[ai]) continue;
+                const IRInst *band = &fn->insts.data[ai];
+                if (band->op != IR_BAND || band->is_float) continue;
+                if (band->dst < 0 || band->dst >= nvals_f) continue;
+                int bru = raw_uses[band->dst];
+                if (bru < 1) continue;
+                if (bru > 1) {
+                    int covered = 0, bad = 0;
+                    for (size_t vk = 0; vk < fn->insts.len && !bad; vk++) {
+                        if (skip_body[vk]) continue;
+                        const IRInst *u = &fn->insts.data[vk];
+                        int hits = 0;
+                        if (u->a == band->dst) hits = 1;
+                        if (u->b == band->dst) hits = 1;
+                        if (u->op == IR_SELECT && u->c == band->dst) hits = 1;
+                        if (!hits) continue;
+                        if (u->op == IR_SELECT && !u->is_float
+                            && u->c == band->dst) {
+                            covered++;
+                            continue;
+                        }
+                        if (u->op == IR_CBR && u->a == band->dst) {
+                            covered++;
+                            continue;
+                        }
+                        if ((u->op == IR_EQ || u->op == IR_NE)
+                            && u->a == band->dst) {
+                            int64_t cz = 1;
+                            if (!ssa_const_imm(fn, ssa_def, u->b, &cz)
+                                || cz != 0 || raw_uses[u->dst] < 1) {
+                                bad = 1; break;
+                            }
+                            int sub = 0, subbad = 0;
+                            for (size_t wk = 0; wk < fn->insts.len; wk++) {
+                                if (skip_body[wk]) continue;
+                                const IRInst *w = &fn->insts.data[wk];
+                                int wh = 0;
+                                if (w->a == u->dst) wh = 1;
+                                if (w->op == IR_SELECT && w->c == u->dst) wh = 1;
+                                if (!wh) continue;
+                                if ((w->op == IR_SELECT && !w->is_float)
+                                    || w->op == IR_CBR)
+                                    sub++;
+                                else
+                                    subbad = 1;
+                            }
+                            if (subbad || sub != raw_uses[u->dst]) {
+                                bad = 1; break;
+                            }
+                            covered++;
+                            continue;
+                        }
+                        if (u->op == IR_COPY && u->a == band->dst
+                            && raw_uses[u->dst] >= 1) {
+                            int sub = 0, subbad = 0;
+                            for (size_t wk = 0; wk < fn->insts.len; wk++) {
+                                if (skip_body[wk]) continue;
+                                const IRInst *w = &fn->insts.data[wk];
+                                int wh = 0;
+                                if (w->a == u->dst) wh = 1;
+                                if (w->b == u->dst) wh = 1;
+                                if (w->op == IR_SELECT && w->c == u->dst) wh = 1;
+                                if (!wh) continue;
+                                if ((w->op == IR_SELECT && !w->is_float)
+                                    || w->op == IR_CBR
+                                    || w->op == IR_EQ || w->op == IR_NE)
+                                    sub++;
+                                else
+                                    subbad = 1;
+                            }
+                            if (subbad || sub != raw_uses[u->dst]) {
+                                bad = 1; break;
+                            }
+                            covered++;
+                            continue;
+                        }
+                        bad = 1;
+                    }
+                    if (bad || covered != bru) continue;
+                }
+                int64_t dummy = 0;
+                if (ssa_const_imm_chain(fn, ssa_def, band->a, &dummy)
+                    || ssa_const_imm_chain(fn, ssa_def, band->b, &dummy))
+                    continue;
+                int li = -1, npeel = 0, peel[6];
+                IRValue mask_v = -1;
+                for (int side = 0; side < 2 && li < 0; side++) {
+                    IRValue sv = side ? band->b : band->a;
+                    IRValue ov = side ? band->a : band->b;
+                    IRValue cur = sv;
+                    npeel = 0;
+                    int found = 0;
+                    for (int depth = 0; depth < 4 && cur >= 0 && cur < nvals_f; depth++) {
+                        if (raw_uses[cur] != 1 || !value_unique_def(fn, cur)
+                            || ssa_def[cur] < 0)
+                            break;
+                        int di = ssa_def[cur];
+                        if (skip_body[di] || fused_skip[di]) break;
+                        const IRInst *d = &fn->insts.data[di];
+                        if (d->op == IR_COPY || d->op == IR_ZEXT) {
+                            if (npeel < 6) peel[npeel++] = di;
+                            cur = d->a;
+                            continue;
+                        }
+                        if ((d->op == IR_LOAD_PTR || d->op == IR_LOAD)
+                            && d->width == 1 && !d->is_volatile) {
+                            if (npeel < 6) peel[npeel++] = di;
+                            li = di;
+                            mask_v = ov;
+                            found = 1;
+                        }
+                        break;
+                    }
+                    if (!found) { li = -1; mask_v = -1; }
+                }
+                if (li < 0 || mask_v < 0) continue;
+                fused_cmp_at[uj] = -1;
+                fused_test_at[uj] = ai;
+                fused_test_ld[uj] = li;
+                fused_test_mask[uj] = mask_v;
+                fused_inv_at[uj] = (char)inv;
+                fused_skip[ai] = 1;
+                for (int k = 0; k < npeel; k++)
+                    fused_skip[peel[k]] = 1;
+                if (cmp_skip >= 0) fused_skip[cmp_skip] = 1;
+                tm_band_li[ai] = li;
+                tm_band_mask[ai] = mask_v;
+                tm_band_done[ai] = 1;
+                if (is_sel) tm_band_last[ai] = (int)uj;
+                if (remat_testmem_mask(((void*)0), fn, ssa_def, ra, alloca_off,
+                                       mask_v, REG_RDI)) {
+                    if (mask_v >= 0 && mask_v < nvals_f && raw_uses[mask_v] == 1
+                        && value_unique_def(fn, mask_v) && ssa_def[mask_v] >= 0
+                        && !skip_body[ssa_def[mask_v]]
+                        && !fused_skip[ssa_def[mask_v]]) {
+                        int mi = ssa_def[mask_v];
+                        fused_skip[mi] = 1;
+                        needed[mask_v] = 0;
+                        {
+                            for (int pd = 0; pd < 4; pd++) {
+                                const IRInst *md = &fn->insts.data[mi];
+                                if (md->op == IR_COPY || md->op == IR_ZEXT
+                                    || md->op == IR_TRUNC) {
+                                    if (md->a >= 0 && md->a < nvals_f
+                                        && raw_uses[md->a] == 1
+                                        && ssa_def[md->a] >= 0) {
+                                        mi = ssa_def[md->a];
+                                        fused_skip[mi] = 1;
+                                        needed[md->a] = 0;
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                            {
+                                const IRInst *md = &fn->insts.data[mi];
+                                int64_t bimm = 0;
+                                if (md->op == IR_SHL
+                                    && ssa_const_imm(fn, ssa_def, md->a, &bimm)
+                                    && bimm == 1 && md->b >= 0
+                                    && md->b < nvals_f) {
+                                    skip_const_imm_chain(fn, ssa_def, fused_skip,
+                                                         needed, raw_uses,
+                                                         nvals_f, md->a);
+                                    fused_skip_testmem_index_tree(
+                                        fused_skip, needed, fn, ssa_def,
+                                        raw_uses, skip_body, ra, alloca_off,
+                                        nvals_f, md->b, 0);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    mark_reg(needed, ssa_uses_f, nvals_f, mask_v);
+                }
+                {
+                    const IRInst *ld = &fn->insts.data[li];
+                    if (ld->a >= 0 && ld->a < nvals_f) {
+                        int gep_i = ssa_def[ld->a];
+                        int sole = raw_uses[ld->a] == 1;
+                        int remat_ok = 0;
+                        IRValue af_base = -1, af_idx = -1;
+                        int af_sc = 0, af_disp = 0;
+                        int ptr_off = 0;
+                        if (sole && gep_i >= 0 && !skip_body[gep_i]
+                            && !fused_skip[gep_i]) {
+                            if (fold_ptr_off(fn, ssa_def, alloca_off, ld->a,
+                                             &ptr_off, 0)) {
+                                remat_ok = 1;
+                            } else if (local_abs_af(ir, fn, ssa_def, alloca_off,
+                                                    ld->a, &af_base, &af_idx,
+                                                    &af_sc, &af_disp)) {
+                                remat_ok = 1;
+                            } else {
+                                int k = classify_ptr_addr(fn, ssa_def, alloca_off,
+                                                          ld->a, &af_base, &af_idx,
+                                                          &af_sc, &af_disp);
+                                int af_adj = cg_real_delta(fn, gep_i, (size_t)li) == 0;
+                                if (k == AF_RBP_IDX
+                                    || (k != AF_NONE
+                                        && (af_adj
+                                            || af_disp_only_ok(fn, ssa_def, ld->a,
+                                                               af_base, af_idx))))
+                                    remat_ok = 1;
+                            }
+                            if (remat_ok && af_idx >= 0) {
+                                IRValue inner = af_idx;
+                                int psc = 0;
+                                if (peel_sib_scale(fn, ssa_def, af_idx, &inner,
+                                                   &psc))
+                                    af_idx = inner;
+                            }
+                        }
+                        if (remat_ok) {
+                            fused_skip[gep_i] = 1;
+                            needed[ld->a] = 0;
+                            if (af_idx >= 0)
+                                fused_skip_testmem_index_tree(
+                                    fused_skip, needed, fn, ssa_def, raw_uses,
+                                    skip_body, ra, alloca_off, nvals_f, af_idx, 0);
+                        } else {
+                            mark_reg(needed, ssa_uses_f, nvals_f, ld->a);
+                        }
+                    }
+                }
+            }
+            runtime.free(tm_band_li);
+            runtime.free(tm_band_mask);
+            runtime.free(tm_band_done);
+            runtime.free(tm_band_last);
         }
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
             const IRInst *cb = &fn->insts.data[uj];
@@ -8703,23 +14502,41 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         runtime.memset(store_imm, 0, ninst_f ? ninst_f : 1);
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
             const IRInst *st = &fn->insts.data[uj];
-            if (st->op != IR_STORE_PTR || skip_body[uj] || fused_skip[uj])
+            if ((st->op != IR_STORE_PTR && st->op != IR_STORE)
+                || skip_body[uj] || fused_skip[uj])
                 continue;
             if (st->width != 1 && st->width != 2 && st->width != 4 && st->width != 8)
                 continue;
             if (value_is_float_class(fn, st->b) || value_is_ld(fn, st->b))
                 continue;
             int poff = 0;
-            if (fold_ptr_off(fn, ssa_def, alloca_off, st->a, &poff, 0)) {
+            int addr_in_insn = 0;
+            if (st->op == IR_STORE) {
+                if (st->a < 0 || st->a >= nvals_f || alloca_off[st->a] == 0)
+                    continue;
+                poff = alloca_off[st->a];
+            } else if (fold_ptr_off(fn, ssa_def, alloca_off, st->a, &poff, 0)) {
+                addr_in_insn = 1;
             } else if (local_abs_af(ir, fn, ssa_def, alloca_off, st->a,
                                     ((void*)0), ((void*)0), ((void*)0), ((void*)0))
                        && (st->width == 1 || st->width == 4)) {
+                addr_in_insn = 1;
             } else if (st->width == 1 || st->width == 4) {
                 const char *rg = peel_gaddr_name_unique(fn, ssa_def, st->a);
-                if (!rg || !gaddr_is_local_abs(ir, rg))
+                if (rg && gaddr_is_local_abs(ir, rg)) {
+                    addr_in_insn = 1;
+                } else if (peel_gaddr_tls_name_unique(fn, ssa_def, st->a)) {
                     continue;
+                }
             } else {
-                continue;
+                const char *rg = peel_gaddr_name_unique(fn, ssa_def, st->a);
+                if (rg)
+                    continue;
+                if (local_abs_af(ir, fn, ssa_def, alloca_off, st->a,
+                                 ((void*)0), ((void*)0), ((void*)0), ((void*)0)))
+                    continue;
+                if (peel_gaddr_tls_name_unique(fn, ssa_def, st->a))
+                    continue;
             }
             IRValue cur = st->b;
             int skip_chain[4];
@@ -8727,7 +14544,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int64_t immv = 0;
             int found = 0;
             for (int depth = 0; depth < 4 && cur >= 0 && cur < nvals_f; depth++) {
-                if (ssa_uses_f[cur] != 1) break;
                 if (!value_unique_def(fn, cur)) break;
                 int di = ssa_def[cur];
                 if (di < 0 || skip_body[di] || fused_skip[di]) break;
@@ -8735,7 +14551,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (d->op == IR_CONST && !d->is_float) {
                     if (!ssa_extended_const(fn, ssa_def, st->b, &immv))
                         immv = d->imm;
-                    if (!imm_fits_i32(immv)) break;
                     if (st->width > 0 && st->width < 8) {
                         int bits = st->width * 8;
                         uint64_t mask = (bits == 64) ? ~0ULL : ((1ULL << bits) - 1);
@@ -8743,12 +14558,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         if (st->width == 4) immv = (int64_t)(int32_t)immv;
                         else if (st->width == 2) immv = (int64_t)(int16_t)immv;
                         else if (st->width == 1) immv = (int64_t)(int8_t)immv;
+                    } else if (!imm_fits_i32(immv)) {
+                        break;
                     }
                     if (!imm_fits_i32(immv)) break;
-                    skip_chain[nskip++] = di;
+                    if (ssa_uses_f[cur] == 1)
+                        skip_chain[nskip++] = di;
                     found = 1;
                     break;
                 }
+                if (ssa_uses_f[cur] != 1) break;
                 if ((d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
                      || d->op == IR_TRUNC)
                     && d->a >= 0) {
@@ -8758,12 +14577,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 break;
             }
-            if (!found || nskip < 1) continue;
+            if (!found) continue;
             store_imm[uj] = 1;
             for (int k = 0; k < nskip; k++)
                 fused_skip[skip_chain[k]] = 1;
-            if (st->a >= 0 && st->a < nvals_f && ssa_def[st->a] >= 0
-                && raw_uses[st->a] <= 1)
+            if (addr_in_insn && st->a >= 0 && st->a < nvals_f
+                && ssa_def[st->a] >= 0 && raw_uses[st->a] <= 1)
                 fused_skip[ssa_def[st->a]] = 1;
             (void)poff;
         }
@@ -8867,6 +14686,20 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             mask_nop[ti] = 1;
         }
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            if (skip_body[uj] || fused_skip[uj] || mask_nop[uj]) continue;
+            const IRInst *zx = &fn->insts.data[uj];
+            if (zx->op != IR_ZEXT || zx->a < 0 || zx->a >= nvals_f) continue;
+            if (raw_uses[zx->a] != 1 || ssa_def[zx->a] < 0) continue;
+            int ti = ssa_def[zx->a];
+            if (skip_body[ti] || fused_skip[ti] || mask_nop[ti]) continue;
+            const IRInst *tr = &fn->insts.data[ti];
+            if (tr->op != IR_TRUNC || tr->width != (int)zx->imm) continue;
+            if (tr->width != 1 && tr->width != 2) continue;
+            if (!tr->is_unsigned) continue;
+            if ((int)tr->imm == tr->width) continue;
+            mask_nop[uj] = 1;
+        }
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
             const IRInst *st = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj]) continue;
             if (st->op != IR_STORE_PTR && st->op != IR_STORE) continue;
@@ -8943,6 +14776,187 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 break;
             }
         }
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            if (skip_body[uj] || fused_skip[uj] || mask_nop[uj]) continue;
+            const IRInst *zx = &fn->insts.data[uj];
+            if (zx->op != IR_ZEXT || (int)zx->imm != 4) continue;
+            if (zx->a < 0 || zx->a >= nvals_f || ssa_def[zx->a] < 0) continue;
+            if (!value_unique_def(fn, zx->a)) continue;
+            int di = ssa_def[zx->a];
+            if (skip_body[di] || fused_skip[di] || mask_nop[di]) continue;
+            const IRInst *ad = &fn->insts.data[di];
+            if (ad->width != 4 || ad->is_float) continue;
+            if (ad->op != IR_BAND && ad->op != IR_BOR && ad->op != IR_BXOR)
+                continue;
+            mask_nop[uj] = 1;
+        }
+        if (g_codegen_o1_mode) {
+            int *dem = xmalloc((size_t)nvals_f * sizeof(int));
+            runtime.memset(dem, 0, (size_t)nvals_f * sizeof(int));
+            for (int pass = 0; pass < 8; pass++) {
+                int changed = 0;
+                for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                    if (skip_body[uj] || fused_skip[uj]) continue;
+                    const IRInst *in = &fn->insts.data[uj];
+                    switch (in->op) {
+                    case IR_COPY:
+                        if (in->a >= 0 && in->a < nvals_f && in->dst >= 0
+                            && in->dst < nvals_f && dem[in->dst] > dem[in->a]) {
+                            dem[in->a] = dem[in->dst];
+                            changed = 1;
+                        }
+                        break;
+                    case IR_TRUNC:
+                        if (in->a >= 0 && in->a < nvals_f && in->dst >= 0
+                            && in->dst < nvals_f) {
+                            int need = dem[in->dst];
+                            if (need > in->width) need = in->width;
+                            if (need > dem[in->a]) {
+                                dem[in->a] = need;
+                                changed = 1;
+                            }
+                        }
+                        break;
+                    case IR_ZEXT:
+                        if (in->a >= 0 && in->a < nvals_f && in->dst >= 0
+                            && in->dst < nvals_f) {
+                            int src_w = (int)in->imm;
+                            int need = dem[in->dst];
+                            if (need > src_w) need = src_w;
+                            if (need > dem[in->a]) {
+                                dem[in->a] = need;
+                                changed = 1;
+                            }
+                        }
+                        break;
+                    case IR_BAND:
+                    case IR_BOR:
+                    case IR_BXOR:
+                        if (in->dst >= 0 && in->dst < nvals_f && dem[in->dst] > 0) {
+                            int need = dem[in->dst];
+                            if (in->a >= 0 && in->a < nvals_f && need > dem[in->a]) {
+                                dem[in->a] = need;
+                                changed = 1;
+                            }
+                            if (in->b >= 0 && in->b < nvals_f && need > dem[in->b]) {
+                                dem[in->b] = need;
+                                changed = 1;
+                            }
+                        }
+                        break;
+                    case IR_STORE:
+                    case IR_STORE_PTR:
+                        if (in->b >= 0 && in->b < nvals_f) {
+                            int need = in->width > 0 ? in->width : 8;
+                            if (need > dem[in->b]) {
+                                dem[in->b] = need;
+                                changed = 1;
+                            }
+                        }
+                        if (in->a >= 0 && in->a < nvals_f && dem[in->a] < 8) {
+                            dem[in->a] = 8;
+                            changed = 1;
+                        }
+                        break;
+                    case IR_CBR:
+                        if (in->a >= 0 && in->a < nvals_f && dem[in->a] < 8) {
+                            dem[in->a] = 8;
+                            changed = 1;
+                        }
+                        break;
+                    case IR_BR_TABLE:
+                        if (in->a >= 0 && in->a < nvals_f && dem[in->a] < 8) {
+                            dem[in->a] = 8;
+                            changed = 1;
+                        }
+                        break;
+                    case IR_DBG_VALUE:
+                    case IR_LABEL:
+                    case IR_BR:
+                    case IR_CONST:
+                        break;
+                    default: {
+                        IRValue ops[4];
+                        int nop = 0;
+                        if (in->a >= 0) ops[nop++] = in->a;
+                        if (in->b >= 0) ops[nop++] = in->b;
+                        if (in->c >= 0) ops[nop++] = in->c;
+                        if (in->d >= 0) ops[nop++] = in->d;
+                        if (in->op == IR_CALL && in->call_args) {
+                            for (int ai = 0; ai < in->call_nargs; ai++) {
+                                IRValue av = in->call_args[ai];
+                                if (av >= 0 && av < nvals_f && dem[av] < 8) {
+                                    dem[av] = 8;
+                                    changed = 1;
+                                }
+                            }
+                        }
+                        if (in->op == IR_CALL && in->call_callee >= 0
+                            && in->call_callee < nvals_f
+                            && dem[in->call_callee] < 8) {
+                            dem[in->call_callee] = 8;
+                            changed = 1;
+                        }
+                        for (int k = 0; k < nop; k++) {
+                            if (ops[k] >= 0 && ops[k] < nvals_f
+                                && dem[ops[k]] < 8) {
+                                dem[ops[k]] = 8;
+                                changed = 1;
+                            }
+                        }
+                        break;
+                    }
+                    }
+                }
+                if (!changed) break;
+            }
+            char *has_zs_use = xmalloc((size_t)(nvals_f > 0 ? nvals_f : 1));
+            runtime.memset(has_zs_use, 0, (size_t)(nvals_f > 0 ? nvals_f : 1));
+            for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                const IRInst *u = &fn->insts.data[uj];
+                if ((u->op == IR_ZEXT || u->op == IR_SEXT)
+                    && u->a >= 0 && u->a < nvals_f)
+                    has_zs_use[u->a] = 1;
+            }
+            for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                if (skip_body[uj] || fused_skip[uj] || mask_nop[uj]) continue;
+                const IRInst *ex = &fn->insts.data[uj];
+                if (ex->dst < 0 || ex->dst >= nvals_f || dem[ex->dst] <= 0)
+                    continue;
+                if (ex->op == IR_ZEXT) {
+                    int src_w = (int)ex->imm;
+                    int src_trunc_nop = 0;
+                    if (ex->a >= 0 && ex->a < nvals_f
+                        && ssa_def[ex->a] >= 0
+                        && (size_t)ssa_def[ex->a] < ninst_f
+                        && fn->insts.data[ssa_def[ex->a]].op == IR_TRUNC
+                        && mask_nop[ssa_def[ex->a]])
+                        src_trunc_nop = 1;
+                    if ((src_w == 1 || src_w == 2) && dem[ex->dst] <= src_w
+                        && !src_trunc_nop)
+                        mask_nop[uj] = 1;
+                } else if (ex->op == IR_TRUNC && ex->is_unsigned) {
+                    if (ex->a >= 0 && ex->a < nvals_f
+                        && ssa_def[ex->a] >= 0
+                        && (size_t)ssa_def[ex->a] < ninst_f
+                        && (fused_skip[ssa_def[ex->a]]
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_EQ
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_NE
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_LT
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_LE
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_GT
+                            || fn->insts.data[ssa_def[ex->a]].op == IR_GE))
+                        continue;
+                    int zext_elided = has_zs_use[ex->dst];
+                    if ((ex->width == 1 || ex->width == 2)
+                        && (int)ex->imm != ex->width
+                        && dem[ex->dst] <= ex->width && !zext_elided)
+                        mask_nop[uj] = 1;
+                }
+            }
+            runtime.free(has_zs_use);
+            runtime.free(dem);
+        }
         char *mem_rmw = xmalloc(ninst_f ? ninst_f : 1);
         runtime.memset(mem_rmw, 0, ninst_f ? ninst_f : 1);
         int32_t *mem_rmw_imm = xmalloc((ninst_f ? ninst_f : 1) * sizeof(int32_t));
@@ -8960,7 +14974,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
             const IRInst *st = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj]) continue;
-            if (st->op == IR_STORE_PTR && store_imm[uj]) continue;
+            if (store_imm[uj]) continue;
             if (st->op != IR_STORE_PTR && st->op != IR_STORE) continue;
             if (st->width != 4 && st->width != 2 && st->width != 1
                 && st->width != 8) continue;
@@ -8974,8 +14988,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 poff = alloca_off[st->a];
             } else if (fold_ptr_off(fn, ssa_def, alloca_off, st->a, &poff, 0)) {
             } else {
-                IRValue sab = -1;
-                if (local_abs_af(ir, fn, ssa_def, alloca_off, st->a,
+                IRValue sab = -1, sbase = -1;
+                int k = classify_ptr_addr(fn, ssa_def, alloca_off, st->a,
+                                          &sbase, &st_idx, &st_sc, &st_disp);
+                if (k == AF_RBP_IDX && st_idx >= 0) {
+                    poff = 0;
+                    st_gname = ((void*)0);
+                } else if (local_abs_af(ir, fn, ssa_def, alloca_off, st->a,
                                  &sab, &st_idx, &st_sc, &st_disp)) {
                     st_gname = peel_gaddr_name(fn, ssa_def, sab);
                     if (!st_gname || !gaddr_is_local_abs(ir, st_gname))
@@ -8990,6 +15009,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
             }
             if (st_gname && st_idx >= 0 && st->width != 1) continue;
+            if (!st_gname && st_idx >= 0 && st->width != 1) continue;
             if (st->b < 0 || st->b >= nvals_f || ssa_def[st->b] < 0
                 || raw_uses[st->b] != 1 || !value_unique_def(fn, st->b))
                 continue;
@@ -9065,6 +15085,23 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                 fn, ssa_def, d->a);
                             if (!lg || runtime.strcmp(lg, st_gname) != 0) break;
                             loff = 0;
+                        } else if (st_idx >= 0) {
+                            if (d->a == st->a) {
+                                loff = 0;
+                            } else {
+                                IRValue lb = -1, li = -1;
+                                int lsc = 0, ldisp = 0;
+                                int lk = classify_ptr_addr(fn, ssa_def,
+                                                           alloca_off, d->a,
+                                                           &lb, &li, &lsc,
+                                                           &ldisp);
+                                if (lk != AF_RBP_IDX || lsc != st_sc
+                                    || ldisp != st_disp
+                                    || !abs32_idx_equiv(fn, ssa_def, alloca_off,
+                                                        li, st_idx, 0))
+                                    break;
+                                loff = 0;
+                            }
                         } else if (!fold_ptr_off(fn, ssa_def, alloca_off, d->a,
                                                  &loff, 0)) {
                             break;
@@ -9217,7 +15254,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     c = d->a;
                 }
                 {
-                    int auses = st_gname ? 2 : 1;
+                    int auses = (st_gname || st_idx >= 0) ? 2 : 1;
                     if (st->op == IR_STORE_PTR && st->a >= 0 && st->a < nvals_f
                         && ssa_def[st->a] >= 0
                         && raw_uses[st->a] <= auses)
@@ -9232,6 +15269,41 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (st_idx >= 0)
                     mark_reg(needed, ssa_uses_f, nvals_f, st_idx);
             } else if (st->width != 8 && raw_uses[other] >= 1 && commutative) {
+                if (st->width == 1) {
+                    IRValue cur = other;
+                    for (int depth = 0; depth < 6 && cur >= 0 && cur < nvals_f;
+                         depth++) {
+                        if (raw_uses[cur] != 1 || !value_unique_def(fn, cur)
+                            || ssa_def[cur] < 0)
+                            break;
+                        int ci = ssa_def[cur];
+                        if (skip_body[ci] || fused_skip[ci]) break;
+                        const IRInst *d = &fn->insts.data[ci];
+                        if (d->op == IR_COPY || d->op == IR_ZEXT
+                            || d->op == IR_SEXT || d->op == IR_TRUNC) {
+                            fused_skip[ci] = 1;
+                            needed[cur] = 0;
+                            cur = d->a;
+                            continue;
+                        }
+                        if (d->op == IR_BAND) {
+                            int64_t mask = 0;
+                            IRValue base = -1;
+                            if (ssa_const_imm(fn, ssa_def, d->b, &mask))
+                                base = d->a;
+                            else if (ssa_const_imm(fn, ssa_def, d->a, &mask))
+                                base = d->b;
+                            if (base >= 0 && mask == 0xff) {
+                                fused_skip[ci] = 1;
+                                needed[cur] = 0;
+                                cur = base;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    if (cur >= 0) other = cur;
+                }
                 mem_rmw[uj] = (char)(10 + (rop & 0x3f));
                 mem_rmw_imm[uj] = other;
                 mem_rmw_gname[uj] = st_gname;
@@ -9245,7 +15317,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 for (int k = 0; k < ntrunc; k++)
                     fused_skip[trunc_skip[k]] = 1;
                 {
-                    int auses = st_gname ? 2 : 1;
+                    int auses = (st_gname || st_idx >= 0) ? 2 : 1;
                     if (st->op == IR_STORE_PTR && st->a >= 0 && st->a < nvals_f
                         && ssa_def[st->a] >= 0
                         && raw_uses[st->a] <= auses)
@@ -9326,13 +15398,244 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (blocked) continue;
             alu_setcc_at[uj] = ai;
             fused_skip[ai] = 1;
+            if (ai >= 0 && ai < (int)ninst_f) alu_need_flags[ai] = 1;
             mark_reg(needed, ssa_uses_f, nvals_f, alu->a);
             if (alu->op != IR_NEG)
                 mark_reg(needed, ssa_uses_f, nvals_f, alu->b);
             if (cmp->b >= 0 && cmp->b < nvals_f && raw_uses[cmp->b] == 1)
                 needed[cmp->b] = 0;
         }
-        {
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            const IRInst *cb = &fn->insts.data[uj];
+            if (cb->op != IR_CBR || skip_body[uj] || fused_skip[uj]) continue;
+            if (cb->a < 0 || cb->a >= nvals_f || raw_uses[cb->a] != 1) continue;
+            if (ssa_def[cb->a] < 0) continue;
+            int ci = ssa_def[cb->a];
+            if (skip_body[ci]) continue;
+            if (fused_skip[ci] && fused_cmp_at[uj] != ci) continue;
+            const IRInst *cmp = &fn->insts.data[ci];
+            if (cmp->op != IR_EQ && cmp->op != IR_NE) continue;
+            int64_t zimm = 0;
+            if (!ssa_const_imm(fn, ssa_def, cmp->b, &zimm) || zimm != 0)
+                continue;
+            if (cmp->a < 0 || cmp->a >= nvals_f || ssa_def[cmp->a] < 0)
+                continue;
+            int ai = ssa_def[cmp->a];
+            for (int peel = 0; peel < 4 && ai >= 0; peel++) {
+                if (skip_body[ai] || fused_skip[ai]) break;
+                const IRInst *pe = &fn->insts.data[ai];
+                if (pe->op == IR_COPY && pe->dst == cmp->a && pe->a == cmp->a
+                    && pe->a >= 0 && ssa_def[pe->a] >= 0
+                    && ssa_def[pe->a] < ai) {
+                    ai = ssa_def[pe->a];
+                    continue;
+                }
+                break;
+            }
+            if (ai < 0 || skip_body[ai] || fused_skip[ai]) continue;
+            const IRInst *alu = &fn->insts.data[ai];
+            if (alu->dst != cmp->a) continue;
+            if (alu->op != IR_ADD && alu->op != IR_SUB) continue;
+            if (alu->is_float) continue;
+            int blocked = 0;
+            for (int k = ai + 1; k < (int)uj; k++) {
+                if (skip_body[k] || fused_skip[k]) continue;
+                const IRInst *m = &fn->insts.data[k];
+                if (m->op == IR_DBG_VALUE || m->op == IR_CONST)
+                    continue;
+                if (m->op == IR_COPY) {
+                    if (m->a == alu->dst || m->dst == alu->a
+                        || m->dst == alu->b || m->dst == alu->dst) {
+                        blocked = 1;
+                        break;
+                    }
+                    continue;
+                }
+                if (k == ci) continue;
+                blocked = 1;
+                break;
+            }
+            if (blocked) continue;
+            alu_cbr_at[uj] = ai;
+            fused_skip[ai] = 1;
+            fused_skip[ci] = 1;
+            fused_cmp_at[uj] = -1;
+            mark_reg(needed, ssa_uses_f, nvals_f, alu->a);
+            mark_reg(needed, ssa_uses_f, nvals_f, alu->b);
+            if (cmp->b >= 0 && cmp->b < nvals_f && raw_uses[cmp->b] == 1)
+                needed[cmp->b] = 0;
+            fused_inv_at[uj] = (char)(cmp->op == IR_EQ);
+            if (ai >= 0 && ai < (int)ninst_f) alu_need_flags[ai] = 1;
+        }
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            const IRInst *cons = &fn->insts.data[uj];
+            IRValue v = -1;
+            int via_cmp = -1;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (cons->op == IR_CBR) {
+                if (fused_cmp_at[uj] >= 0) {
+                    via_cmp = fused_cmp_at[uj];
+                    const IRInst *cmp = &fn->insts.data[via_cmp];
+                    int64_t z = 1;
+                    if ((cmp->op == IR_EQ || cmp->op == IR_NE || cmp->op == IR_LT
+                         || cmp->op == IR_LE || cmp->op == IR_GT || cmp->op == IR_GE)
+                        && !cmp->is_float
+                        && ssa_const_imm(fn, ssa_def, cmp->b, &z) && z == 0)
+                        v = cmp->a;
+                    else if ((cmp->op == IR_EQ || cmp->op == IR_NE || cmp->op == IR_LT
+                              || cmp->op == IR_LE || cmp->op == IR_GT || cmp->op == IR_GE)
+                             && !cmp->is_float
+                             && ssa_const_imm(fn, ssa_def, cmp->a, &z) && z == 0)
+                        v = cmp->b;
+                } else if (cons->a >= 0) {
+                    v = cons->a;
+                }
+            } else if (cons->op == IR_SELECT && !cons->is_float
+                       && fused_cmp_at[uj] >= 0) {
+                via_cmp = fused_cmp_at[uj];
+                const IRInst *cmp = &fn->insts.data[via_cmp];
+                int64_t z = 1;
+                if ((cmp->op == IR_EQ || cmp->op == IR_NE || cmp->op == IR_LT
+                     || cmp->op == IR_LE || cmp->op == IR_GT || cmp->op == IR_GE)
+                    && !cmp->is_float
+                    && ssa_const_imm(fn, ssa_def, cmp->b, &z) && z == 0)
+                    v = cmp->a;
+            }
+            if (v < 0 || v >= nvals_f || ssa_def[v] < 0) continue;
+            int ai = ssa_def[v];
+            if (ai >= (int)uj) continue;
+            for (int peel = 0; peel < 4 && ai >= 0 && ai < (int)uj; peel++) {
+                if (skip_body[ai]) break;
+                const IRInst *pe = &fn->insts.data[ai];
+                if (pe->op == IR_COPY && pe->a >= 0 && pe->a < nvals_f
+                    && ssa_def[pe->a] >= 0 && ssa_def[pe->a] < (int)uj) {
+                    ai = ssa_def[pe->a];
+                    continue;
+                }
+                break;
+            }
+            if (ai < 0 || ai >= (int)uj || skip_body[ai]) continue;
+            const IRInst *alu = &fn->insts.data[ai];
+            if (alu->is_float) continue;
+            if (alu->op != IR_ADD && alu->op != IR_SUB && alu->op != IR_NEG
+                && alu->op != IR_BAND && alu->op != IR_BOR && alu->op != IR_BXOR)
+                continue;
+            int blocked = 0;
+            for (int k = ai + 1; k < (int)uj; k++) {
+                if (skip_body[k] || fused_skip[k]) continue;
+                if (via_cmp >= 0 && k == via_cmp) continue;
+                const IRInst *m = &fn->insts.data[k];
+                if (m->op == IR_DBG_VALUE || m->op == IR_CONST || m->op == IR_COPY)
+                    continue;
+                if (m->op == IR_LABEL || m->op == IR_BR || m->op == IR_CBR
+                    || m->op == IR_CALL || m->op == IR_ASM || m->op == IR_BR_TABLE) {
+                    blocked = 1; break;
+                }
+                blocked = 1; break;
+            }
+            if (!blocked) alu_need_flags[ai] = 1;
+        }
+        if (g_codegen_o1_mode) {
+            for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                const IRInst *c = &fn->insts.data[uj];
+                if (c->op != IR_CALL || skip_body[uj] || fused_skip[uj])
+                    continue;
+                int nargs = c->call_nargs;
+                if (nargs <= 0) continue;
+                if (nargs > 1024) nargs = 1024;
+                for (int k = 0; k < nargs; k++) {
+                    IRValue av = c->call_args[k];
+                    if (av < 0 || av >= nvals_f || raw_uses[av] != 1) continue;
+                    if (value_is_float_class(fn, av) || value_is_ld(fn, av))
+                        continue;
+                    if (!value_unique_def(fn, av) || ssa_def[av] < 0) continue;
+                    if (gp_home(ra, av) >= 0) continue;
+                    int di = ssa_def[av];
+                    if (skip_body[di] || fused_skip[di]) continue;
+                    const IRInst *d = &fn->insts.data[di];
+                    if (d->op != IR_ADD || d->is_float) continue;
+                    int64_t imm = 0;
+                    IRValue base = -1;
+                    if (ssa_const_imm(fn, ssa_def, d->b, &imm) && imm_fits_i32(imm))
+                        base = d->a;
+                    else if (ssa_const_imm(fn, ssa_def, d->a, &imm)
+                             && imm_fits_i32(imm))
+                        base = d->b;
+                    else
+                        continue;
+                    if (base < 0 || base >= nvals_f || ssa_def[base] < 0
+                        || !value_unique_def(fn, base))
+                        continue;
+                    int base_frame = 0, base_ldi = -1, base_param = 0;
+                    const IRInst *bd = &fn->insts.data[ssa_def[base]];
+                    IRValue bcur = base;
+                    for (int peel = 0; peel < 4 && bd->op == IR_COPY
+                         && bd->a >= 0 && bd->a < nvals_f
+                         && ssa_def[bd->a] >= 0
+                         && value_unique_def(fn, bd->a); peel++) {
+                        bcur = bd->a;
+                        bd = &fn->insts.data[ssa_def[bcur]];
+                    }
+                    if ((bd->op == IR_LOAD || bd->op == IR_LOAD_PTR)) {
+                        int off = 0;
+                        if (fold_ptr_off(fn, ssa_def, alloca_off, bd->a,
+                                         &off, 0) && off != 0) {
+                            base_frame = 1;
+                            base_ldi = ssa_def[base];
+                        }
+                    } else if (bd->op == IR_PARAM && !bd->force_stack
+                               && gp_home(ra, bcur) >= 0) {
+                        base_param = 1;
+                    }
+                    if (!base_frame && !base_param) continue;
+                    int only_call = 1;
+                    for (size_t ui = 0; ui < fn->insts.len && only_call; ui++) {
+                        const IRInst *u = &fn->insts.data[ui];
+                        if (u->op == IR_LABEL || u->op == IR_BR
+                            || u->op == IR_DBG_VALUE)
+                            continue;
+                        if (u->op == IR_ASM && u->call_args) {
+                            for (int ak = 0; ak < u->call_nargs; ak++)
+                                if (u->call_args[ak] == av) { only_call = 0; break; }
+                            continue;
+                        }
+                        if (u->op == IR_CALL && u->call_args) {
+                            int hit = 0;
+                            for (int ak = 0; ak < u->call_nargs; ak++)
+                                if (u->call_args[ak] == av) { hit = 1; break; }
+                            if (hit) {
+                                if (u->call_name && u->call_name[0] == '_'
+                                    && u->call_name[1] == '_')
+                                    only_call = 0;
+                                continue;
+                            }
+                        }
+                        if (u->op != IR_ADDR && u->a == av) only_call = 0;
+                        else if (u->op != IR_CBR && u->op != IR_CALL
+                                 && u->op != IR_ASM && u->b == av)
+                            only_call = 0;
+                        else if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                                 && u->c == av)
+                            only_call = 0;
+                    }
+                    if (!only_call) continue;
+                    fused_skip[di] = 1;
+                    call_arg_add_skip[di] = 1;
+                    if (base_frame && raw_uses[base] == 1) {
+                        needed[base] = 0;
+                        if (base_ldi >= 0) fused_skip[base_ldi] = 1;
+                    } else {
+                        mark_reg(needed, ssa_uses_f, nvals_f, base);
+                    }
+                    if (base == d->a && d->b >= 0 && d->b < nvals_f
+                        && raw_uses[d->b] == 1)
+                        needed[d->b] = 0;
+                    if (base == d->b && d->a >= 0 && d->a < nvals_f
+                        && raw_uses[d->a] == 1)
+                        needed[d->a] = 0;
+                }
+            }
+        } else {
             int is_win_sa = (target_current()->os == TOS_WINDOWS);
             for (size_t uj = 0; uj < fn->insts.len; uj++) {
                 const IRInst *c = &fn->insts.data[uj];
@@ -9398,8 +15701,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                     if (!base_frame) continue;
                     fused_skip[di] = 1;
-                    if (base_frame && base >= 0 && base < nvals_f
-                        && raw_uses[base] == 1) {
+                    if (raw_uses[base] == 1) {
                         needed[base] = 0;
                         if (base_ldi >= 0) fused_skip[base_ldi] = 1;
                     } else {
@@ -9442,18 +15744,20 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
             const IRInst *al = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj]) continue;
-            if (al->op != IR_SHR && al->op != IR_SHL && al->op != IR_BAND
-                && al->op != IR_BOR && al->op != IR_BXOR)
+            if (al->op != IR_SHR && al->op != IR_SHL && al->op != IR_ROL
+                && al->op != IR_BAND && al->op != IR_BOR && al->op != IR_BXOR)
                 continue;
             if (al->is_float) continue;
             int64_t ia = 0, ib = 0;
             int fa = ssa_const_imm_chain(fn, ssa_def, al->a, &ia);
             int fb = ssa_const_imm_chain(fn, ssa_def, al->b, &ib);
             if (fa == fb) continue;
-            if ((al->op == IR_SHR || al->op == IR_SHL) && !fb) continue;
+            if ((al->op == IR_SHR || al->op == IR_SHL || al->op == IR_ROL) && !fb)
+                continue;
             {
                 int64_t immv = fb ? ib : ia;
-                int imm_ok = (al->op == IR_SHR || al->op == IR_SHL)
+                int imm_ok = (al->op == IR_SHR || al->op == IR_SHL
+                              || al->op == IR_ROL)
                     ? (immv >= 0 && immv < 64)
                     : (imm_fits_i32(immv) || imm_fits_bitwise_u32(immv));
                 if (!imm_ok) continue;
@@ -9480,6 +15784,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
             if (li < 0) continue;
             const IRInst *ld = &fn->insts.data[li];
+            if (ld->is_volatile) continue;
             int off = 0;
             if ((ld->op != IR_LOAD && ld->op != IR_LOAD_PTR)
                 || !fold_ptr_off(fn, ssa_def, alloca_off, ld->a, &off, 0)
@@ -9511,6 +15816,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 int li = ssa_def[sv];
                 if (skip_body[li] || fused_skip[li]) continue;
                 const IRInst *ld = &fn->insts.data[li];
+                if (ld->is_volatile) continue;
                 int off = 0;
                 if (ld->op == IR_LOAD && ld->a >= 0 && ld->a < nvals_f
                     && alloca_off[ld->a] != 0)
@@ -9547,6 +15853,35 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         && roff != 0)
                         fused_skip[la] = 1;
                 }
+            }
+        }
+        for (size_t uj = 0; uj < fn->insts.len && g_codegen_o1_mode; uj++) {
+            const IRInst *al = &fn->insts.data[uj];
+            if (skip_body[uj] || fused_skip[uj] || alu_mem_side[uj] != 0) continue;
+            if (al->op != IR_BXOR && al->op != IR_BAND && al->op != IR_BOR)
+                continue;
+            if (al->is_float) continue;
+            for (int side = 0; side < 2; side++) {
+                IRValue sv = side ? al->b : al->a;
+                IRValue ov = side ? al->a : al->b;
+                if (sv < 0 || sv >= nvals_f || raw_uses[sv] != 1) continue;
+                if (!value_unique_def(fn, sv) || ssa_def[sv] < 0) continue;
+                int64_t imm = 0;
+                if (ssa_const_imm_chain(fn, ssa_def, ov, &imm)) continue;
+                if (ssa_const_imm_chain(fn, ssa_def, sv, &imm)) continue;
+                int li = ssa_def[sv];
+                if (skip_body[li] || fused_skip[li]) continue;
+                const IRInst *ld = &fn->insts.data[li];
+                if (ld->is_volatile) continue;
+                int off = 0;
+                if ((ld->op != IR_LOAD && ld->op != IR_LOAD_PTR)
+                    || !fold_ptr_off(fn, ssa_def, alloca_off, ld->a, &off, 0)
+                    || off == 0)
+                    continue;
+                fused_skip[li] = 1;
+                if (ld->op == IR_LOAD_PTR && ld->a >= 0 && ld->a < nvals_f
+                    && raw_uses[ld->a] == 1 && ssa_def[ld->a] >= 0)
+                    fused_skip[ssa_def[ld->a]] = 1;
             }
         }
         char *call_cbr_rax = xmalloc(nvals_f ? nvals_f : 1);
@@ -9703,38 +16038,139 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             const IRInst *r = &fn->insts.data[uj];
             if (r->op != IR_RETURN || skip_body[uj] || fused_skip[uj])
                 continue;
-            if (r->a < 0 || r->a >= nvals_f || r->b != -1) continue;
-            if (raw_uses[r->a] != 1) continue;
+            if (r->a < 0 || r->a >= nvals_f) continue;
+            if (r->b != -1) {
+                if (!g_codegen_o1_mode) continue;
+                if (ssa_def[r->a] < 0) continue;
+                if (fn->insts.data[ssa_def[r->a]].op != IR_CONST
+                    || fn->insts.data[ssa_def[r->a]].is_float)
+                    continue;
+            }
             if (value_is_float_class(fn, r->a) || value_is_ld(fn, r->a))
                 continue;
-            if (ssa_def[r->a] < 0 || !value_unique_def(fn, r->a)) continue;
+            if (ssa_def[r->a] < 0) continue;
             int def_i = ssa_def[r->a];
             if (def_i >= (int)uj) continue;
+            int post = 0;
+            for (size_t k = (size_t)def_i + 1; k < fn->insts.len; k++) {
+                if (skip_body[k] || fused_skip[k]) continue;
+                const IRInst *u = &fn->insts.data[k];
+                if (u->op == IR_LABEL || u->op == IR_BR || u->op == IR_DBG_VALUE)
+                    continue;
+                if (u->op != IR_ADDR && u->a == r->a) post++;
+                if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                    && u->b == r->a)
+                    post++;
+                if (u->op == IR_SELECT && u->c == r->a) post++;
+                if (u->op == IR_CALL) {
+                    if (u->call_callee == r->a) post++;
+                    for (int ak = 0; ak < u->call_nargs; ak++)
+                        if (u->call_args[ak] == r->a) post++;
+                }
+            }
+            if (post != 1) continue;
+            int dop = fn->insts.data[def_i].op;
+            if (dop == IR_CONST && !fn->insts.data[def_i].is_float) {
+                ret_only[r->a] = 1;
+                needed[r->a] = 0;
+                continue;
+            }
+            if (!g_codegen_o1_mode && !has_br_table) continue;
             int adj = 1;
             for (int k = def_i + 1; k < (int)uj; k++) {
                 if (skip_body[k] || fused_skip[k]) continue;
                 if (fn->insts.data[k].op == IR_DBG_VALUE) continue;
+                if (fn->insts.data[k].op == IR_COPY
+                    && fn->insts.data[k].dst == r->a)
+                    continue;
                 adj = 0;
                 break;
             }
-            if (!adj) continue;
-            if (has_br_table) {
-                ret_only[r->a] = 1;
-                continue;
+            {
+                int di = def_i, peel = 0;
+                while (peel++ < 4 && di >= 0
+                       && fn->insts.data[di].op == IR_COPY
+                       && fn->insts.data[di].a >= 0
+                       && fn->insts.data[di].a < nvals_f
+                       && ssa_def[fn->insts.data[di].a] >= 0)
+                    di = ssa_def[fn->insts.data[di].a];
+                if (di >= 0) {
+                    def_i = di;
+                    dop = fn->insts.data[def_i].op;
+                }
             }
-            int dop = fn->insts.data[def_i].op;
-            if (dop == IR_EQ || dop == IR_NE || dop == IR_LT || dop == IR_LE
-                || dop == IR_GT || dop == IR_GE
-                || dop == IR_BAND || dop == IR_BOR || dop == IR_BXOR
-                || dop == IR_ADD || dop == IR_SUB || dop == IR_MUL
-                || dop == IR_SHL || dop == IR_SHR || dop == IR_NEG
-                || dop == IR_BNOT)
-                ret_only[r->a] = 1;
+            if (!adj) {
+                int leaf = 1;
+                for (size_t ci = 0; ci < fn->insts.len && leaf; ci++) {
+                    IROpcode co = fn->insts.data[ci].op;
+                    if (co == IR_CALL || co == IR_ASM) leaf = 0;
+                }
+                if (!leaf) continue;
+                if (dop != IR_BXOR && dop != IR_BAND && dop != IR_BOR
+                    && dop != IR_ADD && dop != IR_SUB)
+                    continue;
+            }
+            int alu_ok = (dop == IR_EQ || dop == IR_NE || dop == IR_LT
+                          || dop == IR_LE || dop == IR_GT || dop == IR_GE
+                          || dop == IR_BAND || dop == IR_BOR || dop == IR_BXOR
+                          || dop == IR_ADD || dop == IR_SUB || dop == IR_MUL
+                          || dop == IR_SHL || dop == IR_SHR || dop == IR_NEG
+                          || dop == IR_BNOT || dop == IR_CALL);
+            if (!has_br_table && !alu_ok) continue;
+            ret_only[r->a] = 1;
+            if (!has_br_table) {
+                IRValue chain[16];
+                int nc = 0;
+                chain[nc++] = r->a;
+                for (int ci = 0; ci < nc; ci++) {
+                    IRValue cv = chain[ci];
+                    int cd = ssa_def[cv];
+                    if (cd < 0) continue;
+                    const IRInst *di = &fn->insts.data[cd];
+                    IROpcode co = di->op;
+                    if (co != IR_BXOR && co != IR_BAND && co != IR_BOR
+                        && co != IR_ADD && co != IR_SUB && co != IR_MUL
+                        && co != IR_SHL && co != IR_SHR && co != IR_NEG
+                        && co != IR_BNOT)
+                        continue;
+                    IRValue ops[2] = { di->a, di->b };
+                    int nop = 1;
+                    for (int oi = 0; oi < nop; oi++) {
+                        IRValue ov = ops[oi];
+                        if (ov < 0 || ov >= nvals_f || ov == cv) continue;
+                        if (ssa_def[ov] < 0) continue;
+                        if (fn->insts.data[ssa_def[ov]].op == IR_CONST)
+                            continue;
+                        int opost = 0, only = 1;
+                        for (size_t k = (size_t)ssa_def[ov] + 1;
+                             k < fn->insts.len; k++) {
+                            if (skip_body[k] || fused_skip[k]) continue;
+                            const IRInst *u = &fn->insts.data[k];
+                            if (u->op == IR_LABEL || u->op == IR_BR
+                                || u->op == IR_DBG_VALUE)
+                                continue;
+                            int hit = 0;
+                            if (u->op != IR_ADDR && u->a == ov) hit = 1;
+                            if (u->op != IR_CBR && u->op != IR_CALL
+                                && u->op != IR_ASM && u->b == ov)
+                                hit = 1;
+                            if (u->op == IR_SELECT && u->c == ov) hit = 1;
+                            if (!hit) continue;
+                            opost++;
+                            if ((int)k != cd) only = 0;
+                        }
+                        if (opost == 1 && only && nc < 16) {
+                            ret_only[ov] = 1;
+                            chain[nc++] = ov;
+                        }
+                    }
+                }
+            }
         }
-        for (size_t uj = 0; uj + 3 < fn->insts.len; uj++) {
+        for (size_t uj = 0; uj + 2 < fn->insts.len; uj++) {
             if (skip_body[uj] || fused_skip[uj]) continue;
             int is_sub = 0, zero_hi = 0;
-            int hi = match_i128_carry(fn, raw_uses, uj, &is_sub, &zero_hi);
+            int hi = match_i128_carry(fn, ssa_def, raw_uses, uj, &is_sub, &zero_hi);
             if (hi < 0) continue;
             int span = hi - (int)uj;
             int blocked = 0;
@@ -9860,39 +16296,105 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
         for (size_t uj = 0; uj + 1 < fn->insts.len; uj++) {
             if (skip_body[uj] || fused_skip[uj]) continue;
-            if (skip_body[uj + 1] || fused_skip[uj + 1]) continue;
             const IRInst *ld = &fn->insts.data[uj];
-            const IRInst *al = &fn->insts.data[uj + 1];
             if (ld->op != IR_LOAD_PTR || ld->is_volatile) continue;
             if (ld->width != 4 && ld->width != 8) continue;
             if (value_is_ld(fn, ld->dst)) continue;
             if (ld->dst < 0 || ld->dst >= nvals_f || raw_uses[ld->dst] != 1) continue;
+            size_t aj = uj + 1;
+            int mid = -1;
+            IRValue alu_in = ld->dst;
+            while (aj < fn->insts.len) {
+                if (skip_body[aj] || fused_skip[aj]) { aj++; continue; }
+                if (fn->insts.data[aj].op == IR_DBG_VALUE) { aj++; continue; }
+                break;
+            }
+            if (aj >= fn->insts.len) continue;
+            int fp_gap_copy = -1;
+            if (value_is_float_class(fn, ld->dst)) {
+                size_t scan = aj;
+                IRValue want = ld->dst;
+                int steps = 0;
+                while (scan < fn->insts.len && steps < 12) {
+                    if (skip_body[scan] || fused_skip[scan]) { scan++; continue; }
+                    const IRInst *g = &fn->insts.data[scan];
+                    if (g->op == IR_DBG_VALUE) { scan++; continue; }
+                    if (g->op == IR_COPY && g->a == want
+                        && g->dst >= 0 && g->dst < nvals_f
+                        && raw_uses[g->dst] == 1
+                        && value_is_float_class(fn, g->dst)) {
+                        fp_gap_copy = (int)scan;
+                        want = g->dst;
+                        scan++;
+                        steps++;
+                        continue;
+                    }
+                    int consumer = (g->op == IR_FADD || g->op == IR_FSUB
+                                    || g->op == IR_FMUL || g->op == IR_FDIV)
+                                   && (g->a == want || g->b == want);
+                    if (consumer) break;
+                    if (g->op == IR_COPY || g->op == IR_CONST || g->op == IR_LOAD_PTR
+                        || g->op == IR_LOAD) {
+                        scan++;
+                        steps++;
+                        continue;
+                    }
+                    break;
+                }
+                if (scan >= fn->insts.len)
+                    continue;
+                aj = scan;
+                if (fp_gap_copy >= 0)
+                    alu_in = want;
+            }
+            const IRInst *bridge = &fn->insts.data[aj];
+            if ((bridge->op == IR_COPY
+                 || (bridge->op == IR_TRUNC && bridge->width == ld->width))
+                && bridge->a == ld->dst
+                && bridge->dst >= 0 && bridge->dst < nvals_f
+                && raw_uses[bridge->dst] == 1
+                && !value_is_float_class(fn, bridge->dst)
+                && !value_is_ld(fn, bridge->dst)) {
+                mid = (int)aj;
+                alu_in = bridge->dst;
+                aj++;
+                while (aj < fn->insts.len) {
+                    if (skip_body[aj] || fused_skip[aj]) { aj++; continue; }
+                    if (fn->insts.data[aj].op == IR_DBG_VALUE) { aj++; continue; }
+                    break;
+                }
+                if (aj >= fn->insts.len) continue;
+            }
+            if (skip_body[aj] || fused_skip[aj]) continue;
+            const IRInst *al = &fn->insts.data[aj];
             if (al->dst < 0 || al->dst >= nvals_f || !needed[al->dst]) continue;
             if (al->width != ld->width) continue;
+            if (alu_ld_at[aj] >= 0) continue;
             int is_fp_ld = value_is_float_class(fn, ld->dst);
             if (is_fp_ld) {
-                if (!al->is_float || value_is_ld(fn, al->dst)) continue;
+                if (mid >= 0) continue;
+                if (!value_is_float_class(fn, al->dst) || value_is_ld(fn, al->dst)) continue;
                 if (al->op != IR_FADD && al->op != IR_FSUB
                     && al->op != IR_FMUL && al->op != IR_FDIV)
                     continue;
                 int fp_comm = (al->op == IR_FADD || al->op == IR_FMUL);
-                int side_ok = (al->b == ld->dst && al->a != ld->dst)
-                              || (fp_comm && al->a == ld->dst && al->b != ld->dst);
+                int side_ok = (al->b == alu_in && al->a != alu_in)
+                              || (fp_comm && al->a == alu_in && al->b != alu_in);
                 if (!side_ok) continue;
             } else {
                 if (al->is_float) continue;
-                if (carry_hi_at[uj + 1] >= 0 || alu_mem_side[uj + 1] != 0) continue;
+                if (carry_hi_at[aj] >= 0 || alu_mem_side[aj] != 0) continue;
                 if (al->op != IR_ADD && al->op != IR_SUB && al->op != IR_BAND
                     && al->op != IR_BOR && al->op != IR_BXOR)
                     continue;
-                int side_ok = (al->b == ld->dst && al->a != ld->dst)
-                              || (al->op != IR_SUB && al->a == ld->dst && al->b != ld->dst);
+                int side_ok = (al->b == alu_in && al->a != alu_in)
+                              || (al->op != IR_SUB && al->a == alu_in && al->b != alu_in);
                 if (!side_ok) continue;
-                IRValue other = (al->a == ld->dst) ? al->b : al->a;
+                IRValue other = (al->a == alu_in) ? al->b : al->a;
                 int64_t dummy_c = 0;
                 if (ssa_const_imm_chain(fn, ssa_def, other, &dummy_c)) continue;
                 if (al->op == IR_ADD && al->width == 8
-                    && gep_last[al->dst] >= (int)uj + 2)
+                    && gep_last[al->dst] >= (int)aj + 1)
                     continue;
             }
             const char *gn = peel_gaddr_name_unique(fn, ssa_def, ld->a);
@@ -9905,8 +16407,253 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (local_abs_af(ir, fn, ssa_def, alloca_off, ld->a, &tb, &ti, &tsc, &tdisp))
                     continue;
             }
-            alu_ld_at[uj + 1] = (int)uj;
+            alu_ld_at[aj] = (int)uj;
             fused_skip[uj] = 1;
+            if (mid >= 0) fused_skip[mid] = 1;
+            if (fp_gap_copy >= 0) fused_skip[fp_gap_copy] = 1;
+        }
+        if (g_codegen_o1_mode) {
+            for (size_t gj = 0; gj < fn->insts.len; gj++) {
+                if (skip_body[gj] || fused_skip[gj]) continue;
+                const IRInst *ga = &fn->insts.data[gj];
+                if (ga->op != IR_GADDR || !ga->call_name) continue;
+                if (ga->dst < 0 || ga->dst >= nvals_f || raw_uses[ga->dst] != 1)
+                    continue;
+                int sole_call = 0;
+                int other_use = 0;
+                for (size_t uj = 0; uj < fn->insts.len && !other_use; uj++) {
+                    if (uj == gj) continue;
+                    if (skip_body[uj] || fused_skip[uj]) continue;
+                    const IRInst *u = &fn->insts.data[uj];
+                    if (u->op == IR_CALL && u->call_args) {
+                        for (int k = 0; k < u->call_nargs; k++) {
+                            if (u->call_args[k] != ga->dst) continue;
+                            if (u->call_arg_on_stack
+                                && u->call_arg_on_stack[k]) {
+                                other_use = 1;
+                                break;
+                            }
+                            if (!value_is_float_class(fn, ga->dst))
+                                sole_call = 1;
+                            else
+                                other_use = 1;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (u->a == ga->dst || u->b == ga->dst
+                        || u->dst == ga->dst) {
+                        other_use = 1;
+                        break;
+                    }
+                    if (u->call_callee == ga->dst) {
+                        other_use = 1;
+                        break;
+                    }
+                }
+                if (sole_call && !other_use) fused_skip[gj] = 1;
+            }
+            for (size_t gj = 0; gj < fn->insts.len; gj++) {
+                if (skip_body[gj] || fused_skip[gj]) continue;
+                const IRInst *ga = &fn->insts.data[gj];
+                if (ga->op != IR_GADDR || !ga->call_name) continue;
+                if (ga->dst < 0 || ga->dst >= nvals_f) continue;
+                if (value_is_float_class(fn, ga->dst) || value_is_ld(fn, ga->dst))
+                    continue;
+                if (!gaddr_is_local_abs(ir, ga->call_name)) continue;
+                int sole_copy = -1;
+                int other_use = 0;
+                for (size_t uj = 0; uj < fn->insts.len && !other_use; uj++) {
+                    if (uj == gj) continue;
+                    if (skip_body[uj] || fused_skip[uj]) continue;
+                    const IRInst *u = &fn->insts.data[uj];
+                    int hits = 0;
+                    if (u->op != IR_ADDR && u->a == ga->dst) hits = 1;
+                    if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                        && u->b == ga->dst)
+                        hits = 1;
+                    if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                        && u->c == ga->dst)
+                        hits = 1;
+                    if (u->op == IR_RETURN && u->d == ga->dst) hits = 1;
+                    if (u->op == IR_CALL) {
+                        if (u->call_callee == ga->dst) hits = 1;
+                        if (u->call_args) {
+                            for (int k = 0; k < u->call_nargs; k++)
+                                if (u->call_args[k] == ga->dst) hits = 1;
+                        }
+                    }
+                    if (!hits) continue;
+                    if (u->op == IR_COPY && u->a == ga->dst
+                        && u->dst >= 0 && u->dst < nvals_f
+                        && !value_is_float_class(fn, u->dst)
+                        && !value_is_ld(fn, u->dst)) {
+                        int ch = gp_home(ra, u->dst);
+                        int gh = gp_home(ra, ga->dst);
+                        if (ch < 0 || ch >= 16) {
+                            other_use = 1;
+                            break;
+                        }
+                        if (gh >= 0 && gh < 16 && gh == ch) {
+                            other_use = 1;
+                            break;
+                        }
+                        if (sole_copy >= 0) {
+                            other_use = 1;
+                            break;
+                        }
+                        sole_copy = (int)uj;
+                        continue;
+                    }
+                    if ((u->op == IR_LOAD_PTR || u->op == IR_STORE_PTR)
+                        && u->a == ga->dst) {
+                        IRValue data = (u->op == IR_LOAD_PTR) ? u->dst : u->b;
+                        if ((u->width == 1 || u->width == 2 || u->width == 4
+                             || u->width == 8)
+                            && data >= 0
+                            && !value_is_float_class(fn, data)
+                            && !value_is_ld(fn, data))
+                            continue;
+                        other_use = 1;
+                        break;
+                    }
+                    if (is_lock_rmw_atomic_call(u) && u->call_args
+                        && u->call_args[0] == ga->dst)
+                        continue;
+                    if ((u->op == IR_ADD || u->op == IR_SUB) && !u->is_float) {
+                        int64_t imm = 0;
+                        if ((u->a == ga->dst
+                             && ssa_const_imm(fn, ssa_def, u->b, &imm))
+                            || (u->b == ga->dst
+                                && ssa_const_imm(fn, ssa_def, u->a, &imm)))
+                            continue;
+                    }
+                    other_use = 1;
+                    break;
+                }
+                if (sole_copy >= 0 && !other_use) {
+                    fused_skip[gj] = 1;
+                    gaddr_lea_at_copy[sole_copy] = 1;
+                }
+            }
+        }
+        if (g_codegen_o1_mode && ra && raw_uses) {
+            RAResult *mra = (RAResult *)ra;
+            for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                if (skip_body[uj] || fused_skip[uj]) continue;
+                const IRInst *ci = &fn->insts.data[uj];
+                if (ci->op != IR_CALL || !ci->call_name || ci->call_nargs < 2)
+                    continue;
+                if (runtime.strcmp(ci->call_name, "__fakecc_ldadd") != 0) continue;
+                if (ci->dst < 0 || ci->dst >= nvals_f) continue;
+                if (raw_uses[ci->dst] != 1) continue;
+                IRValue val = ci->call_args[1];
+                if (val < 0 || val >= nvals_f || raw_uses[val] != 1) continue;
+                int vh = gp_home(ra, val);
+                int dh = gp_home(ra, ci->dst);
+                if (vh < 0 || vh == REG_RSP || vh >= 16) continue;
+                if (dh == vh) continue;
+                int ph = gp_home(ra, ci->call_args[0]);
+                if (ph >= 0 && ph == vh) continue;
+                int add_at = -1;
+                IRValue add_dst = -1;
+                for (size_t uk = 0; uk < fn->insts.len; uk++) {
+                    if (uk == uj) continue;
+                    if (skip_body[uk] || fused_skip[uk]) continue;
+                    const IRInst *u = &fn->insts.data[uk];
+                    int hits = 0;
+                    if (u->a == ci->dst || u->b == ci->dst) hits = 1;
+                    if (u->op == IR_SELECT && u->c == ci->dst) hits = 1;
+                    if (u->op == IR_CALL && u->call_args) {
+                        for (int k = 0; k < u->call_nargs; k++)
+                            if (u->call_args[k] == ci->dst) hits = 1;
+                    }
+                    if (!hits) continue;
+                    if (u->op == IR_ADD && !u->is_float
+                        && (u->a == ci->dst || u->b == ci->dst)
+                        && add_at < 0) {
+                        add_at = (int)uk;
+                        add_dst = u->dst;
+                        continue;
+                    }
+                    add_at = -2;
+                    break;
+                }
+                if (add_at < 0 || add_dst < 0) continue;
+                if (gp_home(ra, add_dst) == vh) continue;
+                mra->reg[ci->dst] = vh;
+            }
+        }
+        if (g_codegen_o1_mode && ra && ra->spill_slot) {
+            RAResult *mra = (RAResult *)ra;
+            int freed = 0;
+            int old_spill_bytes = mra->stack_size;
+            for (size_t fj = 0; fj < fn->insts.len; fj++) {
+                if (!call_arg_add_skip[fj]) continue;
+                const IRInst *fi = &fn->insts.data[fj];
+                if (fi->op != IR_ADD || fi->is_float) continue;
+                if (fi->dst < 0 || fi->dst >= mra->num_values) continue;
+                if (mra->spill_slot[fi->dst] < 0) continue;
+                mra->spill_slot[fi->dst] = -1;
+                freed = 1;
+            }
+            if (freed) {
+                int old_n = mra->num_spill_slots;
+                int nsp = 0;
+                if (old_n > 0) {
+                    int *slot_map = xmalloc((size_t)old_n * sizeof(int));
+                    for (int s = 0; s < old_n; s++) slot_map[s] = -1;
+                    for (int v = 0; v < mra->num_values; v++) {
+                        if (mra->reg[v] < 0 && mra->spill_slot[v] >= 0
+                            && mra->spill_slot[v] < old_n) {
+                            int os = mra->spill_slot[v];
+                            if (slot_map[os] < 0) slot_map[os] = nsp++;
+                            mra->spill_slot[v] = slot_map[os];
+                        }
+                    }
+                    runtime.free(slot_map);
+                }
+                mra->num_spill_slots = nsp;
+                {
+                    int slots = nsp;
+                    if (slots % 2 != 0) slots++;
+                    mra->stack_size = 8 * slots;
+                }
+                int delta = old_spill_bytes - mra->stack_size;
+                if (delta > 0 && prologue_stack >= delta) {
+                    prologue_stack -= delta;
+                    curr_prologue_stack = prologue_stack;
+                    gp_spill_area = mra->stack_size;
+                    for (int vi = 0; vi < fn->next_value_id; vi++) {
+                        if (alloca_off[vi] < 0)
+                            alloca_off[vi] += delta;
+                        if (ld_off[vi] < 0)
+                            ld_off[vi] += delta;
+                    }
+                    if (param_home_off) {
+                        for (int p = 0; p < nparams; p++) {
+                            if (param_home_off[p] < 0)
+                                param_home_off[p] += delta;
+                        }
+                    }
+                    if (apply_args_rbp_off < 0)
+                        apply_args_rbp_off += delta;
+                    if (apply_result_rbp_off < 0)
+                        apply_result_rbp_off += delta;
+                    if (apply_saved_sp_rbp_off < 0)
+                        apply_saved_sp_rbp_off += delta;
+                    if (aligned_call_saved_sp_rbp_off < 0)
+                        aligned_call_saved_sp_rbp_off += delta;
+                    for (size_t uj = 0; uj < ninst_f; uj++) {
+                        if (fused_cmp_mem_off[uj] < 0)
+                            fused_cmp_mem_off[uj] += delta;
+                        if (alu_mem_off[uj] < 0)
+                            alu_mem_off[uj] += delta;
+                        if (ovf_wrap_off[uj] < 0)
+                            ovf_wrap_off[uj] += delta;
+                    }
+                }
+            }
         }
         int va_gp_offset = 0, va_fp_offset = 0, va_overflow_off = 16;
         if (fn->is_variadic) {
@@ -9929,7 +16676,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                               + refined[6];
                 if (refined_n <= layout_cs) {
                     for (int ci = 0; ci < 7; ci++) cs_used[ci] = refined[ci];
-                    prologue_stack += 8 * (layout_cs - refined_n);
+                    if (omit_fp) {
+                        prologue_stack += 8 * (layout_cs - refined_n);
+                        curr_cs_count = refined_n;
+                        curr_prologue_stack = prologue_stack;
+                    } else {
+                        prologue_stack += 8 * (layout_cs - refined_n);
+                        curr_prologue_stack = prologue_stack;
+                    }
                     if (target_current()->os == TOS_WINDOWS) {
                         win_npushed = 0;
                         runtime.memset(win_pushed, -1, sizeof win_pushed);
@@ -9942,107 +16696,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         if (cs_used[6]) win_pushed[win_npushed++] = 15;
                     }
                 }
-            }
-            if (!naked) {
-                if (cs_used[0]) emit_push_r(&out->text, REG_RBX);
-                if (cs_used[1]) emit_push_r(&out->text, REG_R12);
-                if (cs_used[2]) emit_push_r(&out->text, REG_R13);
-                if (cs_used[3]) emit_push_r(&out->text, REG_RSI);
-                if (cs_used[4]) emit_push_r(&out->text, REG_RDI);
-                if (cs_used[5]) emit_push_r(&out->text, REG_R14);
-                if (cs_used[6]) emit_push_r(&out->text, REG_R15);
-            }
-        }
-        if (target_current()->os == TOS_WINDOWS && prologue_stack >= 4096) {
-            emit_byte(&out->text, 0x49); emit_byte(&out->text, 0x89);
-            emit_byte(&out->text, 0xE3);
-            emit_mov_imm32(&out->text, REG_RAX, prologue_stack);
-            emit_byte(&out->text, 0x49); emit_byte(&out->text, 0x29);
-            emit_byte(&out->text, 0xC3);
-            emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x89);
-            emit_byte(&out->text, 0xE0);
-            size_t probe = out->text.len;
-            emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x2D);
-            emit_int32(&out->text, 0x1000);
-            emit_byte(&out->text, 0x80); emit_byte(&out->text, 0x38);
-            emit_byte(&out->text, 0x00);
-            emit_byte(&out->text, 0x4C); emit_byte(&out->text, 0x39);
-            emit_byte(&out->text, 0xD8);
-            emit_byte(&out->text, 0x77);
-            {
-                int rel = (int)probe - (int)(out->text.len + 1);
-                emit_byte(&out->text, (uint8_t)rel);
-            }
-        }
-        if (prologue_stack != 0)
-            emit_sub_rsp_imm32(&out->text, prologue_stack);
-        size_t after_sub_rsp_pc = out->text.len;
-        if (fn->is_variadic) {
-            if (target_current()->os == TOS_WINDOWS) {
-                emit_store_base_off(&out->text, REG_RBP, REG_RCX, 16);
-                emit_store_base_off(&out->text, REG_RBP, REG_RDX, 24);
-                emit_store_base_off(&out->text, REG_RBP, REG_R8, 32);
-                emit_store_base_off(&out->text, REG_RBP, REG_R9, 40);
-            } else {
-                static const int va_gp_regs[6] = {
-                    REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9
-                };
-                for (int vr = gp_reg_idx; vr < 6; vr++)
-                    emit_store_rsp_off(&out->text, va_gp_regs[vr], vr * 8);
-                emit_byte(&out->text, 0x84);
-                emit_byte(&out->text, 0xC0);
-                size_t skip_xmm = emit_jcc_rel32(&out->text, 0x84);
-                emit_sse_store_rsp_off(&out->text, 0, 48);
-                emit_sse_store_rsp_off(&out->text, 1, 64);
-                emit_sse_store_rsp_off(&out->text, 2, 80);
-                emit_sse_store_rsp_off(&out->text, 3, 96);
-                emit_sse_store_rsp_off(&out->text, 4, 112);
-                emit_sse_store_rsp_off(&out->text, 5, 128);
-                emit_sse_store_rsp_off(&out->text, 6, 144);
-                emit_sse_store_rsp_off(&out->text, 7, 160);
-                patch_rel32(&out->text, skip_xmm, out->text.len);
-            }
-        }
-        if (fn->needs_apply_args)
-            emit_fill_apply_args(&out->text, apply_args_rsp_off);
-        if (!naked) {
-        for (int p = 0; !naked && p < nparams; p++) {
-            if (!param_home_off || param_home_off[p] == 0) continue;
-            const IRInst *pi = &fn->insts.data[p];
-            int w = pi->width ? pi->width : 4;
-            int is_float = value_is_float_class(fn, pi->dst);
-            int vecb = is_float ? value_vec_bytes(fn, pi->dst) : 0;
-            if (!vecb && is_float && (w == 16 || w == 32 || w == 64)) vecb = w;
-            if (arrive_reg[p] < 0) {
-                if (param_home_off[p] == stack_off[p])
-                    continue;
-                if (is_float) {
-                    if (vecb >= 16) {
-                        emit_xmm_load_spill(&out->text, 14, stack_off[p], vecb);
-                        emit_xmm_store_spill(&out->text, 14,
-                                             param_home_off[p], vecb);
-                    } else {
-                        emit_sse_load_disp(&out->text, 14, REG_RBP,
-                                           stack_off[p], w == 4);
-                        emit_sse_store_disp(&out->text, REG_RBP, 14,
-                                            param_home_off[p], w == 4);
-                    }
-                } else {
-                    emit_load_disp(&out->text, REG_RAX, REG_RBP, stack_off[p],
-                                   w, pi->is_unsigned);
-                    emit_store_disp(&out->text, REG_RBP, REG_RAX,
-                                    param_home_off[p], w);
-                }
-            } else if (arrive_is_xmm[p]) {
-                if (vecb >= 16)
-                    emit_xmm_store_spill(&out->text, arrive_reg[p],
-                                         param_home_off[p], vecb);
-                else
-                    emit_sse_store_disp(&out->text, REG_RBP, arrive_reg[p],
-                                        param_home_off[p], w == 4);
-            } else {
-                emit_store_disp(&out->text, REG_RBP, arrive_reg[p],
-                                param_home_off[p], w);
             }
         }
         int use_direct_reg_params = 1;
@@ -10075,227 +16728,190 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
             }
         }
-        if (use_direct_reg_params) {
-            for (int p = 0; p < nparams; p++) {
-                if (param_home_off && param_home_off[p] != 0) continue;
-                if (arrive_reg[p] < 0) continue;
-                const IRInst *pi = &fn->insts.data[p];
-                if (arrive_is_xmm[p]) {
-                    int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values)
-                                  ? ra_xmm->reg[pi->dst] : -1;
-                    if (pdr_xmm < 0)
-                        spill_if_needed_xmm(&out->text, pi->dst, arrive_reg[p],
-                                             ra_xmm, gp_spill_area);
-                } else {
-                    int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values)
-                              ? ra->reg[pi->dst] : -1;
-                    if (pdr < 0)
-                        spill_if_needed(&out->text, pi->dst, arrive_reg[p], ra);
-                }
-            }
-            {
-                int msrc[8], mdst[8], mn = 0;
-                for (int p = 0; p < nparams && mn < 8; p++) {
-                    if (param_home_off && param_home_off[p] != 0) continue;
-                    if (arrive_reg[p] < 0 || arrive_is_xmm[p]) continue;
-                    const IRInst *pi = &fn->insts.data[p];
-                    int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values)
-                              ? ra->reg[pi->dst] : -1;
-                    if (pdr >= 0 && pdr != arrive_reg[p]) {
-                        msrc[mn] = arrive_reg[p];
-                        mdst[mn] = pdr;
-                        mn++;
-                    }
-                }
-                int rem = mn;
-                while (rem > 0) {
-                    int progress = 0;
-                    for (int k = 0; k < mn; k++) {
-                        if (msrc[k] < 0) continue;
-                        int blocked = 0;
-                        for (int q = 0; q < mn; q++) {
-                            if (q != k && msrc[q] == mdst[k]) { blocked = 1; break; }
-                        }
-                        if (!blocked) {
-                            if (mdst[k] != msrc[k])
-                                emit_mov_rr(&out->text, mdst[k], msrc[k]);
-                            msrc[k] = -1;
-                            rem--;
-                            progress = 1;
-                        }
-                    }
-                    if (!progress) {
-                        for (int k = 0; k < mn; k++) {
-                            if (msrc[k] >= 0) {
-                                int old_s = msrc[k];
-                                emit_mov_rr(&out->text, REG_RAX, old_s);
-                                for (int q = 0; q < mn; q++)
-                                    if (msrc[q] == old_s) msrc[q] = REG_RAX;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            {
-                int msrc[16], mdst[16], mvb[16], mn = 0;
-                for (int p = 0; p < nparams && mn < 16; p++) {
-                    if (param_home_off && param_home_off[p] != 0) continue;
-                    if (arrive_reg[p] < 0 || !arrive_is_xmm[p]) continue;
-                    const IRInst *pi = &fn->insts.data[p];
-                    int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values)
-                                  ? ra_xmm->reg[pi->dst] : -1;
-                    if (pdr_xmm >= 0 && pdr_xmm != arrive_reg[p]) {
-                        int vb = value_vec_bytes(fn, pi->dst);
-                        if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64))
-                            vb = pi->width;
-                        msrc[mn] = arrive_reg[p];
-                        mdst[mn] = pdr_xmm;
-                        mvb[mn] = vb;
-                        mn++;
-                    }
-                }
-                int rem = mn;
-                while (rem > 0) {
-                    int progress = 0;
-                    for (int k = 0; k < mn; k++) {
-                        if (msrc[k] < 0) continue;
-                        int blocked = 0;
-                        for (int q = 0; q < mn; q++) {
-                            if (q != k && msrc[q] == mdst[k]) { blocked = 1; break; }
-                        }
-                        if (!blocked) {
-                            if (mdst[k] != msrc[k])
-                                emit_xmm_copy(&out->text, mdst[k], msrc[k], mvb[k]);
-                            msrc[k] = -1;
-                            rem--;
-                            progress = 1;
-                        }
-                    }
-                    if (!progress) {
-                        for (int k = 0; k < mn; k++) {
-                            if (msrc[k] >= 0) {
-                                int old_s = msrc[k];
-                                emit_xmm_copy(&out->text, 14, old_s, mvb[k]);
-                                for (int q = 0; q < mn; q++)
-                                    if (msrc[q] == old_s) msrc[q] = 14;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+        X64SWPlan sw_plan;
+        x64_plan_shrink_wrap(&sw_plan, fn, ra, ra_xmm, alloca_off, ld_off,
+                             param_home_off, nparams, arrive_reg, arrive_is_xmm,
+                             use_direct_reg_params, raw_uses, skip_body, fused_skip,
+                             fused_cmp_at, fused_test_at, ssa_def, ret_only,
+                             fused_cmp_mem_off, alu_mem_off, ovf_wrap_off,
+                             omit_fp, curr_omit_fp ? curr_cs_count : cs_count,
+                             prologue_stack);
+        g_sw_prolog_lbl = sw_plan.active ? sw_plan.prolog_lbl : -1;
+        X64SepSWPlan sep_plan;
+        int prologue_stack_emit = prologue_stack;
+        x64_plan_shrink_wrap_separate(&sep_plan, fn, ra, &sw_plan,
+                                      param_home_off, nparams, cs_used,
+                                      prologue_stack, &prologue_stack_emit);
+        int deferred_rsp_cleanup = 0;
+        size_t after_sub_rsp_pc = out->text.len;
+        if (sw_plan.active) {
+            do { int _only = (SW_PARAM_ENTRY); for (int p = 0; !naked && p < nparams; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (!param_home_off || param_home_off[p] == 0) continue; const IRInst *pi = &fn->insts.data[p]; int w = pi->width ? pi->width : 4; int is_float = value_is_float_class(fn, pi->dst); int vecb = is_float ? value_vec_bytes(fn, pi->dst) : 0; if (!vecb && is_float && (w == 16 || w == 32 || w == 64)) vecb = w; if (arrive_reg[p] < 0) { if (param_home_off[p] == stack_off[p]) continue; if (is_float) { if (vecb >= 16) { emit_xmm_load_spill(&out->text, 14, stack_off[p], vecb); emit_xmm_store_spill(&out->text, 14, param_home_off[p], vecb); } else { emit_sse_load_disp(&out->text, 14, REG_RBP, stack_off[p], w == 4); emit_sse_store_disp(&out->text, REG_RBP, 14, param_home_off[p], w == 4); } } else { emit_load_disp(&out->text, REG_RAX, REG_RBP, stack_off[p], w, pi->is_unsigned); emit_store_disp(&out->text, REG_RBP, REG_RAX, param_home_off[p], w); } } else if (arrive_is_xmm[p]) { if (vecb >= 16) emit_xmm_store_spill(&out->text, arrive_reg[p], param_home_off[p], vecb); else emit_sse_store_disp(&out->text, REG_RBP, arrive_reg[p], param_home_off[p], w == 4); } else { emit_store_disp(&out->text, REG_RBP, arrive_reg[p], param_home_off[p], w); } } if (!naked && use_direct_reg_params) { for (int p = 0; p < nparams; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0) continue; const IRInst *pi = &fn->insts.data[p]; if (arrive_is_xmm[p]) { int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm < 0) spill_if_needed_xmm(&out->text, pi->dst, arrive_reg[p], ra_xmm, gp_spill_area); } else { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr < 0) spill_if_needed(&out->text, pi->dst, arrive_reg[p], ra); } } { int msrc[8], mdst[8], mn = 0; int keep_arrival = 0; if (_only == 0) { runtime.free(g_param_arrival); g_param_arrival = ((void*)0); g_param_arrival_n = 0; if (g_codegen_o1_mode && nparams > 0) { int simple = 1; for (size_t j2 = 0; j2 < fn->insts.len; j2++) { IROpcode op2 = fn->insts.data[j2].op; if (op2 == IR_PARAM || op2 == IR_BXOR || op2 == IR_BAND || op2 == IR_BOR || op2 == IR_RETURN || op2 == IR_LABEL || op2 == IR_DBG_VALUE) continue; simple = 0; break; } keep_arrival = simple; } if (keep_arrival) { g_param_arrival_n = fn->next_value_id; g_param_arrival = xmalloc((size_t)(g_param_arrival_n ? g_param_arrival_n : 1) * sizeof(int)); for (int v2 = 0; v2 < g_param_arrival_n; v2++) g_param_arrival[v2] = -1; } } for (int p = 0; p < nparams && mn < 8; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0 || arrive_is_xmm[p]) continue; const IRInst *pi = &fn->insts.data[p]; int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0 && pdr != arrive_reg[p]) { if (g_codegen_o1_mode && pi->dst >= 0 && pi->dst < nvals_f && raw_uses[pi->dst] == 0) continue; if (keep_arrival && (arrive_reg[p] == REG_RDX || arrive_reg[p] == REG_RCX) && pi->dst >= 0 && pi->dst < g_param_arrival_n) { g_param_arrival[pi->dst] = arrive_reg[p]; continue; } msrc[mn] = arrive_reg[p]; mdst[mn] = pdr; mn++; } } int rem = mn; while (rem > 0) { int progress = 0; for (int k = 0; k < mn; k++) { if (msrc[k] < 0) continue; int blocked = 0; for (int q = 0; q < mn; q++) { if (q != k && msrc[q] == mdst[k]) { blocked = 1; break; } } if (!blocked) { if (mdst[k] != msrc[k]) emit_mov_rr(&out->text, mdst[k], msrc[k]); msrc[k] = -1; rem--; progress = 1; } } if (!progress) { for (int k = 0; k < mn; k++) { if (msrc[k] >= 0) { int old_s = msrc[k]; emit_mov_rr(&out->text, REG_RAX, old_s); for (int q = 0; q < mn; q++) if (msrc[q] == old_s) msrc[q] = REG_RAX; break; } } } } } { int msrc[16], mdst[16], mvb[16], mn = 0; for (int p = 0; p < nparams && mn < 16; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0 || !arrive_is_xmm[p]) continue; const IRInst *pi = &fn->insts.data[p]; int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm >= 0 && pdr_xmm != arrive_reg[p]) { int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; msrc[mn] = arrive_reg[p]; mdst[mn] = pdr_xmm; mvb[mn] = vb; mn++; } } int rem = mn; while (rem > 0) { int progress = 0; for (int k = 0; k < mn; k++) { if (msrc[k] < 0) continue; int blocked = 0; for (int q = 0; q < mn; q++) { if (q != k && msrc[q] == mdst[k]) { blocked = 1; break; } } if (!blocked) { if (mdst[k] != msrc[k]) emit_xmm_copy(&out->text, mdst[k], msrc[k], mvb[k]); msrc[k] = -1; rem--; progress = 1; } } if (!progress) { for (int k = 0; k < mn; k++) { if (msrc[k] >= 0) { int old_s = msrc[k]; emit_xmm_copy(&out->text, 14, old_s, mvb[k]); for (int q = 0; q < mn; q++) if (msrc[q] == old_s) msrc[q] = 14; break; } } } } } } else if (!naked) { for (int p = nparams - 1; p >= 0; p--) { if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0) continue; if (arrive_is_xmm[p]) { const IRInst *pi = &fn->insts.data[p]; int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; emit_xmm_push(&out->text, arrive_reg[p], vb); } else { emit_push_r(&out->text, arrive_reg[p]); } } } for (int p = 0; !naked && p < nparams; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; const IRInst *pi = &fn->insts.data[p]; int is_ld = (pi->dst >= 0 && pi->dst < fn->next_value_id && value_is_ld(fn, pi->dst)); int is_float = (pi->dst >= 0 && pi->dst < fn->next_value_id && value_is_float_class(fn, pi->dst)); if (arrive_reg[p] < 0) { if (ra && pi->dst >= 0 && pi->dst < ra->num_values && ra->remat && ra->remat[pi->dst] == 3) continue; if (param_is_mem_blob(pi)) { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0) { emit_lea_rbp(&out->text, pdr, stack_off[p]); } else { emit_lea_rbp(&out->text, REG_RAX, stack_off[p]); spill_if_needed(&out->text, pi->dst, REG_RAX, ra); } continue; } if (is_ld) continue; if (is_float) { int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm >= 0) { emit_xmm_load_spill(&out->text, pdr_xmm, stack_off[p], vb); } else { emit_xmm_load_spill(&out->text, 14, stack_off[p], vb); spill_if_needed_xmm(&out->text, pi->dst, 14, ra_xmm, gp_spill_area); } } else { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0) { emit_load_spill(&out->text, pdr, stack_off[p]); } else { emit_load_spill(&out->text, REG_RAX, stack_off[p]); spill_if_needed(&out->text, pi->dst, REG_RAX, ra); } } continue; } if (use_direct_reg_params) continue; if (is_float) { int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm >= 0) { emit_xmm_pop(&out->text, pdr_xmm, vb); } else { emit_xmm_pop(&out->text, 14, vb); spill_if_needed_xmm(&out->text, pi->dst, 14, ra_xmm, gp_spill_area); } } else { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0) { emit_pop_r(&out->text, pdr); } else { emit_pop_r(&out->text, REG_RAX); spill_if_needed(&out->text, pi->dst, REG_RAX, ra); } } } } while (0);
         } else {
-            for (int p = nparams - 1; p >= 0; p--) {
-                if (param_home_off && param_home_off[p] != 0) continue;
-                if (arrive_reg[p] < 0) continue;
-                if (arrive_is_xmm[p]) {
-                    const IRInst *pi = &fn->insts.data[p];
-                    int vb = value_vec_bytes(fn, pi->dst);
-                    if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64))
-                        vb = pi->width;
-                    emit_xmm_push(&out->text, arrive_reg[p], vb);
-                } else {
-                    emit_push_r(&out->text, arrive_reg[p]);
-                }
-            }
-        }
-        for (int p = 0; p < nparams; p++) {
-            if (param_home_off && param_home_off[p] != 0) continue;
-            const IRInst *pi = &fn->insts.data[p];
-            int is_ld = (pi->dst >= 0 && pi->dst < fn->next_value_id &&
-                         value_is_ld(fn, pi->dst));
-            int is_float = (pi->dst >= 0 && pi->dst < fn->next_value_id &&
-                            value_is_float_class(fn, pi->dst));
-            if (arrive_reg[p] < 0) {
-                if (param_is_mem_blob(pi)) {
-                    int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values)
-                              ? ra->reg[pi->dst] : -1;
-                    if (pdr >= 0) {
-                        emit_lea_rbp(&out->text, pdr, stack_off[p]);
-                    } else {
-                        emit_lea_rbp(&out->text, REG_RAX, stack_off[p]);
-                        spill_if_needed(&out->text, pi->dst, REG_RAX, ra);
+            do { if (!naked && !omit_fp) { emit_byte(&out->text, 0x55); after_push_rbp_pc = out->text.len; emit_rex_w(&out->text); emit_byte(&out->text, 0x89); emit_byte(&out->text, 0xE5); after_mov_rbp_pc = out->text.len; if (want_debug && dbg_func_idx >= 0) emit_module_dbg_func_frame(out, dbg_func_idx, after_push_rbp_pc, after_mov_rbp_pc); } if (!naked) { if (cs_used[0]) emit_push_r(&out->text, REG_RBX); if (cs_used[1]) emit_push_r(&out->text, REG_R12); if (cs_used[2]) emit_push_r(&out->text, REG_R13); if (cs_used[3]) emit_push_r(&out->text, REG_RSI); if (cs_used[4]) emit_push_r(&out->text, REG_RDI); if (cs_used[5]) emit_push_r(&out->text, REG_R14); if (cs_used[6]) emit_push_r(&out->text, REG_R15); } if (target_current()->os == TOS_WINDOWS && prologue_stack_emit >= 4096) { emit_byte(&out->text, 0x49); emit_byte(&out->text, 0x89); emit_byte(&out->text, 0xE3); emit_mov_imm32(&out->text, REG_RAX, prologue_stack_emit); emit_byte(&out->text, 0x49); emit_byte(&out->text, 0x29); emit_byte(&out->text, 0xC3); emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x89); emit_byte(&out->text, 0xE0); size_t probe = out->text.len; emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x2D); emit_int32(&out->text, 0x1000); emit_byte(&out->text, 0x80); emit_byte(&out->text, 0x38); emit_byte(&out->text, 0x00); emit_byte(&out->text, 0x4C); emit_byte(&out->text, 0x39); emit_byte(&out->text, 0xD8); emit_byte(&out->text, 0x77); { int rel = (int)probe - (int)(out->text.len + 1); emit_byte(&out->text, (uint8_t)rel); } } if (prologue_stack_emit != 0) emit_sub_rsp_imm32(&out->text, prologue_stack_emit); curr_rsp_delta = 0; after_sub_rsp_pc = out->text.len; } while (0);
+            if (fn->is_variadic) {
+                if (target_current()->os == TOS_WINDOWS) {
+                    static const int win_va_regs[4] = {
+                        REG_RCX, REG_RDX, REG_R8, REG_R9
+                    };
+                    int start_slot = fn->va_opt_done ? win_arg_slot : 0;
+                    int end_slot = 4;
+                    if (fn->va_opt_done) {
+                        int gpr_need = (fn->va_gpr_needed < 0 || fn->va_gpr_needed > 4)
+                                       ? 4 : fn->va_gpr_needed;
+                        end_slot = start_slot + gpr_need;
+                        if (end_slot > 4) end_slot = 4;
                     }
-                    continue;
-                }
-                if (is_ld) {
-                    continue;
-                }
-                if (is_float) {
-                    int vb = value_vec_bytes(fn, pi->dst);
-                    if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64))
-                        vb = pi->width;
-                    int pdr_xmm = (ra_xmm && pi->dst >= 0 &&
-                                   pi->dst < ra_xmm->num_values)
-                                  ? ra_xmm->reg[pi->dst] : -1;
-                    if (pdr_xmm >= 0) {
-                        emit_xmm_load_spill(&out->text, pdr_xmm, stack_off[p], vb);
-                    } else {
-                        emit_xmm_load_spill(&out->text, 14, stack_off[p], vb);
-                        spill_if_needed_xmm(&out->text, pi->dst, 14,
-                                             ra_xmm, gp_spill_area);
-                    }
+                    for (int ws = start_slot; ws < end_slot; ws++)
+                        emit_store_base_off(&out->text, REG_RBP, win_va_regs[ws], 16 + 8 * ws);
                 } else {
-                    int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values)
-                              ? ra->reg[pi->dst] : -1;
-                    if (pdr >= 0) {
-                        emit_load_spill(&out->text, pdr, stack_off[p]);
-                    } else {
-                        emit_load_spill(&out->text, REG_RAX, stack_off[p]);
-                        spill_if_needed(&out->text, pi->dst, REG_RAX, ra);
+                    static const int va_gp_regs[6] = {
+                        REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9
+                    };
+                    int gp_end = 6;
+                    int fp_start = 0;
+                    int fp_end = 8;
+                    if (fn->va_opt_done) {
+                        int gpr_need = (fn->va_gpr_needed < 0 || fn->va_gpr_needed > 6)
+                                       ? 6 : fn->va_gpr_needed;
+                        int fpr_need = (fn->va_fpr_needed < 0 || fn->va_fpr_needed > 8)
+                                       ? 8 : fn->va_fpr_needed;
+                        gp_end = gp_reg_idx + gpr_need;
+                        if (gp_end > 6) gp_end = 6;
+                        fp_start = xmm_reg_idx;
+                        fp_end = xmm_reg_idx + fpr_need;
+                        if (fp_end > 8) fp_end = 8;
+                    }
+                    for (int vr = gp_reg_idx; vr < gp_end; vr++)
+                        emit_store_rsp_off(&out->text, va_gp_regs[vr], vr * 8);
+                    if (fp_end > fp_start) {
+                        emit_byte(&out->text, 0x84);
+                        emit_byte(&out->text, 0xC0);
+                        size_t skip_xmm = emit_jcc_rel32(&out->text, 0x84);
+                        for (int xr = fp_start; xr < fp_end; xr++)
+                            emit_sse_store_rsp_off(&out->text, xr, 48 + xr * 16);
+                        patch_rel32(&out->text, skip_xmm, out->text.len);
                     }
                 }
-                continue;
             }
-            if (use_direct_reg_params) continue;
-            if (is_float) {
-                int vb = value_vec_bytes(fn, pi->dst);
-                if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64))
-                    vb = pi->width;
-                int pdr_xmm = (ra_xmm && pi->dst >= 0 &&
-                               pi->dst < ra_xmm->num_values)
-                              ? ra_xmm->reg[pi->dst] : -1;
-                if (pdr_xmm >= 0) {
-                    emit_xmm_pop(&out->text, pdr_xmm, vb);
-                } else {
-                    emit_xmm_pop(&out->text, 14, vb);
-                    spill_if_needed_xmm(&out->text, pi->dst, 14,
-                                         ra_xmm, gp_spill_area);
-                }
-            } else {
-                int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values)
-                          ? ra->reg[pi->dst] : -1;
-                if (pdr >= 0) {
-                    emit_pop_r(&out->text, pdr);
-                } else {
-                    emit_pop_r(&out->text, REG_RAX);
-                    spill_if_needed(&out->text, pi->dst, REG_RAX, ra);
-                }
-            }
-        }
+            if (fn->needs_apply_args)
+                emit_fill_apply_args(&out->text, apply_args_rsp_off);
+            do { int _only = (0); for (int p = 0; !naked && p < nparams; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (!param_home_off || param_home_off[p] == 0) continue; const IRInst *pi = &fn->insts.data[p]; int w = pi->width ? pi->width : 4; int is_float = value_is_float_class(fn, pi->dst); int vecb = is_float ? value_vec_bytes(fn, pi->dst) : 0; if (!vecb && is_float && (w == 16 || w == 32 || w == 64)) vecb = w; if (arrive_reg[p] < 0) { if (param_home_off[p] == stack_off[p]) continue; if (is_float) { if (vecb >= 16) { emit_xmm_load_spill(&out->text, 14, stack_off[p], vecb); emit_xmm_store_spill(&out->text, 14, param_home_off[p], vecb); } else { emit_sse_load_disp(&out->text, 14, REG_RBP, stack_off[p], w == 4); emit_sse_store_disp(&out->text, REG_RBP, 14, param_home_off[p], w == 4); } } else { emit_load_disp(&out->text, REG_RAX, REG_RBP, stack_off[p], w, pi->is_unsigned); emit_store_disp(&out->text, REG_RBP, REG_RAX, param_home_off[p], w); } } else if (arrive_is_xmm[p]) { if (vecb >= 16) emit_xmm_store_spill(&out->text, arrive_reg[p], param_home_off[p], vecb); else emit_sse_store_disp(&out->text, REG_RBP, arrive_reg[p], param_home_off[p], w == 4); } else { emit_store_disp(&out->text, REG_RBP, arrive_reg[p], param_home_off[p], w); } } if (!naked && use_direct_reg_params) { for (int p = 0; p < nparams; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0) continue; const IRInst *pi = &fn->insts.data[p]; if (arrive_is_xmm[p]) { int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm < 0) spill_if_needed_xmm(&out->text, pi->dst, arrive_reg[p], ra_xmm, gp_spill_area); } else { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr < 0) spill_if_needed(&out->text, pi->dst, arrive_reg[p], ra); } } { int msrc[8], mdst[8], mn = 0; int keep_arrival = 0; if (_only == 0) { runtime.free(g_param_arrival); g_param_arrival = ((void*)0); g_param_arrival_n = 0; if (g_codegen_o1_mode && nparams > 0) { int simple = 1; for (size_t j2 = 0; j2 < fn->insts.len; j2++) { IROpcode op2 = fn->insts.data[j2].op; if (op2 == IR_PARAM || op2 == IR_BXOR || op2 == IR_BAND || op2 == IR_BOR || op2 == IR_RETURN || op2 == IR_LABEL || op2 == IR_DBG_VALUE) continue; simple = 0; break; } keep_arrival = simple; } if (keep_arrival) { g_param_arrival_n = fn->next_value_id; g_param_arrival = xmalloc((size_t)(g_param_arrival_n ? g_param_arrival_n : 1) * sizeof(int)); for (int v2 = 0; v2 < g_param_arrival_n; v2++) g_param_arrival[v2] = -1; } } for (int p = 0; p < nparams && mn < 8; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0 || arrive_is_xmm[p]) continue; const IRInst *pi = &fn->insts.data[p]; int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0 && pdr != arrive_reg[p]) { if (g_codegen_o1_mode && pi->dst >= 0 && pi->dst < nvals_f && raw_uses[pi->dst] == 0) continue; if (keep_arrival && (arrive_reg[p] == REG_RDX || arrive_reg[p] == REG_RCX) && pi->dst >= 0 && pi->dst < g_param_arrival_n) { g_param_arrival[pi->dst] = arrive_reg[p]; continue; } msrc[mn] = arrive_reg[p]; mdst[mn] = pdr; mn++; } } int rem = mn; while (rem > 0) { int progress = 0; for (int k = 0; k < mn; k++) { if (msrc[k] < 0) continue; int blocked = 0; for (int q = 0; q < mn; q++) { if (q != k && msrc[q] == mdst[k]) { blocked = 1; break; } } if (!blocked) { if (mdst[k] != msrc[k]) emit_mov_rr(&out->text, mdst[k], msrc[k]); msrc[k] = -1; rem--; progress = 1; } } if (!progress) { for (int k = 0; k < mn; k++) { if (msrc[k] >= 0) { int old_s = msrc[k]; emit_mov_rr(&out->text, REG_RAX, old_s); for (int q = 0; q < mn; q++) if (msrc[q] == old_s) msrc[q] = REG_RAX; break; } } } } } { int msrc[16], mdst[16], mvb[16], mn = 0; for (int p = 0; p < nparams && mn < 16; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0 || !arrive_is_xmm[p]) continue; const IRInst *pi = &fn->insts.data[p]; int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm >= 0 && pdr_xmm != arrive_reg[p]) { int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; msrc[mn] = arrive_reg[p]; mdst[mn] = pdr_xmm; mvb[mn] = vb; mn++; } } int rem = mn; while (rem > 0) { int progress = 0; for (int k = 0; k < mn; k++) { if (msrc[k] < 0) continue; int blocked = 0; for (int q = 0; q < mn; q++) { if (q != k && msrc[q] == mdst[k]) { blocked = 1; break; } } if (!blocked) { if (mdst[k] != msrc[k]) emit_xmm_copy(&out->text, mdst[k], msrc[k], mvb[k]); msrc[k] = -1; rem--; progress = 1; } } if (!progress) { for (int k = 0; k < mn; k++) { if (msrc[k] >= 0) { int old_s = msrc[k]; emit_xmm_copy(&out->text, 14, old_s, mvb[k]); for (int q = 0; q < mn; q++) if (msrc[q] == old_s) msrc[q] = 14; break; } } } } } } else if (!naked) { for (int p = nparams - 1; p >= 0; p--) { if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0) continue; if (arrive_is_xmm[p]) { const IRInst *pi = &fn->insts.data[p]; int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; emit_xmm_push(&out->text, arrive_reg[p], vb); } else { emit_push_r(&out->text, arrive_reg[p]); } } } for (int p = 0; !naked && p < nparams; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; const IRInst *pi = &fn->insts.data[p]; int is_ld = (pi->dst >= 0 && pi->dst < fn->next_value_id && value_is_ld(fn, pi->dst)); int is_float = (pi->dst >= 0 && pi->dst < fn->next_value_id && value_is_float_class(fn, pi->dst)); if (arrive_reg[p] < 0) { if (ra && pi->dst >= 0 && pi->dst < ra->num_values && ra->remat && ra->remat[pi->dst] == 3) continue; if (param_is_mem_blob(pi)) { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0) { emit_lea_rbp(&out->text, pdr, stack_off[p]); } else { emit_lea_rbp(&out->text, REG_RAX, stack_off[p]); spill_if_needed(&out->text, pi->dst, REG_RAX, ra); } continue; } if (is_ld) continue; if (is_float) { int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm >= 0) { emit_xmm_load_spill(&out->text, pdr_xmm, stack_off[p], vb); } else { emit_xmm_load_spill(&out->text, 14, stack_off[p], vb); spill_if_needed_xmm(&out->text, pi->dst, 14, ra_xmm, gp_spill_area); } } else { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0) { emit_load_spill(&out->text, pdr, stack_off[p]); } else { emit_load_spill(&out->text, REG_RAX, stack_off[p]); spill_if_needed(&out->text, pi->dst, REG_RAX, ra); } } continue; } if (use_direct_reg_params) continue; if (is_float) { int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm >= 0) { emit_xmm_pop(&out->text, pdr_xmm, vb); } else { emit_xmm_pop(&out->text, 14, vb); spill_if_needed_xmm(&out->text, pi->dst, 14, ra_xmm, gp_spill_area); } } else { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0) { emit_pop_r(&out->text, pdr); } else { emit_pop_r(&out->text, REG_RAX); spill_if_needed(&out->text, pi->dst, REG_RAX, ra); } } } } while (0);
         }
         prologue_end_pc = out->text.len;
         int prologue_end_found = 0;
+        size_t fn_reloc_base = out->num_relocs;
+        size_t fn_line_base = out->num_dbg_lines;
+        size_t fn_call_base = num_call_patches;
+        size_t fn_fnaddr_base = num_fnaddr_patches;
+        int fn_has_asm = 0;
+        rel_locals_clear();
+        g_track_rel_locals = 1;
+        if (!fn->is_naked &&
+            (opt_combine_stack_adjustments_enabled() || opt_dse_enabled())) {
+            size_t cap_ps = (ra ? (size_t)ra->num_spill_slots : 0) +
+                            (ra_xmm ? (size_t)ra_xmm->num_spill_slots : 0) + 16;
+            X64PrivSlot *ps = xmalloc(cap_ps * sizeof(X64PrivSlot));
+            size_t nps = 0;
+            if (ra) {
+                for (int s2 = 0; s2 < ra->num_spill_slots; s2++) {
+                    ps[nps].off = spill_offset(s2);
+                    ps[nps].size = 8;
+                    nps++;
+                }
+            }
+            if (ra_xmm) {
+                for (int s2 = 0; s2 < ra_xmm->num_spill_slots; s2++) {
+                    ps[nps].off = spill_offset_xmm(s2, gp_spill_area);
+                    ps[nps].size = 16;
+                    nps++;
+                }
+            }
+            uint8_t *esc = fn->next_value_id > 0
+                ? xmalloc((size_t)fn->next_value_id) : ((void*)0);
+            if (esc) {
+                runtime.memset(esc, 0, (size_t)fn->next_value_id);
+                for (size_t ji = 0; ji < fn->insts.len; ji++) {
+                    const IRInst *ins = &fn->insts.data[ji];
+                    if (ins->op == IR_LOAD) {
+                        if (ins->is_volatile && ins->a >= 0 && ins->a < fn->next_value_id)
+                            esc[ins->a] = 1;
+                    } else if (ins->op == IR_STORE) {
+                        if (ins->is_volatile && ins->a >= 0 && ins->a < fn->next_value_id)
+                            esc[ins->a] = 1;
+                        if (ins->b >= 0 && ins->b < fn->next_value_id)
+                            esc[ins->b] = 1;
+                    } else {
+                        if (ins->a >= 0 && ins->a < fn->next_value_id) esc[ins->a] = 1;
+                        if (ins->b >= 0 && ins->b < fn->next_value_id) esc[ins->b] = 1;
+                        if (ins->c >= 0 && ins->c < fn->next_value_id) esc[ins->c] = 1;
+                        if (ins->d >= 0 && ins->d < fn->next_value_id) esc[ins->d] = 1;
+                        if (ins->call_callee >= 0 && ins->call_callee < fn->next_value_id)
+                            esc[ins->call_callee] = 1;
+                        for (int ai = 0; ai < ins->call_nargs; ai++) {
+                            int av = ins->call_args[ai];
+                            if (av >= 0 && av < fn->next_value_id) esc[av] = 1;
+                        }
+                    }
+                }
+                for (size_t ji = 0; ji < fn->insts.len; ji++) {
+                    const IRInst *ins = &fn->insts.data[ji];
+                    if (ins->op == IR_ALLOCA && ins->dst >= 0 &&
+                        ins->dst < fn->next_value_id &&
+                        !esc[ins->dst] &&
+                        ins->dst != fn->sret_value &&
+                        ins->alloca_bytes > 0 && ins->alloca_bytes <= 64 &&
+                        alloca_off[ins->dst] != 0) {
+                        if (nps >= cap_ps) {
+                            cap_ps *= 2;
+                            ps = xrealloc(ps, cap_ps * sizeof(X64PrivSlot));
+                        }
+                        ps[nps].off = alloca_off[ins->dst];
+                        ps[nps].size = ins->alloca_bytes;
+                        nps++;
+                    }
+                }
+                runtime.free(esc);
+            }
+            x64_post_begin(&out->text, ps, nps);
+        } else {
+            x64_post_clear();
+        }
         int nlabels = fn->next_label_id;
         size_t *label_off = ((void*)0);
+        int *label_alias = ((void*)0);
+        size_t *align_pad_at = ((void*)0);
+        int *align_pad_len = ((void*)0);
         if (nlabels > 0) {
             label_off = xmalloc(nlabels * sizeof(size_t));
-            for (int L = 0; L < nlabels; L++) label_off[L] = (size_t)-1;
+            label_alias = xmalloc((size_t)nlabels * sizeof(int));
+            align_pad_at = xmalloc((size_t)nlabels * sizeof(size_t));
+            align_pad_len = xmalloc((size_t)nlabels * sizeof(int));
+            for (int L = 0; L < nlabels; L++) {
+                label_off[L] = (size_t)-1;
+                label_alias[L] = -1;
+                align_pad_at[L] = (size_t)-1;
+                align_pad_len[L] = 0;
+            }
         }
         Patch *patches = ((void*)0);
         size_t num_patches = 0, cap_patches = 0;
+        JtCgPend *jt_cg_pend = ((void*)0);
+        size_t n_jt_cg_pend = 0, cap_jt_cg_pend = 0;
+        static unsigned jt_cg_seq = 0;
         X87State x87;
         x87_clear(&x87);
         X87FlushStub *x87_stubs = ((void*)0);
         int nx87_stubs = 0, cap_x87_stubs = 0;
         char *x87_loop_hdr = ((void*)0);
+        char *x87_hdr_live = ((void*)0);
         if (nlabels > 0) {
             int *lab_at = xmalloc((size_t)nlabels * sizeof(int));
             x87_loop_hdr = xmalloc((size_t)nlabels);
+            x87_hdr_live = xmalloc((size_t)nlabels);
             for (int L = 0; L < nlabels; L++) {
                 lab_at[L] = -1;
                 x87_loop_hdr[L] = 0;
+                x87_hdr_live[L] = 0;
             }
             for (size_t ji = 0; ji < fn->insts.len; ji++) {
                 const IRInst *in = &fn->insts.data[ji];
@@ -10321,7 +16937,137 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
             runtime.free(lab_at);
         }
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            const IRInst *al = &fn->insts.data[uj];
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (al->op != IR_ADD && al->op != IR_SUB) continue;
+            if (al->is_float) continue;
+            IRValue ops[2] = { al->a, al->b };
+            for (int oi = 0; oi < 2; oi++) {
+                IRValue ov = ops[oi];
+                if (ov < 0 || ov >= nvals_f || raw_uses[ov] != 1) continue;
+                if (call_cbr_rax[ov]) continue;
+                if (ssa_def[ov] < 0 || !value_unique_def(fn, ov)) continue;
+                int ci = ssa_def[ov];
+                if (skip_body[ci] || fused_skip[ci]) continue;
+                if (fn->insts.data[ci].op != IR_CALL) continue;
+                if (value_is_float_class(fn, ov) || value_is_ld(fn, ov))
+                    continue;
+                int blocked = 0;
+                for (int k = ci + 1; k < (int)uj; k++) {
+                    if (skip_body[k] || fused_skip[k]) continue;
+                    if (fn->insts.data[k].op == IR_DBG_VALUE) continue;
+                    blocked = 1;
+                    break;
+                }
+                if (!blocked) call_cbr_rax[ov] = 1;
+            }
+        }
+        char *cas_exp_rax = xmalloc(nvals_f ? nvals_f : 1);
+        char *cas_old_rax = xmalloc(nvals_f ? nvals_f : 1);
+        runtime.memset(cas_exp_rax, 0, nvals_f ? nvals_f : 1);
+        runtime.memset(cas_old_rax, 0, nvals_f ? nvals_f : 1);
+        if (g_codegen_o1_mode && nvals_f > 0) {
+            for (size_t cj = 0; cj < fn->insts.len; cj++) {
+                if (skip_body[cj] || fused_skip[cj]) continue;
+                const IRInst *cas = &fn->insts.data[cj];
+                if (!is_lock_rmw_atomic_call(cas) || !cas->call_name
+                    || cas->call_nargs < 2 || !cas->call_args)
+                    continue;
+                const char *cn = cas->call_name;
+                int is_bool = runtime.strcmp(cn, "__fakecc_cas_bool") == 0;
+                int is_old = runtime.strcmp(cn, "__fakecc_cas_old") == 0;
+                int is_void = runtime.strcmp(cn, "__fakecc_cas") == 0;
+                if (!is_bool && !is_old && !is_void) continue;
+                IRValue exp = cas->call_args[1];
+                if (exp < 0 || exp >= nvals_f) continue;
+                if (value_is_float_class(fn, exp) || value_is_ld(fn, exp))
+                    continue;
+                if (ssa_def[exp] < 0) continue;
+                int def_i = ssa_def[exp];
+                if (def_i >= (int)cj) continue;
+                IROpcode dop = fn->insts.data[def_i].op;
+                if (dop != IR_LOAD_PTR && dop != IR_LOAD) continue;
+                int blocked = 0, saw_cas_use = 0;
+                for (size_t k = (size_t)def_i + 1; k < fn->insts.len; k++) {
+                    if (skip_body[k] || fused_skip[k]) continue;
+                    const IRInst *u = &fn->insts.data[k];
+                    if (u->op == IR_DBG_VALUE || u->op == IR_LABEL)
+                        continue;
+                    if ((int)k == (int)cj) {
+                        if (u->call_args && u->call_nargs >= 2
+                            && u->call_args[1] == exp)
+                            saw_cas_use = 1;
+                        continue;
+                    }
+                    if ((int)k > (int)cj) {
+                        int hit = 0;
+                        if (u->op != IR_ADDR && u->a == exp) hit = 1;
+                        if (u->op != IR_CBR && u->op != IR_CALL
+                            && u->op != IR_ASM && u->b == exp)
+                            hit = 1;
+                        if (u->op == IR_SELECT && u->c == exp) hit = 1;
+                        if (u->op == IR_CALL) {
+                            if (u->call_callee == exp) hit = 1;
+                            for (int ak = 0; ak < u->call_nargs; ak++)
+                                if (u->call_args[ak] == exp) hit = 1;
+                        }
+                        if (hit) { blocked = 1; break; }
+                        continue;
+                    }
+                    if (u->op == IR_COPY && u->a == exp
+                        && u->dst >= 0 && u->dst != exp)
+                        continue;
+                    if ((u->op == IR_ADD || u->op == IR_SUB
+                         || u->op == IR_BAND || u->op == IR_BOR
+                         || u->op == IR_BXOR)
+                        && u->dst >= 0 && u->dst != exp
+                        && (u->a == exp || u->b == exp))
+                        continue;
+                    blocked = 1;
+                    break;
+                }
+                if (!blocked && saw_cas_use)
+                    cas_exp_rax[exp] = 1;
+                if (is_old && cas->dst >= 0 && cas->dst < nvals_f
+                    && !value_is_float_class(fn, cas->dst)
+                    && !value_is_ld(fn, cas->dst)) {
+                    int post = 0, only_ok = 1, use_i = -1;
+                    for (size_t k = cj + 1; k < fn->insts.len; k++) {
+                        if (skip_body[k] || fused_skip[k]) continue;
+                        const IRInst *u = &fn->insts.data[k];
+                        if (u->op == IR_DBG_VALUE || u->op == IR_LABEL
+                            || u->op == IR_BR)
+                            continue;
+                        int hit = 0;
+                        if (u->op != IR_ADDR && u->a == cas->dst) hit = 1;
+                        if (u->op != IR_CBR && u->op != IR_CALL
+                            && u->op != IR_ASM && u->b == cas->dst)
+                            hit = 1;
+                        if (u->op == IR_SELECT && u->c == cas->dst) hit = 1;
+                        if (u->op == IR_CALL) {
+                            if (u->call_callee == cas->dst) hit = 1;
+                            for (int ak = 0; ak < u->call_nargs; ak++)
+                                if (u->call_args[ak] == cas->dst) hit = 1;
+                        }
+                        if (!hit) continue;
+                        post++;
+                        use_i = (int)k;
+                        if (!(u->op == IR_BXOR || u->op == IR_BAND
+                              || u->op == IR_BOR || u->op == IR_ADD
+                              || u->op == IR_SUB)
+                            || u->dst == cas->dst)
+                            only_ok = 0;
+                    }
+                    if (post == 1 && only_ok && use_i >= 0)
+                        cas_old_rax[cas->dst] = 1;
+                }
+            }
+        }
         int rax_holder = -1;
+        CcState cc_st;
+        cc_kill(&cc_st);
+        g_emit_cc = &cc_st;
         int n_returns = 0, last_ret = -1, needs_ret = 0;
         if (fn->insts.len == 0) {
             needs_ret = 1;
@@ -10333,12 +17079,17 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 needs_ret = 1;
         }
         for (size_t rj = 0; rj < fn->insts.len; rj++) {
-            if (fn->insts.data[rj].op == IR_RETURN) {
-                n_returns++;
-                last_ret = (int)rj;
-            }
+            if (fn->insts.data[rj].op != IR_RETURN) continue;
+            if (skip_body[rj] || (fused_skip && fused_skip[rj])) continue;
+            if (sw_plan.active && sw_plan.inst_block[rj] >= 0
+                && !sw_plan.in_wrap[sw_plan.inst_block[rj]])
+                continue;
+            n_returns++;
+            last_ret = (int)rj;
         }
-        int share_epi = !fn->is_naked && (n_returns + needs_ret) >= 2;
+        int needs_wrap_ret = needs_ret && (!sw_plan.active
+            || (sw_plan.cfg.num > 0 && sw_plan.in_wrap[sw_plan.cfg.num - 1]));
+        int share_epi = !fn->is_naked && (n_returns + needs_wrap_ret) >= 2;
         size_t *epi_jmps = ((void*)0);
         int n_epi_jmps = 0, cap_epi_jmps = 0;
         size_t epi_off = (size_t)-1;
@@ -10372,14 +17123,28 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             runtime.free(memo_idx);
             runtime.free(memo_addr);
         }
-        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
             const IRInst *sel = &fn->insts.data[uj];
 int ci;
 int cop;
+            IRValue cv;
             if (sel->op != IR_SELECT || skip_body[uj] || fused_skip[uj]) continue;
-            if (sel->c < 0 || sel->c >= nvals_f || raw_uses[sel->c] != 1) continue;
-            if (!value_unique_def(fn, sel->c) || ssa_def[sel->c] < 0) continue;
-            ci = ssa_def[sel->c];
+            if (fused_cmp_at[uj] >= 0 || fused_test_at[uj] >= 0) continue;
+            cv = sel->c;
+            if (cv < 0 || cv >= nvals_f) continue;
+            for (int peel = 0; peel < 4; peel++) {
+                if (cv < 0 || cv >= nvals_f || raw_uses[cv] != 1) break;
+                if (!value_unique_def(fn, cv) || ssa_def[cv] < 0) break;
+                {
+                    const IRInst *pd = &fn->insts.data[ssa_def[cv]];
+                    if (pd->op != IR_COPY || pd->a < 0) break;
+                    if (skip_body[ssa_def[cv]] || fused_skip[ssa_def[cv]]) break;
+                    cv = pd->a;
+                }
+            }
+            if (cv < 0 || cv >= nvals_f || raw_uses[cv] != 1) continue;
+            if (!value_unique_def(fn, cv) || ssa_def[cv] < 0) continue;
+            ci = ssa_def[cv];
             if (ci < 0 || skip_body[ci] || fused_skip[ci]) continue;
             cop = fn->insts.data[ci].op;
             if (cop != IR_EQ && cop != IR_NE && cop != IR_LT && cop != IR_LE
@@ -10387,16 +17152,82 @@ int cop;
                 continue;
             if (fn->insts.data[ci].is_float) continue;
             {
+                int blocked = 0;
+                for (size_t k = (size_t)ci + 1; k < uj; k++) {
+                    if (skip_body[k] || fused_skip[k]) continue;
+                    const IRInst *mid = &fn->insts.data[k];
+                    if (mid->op == IR_DBG_VALUE || mid->op == IR_CONST)
+                        continue;
+                    if (mid->op == IR_COPY || mid->op == IR_ADD || mid->op == IR_SUB
+                        || mid->op == IR_BAND || mid->op == IR_BOR || mid->op == IR_BXOR
+                        || mid->op == IR_MUL || mid->op == IR_SHL || mid->op == IR_SHR
+                        || mid->op == IR_NEG)
+                        continue;
+                    blocked = 1;
+                    break;
+                }
+                if (blocked) continue;
+            }
+            {
                 int64_t ignore = 0;
                 const IRInst *cmpi = &fn->insts.data[ci];
                 int a_ok = ssa_const_imm_chain(fn, ssa_def, cmpi->a, &ignore)
                            || cmpi->a == sel->a || cmpi->a == sel->b;
                 int b_ok = ssa_const_imm_chain(fn, ssa_def, cmpi->b, &ignore)
                            || cmpi->b == sel->a || cmpi->b == sel->b;
+                if (!a_ok || !b_ok) {
+                    IRValue arms[2] = { sel->a, sel->b };
+                    for (int ai = 0; ai < 2; ai++) {
+                        IRValue av = arms[ai];
+                        if (av < 0 || av >= nvals_f || ssa_def[av] < 0)
+                            continue;
+                        if (!value_unique_def(fn, av)) continue;
+                        const IRInst *arm = &fn->insts.data[ssa_def[av]];
+                        int av_home = gp_home(ra, av);
+                        if (!a_ok && (arm->a == cmpi->a || arm->b == cmpi->a
+                                      || arm->c == cmpi->a)
+                            && av_home != gp_home(ra, cmpi->a))
+                            a_ok = 1;
+                        if (!b_ok && (arm->a == cmpi->b || arm->b == cmpi->b
+                                      || arm->c == cmpi->b)
+                            && av_home != gp_home(ra, cmpi->b))
+                            b_ok = 1;
+                    }
+                }
+                if (!a_ok || !b_ok) {
+                    int ah = (cmpi->a >= 0 && cmpi->a < nvals_f)
+                             ? gp_home(ra, cmpi->a) : -1;
+                    int bh = (cmpi->b >= 0 && cmpi->b < nvals_f)
+                             ? gp_home(ra, cmpi->b) : -1;
+                    int a_clear = 1, b_clear = 1;
+                    for (size_t k = (size_t)ci + 1; k < uj; k++) {
+                        if (skip_body[k] || fused_skip[k]) continue;
+                        const IRInst *mid = &fn->insts.data[k];
+                        if (mid->dst < 0 || mid->dst >= nvals_f) continue;
+                        int dh = gp_home(ra, mid->dst);
+                        if (dh < 0) continue;
+                        if (!a_ok && ah >= 0 && dh == ah) a_clear = 0;
+                        if (!b_ok && bh >= 0 && dh == bh) b_clear = 0;
+                    }
+                    if (!a_ok) a_ok = a_clear;
+                    if (!b_ok) b_ok = b_clear;
+                }
                 if (!a_ok || !b_ok) continue;
             }
             fused_cmp_at[uj] = ci;
             fused_skip[ci] = 1;
+            if (cv != sel->c && ssa_def[sel->c] >= 0)
+                fused_skip[ssa_def[sel->c]] = 1;
+        }
+        int fn_no_ptr_mem = 1;
+        for (size_t pj = 0; pj < fn->insts.len && fn_no_ptr_mem; pj++) {
+            const IRInst *pi = &fn->insts.data[pj];
+            IROpcode pop = pi->op;
+            if (pop == IR_LOAD_PTR || pop == IR_STORE_PTR || pop == IR_GADDR_TLS
+                || pop == IR_ADDR || pop == IR_FADDR || pop == IR_LADDR)
+                fn_no_ptr_mem = 0;
+            else if (pop == IR_ADD && !pi->is_float && pi->width == 8)
+                fn_no_ptr_mem = 0;
         }
         for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
             const IRInst *add = &fn->insts.data[uj];
@@ -10418,7 +17249,11 @@ int cop;
             if (!value_unique_def(fn, other) || ssa_def[other] < 0) continue;
             ii = ssa_def[other];
             if (skip_body[ii] || fused_skip[ii]) continue;
-            if (cg_real_delta(fn, ii, uj) != 0) continue;
+            if (fn_no_ptr_mem) {
+                if (!cg_lea_gap_ok(fn, ii, uj)) continue;
+            } else if (cg_real_delta(fn, ii, uj) != 0) {
+                continue;
+            }
             inner = &fn->insts.data[ii];
             if (inner->op != IR_ADD || inner->is_float) continue;
             if (inner->width != 4) continue;
@@ -10427,7 +17262,7 @@ int cop;
                 if (ssa_const_imm(fn, ssa_def, inner->a, &ignore)) continue;
                 if (ssa_const_imm(fn, ssa_def, inner->b, &ignore)) continue;
             }
-            {
+            if (!fn_no_ptr_mem) {
                 int band_ok = 0;
                 for (int side = 0; side < 2 && !band_ok; side++) {
                     IRValue v = side ? inner->b : inner->a;
@@ -10454,9 +17289,297 @@ int cop;
             arith_lea_sc[uj] = 0;
             arith_lea_disp[uj] = (int32_t)kimm;
         }
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
+            const IRInst *add, *mul;
+            int64_t kimm = 0, mimm = 0;
+            IRValue other = -1, xv = -1;
+int mi;
+int sc;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (arith_lea_sc[uj] >= 0) continue;
+            add = &fn->insts.data[uj];
+            if (add->op != IR_ADD || add->is_float || add->width != 4) continue;
+            if (ssa_const_imm(fn, ssa_def, add->b, &kimm) && imm_fits_i32(kimm))
+                other = add->a;
+            else if (ssa_const_imm(fn, ssa_def, add->a, &kimm) && imm_fits_i32(kimm))
+                other = add->b;
+            else
+                continue;
+            if (other < 0 || other >= nvals_f || raw_uses[other] != 1) continue;
+            if (!value_unique_def(fn, other) || ssa_def[other] < 0) continue;
+            mi = ssa_def[other];
+            if (skip_body[mi] || fused_skip[mi]) continue;
+            if (fn_no_ptr_mem) {
+                if (!cg_lea_gap_ok(fn, mi, uj)) continue;
+            } else if (cg_real_delta(fn, mi, uj) != 0) {
+                continue;
+            }
+            mul = &fn->insts.data[mi];
+            if (mul->op != IR_MUL || mul->is_float || mul->width != 4) continue;
+            if (ssa_const_imm(fn, ssa_def, mul->b, &mimm) && mul->a >= 0)
+                xv = mul->a;
+            else if (ssa_const_imm(fn, ssa_def, mul->a, &mimm) && mul->b >= 0)
+                xv = mul->b;
+            else
+                continue;
+            if (mimm == 3) sc = 1;
+            else if (mimm == 5) sc = 2;
+            else if (mimm == 9) sc = 3;
+            else continue;
+            {
+                int64_t ignore = 0;
+                if (ssa_const_imm(fn, ssa_def, xv, &ignore)) continue;
+            }
+            fused_skip[mi] = 1;
+            arith_lea_base[uj] = xv;
+            arith_lea_idx[uj] = xv;
+            arith_lea_sc[uj] = sc;
+            arith_lea_disp[uj] = (int32_t)kimm;
+        }
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
+            const IRInst *add;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (arith_lea_sc[uj] >= 0) continue;
+            add = &fn->insts.data[uj];
+            if (add->op != IR_ADD || add->is_float || add->width != 4) continue;
+            if (add->a < 0 || add->a != add->b) continue;
+            {
+                int64_t ignore = 0;
+                if (ssa_const_imm(fn, ssa_def, add->a, &ignore)) continue;
+            }
+            arith_lea_base[uj] = add->a;
+            arith_lea_idx[uj] = add->a;
+            arith_lea_sc[uj] = 0;
+            arith_lea_disp[uj] = 0;
+        }
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
+            const IRInst *add, *outer, *xr;
+            IRValue oth_v = -1;
+            int oi = -1;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (arith_lea_sc[uj] >= 0) continue;
+            add = &fn->insts.data[uj];
+            if (add->op != IR_ADD || add->is_float || add->width != 4) continue;
+            if (add->a < 0 || add->b < 0 || add->a == add->b) continue;
+            {
+                int64_t ignore = 0;
+                if (ssa_const_imm(fn, ssa_def, add->a, &ignore)) continue;
+                if (ssa_const_imm(fn, ssa_def, add->b, &ignore)) continue;
+            }
+            if (add->dst < 0 || add->dst >= nvals_f || raw_uses[add->dst] != 1)
+                continue;
+            for (size_t ui = uj + 1; ui < fn->insts.len && ui < uj + 8; ui++) {
+                if (skip_body[ui] || fused_skip[ui]) continue;
+                outer = &fn->insts.data[ui];
+                if (outer->op == IR_ADD && !outer->is_float
+                    && outer->width == add->width
+                    && (outer->a == add->dst || outer->b == add->dst)) {
+                    oi = (int)ui;
+                    oth_v = (outer->a == add->dst) ? outer->b : outer->a;
+                    break;
+                }
+                break;
+            }
+            if (oi < 0 || oth_v < 0 || oth_v >= nvals_f) continue;
+            if (!value_unique_def(fn, oth_v) || ssa_def[oth_v] < 0) continue;
+            xr = &fn->insts.data[ssa_def[oth_v]];
+            if (xr->op != IR_BXOR || xr->is_float || xr->width != add->width)
+                continue;
+            if (!((xr->a == add->a && xr->b == add->b)
+                  || (xr->a == add->b && xr->b == add->a)))
+                continue;
+            if (!cg_lea_gap_ok(fn, (int)uj, (size_t)oi)
+                && cg_real_delta(fn, (int)uj, (size_t)oi) > 2)
+                continue;
+            arith_lea_base[uj] = add->a;
+            arith_lea_idx[uj] = add->b;
+            arith_lea_sc[uj] = 0;
+            arith_lea_disp[uj] = 0;
+        }
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
+            const IRInst *add, *bx, *lea_in;
+            IRValue xor_oth = -1;
+            int bxi = -1, lea_i = -1;
+            int64_t sh = 0;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (arith_lea_sc[uj] >= 0) continue;
+            add = &fn->insts.data[uj];
+            if (add->op != IR_ADD || add->is_float) continue;
+            if (add->width != 4 && add->width != 8) continue;
+            if (add->dst < 0 || add->dst >= nvals_f || raw_uses[add->dst] != 1)
+                continue;
+            {
+                int64_t ignore = 0;
+                if (ssa_const_imm(fn, ssa_def, add->a, &ignore)) continue;
+                if (ssa_const_imm(fn, ssa_def, add->b, &ignore)) continue;
+            }
+            for (size_t ui = uj + 1; ui < fn->insts.len && ui < uj + 12; ui++) {
+                if (skip_body[ui] || fused_skip[ui]) continue;
+                bx = &fn->insts.data[ui];
+                if (bx->op == IR_BXOR && !bx->is_float
+                    && (bx->a == add->dst || bx->b == add->dst)) {
+                    bxi = (int)ui;
+                    xor_oth = (bx->a == add->dst) ? bx->b : bx->a;
+                    break;
+                }
+                if (bx->op == IR_ADD || bx->op == IR_SHL || bx->op == IR_MUL)
+                    continue;
+                break;
+            }
+            if (bxi < 0 || xor_oth < 0 || xor_oth >= nvals_f) continue;
+            if (raw_uses[xor_oth] != 1) continue;
+            if (!value_unique_def(fn, xor_oth) || ssa_def[xor_oth] < 0) continue;
+            lea_i = ssa_def[xor_oth];
+            if (lea_i < 0 || (size_t)lea_i == uj) continue;
+            if (skip_body[lea_i] || fused_skip[lea_i]) continue;
+            if (!cg_lea_gap_ok(fn, (int)uj, (size_t)bxi)
+                && cg_real_delta(fn, (int)uj, (size_t)bxi) > 2)
+                continue;
+            lea_in = &fn->insts.data[lea_i];
+            if (lea_in->is_float || (lea_in->width != 4 && lea_in->width != 8))
+                continue;
+            if (lea_in->width != add->width) continue;
+            if (lea_in->op == IR_ADD && lea_in->a == lea_in->b
+                && lea_in->a >= 0) {
+            } else if (lea_in->op == IR_SHL && lea_in->a >= 0
+                       && ssa_const_imm(fn, ssa_def, lea_in->b, &sh)
+                       && sh == 1) {
+            } else {
+                continue;
+            }
+            acc_lea_bxor_at[uj] = bxi;
+            fused_skip[lea_i] = 1;
+        }
+        for (size_t uj = 0; g_codegen_o1_mode && uj < fn->insts.len; uj++) {
+            const IRInst *add;
+            IRValue other = -1, base = -1, idx = -1;
+            int ii = -1, sc = -1;
+            const IRInst *inner;
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (arith_lea_sc[uj] >= 0) continue;
+            add = &fn->insts.data[uj];
+            if (add->op != IR_ADD || add->is_float || add->width != 4) continue;
+            {
+                int64_t ignore = 0;
+                if (ssa_const_imm(fn, ssa_def, add->a, &ignore)) continue;
+                if (ssa_const_imm(fn, ssa_def, add->b, &ignore)) continue;
+            }
+            for (int side = 0; side < 2; side++) {
+                IRValue cand = side ? add->b : add->a;
+                IRValue oth = side ? add->a : add->b;
+                if (cand < 0 || cand >= nvals_f || raw_uses[cand] != 1) continue;
+                if (!value_unique_def(fn, cand) || ssa_def[cand] < 0) continue;
+                ii = ssa_def[cand];
+                if (skip_body[ii] || fused_skip[ii]) continue;
+                if (!cg_lea_gap_ok(fn, ii, uj)) continue;
+                inner = &fn->insts.data[ii];
+                if (inner->is_float || inner->width != 4) continue;
+                if (inner->op == IR_ADD && inner->a == inner->b
+                    && inner->a >= 0) {
+                    base = oth;
+                    idx = inner->a;
+                    other = cand;
+                    sc = 1;
+                    break;
+                }
+                if (inner->op == IR_SHL && inner->a >= 0) {
+                    int64_t sh = 0;
+                    if (ssa_const_imm(fn, ssa_def, inner->b, &sh)
+                        && sh >= 1 && sh <= 3) {
+                        base = oth;
+                        idx = inner->a;
+                        other = cand;
+                        sc = (int)sh;
+                        break;
+                    }
+                }
+                if (inner->op == IR_MUL && !inner->is_float) {
+                    int64_t m = 0;
+                    IRValue xv = -1;
+                    if (ssa_const_imm(fn, ssa_def, inner->b, &m) && inner->a >= 0)
+                        xv = inner->a;
+                    else if (ssa_const_imm(fn, ssa_def, inner->a, &m)
+                             && inner->b >= 0)
+                        xv = inner->b;
+                    if (xv >= 0 && (m == 2 || m == 4 || m == 8)) {
+                        base = oth;
+                        idx = xv;
+                        other = cand;
+                        sc = (m == 2) ? 1 : ((m == 4) ? 2 : 3);
+                        break;
+                    }
+                }
+            }
+            if (other < 0 || base < 0 || idx < 0 || ii < 0 || sc < 0) continue;
+            if (base == idx && sc != 1) continue;
+            fused_skip[ii] = 1;
+            arith_lea_base[uj] = base;
+            arith_lea_idx[uj] = idx;
+            arith_lea_sc[uj] = sc;
+            arith_lea_disp[uj] = 0;
+            if (sc == 1 && idx >= 0 && idx < nvals_f && value_unique_def(fn, idx)
+                && ssa_def[idx] >= 0) {
+                const IRInst *qd = &fn->insts.data[ssa_def[idx]];
+                if (qd->op == IR_DIV && !qd->is_float && qd->width == 4)
+                    div_lea_rax[idx] = 1;
+            }
+        }
+        char *fp_rip_src = xmalloc(ninst_f ? ninst_f : 1);
+        runtime.memset(fp_rip_src, 0, ninst_f ? ninst_f : 1);
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            const IRInst *al = &fn->insts.data[uj];
+            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (al->op != IR_FADD && al->op != IR_FSUB
+                && al->op != IR_FMUL && al->op != IR_FDIV)
+                continue;
+            if (value_is_ld(fn, al->dst)) continue;
+            if (al->width != 4 && al->width != 8) continue;
+            if (alu_ld_at[uj] >= 0) continue;
+            int comm = (al->op == IR_FADD || al->op == IR_FMUL);
+            IRValue cands[2] = { al->b, comm ? al->a : -1 };
+            for (int ci = 0; ci < 2; ci++) {
+                IRValue cv = cands[ci];
+                if (cv < 0 || cv >= nvals_f) continue;
+                if (raw_uses[cv] != 1) continue;
+                if (!value_unique_def(fn, cv) || ssa_def[cv] < 0) continue;
+                int di = ssa_def[cv];
+                if (skip_body[di] || fused_skip[di]) continue;
+                const IRInst *cd = &fn->insts.data[di];
+                if (cd->op != IR_CONST || !cd->is_float) continue;
+                if (cd->float_imm == 0) continue;
+                if (cd->width != 4 && cd->width != 8) continue;
+                fused_skip[di] = 1;
+                fp_rip_src[uj] = (ci == 0) ? 1 : 2;
+                break;
+            }
+        }
         int vec16_live_off = 0;
+        int sw_cur_wrap = 1;
+        int sw_prolog_emitted = 0;
         for (size_t j = 0; j < fn->insts.len; j++) {
             const IRInst *inst = &fn->insts.data[j];
+            if (sw_plan.active) {
+                int cur_b = sw_plan.inst_block[j];
+                int want_wrap = (cur_b >= 0) ? (int)sw_plan.in_wrap[cur_b] : 1;
+                if (want_wrap != sw_cur_wrap) {
+                    x64_sw_set_wrap(&sw_plan, (RAResult *)ra, (RAResult *)ra_xmm, want_wrap);
+                    sw_cur_wrap = want_wrap;
+                }
+                if (!sw_prolog_emitted && (int)j == sw_plan.prolog_inst
+                    && inst->op != IR_LABEL) {
+                    do { if (!naked && !omit_fp) { emit_byte(&out->text, 0x55); after_push_rbp_pc = out->text.len; emit_rex_w(&out->text); emit_byte(&out->text, 0x89); emit_byte(&out->text, 0xE5); after_mov_rbp_pc = out->text.len; if (want_debug && dbg_func_idx >= 0) emit_module_dbg_func_frame(out, dbg_func_idx, after_push_rbp_pc, after_mov_rbp_pc); } if (!naked) { if (cs_used[0]) emit_push_r(&out->text, REG_RBX); if (cs_used[1]) emit_push_r(&out->text, REG_R12); if (cs_used[2]) emit_push_r(&out->text, REG_R13); if (cs_used[3]) emit_push_r(&out->text, REG_RSI); if (cs_used[4]) emit_push_r(&out->text, REG_RDI); if (cs_used[5]) emit_push_r(&out->text, REG_R14); if (cs_used[6]) emit_push_r(&out->text, REG_R15); } if (target_current()->os == TOS_WINDOWS && prologue_stack_emit >= 4096) { emit_byte(&out->text, 0x49); emit_byte(&out->text, 0x89); emit_byte(&out->text, 0xE3); emit_mov_imm32(&out->text, REG_RAX, prologue_stack_emit); emit_byte(&out->text, 0x49); emit_byte(&out->text, 0x29); emit_byte(&out->text, 0xC3); emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x89); emit_byte(&out->text, 0xE0); size_t probe = out->text.len; emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x2D); emit_int32(&out->text, 0x1000); emit_byte(&out->text, 0x80); emit_byte(&out->text, 0x38); emit_byte(&out->text, 0x00); emit_byte(&out->text, 0x4C); emit_byte(&out->text, 0x39); emit_byte(&out->text, 0xD8); emit_byte(&out->text, 0x77); { int rel = (int)probe - (int)(out->text.len + 1); emit_byte(&out->text, (uint8_t)rel); } } if (prologue_stack_emit != 0) emit_sub_rsp_imm32(&out->text, prologue_stack_emit); curr_rsp_delta = 0; after_sub_rsp_pc = out->text.len; } while (0);
+                    do { int _only = (SW_PARAM_DEFER); for (int p = 0; !naked && p < nparams; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (!param_home_off || param_home_off[p] == 0) continue; const IRInst *pi = &fn->insts.data[p]; int w = pi->width ? pi->width : 4; int is_float = value_is_float_class(fn, pi->dst); int vecb = is_float ? value_vec_bytes(fn, pi->dst) : 0; if (!vecb && is_float && (w == 16 || w == 32 || w == 64)) vecb = w; if (arrive_reg[p] < 0) { if (param_home_off[p] == stack_off[p]) continue; if (is_float) { if (vecb >= 16) { emit_xmm_load_spill(&out->text, 14, stack_off[p], vecb); emit_xmm_store_spill(&out->text, 14, param_home_off[p], vecb); } else { emit_sse_load_disp(&out->text, 14, REG_RBP, stack_off[p], w == 4); emit_sse_store_disp(&out->text, REG_RBP, 14, param_home_off[p], w == 4); } } else { emit_load_disp(&out->text, REG_RAX, REG_RBP, stack_off[p], w, pi->is_unsigned); emit_store_disp(&out->text, REG_RBP, REG_RAX, param_home_off[p], w); } } else if (arrive_is_xmm[p]) { if (vecb >= 16) emit_xmm_store_spill(&out->text, arrive_reg[p], param_home_off[p], vecb); else emit_sse_store_disp(&out->text, REG_RBP, arrive_reg[p], param_home_off[p], w == 4); } else { emit_store_disp(&out->text, REG_RBP, arrive_reg[p], param_home_off[p], w); } } if (!naked && use_direct_reg_params) { for (int p = 0; p < nparams; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0) continue; const IRInst *pi = &fn->insts.data[p]; if (arrive_is_xmm[p]) { int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm < 0) spill_if_needed_xmm(&out->text, pi->dst, arrive_reg[p], ra_xmm, gp_spill_area); } else { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr < 0) spill_if_needed(&out->text, pi->dst, arrive_reg[p], ra); } } { int msrc[8], mdst[8], mn = 0; int keep_arrival = 0; if (_only == 0) { runtime.free(g_param_arrival); g_param_arrival = ((void*)0); g_param_arrival_n = 0; if (g_codegen_o1_mode && nparams > 0) { int simple = 1; for (size_t j2 = 0; j2 < fn->insts.len; j2++) { IROpcode op2 = fn->insts.data[j2].op; if (op2 == IR_PARAM || op2 == IR_BXOR || op2 == IR_BAND || op2 == IR_BOR || op2 == IR_RETURN || op2 == IR_LABEL || op2 == IR_DBG_VALUE) continue; simple = 0; break; } keep_arrival = simple; } if (keep_arrival) { g_param_arrival_n = fn->next_value_id; g_param_arrival = xmalloc((size_t)(g_param_arrival_n ? g_param_arrival_n : 1) * sizeof(int)); for (int v2 = 0; v2 < g_param_arrival_n; v2++) g_param_arrival[v2] = -1; } } for (int p = 0; p < nparams && mn < 8; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0 || arrive_is_xmm[p]) continue; const IRInst *pi = &fn->insts.data[p]; int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0 && pdr != arrive_reg[p]) { if (g_codegen_o1_mode && pi->dst >= 0 && pi->dst < nvals_f && raw_uses[pi->dst] == 0) continue; if (keep_arrival && (arrive_reg[p] == REG_RDX || arrive_reg[p] == REG_RCX) && pi->dst >= 0 && pi->dst < g_param_arrival_n) { g_param_arrival[pi->dst] = arrive_reg[p]; continue; } msrc[mn] = arrive_reg[p]; mdst[mn] = pdr; mn++; } } int rem = mn; while (rem > 0) { int progress = 0; for (int k = 0; k < mn; k++) { if (msrc[k] < 0) continue; int blocked = 0; for (int q = 0; q < mn; q++) { if (q != k && msrc[q] == mdst[k]) { blocked = 1; break; } } if (!blocked) { if (mdst[k] != msrc[k]) emit_mov_rr(&out->text, mdst[k], msrc[k]); msrc[k] = -1; rem--; progress = 1; } } if (!progress) { for (int k = 0; k < mn; k++) { if (msrc[k] >= 0) { int old_s = msrc[k]; emit_mov_rr(&out->text, REG_RAX, old_s); for (int q = 0; q < mn; q++) if (msrc[q] == old_s) msrc[q] = REG_RAX; break; } } } } } { int msrc[16], mdst[16], mvb[16], mn = 0; for (int p = 0; p < nparams && mn < 16; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0 || !arrive_is_xmm[p]) continue; const IRInst *pi = &fn->insts.data[p]; int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm >= 0 && pdr_xmm != arrive_reg[p]) { int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; msrc[mn] = arrive_reg[p]; mdst[mn] = pdr_xmm; mvb[mn] = vb; mn++; } } int rem = mn; while (rem > 0) { int progress = 0; for (int k = 0; k < mn; k++) { if (msrc[k] < 0) continue; int blocked = 0; for (int q = 0; q < mn; q++) { if (q != k && msrc[q] == mdst[k]) { blocked = 1; break; } } if (!blocked) { if (mdst[k] != msrc[k]) emit_xmm_copy(&out->text, mdst[k], msrc[k], mvb[k]); msrc[k] = -1; rem--; progress = 1; } } if (!progress) { for (int k = 0; k < mn; k++) { if (msrc[k] >= 0) { int old_s = msrc[k]; emit_xmm_copy(&out->text, 14, old_s, mvb[k]); for (int q = 0; q < mn; q++) if (msrc[q] == old_s) msrc[q] = 14; break; } } } } } } else if (!naked) { for (int p = nparams - 1; p >= 0; p--) { if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0) continue; if (arrive_is_xmm[p]) { const IRInst *pi = &fn->insts.data[p]; int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; emit_xmm_push(&out->text, arrive_reg[p], vb); } else { emit_push_r(&out->text, arrive_reg[p]); } } } for (int p = 0; !naked && p < nparams; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; const IRInst *pi = &fn->insts.data[p]; int is_ld = (pi->dst >= 0 && pi->dst < fn->next_value_id && value_is_ld(fn, pi->dst)); int is_float = (pi->dst >= 0 && pi->dst < fn->next_value_id && value_is_float_class(fn, pi->dst)); if (arrive_reg[p] < 0) { if (ra && pi->dst >= 0 && pi->dst < ra->num_values && ra->remat && ra->remat[pi->dst] == 3) continue; if (param_is_mem_blob(pi)) { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0) { emit_lea_rbp(&out->text, pdr, stack_off[p]); } else { emit_lea_rbp(&out->text, REG_RAX, stack_off[p]); spill_if_needed(&out->text, pi->dst, REG_RAX, ra); } continue; } if (is_ld) continue; if (is_float) { int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm >= 0) { emit_xmm_load_spill(&out->text, pdr_xmm, stack_off[p], vb); } else { emit_xmm_load_spill(&out->text, 14, stack_off[p], vb); spill_if_needed_xmm(&out->text, pi->dst, 14, ra_xmm, gp_spill_area); } } else { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0) { emit_load_spill(&out->text, pdr, stack_off[p]); } else { emit_load_spill(&out->text, REG_RAX, stack_off[p]); spill_if_needed(&out->text, pi->dst, REG_RAX, ra); } } continue; } if (use_direct_reg_params) continue; if (is_float) { int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm >= 0) { emit_xmm_pop(&out->text, pdr_xmm, vb); } else { emit_xmm_pop(&out->text, 14, vb); spill_if_needed_xmm(&out->text, pi->dst, 14, ra_xmm, gp_spill_area); } } else { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0) { emit_pop_r(&out->text, pdr); } else { emit_pop_r(&out->text, REG_RAX); spill_if_needed(&out->text, pi->dst, REG_RAX, ra); } } } } while (0);
+                    rax_holder = -1;
+                    g_rax_holder = -1;
+                    trunc_fwd_v = -1;
+                    cc_kill(&cc_st);
+                    rcp_force_clear();
+                    spill_fwd_clear();
+                    sw_prolog_emitted = 1;
+                }
+            }
+            if (sep_plan.active && inst->op != IR_LABEL)
+                x64_sep_emit_saves_at(&out->text, &sep_plan, (int)j);
             if (fn->is_naked && inst->op != IR_ASM)
                 continue;
             if (inst->op == IR_DBG_VALUE) {
@@ -10470,6 +17593,7 @@ int cop;
                     dbg_obs[num_dbg_obs].value = (inst->d == 2) ? -1 : inst->a;
                     dbg_obs[num_dbg_obs].addr_slot = (inst->d == 1) ? inst->b : -1;
                     dbg_obs[num_dbg_obs].pc = out->text.len;
+                    dbg_obs[num_dbg_obs].rsp_delta = curr_rsp_delta;
                     dbg_obs[num_dbg_obs].is_const = (inst->d == 2);
                     dbg_obs[num_dbg_obs].const_imm = (inst->d == 2) ? inst->float_imm : 0;
                     num_dbg_obs++;
@@ -10478,7 +17602,73 @@ int cop;
             }
             if (fn->is_naked && inst->op != IR_ASM)
                 continue;
-            if (skip_body[j] || fused_skip[j]) continue;
+            if (skip_body[j] || fused_skip[j]) {
+                if (rax_holder >= 0) {
+                    const IRInst *sk = inst;
+                    int uses = 0;
+                    if (sk->op != IR_ADDR && sk->a == rax_holder) uses = 1;
+                    else if (sk->op != IR_CBR && sk->op != IR_CALL && sk->op != IR_ASM
+                             && sk->b == rax_holder)
+                        uses = 1;
+                    else if ((sk->op == IR_RETURN || sk->op == IR_SELECT)
+                             && sk->c == rax_holder)
+                        uses = 1;
+                    else if (sk->op == IR_CALL && sk->call_args) {
+                        for (int ak = 0; ak < sk->call_nargs; ak++)
+                            if (sk->call_args[ak] == rax_holder) {
+                                uses = 1; break;
+                            }
+                    }
+                    if (uses) {
+                        int h = gp_home_raw(ra, rax_holder);
+                        if (h >= 0 && h != REG_RAX)
+                            emit_mov_rr(&out->text, h, REG_RAX);
+                        else if (h < 0)
+                            spill_if_needed(&out->text, rax_holder, REG_RAX, ra);
+                        rax_holder = -1;
+                    }
+                }
+                if (inst->op == IR_EQ || inst->op == IR_NE || inst->op == IR_LT
+                    || inst->op == IR_LE || inst->op == IR_GT || inst->op == IR_GE) {
+                    size_t sel_j = (size_t)-1;
+                    for (size_t uj = j + 1; uj < fn->insts.len; uj++) {
+                        if (fused_cmp_at[uj] == (int)j
+                            && fn->insts.data[uj].op == IR_SELECT) {
+                            sel_j = uj; break;
+                        }
+                    }
+                    if (sel_j != (size_t)-1 && !inst->is_float) {
+                        unsigned written = 0;
+                        for (size_t k = j + 1; k < sel_j; k++) {
+                            if (skip_body[k] || fused_skip[k]) continue;
+                            const IRInst *mid = &fn->insts.data[k];
+                            if (mid->dst < 0 || mid->dst >= nvals_f) continue;
+                            int dh = gp_home(ra, mid->dst);
+                            if (dh >= 0 && dh < 16) written |= 1u << dh;
+                        }
+                        int64_t aimm = 0, bimm = 0;
+                        int a_const = ssa_const_imm_chain(fn, ssa_def, inst->a, &aimm)
+                                      && imm_fits_i32(aimm);
+                        int b_const = ssa_const_imm_chain(fn, ssa_def, inst->b, &bimm)
+                                      && imm_fits_i32(bimm);
+                        if (!a_const) {
+                            int lh = gp_home(ra, inst->a);
+                            int s1 = (lh >= 0 && lh != REG_RSP) ? lh : REG_RDX;
+                            ensure_reg(&out->text, inst->a, s1, ra);
+                            if (s1 >= 0 && s1 < 16 && (written & (1u << s1)))
+                                emit_movq_xmm_gp(&out->text, 14, s1);
+                        }
+                        if (!b_const) {
+                            int rh = gp_home(ra, inst->b);
+                            int s2r = (rh >= 0 && rh != REG_RSP) ? rh : REG_RCX;
+                            ensure_reg(&out->text, inst->b, s2r, ra);
+                            if (s2r >= 0 && s2r < 16 && (written & (1u << s2r)))
+                                emit_movq_xmm_gp(&out->text, 15, s2r);
+                        }
+                    }
+                }
+                continue;
+            }
             {
                 int fold_off = 0;
                 IRValue dummy_b = -1, dummy_idx = -1;
@@ -10575,32 +17765,97 @@ int cop;
                 dr = (ra && inst->dst >= 0 && inst->dst < ra->num_values)
                      ? ra->reg[inst->dst] : -1;
             }
-            int leave_in_rax = (inst->dst >= 0 && inst->dst < nvals_f
-                                && ret_only[inst->dst]
-                                && (inst->op == IR_ADD || inst->op == IR_SUB
-                                    || inst->op == IR_BAND || inst->op == IR_BOR
-                                    || inst->op == IR_BXOR || inst->op == IR_MUL
-                                    || inst->op == IR_NEG || inst->op == IR_BNOT
-                                    || inst->op == IR_SHL || inst->op == IR_SHR
-                                    || inst->op == IR_ROL
-                                    || inst->op == IR_EQ || inst->op == IR_NE
-                                    || inst->op == IR_LT || inst->op == IR_LE
-                                    || inst->op == IR_GT || inst->op == IR_GE));
+            int leave_in_rax = 0;
+            if (inst->dst >= 0 && inst->dst < nvals_f && ret_only[inst->dst]
+                && (inst->op == IR_ADD || inst->op == IR_SUB
+                    || inst->op == IR_BAND || inst->op == IR_BOR
+                    || inst->op == IR_BXOR || inst->op == IR_MUL
+                    || inst->op == IR_NEG || inst->op == IR_BNOT
+                    || inst->op == IR_SHL || inst->op == IR_SHR
+                    || inst->op == IR_ROL
+                    || inst->op == IR_EQ || inst->op == IR_NE
+                    || inst->op == IR_LT || inst->op == IR_LE
+                    || inst->op == IR_GT || inst->op == IR_GE)) {
+                if (ssa_def[inst->dst] == (int)j)
+                    leave_in_rax = 1;
+                else if (rax_holder < 0
+                         && (inst->op == IR_ADD || inst->op == IR_SUB))
+                    leave_in_rax = 1;
+            }
+            if (!leave_in_rax && inst->dst >= 0 && inst->dst < nvals_f
+                && cas_exp_rax[inst->dst]
+                && ssa_def[inst->dst] == (int)j
+                && (inst->op == IR_LOAD_PTR || inst->op == IR_LOAD))
+                leave_in_rax = 1;
+            int cas_keeps_exp = 0;
+            if (inst->op == IR_CALL && is_lock_rmw_atomic_call(inst)
+                && inst->call_name && inst->call_nargs >= 2 && inst->call_args
+                && rax_holder >= 0
+                && inst->call_args[1] == rax_holder) {
+                const char *cn = inst->call_name;
+                if (runtime.strcmp(cn, "__fakecc_cas") == 0
+                    || runtime.strcmp(cn, "__fakecc_cas_bool") == 0
+                    || runtime.strcmp(cn, "__fakecc_cas_old") == 0)
+                    cas_keeps_exp = 1;
+            }
+            g_rax_holder = rax_holder;
             if (leave_in_rax)
                 dr = REG_RAX;
-            else if (inst->op != IR_RETURN && inst->op != IR_CBR)
-                rax_holder = -1;
+            else if (inst->op != IR_RETURN && inst->op != IR_CBR
+                     && inst->op != IR_ADD && inst->op != IR_SUB
+                     && !((inst->op == IR_BAND || inst->op == IR_BOR
+                           || inst->op == IR_BXOR)
+                          && (rax_holder == inst->a || rax_holder == inst->b))
+                     && !cas_keeps_exp) {
+                if (rax_holder >= 0) {
+                    int h = gp_home_raw(ra, rax_holder);
+                    if (h >= 0 && h != REG_RAX)
+                        emit_mov_rr(&out->text, h, REG_RAX);
+                    else if (h < 0)
+                        spill_if_needed(&out->text, rax_holder, REG_RAX, ra);
+                    rax_holder = -1;
+                }
+            }
             switch (inst->op) {
             case IR_CONST: {
                 if (value_is_ld(fn, inst->dst)) {
                 } else if (inst->is_float) {
+                    if (inst->float_imm == 0 && inst->dst >= 0 && (inst->width == 4 || inst->width == 8)) {
+                        int uses = 0, store_uses = 0;
+                        for (size_t ui = 0; ui < fn->insts.len; ui++) {
+                            const IRInst *u = &fn->insts.data[ui];
+                            if (u->op == IR_DBG_VALUE) continue;
+                            int hit = 0;
+                            if (u->a == inst->dst) hit = 1;
+                            if (u->b == inst->dst && u->op != IR_CBR) hit = 1;
+                            if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == inst->dst) hit = 1;
+                            if (u->op == IR_CALL || u->op == IR_ASM) {
+                                for (int k = 0; k < u->call_nargs; k++)
+                                    if (u->call_args[k] == inst->dst) hit = 1;
+                            }
+                            if (!hit) continue;
+                            uses++;
+                            if ((u->op == IR_STORE_PTR || u->op == IR_STORE) && u->b == inst->dst)
+                                store_uses++;
+                        }
+                        if (uses > 0 && uses == store_uses)
+                            break;
+                    }
                     if (dr >= 0) {
-                        emit_float_const(&out->text, dr, inst->float_imm);
+                        emit_float_const(&out->text, out, dr, inst->float_imm, inst->width == 4);
                     } else {
-                        emit_float_const(&out->text, 14, inst->float_imm);
+                        emit_float_const(&out->text, out, 14, inst->float_imm, inst->width == 4);
                         spill_if_needed_xmm(&out->text, inst->dst, 14,
                                             ra_xmm, gp_spill_area);
                     }
+                } else if (inst->dst >= 0 && inst->dst < nvals_f
+                           && ret_only[inst->dst]) {
+                    break;
+                } else if (ra && inst->dst >= 0 && inst->dst < ra->num_values
+                           && ra->remat && ra->remat[inst->dst]
+                           && (dr < 0 || dr == REG_RSP)
+                           && ra->spill_slot[inst->dst] < 0) {
+                    break;
                 } else if (dr >= 0) {
                     if (inst->width > 0 && inst->width <= 4)
                         emit_mov_imm32(&out->text, dr, (int32_t)inst->imm);
@@ -10622,6 +17877,107 @@ int cop;
                          ovf_keep_flags[j], ovf_wrap_off[j], ovf_wrap_w[j]);
                 break;
             case IR_ADD: {
+                if (g_codegen_o1_mode && !inst->is_float
+                    && (inst->width == 8 || inst->width == 0)) {
+                    int64_t gimm = 0;
+                    IRValue gop = -1;
+                    if (ssa_const_imm(fn, ssa_def, inst->b, &gimm)
+                        && imm_fits_i32(gimm)
+                        && peel_gaddr_name(fn, ssa_def, inst->a))
+                        gop = inst->a;
+                    else if (ssa_const_imm(fn, ssa_def, inst->a, &gimm)
+                             && imm_fits_i32(gimm)
+                             && peel_gaddr_name(fn, ssa_def, inst->b))
+                        gop = inst->b;
+                    if (gop >= 0) {
+                        const char *gn = peel_gaddr_name(fn, ssa_def, gop);
+                        if (gn && gaddr_is_local_abs(ir, gn)) {
+                            int gsym = emit_module_find_symbol(out, gn);
+                            if (gsym >= 0
+                                && out->syms[gsym].shndx != 0) {
+                                int dst_gp = dr >= 0 ? dr : REG_RAX;
+                                size_t patch = emit_lea_rip(&out->text, dst_gp);
+                                emit_module_add_reloc(out, patch, 2,
+                                                      gsym,
+                                                      (int32_t)gimm - 4);
+                                if (dr < 0)
+                                    spill_if_needed(&out->text, inst->dst,
+                                                    REG_RAX, ra);
+                                else if (dr != dst_gp)
+                                    emit_mov_rr(&out->text, dr, dst_gp);
+                                spill_if_needed(&out->text, inst->dst,
+                                                dr >= 0 ? dr : dst_gp, ra);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (g_codegen_o1_mode && j < ninst_f && acc_lea_bxor_at[j] >= 0
+                    && !fused_skip[acc_lea_bxor_at[j]]) {
+                    size_t bxi = (size_t)acc_lea_bxor_at[j];
+                    const IRInst *bx = &fn->insts.data[bxi];
+                    IRValue xor_oth = (bx->a == inst->dst) ? bx->b : bx->a;
+                    int lea_i = (xor_oth >= 0 && xor_oth < nvals_f)
+                                ? ssa_def[xor_oth] : -1;
+                    const IRInst *lea_in = (lea_i >= 0)
+                                          ? &fn->insts.data[lea_i] : ((void*)0);
+                    int width = inst->width > 0 ? inst->width : 8;
+                    int bx_dr = gp_home(ra, bx->dst);
+                    int acc_r = bx_dr >= 0 ? bx_dr
+                                          : (dr >= 0 ? dr : REG_RAX);
+                    IRValue keep = inst->a, addv = inst->b;
+                    int kh = gp_home(ra, keep), ah = gp_home(ra, addv);
+                    IRValue idx_v = -1;
+int idx_r;
+int scratch;
+int add_r;
+                    if (lea_in) {
+                        if (lea_in->op == IR_ADD)
+                            idx_v = lea_in->a;
+                        else
+                            idx_v = lea_in->a;
+                    }
+                    if (ah == acc_r && kh != acc_r) {
+                        IRValue tv = keep; keep = addv; addv = tv;
+                        int th = kh; kh = ah; ah = th;
+                    }
+                    if (kh != acc_r) {
+                        if (remat_sole_frame_load(&out->text, fn, ssa_def,
+                                                  alloca_off, keep, acc_r));
+                        else
+                            ensure_reg(&out->text, keep, acc_r, ra);
+                    }
+                    add_r = ah;
+                    if (add_r < 0 || add_r == acc_r) {
+                        add_r = pick_gp_scratch(ra, acc_r,
+                                                idx_v >= 0 ? gp_home(ra, idx_v)
+                                                           : -1,
+                                                bx_dr);
+                        ensure_reg(&out->text, addv, add_r, ra);
+                    }
+                    emit_arith_rr_w(&out->text, 0x01, acc_r, add_r, width);
+                    idx_r = idx_v >= 0 ? gp_home(ra, idx_v) : -1;
+                    if (idx_r < 0) {
+                        idx_r = pick_gp_scratch(ra, acc_r, add_r, bx_dr);
+                        if (idx_v >= 0)
+                            ensure_reg(&out->text, idx_v, idx_r, ra);
+                    }
+                    scratch = pick_gp_scratch(ra, acc_r, idx_r, add_r);
+                    if (scratch == acc_r || scratch == idx_r)
+                        scratch = pick_gp_scratch(ra, acc_r, idx_r, -1);
+                    if (emit_lea_sib(&out->text, scratch, idx_r, idx_r, 0, 0,
+                                     width)) {
+                        emit_arith_rr_w(&out->text, 0x31, acc_r, scratch,
+                                        width);
+                        if (bx_dr >= 0 && bx_dr != acc_r)
+                            emit_mov_rr(&out->text, bx_dr, acc_r);
+                        spill_if_needed(&out->text, bx->dst,
+                                        bx_dr >= 0 ? bx_dr : acc_r, ra);
+                        if (lea_i >= 0) fused_skip[lea_i] = 1;
+                        fused_skip[bxi] = 1;
+                        break;
+                    }
+                }
                 if (j < ninst_f && arith_lea_sc[j] >= 0) {
                     int width = inst->width > 0 ? inst->width : 8;
                     int dst_gp = dr >= 0 ? dr : REG_RAX;
@@ -10631,6 +17987,37 @@ int cop;
                     int idxr = gp_home(ra, iv);
                     int sc = arith_lea_sc[j];
                     int32_t disp = arith_lea_disp[j];
+                    size_t lea_bxor_at = (size_t)-1;
+                    IRValue lea_bxor_dst = -1;
+                    IRValue lea_bxor_other = -1;
+                    int lea_bxor_dr = -1;
+                    if (iv >= 0 && iv < nvals_f && div_lea_rax[iv])
+                        idxr = REG_RAX;
+                    if (g_codegen_o1_mode && disp == 0
+                        && inst->dst >= 0 && inst->dst < nvals_f
+                        && raw_uses[inst->dst] == 1) {
+                        for (size_t ui = j + 1; ui < fn->insts.len
+                             && ui < j + 8; ui++) {
+                            if (skip_body[ui] || fused_skip[ui]) continue;
+                            const IRInst *u = &fn->insts.data[ui];
+                            if (u->op == IR_BXOR && !u->is_float
+                                && (u->a == inst->dst || u->b == inst->dst)) {
+                                lea_bxor_at = ui;
+                                lea_bxor_dst = u->dst;
+                                lea_bxor_other = (u->a == inst->dst) ? u->b
+                                                                     : u->a;
+                                lea_bxor_dr = gp_home(ra, u->dst);
+                                if (lea_bxor_dr >= 0 && lea_bxor_dr != br
+                                    && lea_bxor_dr != idxr)
+                                    dst_gp = lea_bxor_dr;
+                                else if (dr >= 0 && dr == br)
+                                    dst_gp = pick_gp_scratch(ra, br, idxr,
+                                                             lea_bxor_dr);
+                                break;
+                            }
+                            break;
+                        }
+                    }
                     if (br < 0) {
                         br = pick_gp_scratch(ra, dst_gp, idxr, -1);
                         ensure_reg(&out->text, bv, br, ra);
@@ -10640,7 +18027,27 @@ int cop;
                         ensure_reg(&out->text, iv, idxr, ra);
                     }
                     if (emit_lea_sib(&out->text, dst_gp, br, idxr, sc, disp, width)) {
-                        spill_if_needed(&out->text, inst->dst, dst_gp, ra);
+                        if (lea_bxor_at != (size_t)-1) {
+                            int oth = gp_home(ra, lea_bxor_other);
+                            if (oth < 0) {
+                                oth = pick_gp_scratch(ra, dst_gp, br, idxr);
+                                ensure_reg(&out->text, lea_bxor_other, oth, ra);
+                            }
+                            emit_arith_rr_w(&out->text, 0x31, dst_gp, oth,
+                                            width);
+                            fused_skip[lea_bxor_at] = 1;
+                            if (lea_bxor_dr >= 0 && lea_bxor_dr != dst_gp)
+                                emit_mov_rr(&out->text, lea_bxor_dr, dst_gp);
+                            spill_if_needed(&out->text, lea_bxor_dst,
+                                            lea_bxor_dr >= 0 ? lea_bxor_dr
+                                                             : dst_gp,
+                                            ra);
+                            break;
+                        }
+                        if (dr >= 0 && dr != dst_gp)
+                            emit_mov_rr(&out->text, dr, dst_gp);
+                        spill_if_needed(&out->text, inst->dst,
+                                        dr >= 0 ? dr : dst_gp, ra);
                         break;
                     }
                 }
@@ -10666,6 +18073,58 @@ int cop;
             case IR_BAND:
             case IR_BOR:
             case IR_BXOR:
+                if ((inst->op == IR_ADD || inst->op == IR_SUB)
+                    && rax_holder >= 0
+                    && (rax_holder == inst->a || rax_holder == inst->b)
+                    && !(j < ninst_f && carry_hi_at[j] >= 0)) {
+                    int width = inst->width > 0 ? inst->width : 8;
+                    IRValue vh = rax_holder;
+                    IRValue other = (vh == inst->a) ? inst->b : inst->a;
+                    if (vh >= 0 && vh < nvals_f && ssa_def[vh] >= 0
+                        && (size_t)ssa_def[vh] < fn->insts.len) {
+                        int cw = fn->insts.data[ssa_def[vh]].width;
+                        if (cw > 0 && cw <= 4 && width > 4)
+                            width = 4;
+                    }
+                    int oh = gp_home(ra, other);
+                    int64_t other_imm = 0;
+                    int other_is_const = ssa_const_imm(fn, ssa_def, other,
+                                                       &other_imm);
+                    int other_skipped = 0;
+                    if (other >= 0 && other < nvals_f && ssa_def[other] >= 0) {
+                        int od = ssa_def[other];
+                        if (od < (int)j && (skip_body[od] || fused_skip[od]))
+                            other_skipped = 1;
+                    }
+                    int in_place = (inst->op == IR_ADD && dr >= 0 && oh == dr
+                                    && !other_is_const && !other_skipped);
+                    int keep_ret = (inst->op == IR_ADD && dr >= 0
+                                    && dr == REG_RAX && oh >= 0
+                                    && oh != REG_RAX && !other_is_const
+                                    && !other_skipped);
+                    if (in_place) {
+                        emit_arith_rr_w(&out->text, 0x01, dr, REG_RAX, width);
+                        finish_gp_dst(&out->text, dr, dr, inst->dst, ra, width,
+                                      inst->is_unsigned);
+                        rax_holder = -1;
+                        break;
+                    }
+                    if (keep_ret) {
+                        emit_arith_rr_w(&out->text, 0x01, REG_RAX, oh, width);
+                        finish_gp_dst(&out->text, REG_RAX, dr, inst->dst, ra,
+                                      width, inst->is_unsigned);
+                        rax_holder = -1;
+                        break;
+                    }
+                    if (!(vh >= 0 && vh < nvals_f && cas_exp_rax[vh])) {
+                        int h = gp_home_raw(ra, vh);
+                        if (h >= 0 && h != REG_RAX)
+                            emit_mov_rr(&out->text, h, REG_RAX);
+                        else if (h < 0)
+                            spill_if_needed(&out->text, vh, REG_RAX, ra);
+                        rax_holder = -1;
+                    }
+                }
                 if (j < ninst_f && alu_mem_side[j] != 0) {
                     int width = inst->width > 0 ? inst->width : 8;
                     int moff = alu_mem_off[j];
@@ -10687,13 +18146,31 @@ int cop;
                 } else if (j < ninst_f && alu_ld_at[j] >= 0) {
                     size_t ldi = (size_t)alu_ld_at[j];
                     const IRInst *ld = &fn->insts.data[ldi];
-                    int width = inst->width > 0 ? inst->width : 8;
+                    int width = ld->width > 0 ? ld->width
+                                              : (inst->width > 0 ? inst->width : 8);
                     uint8_t rr_op = 0x01;
                     if (inst->op == IR_SUB) rr_op = 0x29;
                     else if (inst->op == IR_BAND) rr_op = 0x21;
                     else if (inst->op == IR_BOR) rr_op = 0x09;
                     else if (inst->op == IR_BXOR) rr_op = 0x31;
-                    IRValue other = (inst->a == ld->dst) ? inst->b : inst->a;
+                    IRValue other = -1;
+                    if (inst->a == ld->dst) other = inst->b;
+                    else if (inst->b == ld->dst) other = inst->a;
+                    else {
+                        for (int side = 0; side < 2; side++) {
+                            IRValue cand = side ? inst->b : inst->a;
+                            if (cand < 0 || cand >= fn->next_value_id
+                                || ssa_def[cand] < 0)
+                                continue;
+                            const IRInst *br = &fn->insts.data[ssa_def[cand]];
+                            if ((br->op == IR_COPY || br->op == IR_TRUNC)
+                                && br->a == ld->dst) {
+                                other = side ? inst->a : inst->b;
+                                break;
+                            }
+                        }
+                        if (other < 0) other = inst->a;
+                    }
                     int ptr_off = 0;
                     int lfolded = fold_ptr_off(fn, ssa_def, alloca_off, ld->a, &ptr_off, 0);
                     IRValue af_base = -1, af_idx = -1;
@@ -10780,23 +18257,64 @@ int cop;
                                           inst->is_unsigned);
                         }
                     } else {
-                        int ptr_r = ensure_ptr(&out->text, ld->a, ra, 1);
-                        int acc = pick_alu_acc(dr, ptr_r);
-                        if (acc == ptr_r) acc = (ptr_r == REG_RAX) ? REG_RDX : REG_RAX;
-                        ensure_reg(&out->text, other, acc, ra);
-                        emit_arith_rm_via_ptr(&out->text, rr_op, acc, ptr_r, width);
-                        finish_gp_dst(&out->text, acc, dr, inst->dst, ra, width,
-                                      inst->is_unsigned);
+                        const char *rip_gn = peel_gaddr_name_unique(
+                            fn, ssa_def, ld->a);
+                        int rip_sym = -1;
+                        if (rip_gn && gaddr_is_local_abs(ir, rip_gn)) {
+                            rip_sym = emit_module_find_symbol(out, rip_gn);
+                            if (rip_sym < 0
+                                || out->syms[rip_sym].shndx == 0)
+                                rip_sym = -1;
+                        }
+                        if (rip_sym >= 0) {
+                            int acc = pick_alu_acc(dr, -1);
+                            ensure_reg(&out->text, other, acc, ra);
+                            size_t patch = emit_arith_rm_rip(
+                                &out->text, rr_op, acc, width);
+                            emit_module_add_reloc(out, patch, 2,
+                                                  rip_sym, -4);
+                            finish_gp_dst(&out->text, acc, dr, inst->dst, ra,
+                                          width, inst->is_unsigned);
+                        } else {
+                            int ptr_r = ensure_ptr(&out->text, ld->a, ra, 1);
+                            int acc = pick_alu_acc(dr, ptr_r);
+                            if (acc == ptr_r)
+                                acc = (ptr_r == REG_RAX) ? REG_RDX : REG_RAX;
+                            ensure_reg(&out->text, other, acc, ra);
+                            emit_arith_rm_via_ptr(&out->text, rr_op, acc, ptr_r,
+                                                  width);
+                            finish_gp_dst(&out->text, acc, dr, inst->dst, ra,
+                                          width, inst->is_unsigned);
+                        }
                     }
-                } else
+                } else {
+                int nf = ((inst->op == IR_ADD || inst->op == IR_SUB)
+                          && carry_hi_at[j] >= 0)
+                         || (j < ninst_f && alu_need_flags[j]);
                 isel_arith(&out->text, inst, fn, ssa_def, ra, alloca_off, dr, 0,
-                           (inst->op == IR_ADD || inst->op == IR_SUB)
-                           && carry_hi_at[j] >= 0);
+                           nf);
+                if (nf && !inst->is_float && inst->dst >= 0) {
+                    int ofz = (inst->op == IR_BAND || inst->op == IR_BOR
+                               || inst->op == IR_BXOR);
+                    cc_set_alu(&cc_st, inst->dst,
+                               inst->width > 0 ? inst->width : 8, ofz);
+                } else if (!inst->is_float
+                           && (inst->op == IR_ADD || inst->op == IR_SUB
+                               || inst->op == IR_BAND || inst->op == IR_BOR
+                               || inst->op == IR_BXOR)) {
+                    cc_kill(&cc_st);
+                }
+                }
                 if ((inst->op == IR_ADD || inst->op == IR_SUB)
                     && carry_hi_at[j] >= 0) {
                     const IRInst *hi = &fn->insts.data[carry_hi_at[j]];
                     int hdr = gp_home(ra, hi->dst);
-                    if (carry_zero_hi[j]) {
+                    if (carry_zero_hi[j] == 2) {
+                        int acc = pick_alu_acc(hdr, -1);
+                        emit_setcc_r(&out->text, 0x92, acc);
+                        emit_movzx_rr(&out->text, acc, acc, 1);
+                        finish_gp_dst(&out->text, acc, hdr, hi->dst, ra, 8, 1);
+                    } else if (carry_zero_hi[j]) {
                         const IRInst *zx = &fn->insts.data[(size_t)carry_hi_at[j] - 1];
                         IRValue hsrc = (hi->a == zx->dst) ? hi->b : hi->a;
                         int acc = pick_alu_acc(hdr, -1);
@@ -10913,26 +18431,40 @@ int cop;
                         uint32_t umag = 0;
                         int us = 0, uadd = 0;
                         if (compute_udiv32_magic((uint32_t)div_imm, &umag, &us, &uadd)) {
-                            ensure_reg(&out->text, inst->a, REG_RCX, ra);
-                            emit_byte(&out->text, 0x89);
-                            emit_modrm(&out->text, 3, REG_RCX, REG_RAX);
-                            emit_mov_imm32(&out->text, REG_RDX, (int32_t)umag);
-                            emit_imul_rr_w(&out->text, REG_RAX, REG_RDX, 8);
-                            if (!uadd) {
-                                emit_shift_imm_w(&out->text, 5, REG_RAX, 32 + us, 8);
-                            } else {
-                                emit_shift_imm_w(&out->text, 5, REG_RAX, 32, 8);
-                                emit_mov_rr(&out->text, REG_RDX, REG_RCX);
-                                emit_arith_rr_w(&out->text, 0x29, REG_RDX, REG_RAX, 4);
-                                emit_shift_imm_w(&out->text, 5, REG_RDX, 1, 4);
-                                emit_arith_rr_w(&out->text, 0x01, REG_RAX, REG_RDX, 4);
+                            int src = gp_home(ra, inst->a);
+                            if (src < 0 || src == REG_RAX || src == REG_RDX) {
+                                ensure_reg(&out->text, inst->a, REG_RCX, ra);
+                                src = REG_RCX;
+                            }
+                            if (uadd) {
+                                emit_movl_rr(&out->text, REG_RDX, src);
+                                emit_imul_imm_w(&out->text, REG_RDX,
+                                                (int32_t)umag, 8);
+                                emit_shift_imm_w(&out->text, 5, REG_RDX, 32, 8);
+                                emit_movl_rr(&out->text, REG_RAX, src);
+                                emit_arith_rr_w(&out->text, 0x29, REG_RAX,
+                                                REG_RDX, 4);
+                                emit_shift_imm_w(&out->text, 5, REG_RAX, 1, 4);
+                                emit_arith_rr_w(&out->text, 0x01, REG_RAX,
+                                                REG_RDX, 4);
                                 if (us > 1)
-                                    emit_shift_imm_w(&out->text, 5, REG_RAX, us - 1, 4);
+                                    emit_shift_imm_w(&out->text, 5, REG_RAX,
+                                                     us - 1, 4);
+                            } else {
+                                emit_movl_rr(&out->text, REG_RAX, src);
+                                emit_mov_imm32(&out->text, REG_RDX,
+                                               (int32_t)umag);
+                                emit_imul_rr_w(&out->text, REG_RAX, REG_RDX, 8);
+                                emit_shift_imm_w(&out->text, 5, REG_RAX,
+                                                 32 + us, 8);
                             }
                             if (divmod_at[j] >= 0 || inst->op == IR_MOD) {
                                 emit_mov_rr(&out->text, REG_RDX, REG_RAX);
-                                emit_imul_imm_w(&out->text, REG_RDX, (int32_t)div_imm, 4);
-                                emit_arith_rr_w(&out->text, 0x29, REG_RCX, REG_RDX, 4);
+                                emit_imul_imm_w(&out->text, REG_RDX,
+                                                (int32_t)div_imm, 4);
+                                emit_mov_rr(&out->text, REG_RCX, src);
+                                emit_arith_rr_w(&out->text, 0x29, REG_RCX,
+                                                REG_RDX, 4);
                                 emit_mov_rr(&out->text, REG_RDX, REG_RCX);
                             }
                             used_magic = 1;
@@ -10975,10 +18507,15 @@ int cop;
                                     r_dr >= 0 ? r_dr : REG_RDX, ra);
                 } else if (inst->op == IR_DIV) {
                     mask_after_alu(&out->text, REG_RAX, width, inst->is_unsigned);
-                    if (dr >= 0 && dr != REG_RAX)
-                        emit_mov_rr(&out->text, dr, REG_RAX);
-                    spill_if_needed(&out->text, inst->dst,
-                                    dr >= 0 ? dr : REG_RAX, ra);
+                    if (inst->dst >= 0 && inst->dst < nvals_f
+                        && div_lea_rax[inst->dst]) {
+                        ;
+                    } else {
+                        if (dr >= 0 && dr != REG_RAX)
+                            emit_mov_rr(&out->text, dr, REG_RAX);
+                        spill_if_needed(&out->text, inst->dst,
+                                        dr >= 0 ? dr : REG_RAX, ra);
+                    }
                 } else {
                     mask_after_alu(&out->text, REG_RDX, width, inst->is_unsigned);
                     if (dr >= 0 && dr != REG_RDX)
@@ -10990,11 +18527,28 @@ int cop;
             }
             case IR_NEG: {
                 int width = inst->width > 0 ? inst->width : 8;
-                int acc = pick_alu_acc(dr, -1);
+                int sh = gp_home(ra, inst->a);
+                int acc = pick_alu_acc(dr, sh);
                 ensure_reg(&out->text, inst->a, acc, ra);
                 emit_unary_f7_w(&out->text, 3, acc, width);
                 finish_gp_dst(&out->text, acc, dr, inst->dst, ra, width,
                               inst->is_unsigned);
+                if (j < ninst_f && carry_hi_at[j] >= 0) {
+                    const IRInst *mid = &fn->insts.data[(size_t)carry_hi_at[j] - 1];
+                    const IRInst *hi = &fn->insts.data[carry_hi_at[j]];
+                    int hdr = gp_home(ra, hi->dst);
+                    int msh = gp_home(ra, mid->a);
+                    int hacc = pick_alu_acc(hdr, msh);
+                    ensure_reg(&out->text, mid->a, hacc, ra);
+                    emit_arith_imm_w(&out->text, 2, hacc, 0, 8);
+                    emit_unary_f7_w(&out->text, 3, hacc, 8);
+                    finish_gp_dst(&out->text, hacc, hdr, hi->dst, ra, 8, 1);
+                    cc_kill(&cc_st);
+                } else if (j < ninst_f && alu_need_flags[j] && inst->dst >= 0) {
+                    cc_set_alu(&cc_st, inst->dst, width, 0);
+                } else {
+                    cc_kill(&cc_st);
+                }
                 break;
             }
             case IR_BNOT: {
@@ -11123,6 +18677,19 @@ int cop;
             case IR_ALLOCA:
                 break;
             case IR_COPY: {
+                if (cc_st.zf_sf && inst->dst >= 0 && inst->a >= 0) {
+                    if (inst->a == cc_st.val
+                        || (cc_st.alias >= 0 && inst->a == cc_st.alias)) {
+                        if (inst->dst != cc_st.val)
+                            cc_st.alias = inst->dst;
+                    } else if (inst->dst == cc_st.val) {
+                        cc_st.val = cc_st.alias;
+                        cc_st.alias = -1;
+                        if (cc_st.val < 0) cc_kill(&cc_st);
+                    } else if (cc_st.alias >= 0 && inst->dst == cc_st.alias) {
+                        cc_st.alias = -1;
+                    }
+                }
                 if (value_is_ld(fn, inst->dst) || (inst->a >= 0 && value_is_ld(fn, inst->a))) {
                     int src = inst->a;
                     int idx = x87_find(&x87, src);
@@ -11201,6 +18768,36 @@ int cop;
                     if (dr_xmm >= 0 && ar_xmm >= 0 && dr_xmm == ar_xmm) {
                         break;
                     }
+                    if (dr_xmm < 0 && ar_xmm < 0 && ra_xmm
+                        && inst->dst >= 0 && inst->dst < ra_xmm->num_values
+                        && inst->a >= 0 && inst->a < ra_xmm->num_values
+                        && ra_xmm->spill_slot[inst->dst] >= 0
+                        && ra_xmm->spill_slot[inst->dst] == ra_xmm->spill_slot[inst->a]
+                        && !(ra_xmm->remat && (ra_xmm->remat[inst->dst] || ra_xmm->remat[inst->a]))
+                        && value_vec_bytes(fn, inst->dst) == value_vec_bytes(fn, inst->a)) {
+                        break;
+                    }
+                    if (dr_xmm >= 0 && dr_xmm < 16 && ar_xmm >= 0 && ar_xmm < 16) {
+                        emit_xmm_copy(&out->text, dr_xmm, ar_xmm,
+                                      value_vec_bytes(fn, inst->dst));
+                        break;
+                    }
+                    if (dr_xmm >= 0 && dr_xmm < 16 && ar_xmm < 0
+                        && ra_xmm && inst->a >= 0 && inst->a < ra_xmm->num_values
+                        && ra_xmm->spill_slot[inst->a] >= 0) {
+                        emit_xmm_load_spill(&out->text, dr_xmm,
+                            spill_offset_xmm(ra_xmm->spill_slot[inst->a], gp_spill_area),
+                            value_vec_bytes(fn, inst->a));
+                        break;
+                    }
+                    if (ar_xmm >= 0 && ar_xmm < 16 && dr_xmm < 0
+                        && ra_xmm && inst->dst >= 0 && inst->dst < ra_xmm->num_values
+                        && ra_xmm->spill_slot[inst->dst] >= 0) {
+                        emit_xmm_store_spill(&out->text, ar_xmm,
+                            spill_offset_xmm(ra_xmm->spill_slot[inst->dst], gp_spill_area),
+                            value_vec_bytes(fn, inst->dst));
+                        break;
+                    }
                     ensure_reg_xmm(&out->text, inst->a, 14, ra_xmm, gp_spill_area);
                     if (dr_xmm >= 0 && dr_xmm != 14) {
                         emit_xmm_copy(&out->text, dr_xmm, 14,
@@ -11215,6 +18812,40 @@ int cop;
                     ra->reg[inst->dst] >= 0) {
                     break;
                 }
+                if (ra && inst->a >= 0 && inst->a < ra->num_values &&
+                    inst->dst >= 0 && inst->dst < ra->num_values &&
+                    ra->reg[inst->dst] < 0 && ra->reg[inst->a] < 0 &&
+                    ra->spill_slot[inst->dst] >= 0 &&
+                    ra->spill_slot[inst->dst] == ra->spill_slot[inst->a] &&
+                    !(ra->remat && (ra->remat[inst->dst] || ra->remat[inst->a])) &&
+                    !gaddr_lea_at_copy[j]) {
+                    break;
+                }
+                if (gaddr_lea_at_copy[j] && inst->a >= 0
+                    && ssa_def[inst->a] >= 0) {
+                    const IRInst *ga = &fn->insts.data[ssa_def[inst->a]];
+                    if (ga->op == IR_GADDR && ga->call_name) {
+                        int target = dr >= 0 ? dr : REG_RAX;
+                        int gsym = emit_module_find_symbol(out, ga->call_name);
+                        int defined_here = (gsym >= 0
+                                            && out->syms[gsym].shndx != 0);
+                        if (defined_here) {
+                            size_t patch = emit_lea_rip(&out->text, target);
+                            emit_module_add_reloc(out, patch, 2,
+                                                  gsym, -4);
+                        } else {
+                            if (gsym < 0)
+                                gsym = emit_module_add_undefined(out,
+                                                                 ga->call_name);
+                            size_t patch = emit_load_rip(&out->text, target);
+                            emit_module_add_reloc(out, patch, 9,
+                                                  gsym, -4);
+                        }
+                        if (dr < 0)
+                            spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
+                        break;
+                    }
+                }
                 if (dr >= 0) {
                     ensure_reg(&out->text, inst->a, dr, ra);
                 } else {
@@ -11224,56 +18855,330 @@ int cop;
                 break;
             }
             case IR_SELECT: {
+                if (fused_test_at[j] >= 0 && fused_test_ld[j] >= 0) {
+                    if (fused_test_flags_only[j]) {
+                        uint8_t cc = fused_inv_at[j] ? 0x04 : 0x05 ;
+                        int w = (inst->width == 8) ? 8 : 4;
+                        int ah = gp_home(ra, inst->a);
+                        int bh = gp_home(ra, inst->b);
+                        int dest = (dr >= 0 && dr != REG_RSP) ? dr : REG_RAX;
+                        if (dr >= 0 && dr == ah && dr != bh) {
+                            int false_r = (bh >= 0 && bh != REG_RSP && bh != dest)
+                                          ? bh : REG_RCX;
+                            if (false_r == dest)
+                                false_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
+                            if (bh != false_r)
+                                ensure_reg(&out->text, inst->b, false_r, ra);
+                            emit_cmov_rr_w(&out->text, (uint8_t)(cc ^ 1), dest,
+                                           false_r, w);
+                        } else {
+                            int true_r = (ah >= 0 && ah != REG_RSP && ah != dest)
+                                         ? ah : REG_RCX;
+                            if (true_r == dest)
+                                true_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
+                            if (ah != true_r)
+                                ensure_reg(&out->text, inst->a, true_r, ra);
+                            if (bh != dest)
+                                ensure_reg(&out->text, inst->b, dest, ra);
+                            emit_cmov_rr_w(&out->text, cc, dest, true_r, w);
+                        }
+                        if (dr < 0)
+                            spill_if_needed(&out->text, inst->dst, dest, ra);
+                        break;
+                    }
+                    const IRInst *band = &fn->insts.data[fused_test_at[j]];
+                    size_t ldi = (size_t)fused_test_ld[j];
+                    const IRInst *ld = &fn->insts.data[ldi];
+                    IRValue mask_v = fused_test_mask[j];
+                    if (mask_v < 0) mask_v = band->b;
+                    int ptr_off = 0;
+                    int lfolded = fold_ptr_off(fn, ssa_def, alloca_off, ld->a,
+                                               &ptr_off, 0);
+                    IRValue af_base = -1, af_idx = -1;
+                    int af_sc = 0, af_disp = 0, af_kind = AF_NONE;
+                    if (!lfolded) {
+                        int af_sole = ld->a < 0 || raw_uses[ld->a] <= 1;
+                        int af_adj = ld->a >= 0 && ld->a < fn->next_value_id
+                                     && ssa_def[ld->a] >= 0
+                                     && cg_real_delta(fn, ssa_def[ld->a], ldi) == 0
+                                     && af_sole;
+                        if (local_abs_af(ir, fn, ssa_def, alloca_off, ld->a,
+                                         &af_base, &af_idx, &af_sc, &af_disp)) {
+                            af_kind = AF_SIB;
+                        } else {
+                            int k = classify_ptr_addr(fn, ssa_def, alloca_off, ld->a,
+                                                      &af_base, &af_idx, &af_sc, &af_disp);
+                            if (k == AF_RBP_IDX
+                                || (k != AF_NONE
+                                    && (af_adj || af_disp_only_ok(fn, ssa_def, ld->a,
+                                                                  af_base, af_idx))))
+                                af_kind = k;
+                        }
+                        if (af_kind != AF_NONE && af_idx >= 0) {
+                            IRValue inner = af_idx;
+                            int psc = 0;
+                            if (peel_sib_scale(fn, ssa_def, af_idx, &inner, &psc)) {
+                                af_idx = inner;
+                                af_sc = psc;
+                            }
+                        }
+                    }
+                    int ah0 = gp_home(ra, inst->a);
+                    int bh0 = gp_home(ra, inst->b);
+                    int dest0 = (dr >= 0 && dr != REG_RSP) ? dr : REG_RAX;
+                    int mr = REG_RDI;
+                    {
+                        int cands[4] = { REG_RDI, REG_RDX, REG_RAX, REG_RSI };
+                        for (int ci = 0; ci < 4; ci++) {
+                            int c = cands[ci];
+                            if (c == REG_RCX || c == ah0 || c == bh0 || c == dest0)
+                                continue;
+                            mr = c;
+                            break;
+                        }
+                    }
+                    if (!remat_testmem_mask(&out->text, fn, ssa_def, ra,
+                                            alloca_off, mask_v, mr)) {
+                        int mh = gp_home(ra, mask_v);
+                        if (mh >= 0 && mh != REG_RCX && mh != ah0 && mh != bh0
+                            && mh != dest0)
+                            mr = mh;
+                        ensure_reg(&out->text, mask_v, mr, ra);
+                    }
+                    if (lfolded) {
+                        emit_test_r8_disp(&out->text, REG_RBP, mr, ptr_off);
+                    } else if (af_kind == AF_RBP_IDX) {
+                        int idx_r = -1;
+                        if (af_idx >= 0) {
+                            idx_r = (mr == REG_RAX) ? REG_RDX : REG_RAX;
+                            if (idx_r == mr) idx_r = REG_RCX;
+                            if (!remat_testmem_index(&out->text, fn, ssa_def, ra,
+                                                     alloca_off, af_idx, idx_r, 0))
+                                ensure_reg(&out->text, af_idx, idx_r, ra);
+                        }
+                        if (af_idx >= 0)
+                            emit_test_r8_sib(&out->text, REG_RBP, idx_r, af_sc, mr,
+                                             af_disp);
+                        else
+                            emit_test_r8_disp(&out->text, REG_RBP, mr, af_disp);
+                    } else if (af_kind == AF_SIB) {
+                        const char *gn = peel_gaddr_name(fn, ssa_def, af_base);
+                        int gsym = (gn && gaddr_is_local_abs(ir, gn))
+                                   ? emit_module_find_symbol(out, gn) : -1;
+                        int abs_ok = gsym >= 0
+                                     && out->syms[gsym].shndx != 0;
+                        int idx_r = -1;
+                        if (af_idx >= 0) {
+                            idx_r = (mr == REG_RAX) ? REG_RDX : REG_RAX;
+                            if (idx_r == mr) idx_r = REG_RCX;
+                            if (!remat_testmem_index(&out->text, fn, ssa_def, ra,
+                                                     alloca_off, af_idx, idx_r, 0))
+                                ensure_reg(&out->text, af_idx, idx_r, ra);
+                        }
+                        if (abs_ok) {
+                            size_t patch = emit_test_r8_abs32(&out->text, mr, idx_r, af_sc);
+                            emit_module_add_reloc(out, patch, 11, gsym, af_disp);
+                        } else {
+                            int base_r = af_sib_base_reg(&out->text, af_base, idx_r, ra);
+                            if (mr == base_r || (idx_r >= 0 && mr == idx_r)) {
+                                int nm = REG_RAX;
+                                if (nm == base_r || nm == idx_r) nm = REG_RDX;
+                                if (nm == base_r || nm == idx_r) nm = REG_RCX;
+                                if (nm != mr) {
+                                    emit_mov_rr(&out->text, nm, mr);
+                                    mr = nm;
+                                }
+                            }
+                            if (af_idx >= 0)
+                                emit_test_r8_sib(&out->text, base_r, idx_r, af_sc, mr,
+                                                 af_disp);
+                            else
+                                emit_test_r8_disp(&out->text, base_r, mr, af_disp);
+                        }
+                    } else {
+                        const char *rip_gn = peel_gaddr_name_unique(fn, ssa_def, ld->a);
+                        int rip_sym = -1;
+                        if (rip_gn && gaddr_is_local_abs(ir, rip_gn)) {
+                            rip_sym = emit_module_find_symbol(out, rip_gn);
+                            if (rip_sym < 0 || out->syms[rip_sym].shndx == 0)
+                                rip_sym = -1;
+                        }
+                        if (rip_sym >= 0) {
+                            size_t patch = emit_test_r8_rip(&out->text, mr);
+                            emit_module_add_reloc(out, patch, 2, rip_sym, -4);
+                        } else {
+                            int ptr_r = ensure_ptr(&out->text, ld->a, ra, 1);
+                            if (mr == ptr_r) {
+                                int nm = (ptr_r == REG_RAX) ? REG_RDX : REG_RAX;
+                                emit_mov_rr(&out->text, nm, mr);
+                                mr = nm;
+                            }
+                            emit_test_r8_via_ptr(&out->text, ptr_r, mr);
+                        }
+                    }
+                    {
+                        uint8_t cc = fused_inv_at[j] ? 0x04 : 0x05 ;
+                        int w = (inst->width == 8) ? 8 : 4;
+                        int ah = gp_home(ra, inst->a);
+                        int bh = gp_home(ra, inst->b);
+                        int dest = (dr >= 0 && dr != REG_RSP) ? dr : REG_RAX;
+                        if (dr >= 0 && dr == ah && dr != bh) {
+                            int false_r = (bh >= 0 && bh != REG_RSP && bh != dest)
+                                          ? bh : REG_RCX;
+                            if (false_r == dest)
+                                false_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
+                            if (bh != false_r)
+                                ensure_reg(&out->text, inst->b, false_r, ra);
+                            emit_cmov_rr_w(&out->text, (uint8_t)(cc ^ 1), dest,
+                                           false_r, w);
+                        } else {
+                            int true_r = (ah >= 0 && ah != REG_RSP && ah != dest)
+                                         ? ah : REG_RCX;
+                            if (true_r == dest)
+                                true_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
+                            if (ah != true_r)
+                                ensure_reg(&out->text, inst->a, true_r, ra);
+                            if (bh != dest)
+                                ensure_reg(&out->text, inst->b, dest, ra);
+                            emit_cmov_rr_w(&out->text, cc, dest, true_r, w);
+                        }
+                        if (dr < 0)
+                            spill_if_needed(&out->text, inst->dst, dest, ra);
+                    }
+                    break;
+                }
+                if (fused_test_at[j] >= 0 && fused_test_ld[j] < 0) {
+                    const IRInst *band = &fn->insts.data[fused_test_at[j]];
+                    int bw = band->width > 0 ? band->width : 8;
+                    int64_t bimm = 0;
+                    IRValue xv = band->a;
+                    if (ssa_const_imm_chain(fn, ssa_def, band->b, &bimm))
+                        xv = band->a;
+                    else if (ssa_const_imm_chain(fn, ssa_def, band->a, &bimm))
+                        xv = band->b;
+                    int xh = gp_home(ra, xv);
+                    int xr = (xh >= 0 && xh != REG_RSP) ? xh : REG_RDX;
+                    if (xh != xr)
+                        ensure_reg(&out->text, xv, xr, ra);
+                    int ew = bw;
+                    int32_t enc = (int32_t)bimm;
+                    if (!imm_fits_i32(bimm) && imm_fits_bitwise_u32(bimm)) {
+                        ew = 4;
+                        enc = (int32_t)(uint32_t)bimm;
+                    } else if (bw == 8 && bimm >= 0 && bimm <= 0x7fffffffLL) {
+                        ew = 4;
+                    }
+                    emit_test_imm_w(&out->text, xr, enc, ew);
+                    int w = (inst->width == 8) ? 8 : 4;
+                    int ah = gp_home(ra, inst->a);
+                    int bh = gp_home(ra, inst->b);
+                    int dest = (dr >= 0 && dr != REG_RSP) ? dr : REG_RAX;
+                    if (dr >= 0 && dr == ah && dr != bh) {
+                        int false_r = (bh >= 0 && bh != REG_RSP && bh != dest)
+                                      ? bh : REG_RCX;
+                        if (false_r == dest)
+                            false_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
+                        if (bh != false_r)
+                            ensure_reg(&out->text, inst->b, false_r, ra);
+                        emit_cmov_rr_w(&out->text, 0x04 , dest,
+                                       false_r, w);
+                    } else {
+                        int true_r = (ah >= 0 && ah != REG_RSP && ah != dest)
+                                     ? ah : REG_RCX;
+                        if (true_r == dest)
+                            true_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
+                        if (ah != true_r)
+                            ensure_reg(&out->text, inst->a, true_r, ra);
+                        if (bh != dest)
+                            ensure_reg(&out->text, inst->b, dest, ra);
+                        emit_cmov_rr_w(&out->text, 0x05 , dest, true_r, w);
+                    }
+                    if (dr < 0)
+                        spill_if_needed(&out->text, inst->dst, dest, ra);
+                    break;
+                }
                 if (fused_cmp_at[j] >= 0) {
                     const IRInst *cmp = &fn->insts.data[fused_cmp_at[j]];
                     int cw = cmp->width > 0 ? cmp->width : 4;
                     int w = (inst->width == 8) ? 8 : 4;
                     uint8_t cc = (uint8_t)(ir_cmp_to_setcc(cmp->op, cmp->is_unsigned) & 0x0F);
                     {
+                        int ci = fused_cmp_at[j];
+                        unsigned written = 0;
+                        for (size_t k = (size_t)ci + 1; k < j; k++) {
+                            if (skip_body[k] || fused_skip[k]) continue;
+                            const IRInst *mid = &fn->insts.data[k];
+                            if (mid->dst < 0 || mid->dst >= nvals_f) continue;
+                            int dh = gp_home(ra, mid->dst);
+                            if (dh >= 0 && dh < 16) written |= 1u << dh;
+                        }
                         int64_t aimm = 0, bimm = 0;
                         int a_const = ssa_const_imm_chain(fn, ssa_def, cmp->a, &aimm)
                                       && imm_fits_i32(aimm);
                         int b_const = ssa_const_imm_chain(fn, ssa_def, cmp->b, &bimm)
                                       && imm_fits_i32(bimm);
-                        if (b_const && !a_const) {
-                            int lhs_h = gp_home(ra, cmp->a);
-                            int cmp_r = (lhs_h >= 0 && lhs_h != REG_RSP) ? lhs_h : REG_RDX;
-                            if (lhs_h != cmp_r)
-                                ensure_reg(&out->text, cmp->a, cmp_r, ra);
-                            emit_cmp_imm_w(&out->text, cmp_r, (int32_t)bimm, cw);
-                        } else if (a_const && !b_const) {
-                            int rhs_h = gp_home(ra, cmp->b);
-                            int rr = (rhs_h >= 0 && rhs_h != REG_RSP) ? rhs_h : REG_RCX;
-                            if (rhs_h != rr)
-                                ensure_reg(&out->text, cmp->b, rr, ra);
-                            emit_mov_imm32(&out->text, REG_RDX, (int32_t)aimm);
-                            emit_cmp_rr_w(&out->text, REG_RDX, rr, cw);
-                        } else {
-                            int lhs_h = gp_home(ra, cmp->a);
-                            int cmp_r = (lhs_h >= 0 && lhs_h != REG_RSP) ? lhs_h : REG_RDX;
-                            if (lhs_h != cmp_r)
-                                ensure_reg(&out->text, cmp->a, cmp_r, ra);
-                            int rhs_h = gp_home(ra, cmp->b);
-                            int rr = (rhs_h >= 0 && rhs_h != REG_RSP && rhs_h != cmp_r)
-                                     ? rhs_h : REG_RCX;
-                            if (rr == cmp_r) rr = (cmp_r == REG_RCX) ? REG_RDX : REG_RCX;
-                            if (rhs_h != rr)
-                                ensure_reg(&out->text, cmp->b, rr, ra);
-                            emit_cmp_rr_w(&out->text, cmp_r, rr, cw);
+                        int s1 = REG_RDX, s2 = REG_RCX;
+                        if (!a_const) {
+                            int lh = gp_home(ra, cmp->a);
+                            s1 = (lh >= 0 && lh != REG_RSP) ? lh : REG_RDX;
+                            if (lh >= 0 && lh < 16 && (written & (1u << lh))) {
+                                s1 = REG_RDX;
+                                emit_movq_gp_xmm(&out->text, s1, 14);
+                            } else if (lh != s1) {
+                                ensure_reg(&out->text, cmp->a, s1, ra);
+                            }
+                        }
+                        if (!b_const) {
+                            int rh = gp_home(ra, cmp->b);
+                            if (rh >= 0 && rh < 16 && (written & (1u << rh))) {
+                                s2 = (s1 == REG_RCX) ? REG_RSI : REG_RCX;
+                                emit_movq_gp_xmm(&out->text, s2, 15);
+                            } else {
+                                s2 = (rh >= 0 && rh != REG_RSP && rh != s1) ? rh : REG_RCX;
+                                if (s2 == s1) s2 = (s1 == REG_RCX) ? REG_RSI : REG_RCX;
+                                if (rh != s2)
+                                    ensure_reg(&out->text, cmp->b, s2, ra);
+                            }
+                        }
+                        if (b_const && !a_const)
+                            emit_cmp_imm_w(&out->text, s1, (int32_t)bimm, cw);
+                        else if (a_const && !b_const) {
+                            emit_mov_imm32(&out->text, REG_RAX, (int32_t)aimm);
+                            emit_cmp_rr_w(&out->text, REG_RAX, s2, cw);
+                        } else if (!a_const && !b_const)
+                            emit_cmp_rr_w(&out->text, s1, s2, cw);
+                        else {
+                            emit_mov_imm32(&out->text, REG_RAX, (int32_t)aimm);
+                            emit_cmp_imm_w(&out->text, REG_RAX, (int32_t)bimm, cw);
                         }
                     }
+                    {
                     int ah = gp_home(ra, inst->a);
                     int bh = gp_home(ra, inst->b);
                     int dest = (dr >= 0 && dr != REG_RSP) ? dr : REG_RAX;
-                    int true_r = (ah >= 0 && ah != REG_RSP && ah != dest) ? ah : REG_RCX;
-                    if (true_r == dest) true_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
-                    if (ah != true_r)
-                        ensure_reg(&out->text, inst->a, true_r, ra);
-                    if (bh != dest)
-                        ensure_reg(&out->text, inst->b, dest, ra);
-                    emit_cmov_rr_w(&out->text, cc, dest, true_r, w);
+                    if (dr >= 0 && dr == ah && dr != bh) {
+                        int false_r = (bh >= 0 && bh != REG_RSP && bh != dest)
+                                      ? bh : REG_RCX;
+                        if (false_r == dest)
+                            false_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
+                        if (bh != false_r)
+                            ensure_reg(&out->text, inst->b, false_r, ra);
+                        emit_cmov_rr_w(&out->text, (uint8_t)(cc ^ 1), dest,
+                                       false_r, w);
+                    } else {
+                        int true_r = (ah >= 0 && ah != REG_RSP && ah != dest)
+                                     ? ah : REG_RCX;
+                        if (true_r == dest)
+                            true_r = (dest == REG_RCX) ? REG_RDX : REG_RCX;
+                        if (ah != true_r)
+                            ensure_reg(&out->text, inst->a, true_r, ra);
+                        if (bh != dest)
+                            ensure_reg(&out->text, inst->b, dest, ra);
+                        emit_cmov_rr_w(&out->text, cc, dest, true_r, w);
+                    }
                     if (dr < 0)
                         spill_if_needed(&out->text, inst->dst, dest, ra);
+                    }
                     break;
                 }
                 int w = (inst->width == 8) ? 8 : 4;
@@ -11396,7 +19301,10 @@ int cop;
                     }
                 }
                 if (!already) {
-                    int ahome = gp_home(ra, inst->a);
+                    int ahome = (inst->a == trunc_fwd_v
+                                 && trunc_fwd_reg >= 0)
+                                    ? trunc_fwd_reg
+                                    : gp_home(ra, inst->a);
                     if (ahome >= 0) {
                         if (inst->op == IR_SEXT)
                             emit_movsx_rr(&out->text, target, ahome, src_w);
@@ -11468,14 +19376,62 @@ int cop;
                     break;
                 }
                 if (dr >= 0) {
+                    if (trunc_nop) {
+                        int sh = gp_home(ra, inst->a);
+                        int store_at = -1;
+                        if (sh >= 0 && sh != REG_RSP && inst->dst >= 0) {
+                            for (size_t uj = (size_t)j + 1; uj < fn->insts.len;
+                                 uj++) {
+                                if (skip_body[uj] || fused_skip[uj]) continue;
+                                const IRInst *u = &fn->insts.data[uj];
+                                if ((u->op == IR_STORE_PTR || u->op == IR_STORE)
+                                    && u->b == inst->dst
+                                    && (u->width == 1 || u->width == 2)
+                                    && cg_real_delta(fn, j, uj) == 0)
+                                    store_at = (int)uj;
+                                break;
+                            }
+                        }
+                        if (store_at >= 0) {
+                            trunc_fwd_v = inst->dst;
+                            trunc_fwd_reg = sh;
+                            break;
+                        }
+                    }
                     ensure_reg(&out->text, inst->a, dr, ra);
                     if (!trunc_nop)
                         mask_to_width(&out->text, dr, inst->width, trunc_u);
                 } else {
+                    if (trunc_nop) {
+                        int sh = gp_home(ra, inst->a);
+                        int store_at = -1;
+                        if (sh >= 0 && sh != REG_RSP && inst->dst >= 0) {
+                            for (size_t uj = (size_t)j + 1; uj < fn->insts.len;
+                                 uj++) {
+                                if (skip_body[uj] || fused_skip[uj]) continue;
+                                const IRInst *u = &fn->insts.data[uj];
+                                if ((u->op == IR_STORE_PTR || u->op == IR_STORE)
+                                    && u->b == inst->dst
+                                    && (u->width == 1 || u->width == 2)
+                                    && cg_real_delta(fn, j, uj) == 0)
+                                    store_at = (int)uj;
+                                break;
+                            }
+                        }
+                        if (store_at >= 0) {
+                            trunc_fwd_v = inst->dst;
+                            trunc_fwd_reg = sh;
+                            break;
+                        }
+                    }
                     ensure_reg(&out->text, inst->a, REG_RAX, ra);
                     if (!trunc_nop)
                         mask_to_width(&out->text, REG_RAX, inst->width,
                                       trunc_u);
+                    if (trunc_nop) {
+                        trunc_fwd_v = inst->dst;
+                        trunc_fwd_reg = REG_RAX;
+                    }
                     spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
                 }
                 break;
@@ -11572,8 +19528,20 @@ int cop;
                     if (ar_xmm >= 0) {
                         ensure_reg_xmm(&out->text, inst->b, ar_xmm, ra_xmm, gp_spill_area);
                     } else {
-                        ensure_reg_xmm(&out->text, inst->b, 14, ra_xmm, gp_spill_area);
-                        spill_if_needed_xmm(&out->text, inst->a, 14, ra_xmm, gp_spill_area);
+                        int br_xmm = (ra_xmm && inst->b >= 0 && inst->b < ra_xmm->num_values)
+                                     ? ra_xmm->reg[inst->b] : -1;
+                        if (xmm_fwd && inst->b >= 0 && inst->b < xmm_fwd_n && xmm_fwd[inst->b] >= 0)
+                            br_xmm = xmm_fwd[inst->b];
+                        if (br_xmm >= 0 && br_xmm < 16
+                            && ra_xmm && inst->a >= 0 && inst->a < ra_xmm->num_values
+                            && ra_xmm->spill_slot[inst->a] >= 0) {
+                            emit_xmm_store_spill(&out->text, br_xmm,
+                                spill_offset_xmm(ra_xmm->spill_slot[inst->a], gp_spill_area),
+                                value_vec_bytes(fn, inst->b));
+                        } else {
+                            ensure_reg_xmm(&out->text, inst->b, 14, ra_xmm, gp_spill_area);
+                            spill_if_needed_xmm(&out->text, inst->a, 14, ra_xmm, gp_spill_area);
+                        }
                     }
                     break;
                 }
@@ -11598,8 +19566,25 @@ int cop;
                     && alloca_off[inst->a] != 0) {
                     int off = alloca_off[inst->a];
                     int w = inst->width > 0 ? inst->width : 8;
-                    ensure_reg(&out->text, inst->b, REG_RAX, ra);
-                    emit_store_disp(&out->text, REG_RBP, REG_RAX, off, w);
+                    if (store_imm[j]) {
+                        int64_t immv = 0;
+                        IRValue cur = inst->b;
+                        for (int depth = 0; depth < 4; depth++) {
+                            if (ssa_const_imm(fn, ssa_def, cur, &immv)) break;
+                            if (cur < 0 || cur >= fn->next_value_id
+                                || ssa_def[cur] < 0) break;
+                            const IRInst *d = &fn->insts.data[ssa_def[cur]];
+                            if (d->op != IR_ZEXT && d->op != IR_SEXT
+                                && d->op != IR_TRUNC && d->op != IR_COPY)
+                                break;
+                            cur = d->a;
+                        }
+                        emit_store_imm_disp(&out->text, REG_RBP, (int32_t)immv,
+                                            off, w);
+                    } else {
+                        ensure_reg(&out->text, inst->b, REG_RAX, ra);
+                        emit_store_disp(&out->text, REG_RBP, REG_RAX, off, w);
+                    }
                     break;
                 }
                 int ar = (ra && inst->a >= 0 && inst->a < ra->num_values)
@@ -11635,6 +19620,9 @@ int cop;
                 break;
             }
             case IR_GADDR: {
+                if (ra && inst->dst >= 0 && inst->dst < ra->num_values
+                    && ra->remat && ra->remat[inst->dst] == 2)
+                    break;
                 int target = dr >= 0 ? dr : REG_RAX;
                 int gsym = emit_module_find_symbol(out, inst->call_name);
                 int defined_here = (gsym >= 0 && out->syms[gsym].shndx != 0);
@@ -11705,6 +19693,10 @@ int cop;
                 break;
             }
             case IR_JMP_PTR: {
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 ensure_reg(&out->text, inst->a, REG_R11, ra);
                 emit_byte(&out->text, 0x41);
@@ -11713,6 +19705,10 @@ int cop;
                 break;
             }
             case IR_BR_TABLE: {
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 int n = inst->call_nargs;
                 if (n <= 0 || !inst->call_args) {
@@ -11736,22 +19732,40 @@ int cop;
                         emit_movzx_rr(&out->text, REG_RAX, REG_RAX, 4);
                     idx = REG_RAX;
                 }
+                while (out->rodata.len & 3) {
+                    char z = 0;
+                    buffer_append(&out->rodata, &z, 1);
+                }
+                if (out->rodata_align < 4) out->rodata_align = 4;
+                size_t ro_off = out->rodata.len;
+                char jtname[72];
+                runtime.snprintf(jtname, sizeof(jtname), ".LJTI.cg.%u", jt_cg_seq++);
+                int jt_sym = emit_module_add_symbol(out, jtname,
+                    0 , 1 ,
+                    2, ro_off, (size_t)n * 4);
+                for (int k = 0; k < n; k++) {
+                    int32_t z = 0;
+                    buffer_append(&out->rodata, (const char *)&z, 4);
+                }
                 size_t lea_patch = emit_lea_rip(&out->text, REG_RDX);
+                emit_module_add_reloc(out, lea_patch, 2, jt_sym, -4);
                 emit_rex_if(&out->text, 1, REG_RAX, idx, REG_RDX);
                 emit_byte(&out->text, 0x63);
                 emit_modrm_sib_disp(&out->text, REG_RAX, REG_RDX, idx, 2, 0);
                 emit_add_rr(&out->text, REG_RAX, REG_RDX);
                 emit_byte(&out->text, 0xFF);
                 emit_modrm(&out->text, 3, 4, REG_RAX);
-                while (out->text.len & 3)
-                    emit_byte(&out->text, 0x90);
-                size_t table_off = out->text.len;
-                patch_rel32(&out->text, lea_patch, table_off);
-                for (int k = 0; k < n; k++) {
-                    size_t e = out->text.len;
-                    emit_int32(&out->text, 0);
-                    do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (e); patches[num_patches].label = (inst->call_args[k]); patches[num_patches].after_off = (table_off); num_patches++; } while (0);
+                if (n_jt_cg_pend >= cap_jt_cg_pend) {
+                    cap_jt_cg_pend = cap_jt_cg_pend ? cap_jt_cg_pend * 2 : 4;
+                    jt_cg_pend = xrealloc(jt_cg_pend,
+                                          cap_jt_cg_pend * sizeof(*jt_cg_pend));
                 }
+                jt_cg_pend[n_jt_cg_pend].ro_off = ro_off;
+                jt_cg_pend[n_jt_cg_pend].n = n;
+                jt_cg_pend[n_jt_cg_pend].labs = xmalloc((size_t)n * sizeof(int));
+                for (int k = 0; k < n; k++)
+                    jt_cg_pend[n_jt_cg_pend].labs[k] = inst->call_args[k];
+                n_jt_cg_pend++;
                 break;
             }
             case IR_FRAME_ADDR: {
@@ -11951,21 +19965,26 @@ int cop;
                     int vw = inst->width;
                     if (vw >= 64) {
                         if (folded)
-                            emit_evex_vmovups_mem(&out->text, dst_xmm, REG_RBP, ptr_off, 0);
+                            {
+                                int __fo = ptr_off;
+                                int __fb = frame_reg_for(&__fo);
+                                emit_evex_vmovups_mem(&out->text, dst_xmm, __fb, __fo, 0);
+                            }
                         else
                             emit_evex_vmovups_via_ptr(&out->text, dst_xmm, ptr_r, 0);
                     } else if (vw >= 32) {
                         if (folded)
-                            emit_vmovups_mem(&out->text, dst_xmm, REG_RBP, ptr_off, 0);
+                            {
+                                int __fo = ptr_off;
+                                int __fb = frame_reg_for(&__fo);
+                                emit_vmovups_mem(&out->text, dst_xmm, __fb, __fo, 0);
+                            }
                         else
                             emit_vmovups_via_ptr(&out->text, dst_xmm, ptr_r, 0);
                     } else if (vw == 16) {
-                        if (folded) {
-                            emit_rex_wrb(&out->text, 0, dst_xmm, REG_RBP);
-                            emit_byte(&out->text, 0x0F);
-                            emit_byte(&out->text, 0x10);
-                            emit_modrm_disp(&out->text, dst_xmm, REG_RBP, ptr_off);
-                        } else
+                        if (folded)
+                            emit_movups_load_disp(&out->text, dst_xmm, REG_RBP, ptr_off);
+                        else
                             emit_movups_load_via_ptr(&out->text, dst_xmm, ptr_r);
                     } else {
                         int is_float = (inst->width == 4);
@@ -11986,6 +20005,21 @@ int cop;
                                        ? emit_module_find_symbol(out, gn) : -1;
                             int abs_ok = gsym >= 0
                                          && out->syms[gsym].shndx != 0;
+                            IRValue live_v = -1;
+                            int live_d = 0;
+                            int live_di = -1;
+                            if (af_live_ptr_disp(fn, ssa_def, ra, inst->a,
+                                                 &live_v, &live_d))
+                                live_di = (live_v >= 0) ? ssa_def[live_v] : -1;
+                            if (live_di >= 0
+                                && live_v >= 0 && live_v < fn->next_value_id
+                                && needed && needed[live_v]
+                                && !(fused_skip && fused_skip[live_di])
+                                && !(skip_body && skip_body[live_di])) {
+                                int live_r = gp_home(ra, live_v);
+                                emit_sse_load_disp(&out->text, dst_xmm, live_r,
+                                                   live_d, is_float);
+                            } else {
                             int idx_r = af_idx >= 0
                                         ? ensure_index(&out->text, af_idx, ra) : -1;
                             if (abs_ok) {
@@ -12002,6 +20036,7 @@ int cop;
                                 else
                                     emit_sse_load_disp(&out->text, dst_xmm, base_r,
                                                        af_disp, is_float);
+                            }
                             }
                         } else
                             emit_sse_load_via_ptr(&out->text, dst_xmm, ptr_r, is_float);
@@ -12029,6 +20064,21 @@ int cop;
                                    ? emit_module_find_symbol(out, gn) : -1;
                         int abs_ok = gsym >= 0
                                      && out->syms[gsym].shndx != 0;
+                        IRValue live_v = -1;
+                        int live_d = 0;
+                        int live_di = -1;
+                        if (af_live_ptr_disp(fn, ssa_def, ra, inst->a,
+                                             &live_v, &live_d))
+                            live_di = (live_v >= 0) ? ssa_def[live_v] : -1;
+                        if (live_di >= 0
+                            && live_v >= 0 && live_v < fn->next_value_id
+                            && needed && needed[live_v]
+                            && !(fused_skip && fused_skip[live_di])
+                            && !(skip_body && skip_body[live_di])) {
+                            int live_r = gp_home(ra, live_v);
+                            emit_load_disp(&out->text, dst_gp, live_r, live_d,
+                                           inst->width, inst->is_unsigned);
+                        } else {
                         int idx_r = af_idx >= 0
                                     ? ensure_index(&out->text, af_idx, ra) : -1;
                         if (abs_ok) {
@@ -12048,6 +20098,7 @@ int cop;
                                 emit_load_disp(&out->text, dst_gp, base_r,
                                                af_disp, inst->width,
                                                inst->is_unsigned);
+                        }
                         }
                     } else if (rip_sym >= 0) {
                         size_t patch = emit_load_rip_w(&out->text, dst_gp,
@@ -12199,42 +20250,79 @@ int cop;
                         emit_modrm(&out->text, 0, 7, REG_RCX & 7);
                     }
                     x87_note_pop(&x87);
+                } else if (value_is_float_class(fn, inst->b)
+                           && (inst->width == 4 || inst->width == 8)
+                           && value_is_plus_zero_fp(fn, ssa_def, inst->b)
+                           && (folded || (af_kind == AF_NONE && rip_sym < 0 && tls_sym < 0)
+                               || af_kind == AF_RBP_IDX)) {
+                    if (folded)
+                        emit_store_imm_disp(&out->text, REG_RBP, 0, ptr_off, inst->width);
+                    else if (af_kind == AF_RBP_IDX) {
+                        int idx_r = af_idx >= 0 ? ensure_index(&out->text, af_idx, ra) : -1;
+                        if (af_idx >= 0) {
+                            int src_xmm = 14;
+                            int br_xmm = (ra_xmm && inst->b >= 0 && inst->b < ra_xmm->num_values)
+                                         ? ra_xmm->reg[inst->b] : -1;
+                            if (br_xmm >= 0 && br_xmm < 16) src_xmm = br_xmm;
+                            else ensure_reg_xmm(&out->text, inst->b, 14, ra_xmm, gp_spill_area);
+                            emit_sse_store_sib(&out->text, REG_RBP, idx_r, af_sc, af_disp,
+                                               src_xmm, inst->width == 4);
+                        } else {
+                            emit_store_imm_disp(&out->text, REG_RBP, 0, af_disp, inst->width);
+                        }
+                    } else
+                        emit_store_imm_via_ptr(&out->text, ptr_r, 0, inst->width);
                 } else if (value_is_float_class(fn, inst->b)) {
-                    ensure_reg_xmm(&out->text, inst->b, 14, ra_xmm,
-                                   gp_spill_area);
+                    int src_xmm = 14;
+                    {
+                        int br_xmm = (ra_xmm && inst->b >= 0 && inst->b < ra_xmm->num_values)
+                                     ? ra_xmm->reg[inst->b] : -1;
+                        if (xmm_fwd && inst->b >= 0 && inst->b < xmm_fwd_n && xmm_fwd[inst->b] >= 0)
+                            br_xmm = xmm_fwd[inst->b];
+                        if (br_xmm >= 0 && br_xmm < 16)
+                            src_xmm = br_xmm;
+                        else
+                            ensure_reg_xmm(&out->text, inst->b, 14, ra_xmm,
+                                           gp_spill_area);
+                    }
                     if (inst->width >= 64) {
                         if (folded)
-                            emit_evex_vmovups_mem(&out->text, 14, REG_RBP, ptr_off, 1);
+                            {
+                                int __fo = ptr_off;
+                                int __fb = frame_reg_for(&__fo);
+                                emit_evex_vmovups_mem(&out->text, src_xmm, __fb, __fo, 1);
+                            }
                         else
-                            emit_evex_vmovups_via_ptr(&out->text, 14, ptr_r, 1);
+                            emit_evex_vmovups_via_ptr(&out->text, src_xmm, ptr_r, 1);
                     } else if (inst->width >= 32) {
                         if (folded)
-                            emit_vmovups_mem(&out->text, 14, REG_RBP, ptr_off, 1);
+                            {
+                                int __fo = ptr_off;
+                                int __fb = frame_reg_for(&__fo);
+                                emit_vmovups_mem(&out->text, src_xmm, __fb, __fo, 1);
+                            }
                         else
-                            emit_vmovups_via_ptr(&out->text, 14, ptr_r, 1);
+                            emit_vmovups_via_ptr(&out->text, src_xmm, ptr_r, 1);
                     } else if (inst->width == 16) {
-                        if (folded) {
-                            emit_rex_wrb(&out->text, 0, 14, REG_RBP);
-                            emit_byte(&out->text, 0x0F);
-                            emit_byte(&out->text, 0x11);
-                            emit_modrm_disp(&out->text, 14, REG_RBP, ptr_off);
-                        } else
-                            emit_movups_store_via_ptr(&out->text, ptr_r, 14);
+                        if (folded)
+                            emit_movups_store_disp(&out->text, REG_RBP, src_xmm, ptr_off);
+                        else
+                            emit_movups_store_via_ptr(&out->text, ptr_r, src_xmm);
                     } else {
                         int is_float = (inst->width == 4);
                         if (folded)
-                            emit_sse_store_disp(&out->text, REG_RBP, 14,
+                            emit_sse_store_disp(&out->text, REG_RBP, src_xmm,
                                                 ptr_off, is_float);
                         else if (af_kind == AF_RBP_IDX) {
                             int idx_r = af_idx >= 0
                                         ? ensure_index(&out->text, af_idx, ra) : -1;
                             if (af_idx >= 0)
                                 emit_sse_store_sib(&out->text, REG_RBP, idx_r,
-                                                   af_sc, af_disp, 14,
+                                                   af_sc, af_disp, src_xmm,
                                                    is_float);
                             else
                                 emit_sse_store_disp(&out->text, REG_RBP,
-                                                    14, af_disp, is_float);
+                                                    src_xmm, af_disp, is_float);
                         } else if (af_kind == AF_SIB) {
                             const char *gn = peel_gaddr_name(fn, ssa_def, af_base);
                             int gsym = (gn && gaddr_is_local_abs(ir, gn))
@@ -12245,7 +20333,7 @@ int cop;
                                         ? ensure_index(&out->text, af_idx, ra) : -1;
                             if (abs_ok) {
                                 size_t patch = emit_sse_store_abs32(
-                                    &out->text, 14, idx_r, af_sc,
+                                    &out->text, src_xmm, idx_r, af_sc,
                                     is_float);
                                 emit_module_add_reloc(out, patch, 11,
                                                       gsym, af_disp);
@@ -12254,15 +20342,15 @@ int cop;
                                                              idx_r, ra);
                                 if (af_idx >= 0)
                                     emit_sse_store_sib(&out->text, base_r, idx_r,
-                                                       af_sc, af_disp, 14,
+                                                       af_sc, af_disp, src_xmm,
                                                        is_float);
                                 else
                                     emit_sse_store_disp(&out->text, base_r,
-                                                        14, af_disp,
+                                                        src_xmm, af_disp,
                                                         is_float);
                             }
                         } else
-                            emit_sse_store_via_ptr(&out->text, ptr_r, 14,
+                            emit_sse_store_via_ptr(&out->text, ptr_r, src_xmm,
                                                    is_float);
                     }
                 } else if (mem_rmw_gname[j] && mem_rmw_idx[j] >= 0
@@ -12320,24 +20408,88 @@ int cop;
                         emit_module_add_reloc(out, patch, 11,
                                               gsym, mem_rmw_disp[j]);
                     }
+                } else if (!mem_rmw_gname[j] && mem_rmw_idx[j] >= 0
+                           && mem_rmw[j] >= 1 && inst->width == 1) {
+                    IRValue ix = mem_rmw_idx[j];
+                    int isc = mem_rmw_sc[j];
+                    int idisp = mem_rmw_disp[j];
+                    IRValue inner = ix;
+                    int psc = 0;
+                    if (peel_sib_scale(fn, ssa_def, ix, &inner, &psc)) {
+                        ix = inner;
+                        isc = psc;
+                    }
+                    int idx_r = ensure_index(&out->text, ix, ra);
+                    if (mem_rmw[j] <= 7) {
+                        emit_arith_imm_sib_w(&out->text, mem_rmw[j] - 1,
+                                             REG_RBP, idx_r, isc, idisp,
+                                             mem_rmw_imm[j], inst->width);
+                    } else {
+                        IRValue ov = (IRValue)mem_rmw_imm[j];
+                        int ohome = gp_home(ra, ov);
+                        int vr = (ohome >= 0 && ohome != REG_RSP && ohome != idx_r)
+                                 ? ohome : ((idx_r == REG_RAX) ? REG_RDX : REG_RAX);
+                        if (vr != ohome) ensure_reg(&out->text, ov, vr, ra);
+                        emit_arith_r_sib(&out->text, (uint8_t)(mem_rmw[j] - 10),
+                                         REG_RBP, idx_r, isc, idisp, vr,
+                                         inst->width);
+                    }
                 } else if (af_kind == AF_RBP_IDX) {
                     int idx_r = af_idx >= 0
                                 ? ensure_index(&out->text, af_idx, ra) : -1;
-                    int bhome = gp_home(ra, inst->b);
-                    int val_r;
-                    if (bhome >= 0 && bhome != REG_RSP && bhome != idx_r)
-                        val_r = bhome;
-                    else {
-                        val_r = REG_RAX;
-                        if (idx_r == val_r) val_r = REG_RDX;
-                        ensure_reg(&out->text, inst->b, val_r, ra);
+                    if (store_imm[j] && af_idx < 0) {
+                        int64_t immv = 0;
+                        IRValue cur = inst->b;
+                        for (int depth = 0; depth < 4; depth++) {
+                            if (ssa_const_imm(fn, ssa_def, cur, &immv)) break;
+                            if (cur < 0 || cur >= fn->next_value_id
+                                || ssa_def[cur] < 0) break;
+                            const IRInst *d = &fn->insts.data[ssa_def[cur]];
+                            if (d->op != IR_ZEXT && d->op != IR_SEXT
+                                && d->op != IR_TRUNC && d->op != IR_COPY)
+                                break;
+                            cur = d->a;
+                        }
+                        emit_store_imm_disp(&out->text, REG_RBP, (int32_t)immv,
+                                            af_disp, inst->width);
+                    } else {
+                        int bhome = store_val_reg(ra, inst->b);
+                        int val_r;
+                        if (bhome >= 0 && bhome != REG_RSP && bhome != idx_r
+                            && !store_imm[j])
+                            val_r = bhome;
+                        else {
+                            val_r = REG_RAX;
+                            if (idx_r == val_r) val_r = REG_RDX;
+                            if (store_imm[j]) {
+                                int64_t immv = 0;
+                                IRValue cur = inst->b;
+                                for (int depth = 0; depth < 4; depth++) {
+                                    if (ssa_const_imm(fn, ssa_def, cur, &immv))
+                                        break;
+                                    if (cur < 0 || cur >= fn->next_value_id
+                                        || ssa_def[cur] < 0) break;
+                                    const IRInst *d = &fn->insts.data[ssa_def[cur]];
+                                    if (d->op != IR_ZEXT && d->op != IR_SEXT
+                                        && d->op != IR_TRUNC && d->op != IR_COPY)
+                                        break;
+                                    cur = d->a;
+                                }
+                                if (inst->width == 8)
+                                    emit_mov_imm64(&out->text, val_r, immv);
+                                else
+                                    emit_mov_imm32(&out->text, val_r, (int32_t)immv);
+                            } else {
+                                ensure_reg(&out->text, inst->b, val_r, ra);
+                            }
+                        }
+                        if (af_idx >= 0)
+                            emit_store_sib(&out->text, REG_RBP, idx_r, af_sc,
+                                           af_disp, val_r, inst->width);
+                        else
+                            emit_store_disp(&out->text, REG_RBP, val_r, af_disp,
+                                            inst->width);
                     }
-                    if (af_idx >= 0)
-                        emit_store_sib(&out->text, REG_RBP, idx_r, af_sc, af_disp,
-                                       val_r, inst->width);
-                    else
-                        emit_store_disp(&out->text, REG_RBP, val_r, af_disp,
-                                        inst->width);
                 } else if (af_kind == AF_SIB) {
                     const char *gn = peel_gaddr_name(fn, ssa_def, af_base);
                     int gsym = (gn && gaddr_is_local_abs(ir, gn))
@@ -12365,8 +20517,25 @@ int cop;
                             inst->width);
                         emit_module_add_reloc(out, patch, 11,
                                               gsym, af_disp);
+                    } else if (store_imm[j] && !abs_ok && af_idx < 0) {
+                        int64_t immv = 0;
+                        IRValue cur = inst->b;
+                        for (int depth = 0; depth < 4; depth++) {
+                            if (ssa_const_imm(fn, ssa_def, cur, &immv)) break;
+                            if (cur < 0 || cur >= fn->next_value_id
+                                || ssa_def[cur] < 0) break;
+                            const IRInst *d = &fn->insts.data[ssa_def[cur]];
+                            if (d->op != IR_ZEXT && d->op != IR_SEXT
+                                && d->op != IR_TRUNC && d->op != IR_COPY)
+                                break;
+                            cur = d->a;
+                        }
+                        int base_r = af_sib_base_reg(&out->text, af_base,
+                                                     idx_r, ra);
+                        emit_store_imm_disp(&out->text, base_r, (int32_t)immv,
+                                            af_disp, inst->width);
                     } else {
-                        int bhome = gp_home(ra, inst->b);
+                        int bhome = store_val_reg(ra, inst->b);
                         if (abs_ok) {
                             int val_r;
                             if (bhome >= 0 && bhome != REG_RSP && bhome != idx_r) {
@@ -12385,13 +20554,35 @@ int cop;
                                                          idx_r, ra);
                             int val_r;
                             if (bhome >= 0 && bhome != REG_RSP && bhome != idx_r
-                                && (bhome != base_r || inst->b == af_base)) {
+                                && (bhome != base_r || inst->b == af_base)
+                                && !store_imm[j]) {
                                 val_r = bhome;
                             } else {
                                 val_r = REG_RDX;
                                 if (val_r == idx_r || val_r == base_r) val_r = REG_RAX;
                                 if (val_r == idx_r || val_r == base_r) val_r = REG_RCX;
-                                ensure_reg(&out->text, inst->b, val_r, ra);
+                                if (store_imm[j]) {
+                                    int64_t immv = 0;
+                                    IRValue cur = inst->b;
+                                    for (int depth = 0; depth < 4; depth++) {
+                                        if (ssa_const_imm(fn, ssa_def, cur, &immv))
+                                            break;
+                                        if (cur < 0 || cur >= fn->next_value_id
+                                            || ssa_def[cur] < 0) break;
+                                        const IRInst *d = &fn->insts.data[ssa_def[cur]];
+                                        if (d->op != IR_ZEXT && d->op != IR_SEXT
+                                            && d->op != IR_TRUNC && d->op != IR_COPY)
+                                            break;
+                                        cur = d->a;
+                                    }
+                                    if (inst->width == 8)
+                                        emit_mov_imm64(&out->text, val_r, immv);
+                                    else
+                                        emit_mov_imm32(&out->text, val_r,
+                                                       (int32_t)immv);
+                                } else {
+                                    ensure_reg(&out->text, inst->b, val_r, ra);
+                                }
                             }
                             if (af_idx >= 0)
                                 emit_store_sib(&out->text, base_r, idx_r, af_sc,
@@ -12503,7 +20694,7 @@ int cop;
                     emit_module_add_reloc(out, patch, 23,
                                           tls_sym, 0);
                 } else if (rip_sym >= 0) {
-                    int bhome = gp_home(ra, inst->b);
+                    int bhome = store_val_reg(ra, inst->b);
                     int vr = (bhome >= 0 && bhome != REG_RSP) ? bhome : REG_RAX;
                     if (vr != bhome) ensure_reg(&out->text, inst->b, vr, ra);
                     size_t patch = emit_store_rip_w(&out->text, vr,
@@ -12511,13 +20702,30 @@ int cop;
                     emit_module_add_reloc(out, patch, 2,
                                           rip_sym, -4);
                 } else if (tls_sym >= 0) {
-                    ensure_reg(&out->text, inst->b, REG_RAX, ra);
-                    size_t patch = emit_store_fs_tpoff(&out->text, REG_RAX,
+                    int bhome = store_val_reg(ra, inst->b);
+                    int vr = (bhome >= 0 && bhome != REG_RSP) ? bhome : REG_RAX;
+                    if (vr != bhome) ensure_reg(&out->text, inst->b, vr, ra);
+                    size_t patch = emit_store_fs_tpoff(&out->text, vr,
                                                        inst->width);
                     emit_module_add_reloc(out, patch, 23,
                                           tls_sym, 0);
+                } else if (!folded && store_imm[j]) {
+                    int64_t immv = 0;
+                    IRValue cur = inst->b;
+                    for (int depth = 0; depth < 4; depth++) {
+                        if (ssa_const_imm(fn, ssa_def, cur, &immv)) break;
+                        if (cur < 0 || cur >= fn->next_value_id
+                            || ssa_def[cur] < 0) break;
+                        const IRInst *d = &fn->insts.data[ssa_def[cur]];
+                        if (d->op != IR_ZEXT && d->op != IR_SEXT
+                            && d->op != IR_TRUNC && d->op != IR_COPY)
+                            break;
+                        cur = d->a;
+                    }
+                    emit_store_imm_via_ptr(&out->text, ptr_r, (int32_t)immv,
+                                           inst->width);
                 } else {
-                    int bhome = gp_home(ra, inst->b);
+                    int bhome = store_val_reg(ra, inst->b);
                     int val_r;
                     if (bhome >= 0 && bhome != REG_RSP && (folded || bhome != ptr_r))
                         val_r = bhome;
@@ -12917,24 +21125,63 @@ int cop;
                 break;
             }
             case IR_LABEL: {
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
+                cc_kill(&cc_st);
+                trunc_fwd_v = -1;
                 int keep_lbl = (inst->imm >= 0 && inst->imm < nlabels
                                 && x87_loop_hdr && x87_loop_hdr[inst->imm]
                                 && x87.depth > 0);
+                if (keep_lbl && x87_hdr_live)
+                    x87_hdr_live[inst->imm] = 1;
                 if (!keep_lbl)
                     x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 spill_fwd_hold = 0;
                 last_mov_hold = 0;
+                rcp_force_clear();
                 spill_fwd_clear();
                 if (inst->imm >= 0 && inst->imm < nlabels) {
+                    if (g_codegen_o1_mode && x87_loop_hdr
+                        && x87_loop_hdr[inst->imm]) {
+                        size_t pad_at = out->text.len;
+                        while (out->text.len & 15)
+                            emit_byte(&out->text, 0x90);
+                        if (align_pad_at) {
+                            align_pad_at[inst->imm] = pad_at;
+                            align_pad_len[inst->imm] =
+                                (int)(out->text.len - pad_at);
+                        }
+                    }
                     label_off[inst->imm] = out->text.len;
+                    x64_post_note_barrier(out->text.len);
                 }
+                if (sw_plan.active && !sw_prolog_emitted && (int)j == sw_plan.prolog_inst) {
+                    do { if (!naked && !omit_fp) { emit_byte(&out->text, 0x55); after_push_rbp_pc = out->text.len; emit_rex_w(&out->text); emit_byte(&out->text, 0x89); emit_byte(&out->text, 0xE5); after_mov_rbp_pc = out->text.len; if (want_debug && dbg_func_idx >= 0) emit_module_dbg_func_frame(out, dbg_func_idx, after_push_rbp_pc, after_mov_rbp_pc); } if (!naked) { if (cs_used[0]) emit_push_r(&out->text, REG_RBX); if (cs_used[1]) emit_push_r(&out->text, REG_R12); if (cs_used[2]) emit_push_r(&out->text, REG_R13); if (cs_used[3]) emit_push_r(&out->text, REG_RSI); if (cs_used[4]) emit_push_r(&out->text, REG_RDI); if (cs_used[5]) emit_push_r(&out->text, REG_R14); if (cs_used[6]) emit_push_r(&out->text, REG_R15); } if (target_current()->os == TOS_WINDOWS && prologue_stack_emit >= 4096) { emit_byte(&out->text, 0x49); emit_byte(&out->text, 0x89); emit_byte(&out->text, 0xE3); emit_mov_imm32(&out->text, REG_RAX, prologue_stack_emit); emit_byte(&out->text, 0x49); emit_byte(&out->text, 0x29); emit_byte(&out->text, 0xC3); emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x89); emit_byte(&out->text, 0xE0); size_t probe = out->text.len; emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x2D); emit_int32(&out->text, 0x1000); emit_byte(&out->text, 0x80); emit_byte(&out->text, 0x38); emit_byte(&out->text, 0x00); emit_byte(&out->text, 0x4C); emit_byte(&out->text, 0x39); emit_byte(&out->text, 0xD8); emit_byte(&out->text, 0x77); { int rel = (int)probe - (int)(out->text.len + 1); emit_byte(&out->text, (uint8_t)rel); } } if (prologue_stack_emit != 0) emit_sub_rsp_imm32(&out->text, prologue_stack_emit); curr_rsp_delta = 0; after_sub_rsp_pc = out->text.len; } while (0);
+                    do { int _only = (SW_PARAM_DEFER); for (int p = 0; !naked && p < nparams; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (!param_home_off || param_home_off[p] == 0) continue; const IRInst *pi = &fn->insts.data[p]; int w = pi->width ? pi->width : 4; int is_float = value_is_float_class(fn, pi->dst); int vecb = is_float ? value_vec_bytes(fn, pi->dst) : 0; if (!vecb && is_float && (w == 16 || w == 32 || w == 64)) vecb = w; if (arrive_reg[p] < 0) { if (param_home_off[p] == stack_off[p]) continue; if (is_float) { if (vecb >= 16) { emit_xmm_load_spill(&out->text, 14, stack_off[p], vecb); emit_xmm_store_spill(&out->text, 14, param_home_off[p], vecb); } else { emit_sse_load_disp(&out->text, 14, REG_RBP, stack_off[p], w == 4); emit_sse_store_disp(&out->text, REG_RBP, 14, param_home_off[p], w == 4); } } else { emit_load_disp(&out->text, REG_RAX, REG_RBP, stack_off[p], w, pi->is_unsigned); emit_store_disp(&out->text, REG_RBP, REG_RAX, param_home_off[p], w); } } else if (arrive_is_xmm[p]) { if (vecb >= 16) emit_xmm_store_spill(&out->text, arrive_reg[p], param_home_off[p], vecb); else emit_sse_store_disp(&out->text, REG_RBP, arrive_reg[p], param_home_off[p], w == 4); } else { emit_store_disp(&out->text, REG_RBP, arrive_reg[p], param_home_off[p], w); } } if (!naked && use_direct_reg_params) { for (int p = 0; p < nparams; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0) continue; const IRInst *pi = &fn->insts.data[p]; if (arrive_is_xmm[p]) { int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm < 0) spill_if_needed_xmm(&out->text, pi->dst, arrive_reg[p], ra_xmm, gp_spill_area); } else { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr < 0) spill_if_needed(&out->text, pi->dst, arrive_reg[p], ra); } } { int msrc[8], mdst[8], mn = 0; int keep_arrival = 0; if (_only == 0) { runtime.free(g_param_arrival); g_param_arrival = ((void*)0); g_param_arrival_n = 0; if (g_codegen_o1_mode && nparams > 0) { int simple = 1; for (size_t j2 = 0; j2 < fn->insts.len; j2++) { IROpcode op2 = fn->insts.data[j2].op; if (op2 == IR_PARAM || op2 == IR_BXOR || op2 == IR_BAND || op2 == IR_BOR || op2 == IR_RETURN || op2 == IR_LABEL || op2 == IR_DBG_VALUE) continue; simple = 0; break; } keep_arrival = simple; } if (keep_arrival) { g_param_arrival_n = fn->next_value_id; g_param_arrival = xmalloc((size_t)(g_param_arrival_n ? g_param_arrival_n : 1) * sizeof(int)); for (int v2 = 0; v2 < g_param_arrival_n; v2++) g_param_arrival[v2] = -1; } } for (int p = 0; p < nparams && mn < 8; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0 || arrive_is_xmm[p]) continue; const IRInst *pi = &fn->insts.data[p]; int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0 && pdr != arrive_reg[p]) { if (g_codegen_o1_mode && pi->dst >= 0 && pi->dst < nvals_f && raw_uses[pi->dst] == 0) continue; if (keep_arrival && (arrive_reg[p] == REG_RDX || arrive_reg[p] == REG_RCX) && pi->dst >= 0 && pi->dst < g_param_arrival_n) { g_param_arrival[pi->dst] = arrive_reg[p]; continue; } msrc[mn] = arrive_reg[p]; mdst[mn] = pdr; mn++; } } int rem = mn; while (rem > 0) { int progress = 0; for (int k = 0; k < mn; k++) { if (msrc[k] < 0) continue; int blocked = 0; for (int q = 0; q < mn; q++) { if (q != k && msrc[q] == mdst[k]) { blocked = 1; break; } } if (!blocked) { if (mdst[k] != msrc[k]) emit_mov_rr(&out->text, mdst[k], msrc[k]); msrc[k] = -1; rem--; progress = 1; } } if (!progress) { for (int k = 0; k < mn; k++) { if (msrc[k] >= 0) { int old_s = msrc[k]; emit_mov_rr(&out->text, REG_RAX, old_s); for (int q = 0; q < mn; q++) if (msrc[q] == old_s) msrc[q] = REG_RAX; break; } } } } } { int msrc[16], mdst[16], mvb[16], mn = 0; for (int p = 0; p < nparams && mn < 16; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0 || !arrive_is_xmm[p]) continue; const IRInst *pi = &fn->insts.data[p]; int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm >= 0 && pdr_xmm != arrive_reg[p]) { int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; msrc[mn] = arrive_reg[p]; mdst[mn] = pdr_xmm; mvb[mn] = vb; mn++; } } int rem = mn; while (rem > 0) { int progress = 0; for (int k = 0; k < mn; k++) { if (msrc[k] < 0) continue; int blocked = 0; for (int q = 0; q < mn; q++) { if (q != k && msrc[q] == mdst[k]) { blocked = 1; break; } } if (!blocked) { if (mdst[k] != msrc[k]) emit_xmm_copy(&out->text, mdst[k], msrc[k], mvb[k]); msrc[k] = -1; rem--; progress = 1; } } if (!progress) { for (int k = 0; k < mn; k++) { if (msrc[k] >= 0) { int old_s = msrc[k]; emit_xmm_copy(&out->text, 14, old_s, mvb[k]); for (int q = 0; q < mn; q++) if (msrc[q] == old_s) msrc[q] = 14; break; } } } } } } else if (!naked) { for (int p = nparams - 1; p >= 0; p--) { if (param_home_off && param_home_off[p] != 0) continue; if (arrive_reg[p] < 0) continue; if (arrive_is_xmm[p]) { const IRInst *pi = &fn->insts.data[p]; int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; emit_xmm_push(&out->text, arrive_reg[p], vb); } else { emit_push_r(&out->text, arrive_reg[p]); } } } for (int p = 0; !naked && p < nparams; p++) { if (_only && sw_plan.param_class[p] != _only) continue; if (param_home_off && param_home_off[p] != 0) continue; const IRInst *pi = &fn->insts.data[p]; int is_ld = (pi->dst >= 0 && pi->dst < fn->next_value_id && value_is_ld(fn, pi->dst)); int is_float = (pi->dst >= 0 && pi->dst < fn->next_value_id && value_is_float_class(fn, pi->dst)); if (arrive_reg[p] < 0) { if (ra && pi->dst >= 0 && pi->dst < ra->num_values && ra->remat && ra->remat[pi->dst] == 3) continue; if (param_is_mem_blob(pi)) { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0) { emit_lea_rbp(&out->text, pdr, stack_off[p]); } else { emit_lea_rbp(&out->text, REG_RAX, stack_off[p]); spill_if_needed(&out->text, pi->dst, REG_RAX, ra); } continue; } if (is_ld) continue; if (is_float) { int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm >= 0) { emit_xmm_load_spill(&out->text, pdr_xmm, stack_off[p], vb); } else { emit_xmm_load_spill(&out->text, 14, stack_off[p], vb); spill_if_needed_xmm(&out->text, pi->dst, 14, ra_xmm, gp_spill_area); } } else { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0) { emit_load_spill(&out->text, pdr, stack_off[p]); } else { emit_load_spill(&out->text, REG_RAX, stack_off[p]); spill_if_needed(&out->text, pi->dst, REG_RAX, ra); } } continue; } if (use_direct_reg_params) continue; if (is_float) { int vb = value_vec_bytes(fn, pi->dst); if (!vb && (pi->width == 16 || pi->width == 32 || pi->width == 64)) vb = pi->width; int pdr_xmm = (ra_xmm && pi->dst >= 0 && pi->dst < ra_xmm->num_values) ? ra_xmm->reg[pi->dst] : -1; if (pdr_xmm >= 0) { emit_xmm_pop(&out->text, pdr_xmm, vb); } else { emit_xmm_pop(&out->text, 14, vb); spill_if_needed_xmm(&out->text, pi->dst, 14, ra_xmm, gp_spill_area); } } else { int pdr = (ra && pi->dst >= 0 && pi->dst < ra->num_values) ? ra->reg[pi->dst] : -1; if (pdr >= 0) { emit_pop_r(&out->text, pdr); } else { emit_pop_r(&out->text, REG_RAX); spill_if_needed(&out->text, pi->dst, REG_RAX, ra); } } } } while (0);
+                    rax_holder = -1;
+                    g_rax_holder = -1;
+                    trunc_fwd_v = -1;
+                    cc_kill(&cc_st);
+                    rcp_force_clear();
+                    spill_fwd_clear();
+                    sw_prolog_emitted = 1;
+                }
+                if (sep_plan.active)
+                    x64_sep_emit_saves_at(&out->text, &sep_plan, (int)j);
                 break;
             }
             case IR_BR: {
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 if (x87.depth > 0) {
                     int br_lab = (int)inst->imm;
                     int br_back = (br_lab >= 0 && br_lab < nlabels
-                                  && label_off[br_lab] != (size_t)-1);
+                                  && label_off[br_lab] != (size_t)-1
+                                  && x87_hdr_live && x87_hdr_live[br_lab]);
                     if (!br_back)
                         x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                 }
@@ -12956,12 +21203,148 @@ int cop;
                 break;
             }
             case IR_CBR: {
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 uint8_t cc = 0x85;
-                if (fused_ovf_at[j] >= 0) {
+                if (alu_cbr_at[j] >= 0) {
+                    const IRInst *alu = &fn->insts.data[alu_cbr_at[j]];
+                    int ah = gp_home(ra, alu->dst);
+                    int dest = (ah >= 0 && ah != REG_RSP) ? ah : REG_RAX;
+                    isel_arith(&out->text, alu, fn, ssa_def, ra, alloca_off,
+                               dest, 0, 1 );
+                    if (ah < 0)
+                        spill_if_needed(&out->text, alu->dst, dest, ra);
+                    {
+                        int ofz = (alu->op == IR_BAND || alu->op == IR_BOR
+                                   || alu->op == IR_BXOR);
+                        cc_set_alu(&cc_st, alu->dst,
+                                   alu->width > 0 ? alu->width : 8, ofz);
+                    }
+                    cc = fused_inv_at[j] ? 0x84 : 0x85 ;
+                } else if (fused_ovf_at[j] >= 0) {
                     const IRInst *ovf = &fn->insts.data[fused_ovf_at[j]];
                     cc = ovf->is_unsigned ? 0x82 : 0x80 ;
                 } else if (fused_test_at[j] >= 0) {
                     const IRInst *band = &fn->insts.data[fused_test_at[j]];
+                    if (j < ninst_f && fused_test_ld[j] >= 0) {
+                        size_t ldi = (size_t)fused_test_ld[j];
+                        const IRInst *ld = &fn->insts.data[ldi];
+                        IRValue mask_v = fused_test_mask[j];
+                        if (mask_v < 0) mask_v = band->b;
+                        int ptr_off = 0;
+                        int lfolded = fold_ptr_off(fn, ssa_def, alloca_off, ld->a,
+                                                   &ptr_off, 0);
+                        IRValue af_base = -1, af_idx = -1;
+                        int af_sc = 0, af_disp = 0, af_kind = AF_NONE;
+                        if (!lfolded) {
+                            int af_sole = ld->a < 0 || raw_uses[ld->a] <= 1;
+                            int af_adj = ld->a >= 0 && ld->a < fn->next_value_id
+                                         && ssa_def[ld->a] >= 0
+                                         && cg_real_delta(fn, ssa_def[ld->a], ldi) == 0
+                                         && af_sole;
+                            if (local_abs_af(ir, fn, ssa_def, alloca_off, ld->a,
+                                             &af_base, &af_idx, &af_sc, &af_disp)) {
+                                af_kind = AF_SIB;
+                            } else {
+                                int k = classify_ptr_addr(fn, ssa_def, alloca_off, ld->a,
+                                                          &af_base, &af_idx, &af_sc, &af_disp);
+                                if (k == AF_RBP_IDX
+                                    || (k != AF_NONE
+                                        && (af_adj || af_disp_only_ok(fn, ssa_def, ld->a,
+                                                                      af_base, af_idx))))
+                                    af_kind = k;
+                            }
+                            if (af_kind != AF_NONE && af_idx >= 0) {
+                                IRValue inner = af_idx;
+                                int psc = 0;
+                                if (peel_sib_scale(fn, ssa_def, af_idx, &inner, &psc)) {
+                                    af_idx = inner;
+                                    af_sc = psc;
+                                }
+                            }
+                        }
+                        int mr = REG_RSI;
+                        if (!remat_testmem_mask(&out->text, fn, ssa_def, ra,
+                                                alloca_off, mask_v, mr)) {
+                            int mh = gp_home(ra, mask_v);
+                            mr = (mh >= 0) ? mh : REG_RSI;
+                            ensure_reg(&out->text, mask_v, mr, ra);
+                        }
+                        if (lfolded) {
+                            emit_test_r8_disp(&out->text, REG_RBP, mr, ptr_off);
+                        } else if (af_kind == AF_RBP_IDX) {
+                            int idx_r = -1;
+                            if (af_idx >= 0) {
+                                idx_r = (mr == REG_RAX) ? REG_RDX : REG_RAX;
+                                if (idx_r == mr) idx_r = REG_RCX;
+                                if (!remat_testmem_index(&out->text, fn, ssa_def, ra,
+                                                         alloca_off, af_idx, idx_r, 0))
+                                    ensure_reg(&out->text, af_idx, idx_r, ra);
+                            }
+                            if (af_idx >= 0)
+                                emit_test_r8_sib(&out->text, REG_RBP, idx_r, af_sc, mr,
+                                                 af_disp);
+                            else
+                                emit_test_r8_disp(&out->text, REG_RBP, mr, af_disp);
+                        } else if (af_kind == AF_SIB) {
+                            const char *gn = peel_gaddr_name(fn, ssa_def, af_base);
+                            int gsym = (gn && gaddr_is_local_abs(ir, gn))
+                                       ? emit_module_find_symbol(out, gn) : -1;
+                            int abs_ok = gsym >= 0
+                                         && out->syms[gsym].shndx != 0;
+                            int idx_r = -1;
+                            if (af_idx >= 0) {
+                                idx_r = (mr == REG_RAX) ? REG_RDX : REG_RAX;
+                                if (idx_r == mr) idx_r = REG_RCX;
+                                if (!remat_testmem_index(&out->text, fn, ssa_def, ra,
+                                                         alloca_off, af_idx, idx_r, 0))
+                                    ensure_reg(&out->text, af_idx, idx_r, ra);
+                            }
+                            if (abs_ok) {
+                                size_t patch = emit_test_r8_abs32(&out->text, mr, idx_r, af_sc);
+                                emit_module_add_reloc(out, patch, 11, gsym, af_disp);
+                            } else {
+                                int base_r = af_sib_base_reg(&out->text, af_base, idx_r, ra);
+                                if (mr == base_r || (idx_r >= 0 && mr == idx_r)) {
+                                    int nm = REG_RAX;
+                                    if (nm == base_r || nm == idx_r) nm = REG_RDX;
+                                    if (nm == base_r || nm == idx_r) nm = REG_RCX;
+                                    if (nm != mr) {
+                                        emit_mov_rr(&out->text, nm, mr);
+                                        mr = nm;
+                                    }
+                                }
+                                if (af_idx >= 0)
+                                    emit_test_r8_sib(&out->text, base_r, idx_r, af_sc, mr,
+                                                     af_disp);
+                                else
+                                    emit_test_r8_disp(&out->text, base_r, mr, af_disp);
+                            }
+                        } else {
+                            const char *rip_gn = peel_gaddr_name_unique(fn, ssa_def, ld->a);
+                            int rip_sym = -1;
+                            if (rip_gn && gaddr_is_local_abs(ir, rip_gn)) {
+                                rip_sym = emit_module_find_symbol(out, rip_gn);
+                                if (rip_sym < 0 || out->syms[rip_sym].shndx == 0)
+                                    rip_sym = -1;
+                            }
+                            if (rip_sym >= 0) {
+                                size_t patch = emit_test_r8_rip(&out->text, mr);
+                                emit_module_add_reloc(out, patch, 2, rip_sym, -4);
+                            } else {
+                                int ptr_r = ensure_ptr(&out->text, ld->a, ra, 1);
+                                if (mr == ptr_r) {
+                                    int nm = (ptr_r == REG_RAX) ? REG_RDX : REG_RAX;
+                                    emit_mov_rr(&out->text, nm, mr);
+                                    mr = nm;
+                                }
+                                emit_test_r8_via_ptr(&out->text, ptr_r, mr);
+                            }
+                        }
+                        cc = fused_inv_at[j] ? 0x84 : 0x85 ;
+                    } else {
                     int bw = band->width > 0 ? band->width : 8;
                     int64_t bimm = 0;
                     IRValue bv = band->a;
@@ -12982,6 +21365,21 @@ int cop;
                     }
                     emit_test_imm_w(&out->text, ar, enc, ew);
                     cc = fused_inv_at[j] ? 0x84 : 0x85 ;
+                    }
+                } else if (fused_cmp_at[j] >= 0
+                           && fn->insts.data[fused_cmp_at[j]].op == IR_FCMP) {
+                    const IRInst *cmp = &fn->insts.data[fused_cmp_at[j]];
+                    uint8_t scc;
+                    switch (cmp->is_unsigned) {
+                    case 0: scc = 0x97; break;
+                    case 1: scc = 0x93; break;
+                    case 2: scc = 0x97; break;
+                    case 3: scc = 0x93; break;
+                    default: scc = 0x97; break;
+                    }
+                    cc = (uint8_t)(0x80 | (scc & 0x0F));
+                    if (fused_inv_at[j])
+                        cc ^= 1;
                 } else if (fused_cmp_at[j] >= 0) {
                     const IRInst *cmp = &fn->insts.data[fused_cmp_at[j]];
                     int cwidth = cmp->width > 0 ? cmp->width : 8;
@@ -13018,34 +21416,50 @@ int cop;
                         a_rm = 1;
                         a_rm_off = fused_cmp_mem_off[j];
                     }
-                    int ah = gp_home(ra, cmp->a);
-                    int ar = (ah >= 0) ? ah : REG_RAX;
-                    int bh = gp_home(ra, cmp->b);
-                    int br = (bh >= 0) ? bh : REG_RCX;
-                    if (!a_mem && !a_rm) {
-                        ensure_reg(&out->text, cmp->a, ar, ra);
-                        if (!cfb && !b_mem)
-                            ensure_reg(&out->text, cmp->b, br, ra);
-                    } else if (a_rm) {
-                        ensure_reg(&out->text, cmp->b, br, ra);
-                    }
-                    cc = (uint8_t)(0x80 | (ir_cmp_to_setcc(cmp->op, cmp->is_unsigned)
-                                            & 0x0F));
-                    if (fused_inv_at[j])
-                        cc ^= 1;
-                    if (a_mem)
+                    {
+                        uint8_t reuse = 0;
+                        if (!a_mem && !b_mem && !a_rm && cfb && cimmv == 0)
+                            reuse = cc_jcc_vs0(&cc_st, cmp->a,
+                                               cwidth, cmp->op, cmp->is_unsigned,
+                                               fused_inv_at[j]);
+                        int ah = gp_home(ra, cmp->a);
+                        int ar = (ah >= 0) ? ah : REG_RAX;
+                        int bh = gp_home(ra, cmp->b);
+                        int br = (bh >= 0) ? bh : REG_RCX;
+                        if (!reuse) {
+                            if (!a_mem && !a_rm) {
+                                ensure_reg(&out->text, cmp->a, ar, ra);
+                                if (!cfb && !b_mem)
+                                    ensure_reg(&out->text, cmp->b, br, ra);
+                            } else if (a_rm) {
+                                ensure_reg(&out->text, cmp->b, br, ra);
+                            }
+                        }
+                        cc = (uint8_t)(0x80 | (ir_cmp_to_setcc(cmp->op, cmp->is_unsigned)
+                                                & 0x0F));
+                        if (fused_inv_at[j])
+                            cc ^= 1;
+                        if (reuse) {
+                            cc = reuse;
+                        } else if (a_mem)
                         emit_arith_imm32_disp(&out->text, 7, REG_RBP,
                                               (int32_t)cimmv, a_off);
                     else if (b_mem)
                         emit_cmp_r_disp(&out->text, ar, REG_RBP, b_off, cwidth);
                     else if (a_rm)
                         emit_cmp_disp_r(&out->text, REG_RBP, a_rm_off, br, cwidth);
-                    else if (cfb && cimmv == 0)
+                    else if (cfb && cimmv == 0) {
                         emit_test_r_w(&out->text, ar, cwidth);
-                    else if (cfb)
+                        cc_set_alu(&cc_st, cmp->a, cwidth, 1);
+                    } else if (cfb)
                         emit_cmp_imm_w(&out->text, ar, (int32_t)cimmv, cwidth);
                     else
                         emit_cmp_rr_w(&out->text, ar, br, cwidth);
+                    if (!reuse && !(cfb && cimmv == 0 && !a_mem && !b_mem && !a_rm)) {
+                        if (!(cfb && cimmv == 0 && !a_mem && !b_mem && !a_rm))
+                            cc_kill(&cc_st);
+                    }
+                    }
                 } else {
                     int cwidth = 8, c_off = 0, c_mem = 0;
                     if (inst->a >= 0 && inst->a < fn->next_value_id
@@ -13059,16 +21473,25 @@ int cop;
                                             &c_off, 0))
                             c_mem = 1;
                     }
-                    if (c_mem) {
+                    {
+                        uint8_t reuse = cc_jcc_vs0(&cc_st, inst->a,
+                                                   cwidth, -1, 0, 0);
+                        if (reuse) {
+                            cc = reuse;
+                        } else if (c_mem) {
                         emit_arith_imm32_disp(&out->text, 7, REG_RBP, 0, c_off);
+                        cc_kill(&cc_st);
                     } else if (rax_holder == inst->a) {
                         emit_test_r_w(&out->text, REG_RAX, cwidth);
+                        cc_set_alu(&cc_st, inst->a, cwidth, 1);
                         rax_holder = -1;
                     } else {
                         int ch = gp_home(ra, inst->a);
                         int tr = (ch >= 0) ? ch : REG_RAX;
                         ensure_reg(&out->text, inst->a, tr, ra);
                         emit_test_r_w(&out->text, tr, cwidth);
+                        cc_set_alu(&cc_st, inst->a, cwidth, 1);
+                    }
                     }
                 }
                 size_t ncbr = j + 1;
@@ -13082,7 +21505,75 @@ int cop;
                                   && fn->insts.data[ncbr].op == IR_LABEL
                                   && (int)fn->insts.data[ncbr].imm == inst->b);
                 int tlab_c = (int)inst->imm;
-                int flab_c = (int)inst->b;
+                int flab_c = inst->b;
+                if (false_fall && !true_fall) {
+                    int chased = chase_identity_br_label(fn, ra, fused_skip,
+                                                         label_alias, nlabels,
+                                                         flab_c, 0);
+                    if (chased != flab_c) {
+                        size_t k = ncbr + 1;
+                        while (k < fn->insts.len
+                               && fn->insts.data[k].op == IR_DBG_VALUE)
+                            k++;
+                        while (k < fn->insts.len) {
+                            IROpcode op = fn->insts.data[k].op;
+                            if (op == IR_DBG_VALUE || op == IR_COPY) { k++; continue; }
+                            if (op == IR_BR) { k++; continue; }
+                            break;
+                        }
+                        if (k < fn->insts.len
+                            && fn->insts.data[k].op == IR_LABEL
+                            && (int)fn->insts.data[k].imm == tlab_c) {
+                            {
+                                size_t _at = ncbr;
+                                if (fused_skip) {
+                                    for (size_t _i = _at; _i < k; _i++)
+                                        fused_skip[_i] = 1;
+                                }
+                            }
+                            flab_c = chased;
+                            false_fall = 0;
+                            true_fall = 1;
+                        }
+                    }
+                } else if (true_fall && !false_fall) {
+                    int chased = chase_identity_br_label(fn, ra, fused_skip,
+                                                         label_alias, nlabels,
+                                                         tlab_c, 0);
+                    if (chased != tlab_c) {
+                        size_t k = ncbr + 1;
+                        while (k < fn->insts.len
+                               && fn->insts.data[k].op == IR_DBG_VALUE)
+                            k++;
+                        while (k < fn->insts.len) {
+                            IROpcode op = fn->insts.data[k].op;
+                            if (op == IR_DBG_VALUE || op == IR_COPY) { k++; continue; }
+                            if (op == IR_BR) { k++; continue; }
+                            break;
+                        }
+                        if (k < fn->insts.len
+                            && fn->insts.data[k].op == IR_LABEL
+                            && (int)fn->insts.data[k].imm == flab_c) {
+                            {
+                                size_t _at = ncbr;
+                                if (fused_skip) {
+                                    for (size_t _i = _at; _i < k; _i++)
+                                        fused_skip[_i] = 1;
+                                }
+                            }
+                            tlab_c = chased;
+                            true_fall = 0;
+                            false_fall = 1;
+                        }
+                    }
+                } else {
+                    tlab_c = chase_identity_br_label(fn, ra, fused_skip,
+                                                     label_alias, nlabels,
+                                                     tlab_c, 0);
+                    flab_c = chase_identity_br_label(fn, ra, fused_skip,
+                                                     label_alias, nlabels,
+                                                     flab_c, 0);
+                }
                 int true_back = (tlab_c >= 0 && tlab_c < nlabels
                                  && label_off[tlab_c] != (size_t)-1);
                 int false_back = (flab_c >= 0 && flab_c < nlabels
@@ -13090,6 +21581,8 @@ int cop;
                 int keep = (x87.depth > 0);
                 int true_hdr = (tlab_c >= 0 && tlab_c < nlabels
                                 && x87_loop_hdr && x87_loop_hdr[tlab_c]);
+                int false_hdr = (flab_c >= 0 && flab_c < nlabels
+                                 && x87_loop_hdr && x87_loop_hdr[flab_c]);
                 if (keep && true_fall && true_hdr && !false_back) {
                     size_t p1 = emit_jcc_rel32(&out->text, (uint8_t)(cc ^ 1));
                     size_t a1 = out->text.len;
@@ -13103,18 +21596,33 @@ int cop;
                     x87_stubs[nx87_stubs].target_lab = flab_c;
                     x87_stubs[nx87_stubs].st = x87;
                     nx87_stubs++;
-                } else if (keep && false_fall && true_back && true_hdr) {
+                } else if (keep && false_fall && false_hdr && !true_back) {
+                    size_t p1 = emit_jcc_rel32(&out->text, cc);
+                    size_t a1 = out->text.len;
+                    if (nx87_stubs >= cap_x87_stubs) {
+                        cap_x87_stubs = cap_x87_stubs ? cap_x87_stubs * 2 : 4;
+                        x87_stubs = xrealloc(x87_stubs,
+                                             (size_t)cap_x87_stubs * sizeof(*x87_stubs));
+                    }
+                    x87_stubs[nx87_stubs].patch_at = p1;
+                    x87_stubs[nx87_stubs].after = a1;
+                    x87_stubs[nx87_stubs].target_lab = tlab_c;
+                    x87_stubs[nx87_stubs].st = x87;
+                    nx87_stubs++;
+                } else if (keep && false_fall && true_back && true_hdr
+                           && x87_hdr_live && x87_hdr_live[tlab_c]) {
                     if (!emit_jcc_short_to(&out->text, cc, label_off[tlab_c])) {
                         size_t p1 = emit_jcc_rel32(&out->text, cc);
                         size_t a1 = out->text.len;
-                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p1); patches[num_patches].label = (inst->imm); patches[num_patches].after_off = (a1); num_patches++; } while (0);
+                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p1); patches[num_patches].label = (tlab_c); patches[num_patches].after_off = (a1); num_patches++; } while (0);
                     }
                     x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
-                } else if (keep && true_back && true_hdr && !false_back && !true_fall && !false_fall) {
+                } else if (keep && true_back && true_hdr && !false_back && !true_fall && !false_fall
+                           && x87_hdr_live && x87_hdr_live[tlab_c]) {
                     if (!emit_jcc_short_to(&out->text, cc, label_off[tlab_c])) {
                         size_t p1 = emit_jcc_rel32(&out->text, cc);
                         size_t a1 = out->text.len;
-                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p1); patches[num_patches].label = (inst->imm); patches[num_patches].after_off = (a1); num_patches++; } while (0);
+                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p1); patches[num_patches].label = (tlab_c); patches[num_patches].after_off = (a1); num_patches++; } while (0);
                     }
                     x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                     if (!(flab_c >= 0 && flab_c < nlabels
@@ -13122,16 +21630,16 @@ int cop;
                           && emit_jmp_short_to(&out->text, label_off[flab_c]))) {
                         size_t p2 = emit_jmp_rel32(&out->text);
                         size_t a2 = out->text.len;
-                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p2); patches[num_patches].label = (inst->b); patches[num_patches].after_off = (a2); num_patches++; } while (0);
+                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p2); patches[num_patches].label = (flab_c); patches[num_patches].after_off = (a2); num_patches++; } while (0);
                     }
                 } else if (keep && false_back && !true_back && !true_fall && !false_fall
                            && flab_c >= 0 && flab_c < nlabels
-                           && x87_loop_hdr && x87_loop_hdr[flab_c]) {
+                           && x87_hdr_live && x87_hdr_live[flab_c]) {
                     if (!emit_jcc_short_to(&out->text, (uint8_t)(cc ^ 1),
                                            label_off[flab_c])) {
                         size_t p1 = emit_jcc_rel32(&out->text, (uint8_t)(cc ^ 1));
                         size_t a1 = out->text.len;
-                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p1); patches[num_patches].label = (inst->b); patches[num_patches].after_off = (a1); num_patches++; } while (0);
+                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p1); patches[num_patches].label = (flab_c); patches[num_patches].after_off = (a1); num_patches++; } while (0);
                     }
                     x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                     if (!(tlab_c >= 0 && tlab_c < nlabels
@@ -13139,13 +21647,13 @@ int cop;
                           && emit_jmp_short_to(&out->text, label_off[tlab_c]))) {
                         size_t p2 = emit_jmp_rel32(&out->text);
                         size_t a2 = out->text.len;
-                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p2); patches[num_patches].label = (inst->imm); patches[num_patches].after_off = (a2); num_patches++; } while (0);
+                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p2); patches[num_patches].label = (tlab_c); patches[num_patches].after_off = (a2); num_patches++; } while (0);
                     }
                 } else {
                     if (x87.depth > 0)
                         x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
                     if (true_fall) {
-                        int tlab = (int)inst->b;
+                        int tlab = flab_c;
                         if (tlab >= 0 && tlab < nlabels
                             && label_off[tlab] != (size_t)-1
                             && emit_jcc_short_to(&out->text, (uint8_t)(cc ^ 1),
@@ -13153,34 +21661,34 @@ int cop;
                             break;
                         size_t p1 = emit_jcc_rel32(&out->text, (uint8_t)(cc ^ 1));
                         size_t a1 = out->text.len;
-                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p1); patches[num_patches].label = (inst->b); patches[num_patches].after_off = (a1); num_patches++; } while (0);
+                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p1); patches[num_patches].label = (flab_c); patches[num_patches].after_off = (a1); num_patches++; } while (0);
                     } else if (false_fall) {
-                        int tlab = (int)inst->imm;
+                        int tlab = tlab_c;
                         if (tlab >= 0 && tlab < nlabels
                             && label_off[tlab] != (size_t)-1
                             && emit_jcc_short_to(&out->text, cc, label_off[tlab]))
                             break;
                         size_t p1 = emit_jcc_rel32(&out->text, cc);
                         size_t a1 = out->text.len;
-                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p1); patches[num_patches].label = (inst->imm); patches[num_patches].after_off = (a1); num_patches++; } while (0);
+                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p1); patches[num_patches].label = (tlab_c); patches[num_patches].after_off = (a1); num_patches++; } while (0);
                     } else {
-                        int tlab = (int)inst->imm;
+                        int tlab = tlab_c;
                         if (!(tlab >= 0 && tlab < nlabels
                               && label_off[tlab] != (size_t)-1
                               && emit_jcc_short_to(&out->text, cc,
                                                    label_off[tlab]))) {
                             size_t p1 = emit_jcc_rel32(&out->text, cc);
                             size_t a1 = out->text.len;
-                            do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p1); patches[num_patches].label = (inst->imm); patches[num_patches].after_off = (a1); num_patches++; } while (0);
+                            do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p1); patches[num_patches].label = (tlab_c); patches[num_patches].after_off = (a1); num_patches++; } while (0);
                         }
-                        int flab = (int)inst->b;
+                        int flab = flab_c;
                         if (flab >= 0 && flab < nlabels
                             && label_off[flab] != (size_t)-1
                             && emit_jmp_short_to(&out->text, label_off[flab]))
                             break;
                         size_t p2 = emit_jmp_rel32(&out->text);
                         size_t a2 = out->text.len;
-                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p2); patches[num_patches].label = (inst->b); patches[num_patches].after_off = (a2); num_patches++; } while (0);
+                        do { if (num_patches >= cap_patches) { cap_patches = cap_patches ? cap_patches * 2 : 8; patches = xrealloc(patches, cap_patches * sizeof(Patch)); } patches[num_patches].patch_off = (p2); patches[num_patches].label = (flab_c); patches[num_patches].after_off = (a2); num_patches++; } while (0);
                     }
                 }
                 break;
@@ -13188,9 +21696,13 @@ int cop;
             case IR_PARAM:
                 break;
             case IR_CALL: {
+                trunc_fwd_v = -1;
+                cc_kill(&cc_st);
                 x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
-                if (inst->call_name && runtime.strcmp(inst->call_name, "__fakecc_dmb") == 0)
+                if (inst->call_name && runtime.strcmp(inst->call_name, "__fakecc_dmb") == 0) {
+                    emit_lock_or0_rsp(&out->text);
                     break;
+                }
                 if (inst->call_name && runtime.strcmp(inst->call_name, "__fakecc_swp") == 0
                     && inst->call_nargs >= 2) {
                     int w = inst->width;
@@ -13243,25 +21755,163 @@ int cop;
                      runtime.strcmp(inst->call_name, "__fakecc_ldset") == 0)) {
                     int w = inst->width;
                     if (w != 1 && w != 2 && w != 4 && w != 8) w = 4;
-                    ensure_reg(&out->text, inst->call_args[0], REG_RCX, ra);
-                    emit_push_r(&out->text, REG_RCX);
-                    ensure_reg(&out->text, inst->call_args[1], REG_RAX, ra);
-                    emit_push_r(&out->text, REG_RAX);
-                    emit_pop_r(&out->text, REG_RDX);
-                    emit_pop_r(&out->text, REG_RCX);
-                    emit_load_via_ptr(&out->text, REG_RAX, REG_RCX, w, inst->is_unsigned);
-                    if (runtime.strcmp(inst->call_name, "__fakecc_ldclr") == 0)
-                        emit_and_rr(&out->text, REG_RDX, REG_RAX);
-                    else if (runtime.strcmp(inst->call_name, "__fakecc_ldeor") == 0)
-                        emit_bitxor_rr(&out->text, REG_RDX, REG_RAX);
-                    else if (runtime.strcmp(inst->call_name, "__fakecc_ldset") == 0)
-                        emit_or_rr(&out->text, REG_RDX, REG_RAX);
-                    else
-                        emit_add_rr(&out->text, REG_RDX, REG_RAX);
-                    emit_store_via_ptr(&out->text, REG_RCX, REG_RDX, w);
-                    if (inst->dst >= 0) {
+                    int is_add = runtime.strcmp(inst->call_name, "__fakecc_ldadd") == 0;
+                    int is_clr = runtime.strcmp(inst->call_name, "__fakecc_ldclr") == 0;
+                    int is_eor = runtime.strcmp(inst->call_name, "__fakecc_ldeor") == 0;
+                    int is_set = runtime.strcmp(inst->call_name, "__fakecc_ldset") == 0;
+                    uint8_t mem_op = is_clr ? 0x21 : is_eor ? 0x31
+                                     : is_set ? 0x09 : 0x01;
+                    int need_old = inst->dst >= 0 && raw_uses
+                                   && inst->dst < nvals_f
+                                   && raw_uses[inst->dst] > 0;
+                    int ptr_home = gp_home(ra, inst->call_args[0]);
+                    int val_home = gp_home(ra, inst->call_args[1]);
+                    int rip_sym = -1;
+                    if (g_codegen_o1_mode) {
+                        const char *gn = peel_gaddr_name_unique(
+                            fn, ssa_def, inst->call_args[0]);
+                        if (gn && gaddr_is_local_abs(ir, gn)) {
+                            rip_sym = emit_module_find_symbol(out, gn);
+                            if (rip_sym < 0
+                                || out->syms[rip_sym].shndx == 0)
+                                rip_sym = -1;
+                        }
+                    }
+                    if (!need_old) {
+                        int vr = val_home;
+                        if (vr < 0 || vr == REG_RSP
+                            || (rip_sym < 0 && ptr_home >= 0 && vr == ptr_home)) {
+                            vr = pick_gp_scratch(ra, ptr_home, REG_RSP, -1);
+                            if (ptr_home >= 0 && vr == ptr_home)
+                                vr = (ptr_home == REG_RAX) ? REG_RCX : REG_RAX;
+                            ensure_reg(&out->text, inst->call_args[1], vr, ra);
+                        }
+                        if (rip_sym >= 0) {
+                            size_t patch = emit_lock_arith_r_rip(
+                                &out->text, mem_op, vr, w);
+                            emit_module_add_reloc(out, patch, 2,
+                                                  rip_sym, -4);
+                        } else {
+                            int ptr_r = ptr_home;
+                            if (ptr_r < 0 || ptr_r == REG_RSP || ptr_r == vr) {
+                                ptr_r = pick_gp_scratch(ra, vr, REG_RSP, -1);
+                                if (ptr_r == vr)
+                                    ptr_r = (vr == REG_RCX) ? REG_RDX : REG_RCX;
+                                ensure_reg(&out->text, inst->call_args[0],
+                                           ptr_r, ra);
+                            }
+                            emit_lock_arith_r_via_ptr(&out->text, mem_op, ptr_r,
+                                                      vr, w);
+                        }
+                    } else if (is_add) {
+                        int ar = (dr >= 0 && dr != REG_RSP) ? dr : REG_RAX;
+                        if (rip_sym < 0 && ptr_home >= 0 && ar == ptr_home)
+                            ar = REG_RAX;
+                        if (rip_sym < 0 && ptr_home >= 0 && ar == ptr_home)
+                            ar = REG_RDX;
+                        if (val_home != ar)
+                            ensure_reg(&out->text, inst->call_args[1], ar, ra);
+                        if (rip_sym >= 0) {
+                            size_t patch = emit_lock_xadd_rip(&out->text, ar, w);
+                            emit_module_add_reloc(out, patch, 2,
+                                                  rip_sym, -4);
+                        } else {
+                            int ptr_r = ptr_home;
+                            if (ptr_r < 0 || ptr_r == REG_RSP || ptr_r == ar) {
+                                ptr_r = pick_gp_scratch(ra, ar, REG_RSP, -1);
+                                if (ptr_r == ar)
+                                    ptr_r = (ar == REG_RCX) ? REG_RDX : REG_RCX;
+                                ensure_reg(&out->text, inst->call_args[0],
+                                           ptr_r, ra);
+                            }
+                            emit_lock_xadd_via_ptr(&out->text, ar, ptr_r, w);
+                        }
                         if (dr >= 0) {
-                            if (dr != REG_RAX) emit_mov_rr(&out->text, dr, REG_RAX);
+                            if (dr != ar) emit_mov_rr(&out->text, dr, ar);
+                        } else {
+                            spill_if_needed(&out->text, inst->dst, ar, ra);
+                        }
+                        if (g_codegen_o1_mode && inst->dst >= 0
+                            && raw_uses && inst->dst < nvals_f
+                            && raw_uses[inst->dst] == 1 && ar >= 0) {
+                            for (size_t uj = j + 1; uj < fn->insts.len
+                                 && uj < j + 8; uj++) {
+                                if (skip_body[uj] || fused_skip[uj]) continue;
+                                const IRInst *ad = &fn->insts.data[uj];
+                                if (ad->op != IR_ADD || ad->is_float) break;
+                                if (ad->a != inst->dst && ad->b != inst->dst)
+                                    break;
+                                IRValue acc = (ad->a == inst->dst) ? ad->b
+                                                                   : ad->a;
+                                int acc_h = gp_home(ra, acc);
+                                int add_dr = gp_home(ra, ad->dst);
+                                int aw = ad->width > 0 ? ad->width : w;
+                                if (aw != 4 && aw != 8) aw = 4;
+                                if (acc_h < 0 || add_dr < 0
+                                    || acc_h == REG_RSP || add_dr == REG_RSP)
+                                    break;
+                                if (add_dr != ar) {
+                                    if (add_dr != acc_h)
+                                        emit_mov_rr(&out->text, add_dr, acc_h);
+                                    if (add_dr != ar)
+                                        emit_arith_rr_w(&out->text, 0x01,
+                                                        add_dr, ar, aw);
+                                } else if (acc_h != ar) {
+                                    emit_arith_rr_w(&out->text, 0x01, ar,
+                                                    acc_h, aw);
+                                    if (add_dr != ar)
+                                        emit_mov_rr(&out->text, add_dr, ar);
+                                }
+                                fused_skip[uj] = 1;
+                                break;
+                            }
+                        }
+                    } else {
+                        int vr = val_home;
+                        if (vr < 0 || vr == REG_RSP || vr == REG_RAX
+                            || (rip_sym < 0 && ptr_home >= 0 && vr == ptr_home)) {
+                            vr = pick_gp_scratch(ra, ptr_home, REG_RAX, REG_RSP);
+                            ensure_reg(&out->text, inst->call_args[1], vr, ra);
+                        }
+                        int ptr_r = -1;
+                        if (rip_sym < 0) {
+                            ptr_r = ptr_home;
+                            if (ptr_r < 0 || ptr_r == REG_RSP || ptr_r == REG_RAX
+                                || ptr_r == vr) {
+                                ptr_r = pick_gp_scratch(ra, vr, REG_RAX, REG_RSP);
+                                if (ptr_r == vr || ptr_r == REG_RAX)
+                                    ptr_r = REG_RDX;
+                                if (ptr_r == vr || ptr_r == REG_RAX)
+                                    ptr_r = REG_RCX;
+                                ensure_reg(&out->text, inst->call_args[0],
+                                           ptr_r, ra);
+                            }
+                        }
+                        int neu = pick_gp_scratch(ra, ptr_r, vr, REG_RAX);
+                        size_t loop = out->text.len;
+                        if (rip_sym >= 0) {
+                            size_t lp = emit_load_rip_w(&out->text, REG_RAX, w, 1);
+                            emit_module_add_reloc(out, lp, 2,
+                                                  rip_sym, -4);
+                        } else {
+                            emit_load_via_ptr(&out->text, REG_RAX, ptr_r, w, 1);
+                        }
+                        emit_mov_rr(&out->text, neu, REG_RAX);
+                        emit_arith_rr_w(&out->text, mem_op, neu, vr,
+                                        w >= 4 ? w : 4);
+                        if (rip_sym >= 0) {
+                            size_t patch = emit_lock_cmpxchg_rip(
+                                &out->text, neu, w);
+                            emit_module_add_reloc(out, patch, 2,
+                                                  rip_sym, -4);
+                        } else {
+                            emit_lock_cmpxchg_via_ptr(&out->text, neu, ptr_r, w);
+                        }
+                        size_t jne = emit_jcc_rel32(&out->text, 0x85);
+                        patch_rel32(&out->text, jne, loop);
+                        if (dr >= 0) {
+                            if (dr != REG_RAX)
+                                emit_mov_rr(&out->text, dr, REG_RAX);
                         } else {
                             spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
                         }
@@ -13303,41 +21953,162 @@ int cop;
                     && inst->call_nargs >= 3) {
                     int w = inst->width;
                     if (w != 1 && w != 2 && w != 4 && w != 8) w = 4;
-                    ensure_reg(&out->text, inst->call_args[0], REG_RCX, ra);
-                    emit_push_r(&out->text, REG_RCX);
-                    ensure_reg(&out->text, inst->call_args[1], REG_RCX, ra);
-                    emit_push_r(&out->text, REG_RCX);
-                    if ((w == 4 || w == 8) && inst->call_args[2] >= 0
-                        && value_is_float_class(fn, inst->call_args[2]) == 1) {
+                    int ptr_home = gp_home(ra, inst->call_args[0]);
+                    int exp_home = gp_home(ra, inst->call_args[1]);
+                    int des_home = -1;
+                    int des_r;
+                    int fp_des = (w == 4 || w == 8) && inst->call_args[2] >= 0
+                                 && value_is_float_class(fn, inst->call_args[2]) == 1;
+                    if (!fp_des)
+                        des_home = gp_home(ra, inst->call_args[2]);
+                    des_r = (des_home >= 0 && des_home != REG_RSP
+                             && des_home != REG_RAX) ? des_home : -1;
+                    int ptr_r = (ptr_home >= 0 && ptr_home != REG_RSP
+                                 && ptr_home != REG_RAX) ? ptr_home : -1;
+                    int exp_r = (exp_home >= 0 && exp_home != REG_RSP
+                                 && exp_home != REG_RAX) ? exp_home : -1;
+                    if (des_r < 0)
+                        des_r = pick_gp_scratch(ra, ptr_r, exp_r, REG_RAX);
+                    if (ptr_r < 0 || ptr_r == des_r) {
+                        ptr_r = pick_gp_scratch(ra, des_r, exp_r, REG_RAX);
+                        if (ptr_r == des_r)
+                            ptr_r = (des_r == REG_RCX) ? REG_RDX : REG_RCX;
+                    }
+                    if (exp_r < 0 || exp_r == des_r || exp_r == ptr_r) {
+                        exp_r = pick_gp_scratch(ra, des_r, ptr_r, REG_RAX);
+                        if (exp_r == des_r || exp_r == ptr_r)
+                            exp_r = REG_R8;
+                        if (exp_r == des_r || exp_r == ptr_r)
+                            exp_r = REG_R9;
+                    }
+                    if (ptr_home != ptr_r)
+                        ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
+                    if (exp_home != exp_r)
+                        ensure_reg(&out->text, inst->call_args[1], exp_r, ra);
+                    if (fp_des) {
                         ensure_reg_xmm(&out->text, inst->call_args[2], 0,
                                        ra_xmm, gp_spill_area);
-                        if (w == 8) emit_movq_gp_xmm(&out->text, REG_RAX, 0);
-                        else emit_movd_gp_xmm(&out->text, REG_RAX, 0);
-                    } else {
-                        ensure_reg(&out->text, inst->call_args[2], REG_RAX, ra);
+                        if (w == 8) emit_movq_gp_xmm(&out->text, des_r, 0);
+                        else emit_movd_gp_xmm(&out->text, des_r, 0);
+                    } else if (des_home != des_r) {
+                        ensure_reg(&out->text, inst->call_args[2], des_r, ra);
                     }
-                    emit_push_r(&out->text, REG_RAX);
-                    emit_pop_r(&out->text, REG_RDX);
-                    emit_pop_r(&out->text, REG_R10);
-                    emit_pop_r(&out->text, REG_RCX);
-                    emit_load_via_ptr(&out->text, REG_RAX, REG_R10, w, 1);
-                    emit_push_r(&out->text, REG_RAX);
-                    emit_load_via_ptr(&out->text, REG_RAX, REG_RCX, w, 1);
-                    emit_pop_r(&out->text, REG_R8);
-                    emit_cmp_rr_w(&out->text, REG_RAX, REG_R8, w >= 8 ? 8 : 4);
+                    emit_load_via_ptr(&out->text, REG_RAX, exp_r, w, 1);
+                    emit_lock_cmpxchg_via_ptr(&out->text, des_r, ptr_r, w);
                     size_t je = emit_jcc_rel32(&out->text, 0x84);
-                    emit_store_via_ptr(&out->text, REG_R10, REG_RAX, w);
+                    emit_store_via_ptr(&out->text, exp_r, REG_RAX, w);
                     emit_xor_rr(&out->text, REG_RAX);
                     size_t jmp = emit_jmp_rel32(&out->text);
                     patch_rel32(&out->text, je, out->text.len);
-                    emit_store_via_ptr(&out->text, REG_RCX, REG_RDX, w);
                     emit_mov_imm(&out->text, REG_RAX, 1);
                     patch_rel32(&out->text, jmp, out->text.len);
+                    rax_holder = -1;
                     if (inst->dst >= 0) {
                         if (dr >= 0) {
-                            if (dr != REG_RAX) emit_mov_rr(&out->text, dr, REG_RAX);
+                            if (dr != REG_RAX)
+                                emit_mov_rr(&out->text, dr, REG_RAX);
                         } else {
                             spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
+                        }
+                    }
+                    break;
+                }
+                if (inst->call_name && runtime.strcmp(inst->call_name, "__fakecc_cas_bool") == 0
+                    && inst->call_nargs >= 3) {
+                    int w = inst->width;
+                    if (w != 1 && w != 2 && w != 4 && w != 8) w = 4;
+                    int ptr_home = gp_home(ra, inst->call_args[0]);
+                    int exp_home = gp_home(ra, inst->call_args[1]);
+                    int des_home = gp_home(ra, inst->call_args[2]);
+                    int rip_sym = -1;
+                    if (g_codegen_o1_mode) {
+                        const char *gn = peel_gaddr_name_unique(
+                            fn, ssa_def, inst->call_args[0]);
+                        if (gn && gaddr_is_local_abs(ir, gn)) {
+                            rip_sym = emit_module_find_symbol(out, gn);
+                            if (rip_sym < 0
+                                || out->syms[rip_sym].shndx == 0)
+                                rip_sym = -1;
+                        }
+                    }
+                    int des_r = (des_home >= 0 && des_home != REG_RSP
+                                 && des_home != REG_RAX) ? des_home : -1;
+                    int ptr_r = -1;
+                    if (rip_sym < 0) {
+                        ptr_r = (ptr_home >= 0 && ptr_home != REG_RSP
+                                 && ptr_home != REG_RAX) ? ptr_home : -1;
+                    }
+                    if (des_r < 0)
+                        des_r = pick_gp_scratch(ra, ptr_r, REG_RAX, REG_RSP);
+                    if (rip_sym < 0 && (ptr_r < 0 || ptr_r == des_r)) {
+                        ptr_r = pick_gp_scratch(ra, des_r, REG_RAX, REG_RSP);
+                        if (ptr_r == des_r)
+                            ptr_r = (des_r == REG_RCX) ? REG_RDX : REG_RCX;
+                    }
+                    int flag_r = (dr >= 0 && dr != REG_RSP && dr != REG_RAX
+                                  && dr != ptr_r && dr != des_r) ? dr : -1;
+                    if (flag_r < 0) {
+                        flag_r = pick_gp_scratch(ra, ptr_r, des_r, REG_RAX);
+                        if (flag_r == ptr_r || flag_r == des_r || flag_r == REG_RAX)
+                            flag_r = REG_RDX;
+                        if (flag_r == ptr_r || flag_r == des_r || flag_r == REG_RAX)
+                            flag_r = REG_RCX;
+                        if (flag_r == ptr_r || flag_r == des_r || flag_r == REG_RAX)
+                            flag_r = REG_R8;
+                    }
+                    if (rip_sym < 0 && ptr_home != ptr_r)
+                        ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
+                    if (des_home != des_r)
+                        ensure_reg(&out->text, inst->call_args[2], des_r, ra);
+                    if (exp_home != REG_RAX)
+                        ensure_reg(&out->text, inst->call_args[1], REG_RAX, ra);
+                    {
+                        int skip_clear = 0;
+                        if (g_codegen_o1_mode && inst->dst >= 0
+                            && inst->dst < nvals_f && raw_uses
+                            && raw_uses[inst->dst] == 1) {
+                            for (size_t uj = 0; uj < fn->insts.len; uj++) {
+                                if (skip_body[uj] || fused_skip[uj]) continue;
+                                const IRInst *u = &fn->insts.data[uj];
+                                int hit = 0;
+                                if (u->op != IR_ADDR && u->a == inst->dst)
+                                    hit = 1;
+                                if (u->op != IR_CBR && u->op != IR_CALL
+                                    && u->op != IR_ASM && u->b == inst->dst)
+                                    hit = 1;
+                                if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                                    && u->c == inst->dst)
+                                    hit = 1;
+                                if (u->op == IR_CALL && u->call_args) {
+                                    for (int k = 0; k < u->call_nargs; k++)
+                                        if (u->call_args[k] == inst->dst)
+                                            hit = 1;
+                                }
+                                if (!hit) continue;
+                                if (u->op == IR_BXOR && !u->is_float
+                                    && (u->a == inst->dst || u->b == inst->dst))
+                                    skip_clear = 1;
+                                break;
+                            }
+                        }
+                        if (!skip_clear)
+                            emit_xor_rr(&out->text, flag_r);
+                    }
+                    if (rip_sym >= 0) {
+                        size_t patch = emit_lock_cmpxchg_rip(&out->text, des_r, w);
+                        emit_module_add_reloc(out, patch, 2,
+                                              rip_sym, -4);
+                    } else {
+                        emit_lock_cmpxchg_via_ptr(&out->text, des_r, ptr_r, w);
+                    }
+                    emit_setcc_r(&out->text, 0x94 , flag_r);
+                    rax_holder = -1;
+                    if (inst->dst >= 0) {
+                        if (dr >= 0) {
+                            if (dr != flag_r)
+                                emit_mov_rr(&out->text, dr, flag_r);
+                        } else {
+                            spill_if_needed(&out->text, inst->dst, flag_r, ra);
                         }
                     }
                     break;
@@ -13346,27 +22117,60 @@ int cop;
                     && inst->call_nargs >= 3) {
                     int w = inst->width;
                     if (w != 1 && w != 2 && w != 4 && w != 8) w = 4;
-                    ensure_reg(&out->text, inst->call_args[0], REG_RCX, ra);
-                    emit_push_r(&out->text, REG_RCX);
-                    ensure_reg(&out->text, inst->call_args[1], REG_RCX, ra);
-                    emit_push_r(&out->text, REG_RCX);
-                    ensure_reg(&out->text, inst->call_args[2], REG_RAX, ra);
-                    emit_push_r(&out->text, REG_RAX);
-                    emit_pop_r(&out->text, REG_RDX);
-                    emit_pop_r(&out->text, REG_R10);
-                    emit_pop_r(&out->text, REG_RCX);
-                    emit_load_via_ptr(&out->text, REG_RAX, REG_RCX, w, 1);
-                    emit_cmp_rr_w(&out->text, REG_RAX, REG_R10, w >= 8 ? 8 : 4);
-                    size_t je = emit_jcc_rel32(&out->text, 0x84);
-                    size_t jmp = emit_jmp_rel32(&out->text);
-                    patch_rel32(&out->text, je, out->text.len);
-                    emit_store_via_ptr(&out->text, REG_RCX, REG_RDX, w);
-                    patch_rel32(&out->text, jmp, out->text.len);
-                    if (inst->dst >= 0) {
-                        if (dr >= 0) {
-                            if (dr != REG_RAX) emit_mov_rr(&out->text, dr, REG_RAX);
-                        } else {
-                            spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
+                    int ptr_home = gp_home(ra, inst->call_args[0]);
+                    int exp_home = gp_home(ra, inst->call_args[1]);
+                    int des_home = gp_home(ra, inst->call_args[2]);
+                    int rip_sym = -1;
+                    if (g_codegen_o1_mode) {
+                        const char *gn = peel_gaddr_name_unique(
+                            fn, ssa_def, inst->call_args[0]);
+                        if (gn && gaddr_is_local_abs(ir, gn)) {
+                            rip_sym = emit_module_find_symbol(out, gn);
+                            if (rip_sym < 0
+                                || out->syms[rip_sym].shndx == 0)
+                                rip_sym = -1;
+                        }
+                    }
+                    int des_r = (des_home >= 0 && des_home != REG_RSP
+                                 && des_home != REG_RAX) ? des_home : -1;
+                    int ptr_r = -1;
+                    if (rip_sym < 0) {
+                        ptr_r = (ptr_home >= 0 && ptr_home != REG_RSP
+                                 && ptr_home != REG_RAX) ? ptr_home : -1;
+                    }
+                    if (des_r < 0)
+                        des_r = pick_gp_scratch(ra, ptr_r, REG_RAX, REG_RSP);
+                    if (rip_sym < 0 && (ptr_r < 0 || ptr_r == des_r)) {
+                        ptr_r = pick_gp_scratch(ra, des_r, REG_RAX, REG_RSP);
+                        if (ptr_r == des_r)
+                            ptr_r = (des_r == REG_RCX) ? REG_RDX : REG_RCX;
+                    }
+                    if (rip_sym < 0 && ptr_home != ptr_r)
+                        ensure_reg(&out->text, inst->call_args[0], ptr_r, ra);
+                    if (des_home != des_r)
+                        ensure_reg(&out->text, inst->call_args[2], des_r, ra);
+                    if (exp_home != REG_RAX)
+                        ensure_reg(&out->text, inst->call_args[1], REG_RAX, ra);
+                    if (rip_sym >= 0) {
+                        size_t patch = emit_lock_cmpxchg_rip(&out->text, des_r, w);
+                        emit_module_add_reloc(out, patch, 2,
+                                              rip_sym, -4);
+                    } else {
+                        emit_lock_cmpxchg_via_ptr(&out->text, des_r, ptr_r, w);
+                    }
+                    if (inst->dst >= 0 && inst->dst < nvals_f
+                        && cas_old_rax[inst->dst]) {
+                        rax_holder = inst->dst;
+                        g_rax_holder = rax_holder;
+                    } else {
+                        rax_holder = -1;
+                        if (inst->dst >= 0) {
+                            if (dr >= 0) {
+                                if (dr != REG_RAX)
+                                    emit_mov_rr(&out->text, dr, REG_RAX);
+                            } else {
+                                spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
+                            }
                         }
                     }
                     break;
@@ -13377,6 +22181,11 @@ int cop;
                         REG_R10, REG_R8, REG_R9
                     };
                     int nargs = inst->call_nargs;
+                    int win_syscall = (target_current()->os == TOS_WINDOWS);
+                    if (win_syscall && nargs > 1) {
+                        emit_push_r(&out->text, REG_RDI);
+                        emit_push_r(&out->text, REG_RSI);
+                    }
                     for (int k = 0; k < nargs; k++) {
                         ensure_reg(&out->text, inst->call_args[k], REG_RCX, ra);
                         emit_push_r(&out->text, REG_RCX);
@@ -13384,12 +22193,16 @@ int cop;
                     for (int k = nargs - 1; k >= 0; k--) {
                         emit_pop_r(&out->text, SYS_ARG_REGS[k]);
                     }
-                    if (target_current()->os == TOS_WINDOWS) {
+                    if (win_syscall) {
                         size_t patch = emit_call_rel32(&out->text);
                         int esym = emit_module_find_symbol(out, "__fakecc_win_syscall");
                         if (esym < 0)
                             esym = emit_module_add_undefined(out, "__fakecc_win_syscall");
                         emit_module_add_reloc(out, patch, 4, esym, -4);
+                        if (nargs > 1) {
+                            emit_pop_r(&out->text, REG_RSI);
+                            emit_pop_r(&out->text, REG_RDI);
+                        }
                     } else {
                         emit_byte(&out->text, 0x0F);
                         emit_byte(&out->text, 0x05);
@@ -13585,7 +22398,7 @@ int cop;
                 }
                 if (inst->call_name && runtime.strcmp(inst->call_name, "__builtin_return") == 0) {
                     emit_builtin_return(&out->text, inst, ra, prologue_stack, cs_used,
-                                        fn->has_dyn_alloca);
+                                        fn->has_dyn_alloca, omit_fp);
                     break;
                 }
                 if (inst->call_name && runtime.strcmp(inst->call_name, "__fcc_va_gp_base") == 0) {
@@ -13639,8 +22452,12 @@ int cop;
                      runtime.strcmp(inst->call_name, "__builtin_unreachable") == 0 ||
                      runtime.strcmp(inst->call_name, "trap") == 0 ||
                      runtime.strcmp(inst->call_name, "__builtin_trap") == 0)) {
-                    emit_byte(&out->text, 0x0F);
-                    emit_byte(&out->text, 0x0B);
+                    int is_trap = (runtime.strcmp(inst->call_name, "trap") == 0
+                                   || runtime.strcmp(inst->call_name, "__builtin_trap") == 0);
+                    if (is_trap || !g_codegen_o1_mode) {
+                        emit_byte(&out->text, 0x0F);
+                        emit_byte(&out->text, 0x0B);
+                    }
                     break;
                 }
                 int nargs = inst->call_nargs;
@@ -13749,10 +22566,15 @@ int cop;
                     }
                 }
                 int need_pad = 0;
+                int call_out = 0;
                 int aligned_call = (!is_win && max_al >= 32 && n_stack > 0);
                 int stack_bytes = n_stack * 8;
                 int win_total_bytes = 0;
                 if (is_win) {
+                    if (deferred_rsp_cleanup > 0) {
+                        emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                        deferred_rsp_cleanup = 0;
+                    }
                     int total_slots = win_end_slot;
                     need_pad = (total_slots & 1);
                     win_total_bytes = (total_slots + need_pad) * 8;
@@ -13787,6 +22609,10 @@ int cop;
                         }
                     }
                 } else if (aligned_call) {
+                    if (deferred_rsp_cleanup > 0) {
+                        emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                        deferred_rsp_cleanup = 0;
+                    }
                     stack_idx_align(&n_stack, max_al);
                     stack_bytes = n_stack * 8;
                     int slack = max_al;
@@ -13836,8 +22662,87 @@ int cop;
                         }
                     }
                 } else {
-                need_pad = (n_stack & 1);
-                if (need_pad) emit_sub_rsp_imm32(&out->text, 8);
+                int pending = deferred_rsp_cleanup;
+                int can_fold = 0;
+                {
+                    int prol = curr_prologue_stack + 8 * cs_count
+                               + (omit_fp ? 0 : 8) + curr_rsp_delta;
+                    int now = prol & 15;
+                    need_pad = ((now + n_stack * 8) & 15) == 0;
+                }
+                int rsp_hole = need_pad ? 8 : 0;
+                call_out = rsp_hole + n_stack * 8;
+                {
+                    int stack_simple = 1;
+                    for (int k = 0; k < nargs; k++) {
+                        if (target_reg[k] >= 0) continue;
+                        if (value_is_ld(fn, inst->call_args[k])
+                            || call_arg_blob_bytes(inst, k)
+                            || value_is_float_class(fn, inst->call_args[k])) {
+                            stack_simple = 0;
+                            break;
+                        }
+                    }
+                    can_fold = (opt_defer_pop_enabled() && !fn->has_dyn_alloca
+                                && pending > 0
+                                && !inst->call_is_variadic && n_stack > 0
+                                && stack_simple && max_al <= 16);
+                }
+                if (!can_fold && pending > 0 && deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                    {
+                        int prol = curr_prologue_stack + 8 * cs_count
+                                   + (omit_fp ? 0 : 8) + curr_rsp_delta;
+                        int now = prol & 15;
+                        need_pad = ((now + n_stack * 8) & 15) == 0;
+                    }
+                    rsp_hole = need_pad ? 8 : 0;
+                    call_out = rsp_hole + n_stack * 8;
+                }
+                if (can_fold) {
+                    deferred_rsp_cleanup = 0;
+                    int net = call_out - pending;
+                    if (net > 0)
+                        emit_sub_rsp_imm32(&out->text, net);
+                    else if (net < 0)
+                        emit_lea_add_rsp_imm32(&out->text, -net);
+                    for (int k = 0; k < nargs; k++) {
+                        if (target_reg[k] >= 0) continue;
+                        int off = 8 * arg_slot[k];
+                        if (value_is_ld(fn, inst->call_args[k])) {
+                            emit_ld_load_op(&out->text, out, fn, ssa_def,
+                                            inst->call_args[k], ld_off);
+                            emit_x87_fstpt_disp(&out->text, REG_RSP, off);
+                            x87_note_pop(&x87);
+                        } else if (call_arg_blob_bytes(inst, k)) {
+                            emit_memcpy_to_addr(&out->text, REG_RSP, off,
+                                                inst->call_args[k], ra,
+                                                call_arg_blob_bytes(inst, k));
+                        } else if (value_is_float_class(fn, inst->call_args[k])) {
+                            int vb = value_vec_bytes(fn, inst->call_args[k]);
+                            ensure_reg_xmm(&out->text, inst->call_args[k],
+                                           14, ra_xmm, gp_spill_area);
+                            if (vb >= 64)
+                                emit_evex_vmovups_mem(&out->text, 14,
+                                                      REG_RSP, off, 1);
+                            else if (vb >= 32)
+                                emit_vmovups_mem(&out->text, 14,
+                                                 REG_RSP, off, 1);
+                            else if (vb >= 16)
+                                emit_movups_store_disp(&out->text, REG_RSP,
+                                                       14, off);
+                            else
+                                emit_sse_store_disp(&out->text, REG_RSP,
+                                                    14, off, 0);
+                        } else {
+                            int sr = materialize_stack_arg_gp(
+                                &out->text, fn, ssa_def, ra, alloca_off,
+                                inst->call_args[k]);
+                            emit_store_rsp_off(&out->text, sr, off);
+                        }
+                    }
+                } else {
                 for (int slot = n_stack - 1; slot >= 0; ) {
                     int found = -1;
                     for (int k = 0; k < nargs; k++) {
@@ -13849,26 +22754,28 @@ int cop;
                         }
                     }
                     if (found < 0) {
-                        emit_sub_rsp_imm32(&out->text, 8);
+                        rsp_hole += 8;
                         slot--;
                         continue;
                     }
                     if (slot != arg_slot[found] + arg_nslots[found] - 1) {
-                        emit_sub_rsp_imm32(&out->text, 8);
+                        rsp_hole += 8;
                         slot--;
                         continue;
                     }
                     if (value_is_ld(fn, inst->call_args[found])) {
                         emit_ld_load_op(&out->text, out, fn, ssa_def,
                                         inst->call_args[found], ld_off);
-                        emit_sub_rsp_imm32(&out->text, 16);
+                        emit_sub_rsp_imm32(&out->text, rsp_hole + 16);
+                        rsp_hole = 0;
                         emit_x87_fstpt_rsp(&out->text);
                         x87_note_pop(&x87);
                         slot -= 2;
                     } else if (call_arg_blob_bytes(inst, found)) {
                         int bn = call_arg_blob_bytes(inst, found);
                         int ns = arg_nslots[found];
-                        emit_sub_rsp_imm32(&out->text, ns * 8);
+                        emit_sub_rsp_imm32(&out->text, rsp_hole + ns * 8);
+                        rsp_hole = 0;
                         emit_memcpy_to_addr(&out->text, REG_RSP, 0,
                                             inst->call_args[found], ra, bn);
                         slot -= ns;
@@ -13876,15 +22783,30 @@ int cop;
                         int vb = value_vec_bytes(fn, inst->call_args[found]);
                         ensure_reg_xmm(&out->text, inst->call_args[found],
                                        14, ra_xmm, gp_spill_area);
+                        if (rsp_hole) {
+                            emit_sub_rsp_imm32(&out->text, rsp_hole);
+                            rsp_hole = 0;
+                        }
                         emit_xmm_push(&out->text, 14, vb);
                         slot -= vec_nslots(vb, 0);
                     } else {
                         int sr = materialize_stack_arg_gp(
                             &out->text, fn, ssa_def, ra, alloca_off,
                             inst->call_args[found]);
-                        emit_push_r(&out->text, sr);
+                        if (rsp_hole) {
+                            emit_sub_rsp_imm32(&out->text, rsp_hole + 8);
+                            rsp_hole = 0;
+                            emit_store_rsp_off(&out->text, sr, 0);
+                        } else {
+                            emit_push_r(&out->text, sr);
+                        }
                         slot--;
                     }
+                }
+                if (rsp_hole) {
+                    emit_sub_rsp_imm32(&out->text, rsp_hole);
+                    rsp_hole = 0;
+                }
                 }
                 }
                 runtime.free(arg_slot);
@@ -13899,6 +22821,7 @@ int cop;
                     char *node_xmm = xmalloc((size_t)(nn > 0 ? nn : 1));
                     int *node_val = xmalloc((size_t)(nn > 0 ? nn : 1) * sizeof(int));
                     int *node_home = xmalloc((size_t)(nn > 0 ? nn : 1) * sizeof(int));
+                    int *node_src = xmalloc((size_t)(nn > 0 ? nn : 1) * sizeof(int));
                     int n = 0;
                     for (int k = 0; k < nargs; k++) {
                         if (target_reg[k] < 0) continue;
@@ -13911,8 +22834,28 @@ int cop;
                                     ? ra_xmm->reg[inst->call_args[k]] : -1;
                             node_home[n] = (h >= 0 && h < 16) ? h : -1;
                         } else {
-                            node_home[n] = gp_home(ra, inst->call_args[k]);
+                            int di = (inst->call_args[k] >= 0
+                                      && inst->call_args[k] < nvals_f)
+                                     ? ssa_def[inst->call_args[k]] : -1;
+                            if (g_codegen_o1_mode
+                                && peel_gaddr_name_unique(fn, ssa_def,
+                                                          inst->call_args[k]))
+                                node_home[n] = -1;
+                            else if (g_codegen_o1_mode && di >= 0
+                                     && fused_skip[di])
+                                node_home[n] = -1;
+                            else
+                                node_home[n] = gp_home(ra, inst->call_args[k]);
+                            node_src[n] = (node_home[n] == -1
+                                           && !peel_gaddr_name_unique(
+                                                  fn, ssa_def,
+                                                  inst->call_args[k]))
+                                              ? remat_call_src_reg(
+                                                    fn, ssa_def, ra,
+                                                    inst->call_args[k])
+                                              : -1;
                         }
+                        if (target_is_xmm[k]) node_src[n] = -1;
                         n++;
                     }
                     if (has_callee) {
@@ -13920,6 +22863,7 @@ int cop;
                         node_xmm[n] = 0;
                         node_val[n] = inst->call_callee;
                         node_home[n] = gp_home(ra, inst->call_callee);
+                        node_src[n] = -1;
                         n++;
                     }
                     int npending = n;
@@ -13937,14 +22881,52 @@ int cop;
                                     blocked = 1;
                                     break;
                                 }
+                                if (node_src[m] >= 0 && node_src[m] == t) {
+                                    blocked = 1;
+                                    break;
+                                }
                             }
                             if (blocked) continue;
                             if (node_home[k] == -1) {
                                 if (node_xmm[k])
                                     ensure_reg_xmm(&out->text, node_val[k], t,
                                                    ra_xmm, gp_spill_area);
-                                else
-                                    ensure_reg(&out->text, node_val[k], t, ra);
+                                else {
+                                    const char *gan = g_codegen_o1_mode
+                                        ? peel_gaddr_name_unique(fn, ssa_def,
+                                                                 node_val[k])
+                                        : ((void*)0);
+                                    if (gan) {
+                                        int gsym = emit_module_find_symbol(
+                                            out, gan);
+                                        int here = (gsym >= 0
+                                            && out->syms[gsym].shndx
+                                                   != 0);
+                                        if (here) {
+                                            size_t patch = emit_lea_rip(
+                                                &out->text, t);
+                                            emit_module_add_reloc(
+                                                out, patch, 2,
+                                                gsym, -4);
+                                        } else {
+                                            if (gsym < 0)
+                                                gsym = emit_module_add_undefined(
+                                                    out, gan);
+                                            size_t patch = emit_load_rip(
+                                                &out->text, t);
+                                            emit_module_add_reloc(
+                                                out, patch, 9,
+                                                gsym, -4);
+                                        }
+                                    } else if (remat_add_imm(&out->text, fn,
+                                                             ssa_def, ra,
+                                                             alloca_off,
+                                                             node_val[k], t)) {
+                                    } else {
+                                        ensure_reg(&out->text, node_val[k], t,
+                                                   ra);
+                                    }
+                                }
                             } else if (node_home[k] == -2) {
                                 if (node_xmm[k])
                                     emit_xmm_pop(&out->text, t,
@@ -13976,6 +22958,7 @@ int cop;
                         node_home[picked] = -2;
                     }
                     runtime.free(node_tgt);
+                    runtime.free(node_src);
                     runtime.free(node_xmm);
                     runtime.free(node_val);
                     runtime.free(node_home);
@@ -14128,16 +23111,33 @@ int cop;
                     }
                 }
                 if (is_win) {
+                    if (deferred_rsp_cleanup > 0) {
+                        emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                        deferred_rsp_cleanup = 0;
+                    }
                     if (win_total_bytes > 0) emit_add_rsp_imm32(&out->text, win_total_bytes);
                 } else if (aligned_call) {
+                    if (deferred_rsp_cleanup > 0) {
+                        curr_rsp_delta -= deferred_rsp_cleanup;
+                        deferred_rsp_cleanup = 0;
+                    }
                     if (fn->has_dyn_alloca)
                         emit_load_spill(&out->text, REG_RSP,
                                         aligned_call_saved_sp_rbp_off);
                     else
                         emit_lea_rbp(&out->text, REG_RSP, -frame_down);
                 } else {
-                    int cleanup = n_stack * 8 + (need_pad ? 8 : 0);
-                    if (cleanup > 0) emit_add_rsp_imm32(&out->text, cleanup);
+                    int cleanup = call_out;
+                    if (deferred_rsp_cleanup) {
+                        cleanup += deferred_rsp_cleanup;
+                        deferred_rsp_cleanup = 0;
+                    }
+                    if (opt_defer_pop_enabled() && cleanup > 0
+                        && !fn->has_dyn_alloca) {
+                        deferred_rsp_cleanup = cleanup;
+                    } else if (cleanup > 0) {
+                        emit_add_rsp_imm32(&out->text, cleanup);
+                    }
                 }
                 if (inst->x87_pair && inst->a >= 0) {
                     ensure_reg(&out->text, inst->a, REG_RCX, ra);
@@ -14172,7 +23172,8 @@ int cop;
                     else if (ret_lo_f && !ret_hi_f) hi_src_gp = REG_RAX;
                     else hi_src_gp = REG_RDX;
                 }
-                if (inst->b >= 0) {
+                int defer_hi_gp = (inst->b >= 0 && hi_src_gp == REG_RDX && !ret_lo_f);
+                if (inst->b >= 0 && !defer_hi_gp) {
                     if (hi_src_xmm >= 0) {
                         emit_sub_rsp_imm32(&out->text, 8);
                         emit_sse_store_rsp(&out->text, hi_src_xmm);
@@ -14192,13 +23193,18 @@ int cop;
                         spill_if_needed_xmm(&out->text, inst->dst, 0,
                                             ra_xmm, gp_spill_area);
                 } else if (inst->dst >= 0) {
-                    if (inst->dst < nvals_f && call_store_off[inst->dst] != 0) {
+                    if (inst->dst < nvals_f && raw_uses[inst->dst] == 0
+                        && !ret_only[inst->dst]) {
+                        rax_holder = -1;
+                    } else if (inst->dst < nvals_f && call_store_off[inst->dst] != 0) {
                         int sw = call_store_w[inst->dst] > 0
                                  ? call_store_w[inst->dst] : 4;
                         emit_store_disp(&out->text, REG_RBP, REG_RAX,
                                         call_store_off[inst->dst], sw);
                         rax_holder = -1;
                     } else if (inst->dst < nvals_f && call_cbr_rax[inst->dst]) {
+                        rax_holder = inst->dst;
+                    } else if (inst->dst < nvals_f && ret_only[inst->dst]) {
                         rax_holder = inst->dst;
                     } else if (dr >= 0) {
                         if (dr != REG_RAX) emit_mov_rr(&out->text, dr, REG_RAX);
@@ -14223,7 +23229,14 @@ int cop;
                     } else {
                         int br = (ra && inst->b < ra->num_values)
                                  ? ra->reg[inst->b] : -1;
-                        if (br >= 0)
+                        if (defer_hi_gp) {
+                            if (br >= 0) {
+                                if (br != REG_RDX)
+                                    emit_mov_rr(&out->text, br, REG_RDX);
+                            } else {
+                                spill_if_needed(&out->text, inst->b, REG_RDX, ra);
+                            }
+                        } else if (br >= 0)
                             emit_pop_r(&out->text, br);
                         else {
                             emit_pop_r(&out->text, REG_RCX);
@@ -14237,10 +23250,15 @@ int cop;
                 break;
             }
             case IR_ASM: {
+                fn_has_asm = 1;
                 emit_ir_asm(&out->text, out, fn, inst, ra, ssa_def, alloca_off);
                 break;
             }
             case IR_RETURN: {
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
                 if (fn->is_naked) break;
                 if (x87.depth > 0 && !(inst->a >= 0 && x87.v[0] == inst->a
                                        && value_is_ld(fn, inst->a) && !inst->x87_pair))
@@ -14260,7 +23278,17 @@ int cop;
                     int b_f = value_is_float_class(fn, inst->b);
                     if (!a_f && !b_f) {
                         ensure_reg(&out->text, inst->b, REG_RDX, ra);
-                        ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                        if (g_codegen_o1_mode && inst->a >= 0 && inst->a < nvals_f
+                            && ret_only[inst->a] && ssa_def[inst->a] >= 0
+                            && fn->insts.data[ssa_def[inst->a]].op == IR_CONST
+                            && !fn->insts.data[ssa_def[inst->a]].is_float) {
+                            const IRInst *cd = &fn->insts.data[ssa_def[inst->a]];
+                            if (cd->width > 0 && cd->width <= 4)
+                                emit_mov_imm32(&out->text, REG_RAX, (int32_t)cd->imm);
+                            else
+                                emit_mov_imm64(&out->text, REG_RAX, cd->imm);
+                        } else
+                            ensure_reg(&out->text, inst->a, REG_RAX, ra);
                     } else if (a_f && b_f) {
                         ensure_reg_xmm(&out->text, inst->b, 14,
                                        ra_xmm, gp_spill_area);
@@ -14293,13 +23321,32 @@ int cop;
                         ensure_reg_xmm(&out->text, inst->a, 0, ra_xmm,
                                        gp_spill_area);
                     else if (rax_holder == inst->a) {
+                    } else if (inst->a >= 0 && inst->a < nvals_f
+                               && ret_only[inst->a]
+                               && ssa_def[inst->a] >= 0) {
+                        const IRInst *cd = &fn->insts.data[ssa_def[inst->a]];
+                        if (cd->op == IR_CONST && !cd->is_float) {
+                            if (cd->width > 0 && cd->width <= 4)
+                                emit_mov_imm32(&out->text, REG_RAX,
+                                               (int32_t)cd->imm);
+                            else
+                                emit_mov_imm64(&out->text, REG_RAX, cd->imm);
+                        } else
+                            ensure_reg(&out->text, inst->a, REG_RAX, ra);
                     } else
                         ensure_reg(&out->text, inst->a, REG_RAX, ra);
                 }
                 rax_holder = -1;
-                if (fn->is_naked)
+                if (fn->is_naked || (sw_plan.active && !sw_cur_wrap))
                     emit_byte(&out->text, 0xC3);
-                else if (share_epi && !((int)j == last_ret && !needs_ret)) {
+                else {
+                    if (deferred_rsp_cleanup > 0) {
+                        emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                        deferred_rsp_cleanup = 0;
+                    }
+                    if (sep_plan.active && sep_plan.inst_block[j] >= 0)
+                        x64_sep_emit_restores(&out->text, &sep_plan, sep_plan.inst_block[j]);
+                    if (share_epi && !((int)j == last_ret && !needs_wrap_ret)) {
                     if (n_epi_jmps >= cap_epi_jmps) {
                         cap_epi_jmps = cap_epi_jmps ? cap_epi_jmps * 2 : 8;
                         epi_jmps = xrealloc(epi_jmps, (size_t)cap_epi_jmps * sizeof(size_t));
@@ -14308,8 +23355,9 @@ int cop;
                 } else {
                     if (share_epi && epi_off == (size_t)-1)
                         epi_off = out->text.len;
-                    emit_epilogue(&out->text, prologue_stack, cs_used,
-                                  fn->has_dyn_alloca);
+                    emit_epilogue(&out->text, prologue_stack_emit, cs_used,
+                                  fn->has_dyn_alloca, omit_fp);
+                }
                 }
                 break;
             }
@@ -14575,6 +23623,77 @@ int cop;
                         emit_sse_mov_rr(&out->text, dr, acc);
                     break;
                 }
+                if ((inst->op == IR_FADD || inst->op == IR_FMUL)
+                    && dr >= 0 && dr < 16
+                    && inst->dst >= 0 && inst->dst < nvals_f
+                    && raw_uses[inst->dst] == 1
+                    && xmm_fwd && inst->dst < xmm_fwd_n) {
+                    int user = -1;
+                    for (size_t uk = j + 1; uk < fn->insts.len; uk++) {
+                        if (skip_body[uk] || fused_skip[uk]) continue;
+                        const IRInst *u = &fn->insts.data[uk];
+                        if (u->op == IR_DBG_VALUE || u->op == IR_CONST) continue;
+                        user = (int)uk;
+                        break;
+                    }
+                    if (user >= 0) {
+                        const IRInst *u = &fn->insts.data[user];
+                        int udr = (ra_xmm && u->dst >= 0 && u->dst < ra_xmm->num_values)
+                                  ? ra_xmm->reg[u->dst] : -1;
+                        int u_ok = (u->op == IR_FADD || u->op == IR_FMUL
+                                    || u->op == IR_FSUB || u->op == IR_FDIV
+                                    || u->op == IR_COPY)
+                                   && (u->a == inst->dst || u->b == inst->dst)
+                                   && udr >= 0 && udr < 16 && udr != dr;
+                        if (u_ok) {
+                            int gap_ok = 1;
+                            for (size_t gk = j + 1; gk < (size_t)user; gk++) {
+                                if (skip_body[gk] || fused_skip[gk]) continue;
+                                const IRInst *g = &fn->insts.data[gk];
+                                if (g->op == IR_DBG_VALUE) continue;
+                                if (g->op == IR_CONST) {
+                                    int gh = (ra_xmm && g->dst >= 0 && g->dst < ra_xmm->num_values)
+                                             ? ra_xmm->reg[g->dst] : -1;
+                                    if (gh == udr) { gap_ok = 0; break; }
+                                    continue;
+                                }
+                                gap_ok = 0;
+                                break;
+                            }
+                            int dying = -1;
+                            IRValue ops[2] = {inst->a, inst->b};
+                            for (int oi = 0; oi < 2 && dying < 0; oi++) {
+                                IRValue ov = ops[oi];
+                                if (ov < 0 || ov >= nvals_f) continue;
+                                int oh = (ra_xmm && ov < ra_xmm->num_values) ? ra_xmm->reg[ov] : -1;
+                                if (oh != udr) continue;
+                                if (u->a == ov || u->b == ov) continue;
+                                int dead = 1;
+                                int seen_use_here = 0;
+                                for (size_t lk = j; lk < fn->insts.len && dead; lk++) {
+                                    const IRInst *m = &fn->insts.data[lk];
+                                    if (lk > j && m->dst == ov) break;
+                                    int used = 0;
+                                    if (m->op != IR_ADDR && m->a == ov) used = 1;
+                                    if (m->b == ov || m->c == ov || m->d == ov) used = 1;
+                                    if (m->op == IR_CALL && m->call_args) {
+                                        for (int ak = 0; ak < m->call_nargs; ak++)
+                                            if (m->call_args[ak] == ov) used = 1;
+                                    }
+                                    if (!used) continue;
+                                    if (lk == j) { seen_use_here = 1; continue; }
+                                    dead = 0;
+                                }
+                                if (dead && seen_use_here) dying = oh;
+                            }
+                            if (gap_ok && dying >= 0) {
+                                acc = dying;
+                                dr = dying;
+                                xmm_fwd[inst->dst] = dying;
+                            }
+                        }
+                    }
+                }
                 IRValue fa_v = inst->a, fb_v = inst->b;
                 int ar = (ra_xmm && fa_v >= 0 && fa_v < ra_xmm->num_values)
                          ? ra_xmm->reg[fa_v] : -1;
@@ -14584,6 +23703,24 @@ int cop;
                     && br >= 0 && br == acc && ar != acc) {
                     IRValue tv = fa_v; fa_v = fb_v; fb_v = tv;
                     int tr = ar; ar = br; br = tr;
+                }
+                if (fp_rip_src[j]) {
+                    IRValue oth = (fp_rip_src[j] == 1) ? inst->a : inst->b;
+                    IRValue cv = (fp_rip_src[j] == 1) ? inst->b : inst->a;
+                    const IRInst *cd = &fn->insts.data[ssa_def[cv]];
+                    int nbytes = (cd->width == 4) ? 4 : 8;
+                    uint64_t stored = (uint64_t)cd->float_imm;
+                    if (nbytes == 4) stored &= 0xffffffffu;
+                    int sym = emit_rodata_fp_sym(out, stored, nbytes);
+                    ensure_reg_xmm(&out->text, oth, acc, ra_xmm, gp_spill_area);
+                    size_t patch = emit_sse_arith_rip(&out->text, op, acc, is_float);
+                    emit_module_add_reloc(out, patch, 2, sym, -4);
+                    if (dr < 0)
+                        spill_if_needed_xmm(&out->text, inst->dst, acc, ra_xmm,
+                                            gp_spill_area);
+                    else if (dr != acc)
+                        emit_sse_mov_rr(&out->text, dr, acc);
+                    break;
                 }
                 int mem_off = 0, use_mem = 0;
                 if (br < 0 && ra_xmm && fb_v >= 0
@@ -14661,6 +23798,27 @@ int cop;
                     break;
                 }
                 int is_float = (inst->width == 4);
+                if (fcmp_flags_only[j]) {
+                    int xa = (ra_xmm && inst->a >= 0 && inst->a < ra_xmm->num_values)
+                             ? ra_xmm->reg[inst->a] : -1;
+                    int xb = (ra_xmm && inst->b >= 0 && inst->b < ra_xmm->num_values)
+                             ? ra_xmm->reg[inst->b] : -1;
+                    int ar = (xa >= 0 && xa < 16) ? xa : 14;
+                    int br = (xb >= 0 && xb < 16) ? xb : 15;
+                    if (ar == br && (xa < 0 || xb < 0)) {
+                        if (ar == 14) br = 15;
+                        else ar = 14;
+                    }
+                    if (xa < 0 || xa >= 16)
+                        ensure_reg_xmm(&out->text, inst->a, ar, ra_xmm, gp_spill_area);
+                    if (xb < 0 || xb >= 16)
+                        ensure_reg_xmm(&out->text, inst->b, br, ra_xmm, gp_spill_area);
+                    if (inst->is_unsigned == 0 || inst->is_unsigned == 1)
+                        emit_sse_ucomi(&out->text, br, ar, is_float);
+                    else
+                        emit_sse_ucomi(&out->text, ar, br, is_float);
+                    break;
+                }
                 ensure_reg_xmm(&out->text, inst->a, 14, ra_xmm,
                                gp_spill_area);
                 ensure_reg_xmm(&out->text, inst->b, 15, ra_xmm,
@@ -14716,30 +23874,36 @@ int cop;
                         x87_pop(&out->text, &x87, ld_off, fn, ssa_def);
                     break;
                 }
-                ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                int cvt_src = REG_RAX;
+                if (!(src_u && src_w == 8) && !(src_u && src_w < 8)) {
+                    int ah = gp_home(ra, inst->a);
+                    if (ah >= 0 && ah != REG_RSP)
+                        cvt_src = ah;
+                }
+                if (cvt_src == REG_RAX)
+                    ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                int cvt_dst = (dr >= 0) ? dr : 14;
                 if (src_u && src_w == 8) {
                     emit_test_rr(&out->text, REG_RAX);
                     size_t j_big = emit_jcc_rel32(&out->text, 0x88);
-                    emit_sse_cvtsi2s(&out->text, 14, REG_RAX, 1, dst_is_f);
+                    emit_sse_cvtsi2s(&out->text, cvt_dst, REG_RAX, 1, dst_is_f);
                     size_t j_done = emit_jmp_rel32(&out->text);
                     patch_rel32(&out->text, j_big, out->text.len);
                     emit_mov_rr(&out->text, REG_RDX, REG_RAX);
                     emit_and_imm32(&out->text, REG_RDX, 1);
                     emit_shr_imm8(&out->text, REG_RAX, 1);
                     emit_or_rr(&out->text, REG_RAX, REG_RDX);
-                    emit_sse_cvtsi2s(&out->text, 14, REG_RAX, 1, dst_is_f);
-                    emit_sse_arith(&out->text, 0x58 , 14,
-                                   14, dst_is_f);
+                    emit_sse_cvtsi2s(&out->text, cvt_dst, REG_RAX, 1, dst_is_f);
+                    emit_sse_arith(&out->text, 0x58 , cvt_dst,
+                                   cvt_dst, dst_is_f);
                     patch_rel32(&out->text, j_done, out->text.len);
                 } else {
                     if (src_u && src_w < 8)
                         mask_to_width(&out->text, REG_RAX, src_w, 1);
-                    emit_sse_cvtsi2s(&out->text, 14, REG_RAX,
+                    emit_sse_cvtsi2s(&out->text, cvt_dst, cvt_src,
                                       src_w == 8 || src_u, dst_is_f);
                 }
-                if (dr >= 0 && dr != 14)
-                    emit_sse_mov_rr(&out->text, dr, 14);
-                spill_if_needed_xmm(&out->text, inst->dst, 14,
+                spill_if_needed_xmm(&out->text, inst->dst, cvt_dst,
                                     ra_xmm, gp_spill_area);
                 break;
             }
@@ -14826,13 +23990,19 @@ int cop;
                                     dr_gp >= 0 ? dr_gp : REG_RAX, ra);
                     break;
                 }
-                ensure_reg_xmm(&out->text, inst->a, 14, ra_xmm,
-                               gp_spill_area);
                 int src_float = (inst->imm == 4);
+                int cvt_xmm = 14;
+                if (!(inst->is_unsigned && inst->width == 8)
+                    && ra_xmm && inst->a >= 0 && inst->a < ra_xmm->num_values
+                    && ra_xmm->reg[inst->a] >= 0 && ra_xmm->reg[inst->a] < 16)
+                    cvt_xmm = ra_xmm->reg[inst->a];
+                if (cvt_xmm == 14)
+                    ensure_reg_xmm(&out->text, inst->a, 14, ra_xmm,
+                                   gp_spill_area);
                 if (inst->is_unsigned && inst->width == 8) {
                     int64_t bias = src_float ? (int64_t)0x5F000000
                                              : (int64_t)0x43E0000000000000LL;
-                    emit_float_const(&out->text, 15, bias);
+                    emit_float_const(&out->text, out, 15, bias, src_float);
                     emit_sse_ucomi(&out->text, 14, 15, src_float);
                     size_t j_big = emit_jcc_rel32(&out->text, 0x83);
                     if (src_float)
@@ -14854,9 +24024,9 @@ int cop;
                     int to64 = inst->is_unsigned ? (inst->width >= 4)
                                                  : (inst->width >= 8);
                     if (src_float)
-                        emit_sse_cvtss2si(&out->text, REG_RAX, 14, to64);
+                        emit_sse_cvtss2si(&out->text, REG_RAX, cvt_xmm, to64);
                     else
-                        emit_sse_cvtsd2si(&out->text, REG_RAX, 14, to64);
+                        emit_sse_cvtsd2si(&out->text, REG_RAX, cvt_xmm, to64);
                     mask_to_width(&out->text, REG_RAX, inst->width,
                                   inst->is_unsigned);
                 }
@@ -14925,9 +24095,13 @@ int cop;
             case IR_DBG_VALUE:
                 break;
             }
-            if (leave_in_rax)
+            if (leave_in_rax) {
                 rax_holder = inst->dst;
+                g_rax_holder = rax_holder;
+            }
         }
+        g_rax_holder = -1;
+        g_emit_cc = ((void*)0);
         for (int si = 0; si < nx87_stubs; si++) {
             X87FlushStub *st = &x87_stubs[si];
             size_t stub_off = out->text.len;
@@ -14947,16 +24121,112 @@ int cop;
         runtime.free(x87_stubs);
         x87_stubs = ((void*)0);
         nx87_stubs = 0;
+        if (sw_plan.active && !sw_cur_wrap) {
+            x64_sw_set_wrap(&sw_plan, (RAResult *)ra, (RAResult *)ra_xmm, 1);
+            sw_cur_wrap = 1;
+        }
         if (needs_ret && !fn->is_naked) {
-            if (share_epi && epi_off == (size_t)-1)
-                epi_off = out->text.len;
-            emit_epilogue(&out->text, prologue_stack, cs_used, fn->has_dyn_alloca);
+            if (!needs_wrap_ret) {
+                emit_byte(&out->text, 0xC3);
+            } else {
+                if (deferred_rsp_cleanup > 0) {
+                    emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
+                    deferred_rsp_cleanup = 0;
+                }
+                if (sep_plan.active && sep_plan.nblocks > 0)
+                    x64_sep_emit_restores(&out->text, &sep_plan, sep_plan.nblocks - 1);
+                if (share_epi && epi_off == (size_t)-1)
+                    epi_off = out->text.len;
+                emit_epilogue(&out->text, prologue_stack_emit, cs_used, fn->has_dyn_alloca, omit_fp);
+            }
         }
         if (share_epi && n_epi_jmps > 0 && epi_off != (size_t)-1) {
             for (int k = 0; k < n_epi_jmps; k++)
                 patch_rel32(&out->text, epi_jmps[k], epi_off);
         }
         runtime.free(epi_jmps);
+        g_sw_prolog_lbl = -1;
+        x64_sep_sw_free(&sep_plan);
+        x64_sw_plan_free(&sw_plan);
+        g_x64_post.active = 0;
+        if (!fn_has_asm && !fn->is_naked) {
+            if (opt_combine_stack_adjustments_enabled()) {
+                x64_post_combine_stack_adjustments(
+                    out, start_offset, label_off, nlabels,
+                    align_pad_at, align_pad_len,
+                    &patches, &num_patches,
+                    call_patches + fn_call_base, num_call_patches - fn_call_base,
+                    fnaddr_patches + fn_fnaddr_base, num_fnaddr_patches - fn_fnaddr_base,
+                    dbg_obs, num_dbg_obs,
+                    &prologue_end_pc, &after_push_rbp_pc,
+                    &after_mov_rbp_pc, &after_sub_rsp_pc,
+                    fn_reloc_base, fn_line_base, dbg_func_idx, want_debug);
+            }
+            if (opt_dse_enabled()) {
+                x64_post_dse(
+                    out, start_offset, label_off, nlabels,
+                    align_pad_at, align_pad_len,
+                    &patches, &num_patches,
+                    call_patches + fn_call_base, num_call_patches - fn_call_base,
+                    fnaddr_patches + fn_fnaddr_base, num_fnaddr_patches - fn_fnaddr_base,
+                    dbg_obs, num_dbg_obs,
+                    &prologue_end_pc, &after_push_rbp_pc,
+                    &after_mov_rbp_pc, &after_sub_rsp_pc,
+                    fn_reloc_base, fn_line_base, dbg_func_idx, want_debug);
+            }
+            if (opt_fold_mem_offsets_enabled()) {
+                x64_post_fold_mem_offsets(
+                    out, start_offset, label_off, nlabels,
+                    align_pad_at, align_pad_len,
+                    &patches, &num_patches,
+                    call_patches + fn_call_base, num_call_patches - fn_call_base,
+                    fnaddr_patches + fn_fnaddr_base, num_fnaddr_patches - fn_fnaddr_base,
+                    dbg_obs, num_dbg_obs,
+                    &prologue_end_pc, &after_push_rbp_pc,
+                    &after_mov_rbp_pc, &after_sub_rsp_pc,
+                    fn_reloc_base, fn_line_base, dbg_func_idx, want_debug);
+            }
+            if (opt_if_conversion2_enabled()) {
+                x64_post_if_conversion2(
+                    out, start_offset, fn, label_off, label_alias, nlabels,
+                    align_pad_at, align_pad_len,
+                    &patches, &num_patches,
+                    call_patches + fn_call_base, num_call_patches - fn_call_base,
+                    fnaddr_patches + fn_fnaddr_base, num_fnaddr_patches - fn_fnaddr_base,
+                    dbg_obs, num_dbg_obs,
+                    &prologue_end_pc, &after_push_rbp_pc,
+                    &after_mov_rbp_pc, &after_sub_rsp_pc,
+                    fn_reloc_base, fn_line_base, dbg_func_idx, want_debug);
+            }
+            if (opt_schedule_fusion_enabled()) {
+                x64_post_schedule_fusion(
+                    out, start_offset, label_off, nlabels,
+                    align_pad_at, align_pad_len,
+                    patches, num_patches,
+                    call_patches + fn_call_base, num_call_patches - fn_call_base,
+                    fnaddr_patches + fn_fnaddr_base, num_fnaddr_patches - fn_fnaddr_base,
+                    dbg_obs, num_dbg_obs,
+                    prologue_end_pc, after_sub_rsp_pc,
+                    fn_reloc_base, want_debug);
+            }
+        }
+        x64_post_clear();
+        g_track_rel_locals = 0;
+        if (g_codegen_o1_mode && !fn_has_asm && !fn->is_naked) {
+            relax_fn_branches(out, start_offset,
+                               label_off, label_alias, nlabels,
+                               align_pad_at, align_pad_len,
+                               &patches, &num_patches,
+                               call_patches, num_call_patches,
+                               fnaddr_patches, num_fnaddr_patches,
+                               dbg_obs, num_dbg_obs,
+                               &prologue_end_pc,
+                               &after_push_rbp_pc, &after_mov_rbp_pc,
+                               &after_sub_rsp_pc,
+                               fn_reloc_base, fn_line_base,
+                               dbg_func_idx);
+        }
+        rel_locals_clear();
         if (want_debug && dbg_func_idx >= 0) {
             size_t fn_end_pc = out->text.len;
             emit_module_dbg_func_end(out, dbg_func_idx, fn_end_pc,
@@ -15008,10 +24278,10 @@ int cop;
                                           DBG_LOC_REG, 0, dreg, 0);
                         dbg_var_add_range(&dv, prologue_end_pc, fn_end_pc,
                                           DBG_LOC_FBREG,
-                                          alloca_off[idv->alloca_ssa], -1, 0);
+                                          dbg_fbreg_off(alloca_off[idv->alloca_ssa], 0), -1, 0);
                     } else {
                         dv.loc_kind = DBG_LOC_FBREG;
-                        dv.rbp_offset = alloca_off[idv->alloca_ssa];
+                        dv.rbp_offset = dbg_fbreg_off(alloca_off[idv->alloca_ssa], 0);
                     }
                 } else if (idv->const_len > 0 && idv->const_bytes) {
                     dv.loc_kind = DBG_LOC_IMPLICIT;
@@ -15022,7 +24292,7 @@ int cop;
                     int p = idv->param_idx;
                     if (arrive_reg[p] < 0) {
                         dv.loc_kind = DBG_LOC_FBREG;
-                        dv.rbp_offset = stack_off[p];
+                        dv.rbp_offset = dbg_fbreg_off(stack_off[p], 0);
                         dv.entry_dwarf_reg = -1;
                     } else if (arrive_is_xmm[p]) {
                         dv.loc_kind = DBG_LOC_REG;
@@ -15062,7 +24332,8 @@ int dreg;
                         && dbg_obs[k].addr_slot < fn->next_value_id
                         && alloca_off[dbg_obs[k].addr_slot] != 0) {
                         lk = DBG_LOC_FBREG_VALUE;
-                        off = alloca_off[dbg_obs[k].addr_slot];
+                        off = dbg_fbreg_off(alloca_off[dbg_obs[k].addr_slot],
+                                            dbg_obs[k].rsp_delta);
                         dreg = -1;
                     } else if (dbg_obs[k].value >= 0 && dbg_obs[k].value < nvals_f
                                && ret_only[dbg_obs[k].value]
@@ -15080,11 +24351,13 @@ int dreg;
                             dreg = reg_to_dwarf(REG_RAX);
                         } else {
                             value_home(fn, dbg_obs[k].value, gp_spill_area,
-                                       ssa_def, alloca_off, &lk, &off, &dreg);
+                                       ssa_def, alloca_off, dbg_obs[k].rsp_delta,
+                                       &lk, &off, &dreg);
                         }
                     } else {
                         value_home(fn, dbg_obs[k].value, gp_spill_area,
-                                   ssa_def, alloca_off, &lk, &off, &dreg);
+                                   ssa_def, alloca_off, dbg_obs[k].rsp_delta,
+                                   &lk, &off, &dreg);
                     }
                     dbg_var_add_range(&dv, dbg_obs[k].pc, end, lk, off, dreg, cimm);
                 }
@@ -15094,14 +24367,59 @@ int dreg;
             }
         }
         runtime.free(dbg_obs);
+        {
+            int *lab_sym = ((void*)0);
+            if (n_jt_cg_pend > 0 && nlabels > 0)
+                lab_sym = xmalloc((size_t)nlabels * sizeof(int));
+            if (lab_sym)
+                for (int i = 0; i < nlabels; i++) lab_sym[i] = -1;
+            static unsigned jt_lab_seq = 0;
+            for (size_t ti = 0; ti < n_jt_cg_pend; ti++) {
+                JtCgPend *jp = &jt_cg_pend[ti];
+                for (int k = 0; k < jp->n; k++) {
+                    int lab = jp->labs[k];
+                    if (lab < 0 || lab >= nlabels
+                        || label_off[lab] == (size_t)-1) {
+                        runtime.fprintf(runtime.stderr,
+                                "fakecc: jump table unresolved label %d\n",
+                                lab);
+                        runtime.exit(1);
+                    }
+                    if (lab_sym[lab] < 0) {
+                        char lname[72];
+                        runtime.snprintf(lname, sizeof(lname), ".Ljt.cg.%u.%d",
+                                 jt_lab_seq++, lab);
+                        lab_sym[lab] = emit_module_add_symbol(out, lname,
+                            0 , 0 ,
+                            1, label_off[lab], 0);
+                    }
+                    emit_module_add_data_reloc(out,
+                        jp->ro_off + (size_t)k * 4,
+                        2, lab_sym[lab], (int32_t)(k * 4));
+                    out->data_relocs[out->num_data_relocs - 1].shndx =
+                        2;
+                }
+                runtime.free(jp->labs);
+            }
+            runtime.free(lab_sym);
+            runtime.free(jt_cg_pend);
+            jt_cg_pend = ((void*)0);
+            n_jt_cg_pend = 0;
+        }
         for (size_t pi = 0; pi < num_patches; pi++) {
             Patch *p = &patches[pi];
-            if (p->label < 0 || p->label >= nlabels ||
-                label_off[p->label] == (size_t)-1) {
+            int plab = p->label;
+            if (label_alias && plab >= 0 && plab < nlabels) {
+                int guard = 0;
+                while (label_alias[plab] >= 0 && guard++ < 8)
+                    plab = label_alias[plab];
+            }
+            if (plab < 0 || plab >= nlabels ||
+                label_off[plab] == (size_t)-1) {
                 runtime.fprintf(runtime.stderr, "fakecc: unresolved label %d in codegen\n", p->label);
                 runtime.exit(1);
             }
-            int64_t rel = (int64_t)label_off[p->label] - (int64_t)p->after_off;
+            int64_t rel = (int64_t)label_off[plab] - (int64_t)p->after_off;
             if (rel < (-2147483647-1) || rel > 2147483647) {
                 runtime.fprintf(runtime.stderr, "fakecc: branch displacement out of range\n");
                 runtime.exit(1);
@@ -15112,7 +24430,11 @@ int dreg;
         runtime.free(patches);
         runtime.free(x87_stubs);
         runtime.free(x87_loop_hdr);
+        runtime.free(x87_hdr_live);
+        runtime.free(align_pad_at);
+        runtime.free(align_pad_len);
         runtime.free(label_off);
+        runtime.free(label_alias);
         runtime.free(alloca_off);
         runtime.free(ld_off);
         runtime.free(arrive_reg);
@@ -15138,18 +24460,27 @@ int dreg;
         runtime.free(ptr_rmw_op);
         runtime.free(ptr_rmw_val);
         runtime.free(fused_cmp_at);
+        runtime.free(fcmp_flags_only);
         runtime.free(fused_test_at);
+        runtime.free(fused_test_ld);
+        runtime.free(fused_test_mask);
+        runtime.free(fused_test_flags_only);
         runtime.free(fused_inv_at);
         runtime.free(fused_cmp_mem);
         runtime.free(fused_cmp_mem_off);
         runtime.free(fused_ovf_at);
         runtime.free(alu_setcc_at);
+        runtime.free(alu_cbr_at);
+        runtime.free(alu_need_flags);
+        runtime.free(call_arg_add_skip);
         runtime.free(alu_mem_off);
         runtime.free(alu_mem_side);
         runtime.free(call_store_off);
         runtime.free(call_store_w);
         runtime.free(call_cbr_rax);
         runtime.free(ret_only);
+        runtime.free(cas_exp_rax);
+        runtime.free(cas_old_rax);
         runtime.free(ovf_keep_flags);
         runtime.free(ovf_wrap_off);
         runtime.free(ovf_wrap_w);
@@ -15162,7 +24493,10 @@ int dreg;
         runtime.free(arith_lea_idx);
         runtime.free(arith_lea_sc);
         runtime.free(arith_lea_disp);
+        runtime.free(acc_lea_bxor_at);
+        runtime.free(div_lea_rax);
         runtime.free(fused_skip);
+        runtime.free(gaddr_lea_at_copy);
         runtime.free(carry_hi_at);
         runtime.free(carry_is_sub);
         size_t fn_size = out->text.len - start_offset;

@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -42,15 +53,6 @@ int fakecc_had_error(void);
 int fakecc_error_code(void);
 const char *fakecc_error_message(void);
 SourceLoc fakecc_error_loc(void);
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long int64_t;
-typedef int bool;
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;
@@ -944,6 +946,8 @@ void emit_obj(const EmitModule *m, const char *path) {
     buf_bytes(&shstrtab, ".rela.text", sizeof(".rela.text"));
     uint32_t shname_rela_data = (uint32_t)shstrtab.len;
     buf_bytes(&shstrtab, ".rela.data", sizeof(".rela.data"));
+    uint32_t shname_rela_rodata = (uint32_t)shstrtab.len;
+    buf_bytes(&shstrtab, ".rela.rodata", sizeof(".rela.rodata"));
     uint32_t shname_rela_tdata = (uint32_t)shstrtab.len;
     buf_bytes(&shstrtab, ".rela.tdata", sizeof(".rela.tdata"));
     uint32_t shname_fakecc_dbg = (uint32_t)shstrtab.len;
@@ -1030,10 +1034,12 @@ void emit_obj(const EmitModule *m, const char *path) {
         buf_u64(&rela_text, (uint64_t)(int64_t)r->addend);
     }
 Buffer rela_data;
+Buffer rela_rodata;
 Buffer rela_tdata;
 Buffer rela_init;
 Buffer rela_fini;
     buffer_init(&rela_data);
+    buffer_init(&rela_rodata);
     buffer_init(&rela_tdata);
     buffer_init(&rela_init);
     buffer_init(&rela_fini);
@@ -1044,6 +1050,7 @@ Buffer rela_fini;
                       ? sym_remap[old_sym] : old_sym;
         if (new_sym < 0) new_sym = old_sym;
         Buffer *dst = (r->shndx == 5) ? &rela_tdata
+                    : (r->shndx == 2) ? &rela_rodata
                     : (r->shndx == 7) ? &rela_init
                     : (r->shndx == 8) ? &rela_fini
                     : &rela_data;
@@ -1072,6 +1079,8 @@ Buffer rela_fini;
     buf_bytes(&body, rela_text.data, rela_text.len);
     size_t off_rela_data = body.len;
     buf_bytes(&body, rela_data.data, rela_data.len);
+    size_t off_rela_rodata = body.len;
+    buf_bytes(&body, rela_rodata.data, rela_rodata.len);
     size_t off_rela_tdata = body.len;
     buf_bytes(&body, rela_tdata.data, rela_tdata.len);
     int have_init = m->init_array.len > 0;
@@ -1097,7 +1106,7 @@ Buffer rela_fini;
     size_t off_fakecc_dbg = body.len;
     buf_bytes(&body, fakecc_dbg.data, fakecc_dbg.len);
     size_t shoff = hdr_size + body.len;
-    unsigned shnum = have_dbg ? 15 : 14;
+    unsigned shnum = have_dbg ? 16 : 15;
     if (have_init) shnum += 2;
     if (have_fini) shnum += 2;
     unsigned shstrndx = 9;
@@ -1145,6 +1154,9 @@ Buffer rela_fini;
     write_shdr(&elf, shname_rela_data, 4, 0,
                0, hdr_size + off_rela_data, rela_data.len, symtab_idx,
                3 , 8, 24);
+    write_shdr(&elf, shname_rela_rodata, 4, 0,
+               0, hdr_size + off_rela_rodata, rela_rodata.len, symtab_idx,
+               2 , 8, 24);
     write_shdr(&elf, shname_rela_tdata, 4, 0,
                0, hdr_size + off_rela_tdata, rela_tdata.len, symtab_idx,
                5 , 8, 24);
@@ -1155,7 +1167,7 @@ Buffer rela_fini;
                    0, hdr_size + off_fakecc_dbg, fakecc_dbg.len, 0, 0, 1, 0);
     }
     if (have_init) {
-        unsigned ia_idx = have_dbg ? 15 : 14;
+        unsigned ia_idx = have_dbg ? 16 : 15;
         write_shdr(&elf, shname_init_array, 14, 0x2 | 0x1,
                    0, hdr_size + off_init_array, m->init_array.len, 0, 0, 8, 8);
         write_shdr(&elf, shname_rela_init, 4, 0,
@@ -1163,7 +1175,7 @@ Buffer rela_fini;
                    ia_idx, 8, 24);
     }
     if (have_fini) {
-        unsigned fa_idx = (have_dbg ? 15 : 14) + (have_init ? 2 : 0);
+        unsigned fa_idx = (have_dbg ? 16 : 15) + (have_init ? 2 : 0);
         write_shdr(&elf, shname_fini_array, 15, 0x2 | 0x1,
                    0, hdr_size + off_fini_array, m->fini_array.len, 0, 0, 8, 8);
         write_shdr(&elf, shname_rela_fini, 4, 0,
@@ -1182,6 +1194,7 @@ Buffer rela_fini;
     buffer_free(&symtab);
     buffer_free(&rela_text);
     buffer_free(&rela_data);
+    buffer_free(&rela_rodata);
     buffer_free(&rela_tdata);
     buffer_free(&rela_init);
     buffer_free(&rela_fini);

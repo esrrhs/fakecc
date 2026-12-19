@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -42,15 +53,6 @@ int fakecc_had_error(void);
 int fakecc_error_code(void);
 const char *fakecc_error_message(void);
 SourceLoc fakecc_error_loc(void);
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long int64_t;
-typedef int bool;
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;
@@ -2153,6 +2155,8 @@ size_t mj;
     size_t hdr_size = 64 + 56 * phnum_max;
     size_t start_offset = hdr_size;
     size_t text_offset = start_offset + start_size;
+    size_t text_pad = pad_size_to(text_offset, 16) - text_offset;
+    text_offset += text_pad;
     uint64_t base = is_shared ? 0 : g_image_base;
     uint64_t code_vaddr = base + text_offset;
     {
@@ -2180,7 +2184,7 @@ size_t mj;
     size_t dyn_sections_len = interp_len + dynstr.len + dynsym.len + hash.len
         + rela_plt.len + rela_dyn.len;
     size_t dyn_in_rx = is_shared ? 0 : dynamic_size;
-    size_t rx_content_len = start_size + text.len + rodata.len + dyn_sections_len + dyn_in_rx;
+    size_t rx_content_len = start_size + text_pad + text.len + rodata.len + dyn_sections_len + dyn_in_rx;
     size_t rx_filesz = hdr_size + rx_content_len;
     size_t data_file_offset = rx_filesz;
     if (data_file_offset & (0x1000 - 1))
@@ -2808,7 +2812,7 @@ size_t mj;
                 }
                 uint64_t dyn_vaddr = is_shared
                     ? (data_vaddr + dynamic_data_off)
-                    : (base + hdr_size + start_size + text.len + rodata.len + interp_len
+                    : (base + hdr_size + start_size + text_pad + text.len + rodata.len + interp_len
                        + dynstr.len + dynsym.len + hash.len + rela_plt.len + rela_dyn.len);
                 if (rel_fill < num_relative) {
                     rel_roff[rel_fill] = got_vaddr;
@@ -2853,7 +2857,7 @@ size_t mj;
             }
         }
         size_t rx_base_vaddr = base + hdr_size;
-        size_t dynstr_off = start_size + text.len + rodata.len + interp_len;
+        size_t dynstr_off = start_size + text_pad + text.len + rodata.len + interp_len;
         size_t dynsym_off = dynstr_off + dynstr.len;
         size_t hash_off = dynsym_off + dynsym.len;
         size_t rela_plt_off = hash_off + hash.len;
@@ -2932,6 +2936,8 @@ size_t mj;
             sti.tdata_len = tdata.len;
             gen_start(&rx, &sti);
         }
+        for (size_t _tp = 0; _tp < text_pad; _tp++)
+            buf_u8(&rx, 0x90);
         buf_bytes(&rx, text.data, text.len);
         buf_bytes(&rx, rodata.data, rodata.len);
         size_t interp_off = rx.len;
@@ -3082,6 +3088,8 @@ size_t mj;
             ? (got_vaddr + (uint64_t)(3 + num_data_ext + num_tls_ie) * 8) : 0;
         sti.irel_count = run_irel ? (uint64_t)num_ifunc : 0;
         gen_start(&rx, &sti);
+        for (size_t _tp = 0; _tp < text_pad; _tp++)
+            buf_u8(&rx, 0x90);
         buf_bytes(&rx, text.data, text.len);
         buf_bytes(&rx, rodata.data, rodata.len);
         size_t got_bytes = 0;

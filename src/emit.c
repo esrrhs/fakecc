@@ -675,6 +675,8 @@ void emit_obj(const EmitModule *m, const char *path) {
     buf_bytes(&shstrtab, ".rela.text", sizeof(".rela.text"));
     uint32_t shname_rela_data = (uint32_t)shstrtab.len;
     buf_bytes(&shstrtab, ".rela.data", sizeof(".rela.data"));
+    uint32_t shname_rela_rodata = (uint32_t)shstrtab.len;
+    buf_bytes(&shstrtab, ".rela.rodata", sizeof(".rela.rodata"));
     uint32_t shname_rela_tdata = (uint32_t)shstrtab.len;
     buf_bytes(&shstrtab, ".rela.tdata", sizeof(".rela.tdata"));
     uint32_t shname_fakecc_dbg = (uint32_t)shstrtab.len;
@@ -785,8 +787,9 @@ void emit_obj(const EmitModule *m, const char *path) {
         buf_u64(&rela_text, ((uint64_t)new_sym << 32) | r->type);
         buf_u64(&rela_text, (uint64_t)(int64_t)r->addend);     /* r_addend */
     }
-    Buffer rela_data, rela_tdata, rela_init, rela_fini;
+    Buffer rela_data, rela_rodata, rela_tdata, rela_init, rela_fini;
     buffer_init(&rela_data);
+    buffer_init(&rela_rodata);
     buffer_init(&rela_tdata);
     buffer_init(&rela_init);
     buffer_init(&rela_fini);
@@ -797,6 +800,7 @@ void emit_obj(const EmitModule *m, const char *path) {
                       ? sym_remap[old_sym] : old_sym;
         if (new_sym < 0) new_sym = old_sym;
         Buffer *dst = (r->shndx == SECT_TDATA) ? &rela_tdata
+                    : (r->shndx == SECT_RODATA) ? &rela_rodata
                     : (r->shndx == SECT_INIT_ARRAY) ? &rela_init
                     : (r->shndx == SECT_FINI_ARRAY) ? &rela_fini
                     : &rela_data;
@@ -831,6 +835,8 @@ void emit_obj(const EmitModule *m, const char *path) {
     buf_bytes(&body, rela_text.data, rela_text.len);
     size_t off_rela_data = body.len;
     buf_bytes(&body, rela_data.data, rela_data.len);
+    size_t off_rela_rodata = body.len;
+    buf_bytes(&body, rela_rodata.data, rela_rodata.len);
     size_t off_rela_tdata = body.len;
     buf_bytes(&body, rela_tdata.data, rela_tdata.len);
     int have_init = m->init_array.len > 0;
@@ -859,8 +865,8 @@ void emit_obj(const EmitModule *m, const char *path) {
 
     size_t shoff = hdr_size + body.len;
     /* null + 6 data/tls + symtab + strtab + shstrtab + rela.text + rela.data
-     * + rela.tdata + .note.GNU-stack + [.fakecc_dbg] */
-    unsigned shnum = have_dbg ? 15 : 14;
+     * + rela.rodata + rela.tdata + .note.GNU-stack + [.fakecc_dbg] */
+    unsigned shnum = have_dbg ? 16 : 15;
     if (have_init) shnum += 2;
     if (have_fini) shnum += 2;
     unsigned shstrndx = 9; /* index of .shstrtab */
@@ -909,7 +915,7 @@ void emit_obj(const EmitModule *m, const char *path) {
                m->tbss_align ? m->tbss_align : 8, 0);
     /* Section indices (0-based): 0=NULL, 1=.text, 2=.rodata, 3=.data, 4=.bss,
      * 5=.tdata, 6=.tbss, 7=.symtab, 8=.strtab, 9=.shstrtab, 10=.rela.text,
-     * 11=.rela.data, 12=.rela.tdata. */
+     * 11=.rela.data, 12=.rela.rodata, 13=.rela.tdata. */
     unsigned symtab_idx = 7;
     unsigned strtab_idx = 8;
     /* Symbol table: sh_info = first_global (computed during symtab emission) */
@@ -930,6 +936,10 @@ void emit_obj(const EmitModule *m, const char *path) {
     write_shdr(&elf, shname_rela_data, SHT_RELA, 0,
                0, hdr_size + off_rela_data, rela_data.len, symtab_idx,
                3 /* .data */, 8, ELF64_RELA_SIZE);
+    /* .rela.rodata (jump tables / PC32 label diffs) */
+    write_shdr(&elf, shname_rela_rodata, SHT_RELA, 0,
+               0, hdr_size + off_rela_rodata, rela_rodata.len, symtab_idx,
+               2 /* .rodata */, 8, ELF64_RELA_SIZE);
     /* .rela.tdata (sh_link = symtab index, sh_info = tdata index) */
     write_shdr(&elf, shname_rela_tdata, SHT_RELA, 0,
                0, hdr_size + off_rela_tdata, rela_tdata.len, symtab_idx,
@@ -942,7 +952,7 @@ void emit_obj(const EmitModule *m, const char *path) {
                    0, hdr_size + off_fakecc_dbg, fakecc_dbg.len, 0, 0, 1, 0);
     }
     if (have_init) {
-        unsigned ia_idx = have_dbg ? 15 : 14;
+        unsigned ia_idx = have_dbg ? 16 : 15;
         write_shdr(&elf, shname_init_array, SHT_INIT_ARRAY, SHF_ALLOC | SHF_WRITE,
                    0, hdr_size + off_init_array, m->init_array.len, 0, 0, 8, 8);
         write_shdr(&elf, shname_rela_init, SHT_RELA, 0,
@@ -950,7 +960,7 @@ void emit_obj(const EmitModule *m, const char *path) {
                    ia_idx, 8, ELF64_RELA_SIZE);
     }
     if (have_fini) {
-        unsigned fa_idx = (have_dbg ? 15 : 14) + (have_init ? 2 : 0);
+        unsigned fa_idx = (have_dbg ? 16 : 15) + (have_init ? 2 : 0);
         write_shdr(&elf, shname_fini_array, SHT_FINI_ARRAY, SHF_ALLOC | SHF_WRITE,
                    0, hdr_size + off_fini_array, m->fini_array.len, 0, 0, 8, 8);
         write_shdr(&elf, shname_rela_fini, SHT_RELA, 0,
@@ -972,6 +982,7 @@ void emit_obj(const EmitModule *m, const char *path) {
     buffer_free(&symtab);
     buffer_free(&rela_text);
     buffer_free(&rela_data);
+    buffer_free(&rela_rodata);
     buffer_free(&rela_tdata);
     buffer_free(&rela_init);
     buffer_free(&rela_fini);

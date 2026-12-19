@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -72,6 +83,16 @@ void buffer_append(Buffer *b, const char *s, size_t n) {
     buffer_grow(b, n);
     runtime.memcpy(b->data + b->len, s, n);
     b->len += n;
+}
+void buffer_putc(Buffer *b, unsigned char c) {
+    buffer_grow(b, 1);
+    b->data[b->len++] = (char)c;
+}
+void buffer_put_u32(Buffer *b, uint32_t v) {
+    buffer_putc(b, (unsigned char)(v));
+    buffer_putc(b, (unsigned char)(v >> 8));
+    buffer_putc(b, (unsigned char)(v >> 16));
+    buffer_putc(b, (unsigned char)(v >> 24));
 }
 void buffer_appendf(Buffer *b, const char *fmt, ...) {
     va_list ap;

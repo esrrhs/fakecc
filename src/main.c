@@ -886,6 +886,194 @@ int main(int argc, char **argv) {
             nodefaultlibs = 1;
         } else if (strcmp(argv[i], "-finstrument-functions") == 0) {
             g_instrument_functions = 1;
+        } else if (strcmp(argv[i], "-fauto-inc-dec") == 0) {
+            codegen_set_auto_inc_dec(1);
+        } else if (strcmp(argv[i], "-fno-auto-inc-dec") == 0) {
+            codegen_set_auto_inc_dec(0);
+        } else if (strcmp(argv[i], "-fprintf-return-value") == 0) {
+            opt_set_printf_return_value(1);
+        } else if (strcmp(argv[i], "-fno-fprintf-return-value") == 0) {
+            opt_set_printf_return_value(0);
+        } else if (strcmp(argv[i], "-fstdarg-opt") == 0) {
+            opt_set_stdarg_opt(1);
+        } else if (strcmp(argv[i], "-fno-stdarg-opt") == 0) {
+            opt_set_stdarg_opt(0);
+        } else if (strcmp(argv[i], "-fbranch-count-reg") == 0) {
+            opt_set_branch_count_reg(1);
+        } else if (strcmp(argv[i], "-fno-branch-count-reg") == 0) {
+            opt_set_branch_count_reg(0);
+        } else if (strcmp(argv[i], "-fbit-tests") == 0) {
+            opt_set_bit_tests(1);
+        } else if (strcmp(argv[i], "-fno-bit-tests") == 0) {
+            opt_set_bit_tests(0);
+        } else if (strcmp(argv[i], "-fira-share-spill-slots") == 0) {
+            opt_set_ira_share_spill_slots(1);
+        } else if (strcmp(argv[i], "-fno-ira-share-spill-slots") == 0) {
+            opt_set_ira_share_spill_slots(0);
+        } else if (strcmp(argv[i], "-finline") == 0) {
+            opt_set_inline(1);
+        } else if (strcmp(argv[i], "-fno-inline") == 0) {
+            opt_set_inline(0);
+        } else if (strcmp(argv[i], "-ftree-builtin-call-dce") == 0) {
+            opt_set_tree_builtin_call_dce(1);
+        } else if (strcmp(argv[i], "-fno-tree-builtin-call-dce") == 0) {
+            opt_set_tree_builtin_call_dce(0);
+        } else if (strcmp(argv[i], "-fipa-modref") == 0) {
+            opt_set_ipa_modref(1);
+        } else if (strcmp(argv[i], "-fno-ipa-modref") == 0) {
+            opt_set_ipa_modref(0);
+        } else if (strcmp(argv[i], "-fipa-pure-const") == 0) {
+            opt_set_ipa_pure_const(1);
+        } else if (strcmp(argv[i], "-fno-ipa-pure-const") == 0) {
+            opt_set_ipa_pure_const(0);
+        } else if (strcmp(argv[i], "-fipa-reference") == 0) {
+            opt_set_ipa_reference(1);
+        } else if (strcmp(argv[i], "-fno-ipa-reference") == 0) {
+            opt_set_ipa_reference(0);
+        } else if (strcmp(argv[i], "-fipa-reference-addressable") == 0) {
+            opt_set_ipa_reference_addressable(1);
+        } else if (strcmp(argv[i], "-fno-ipa-reference-addressable") == 0) {
+            opt_set_ipa_reference_addressable(0);
+        } else if (strcmp(argv[i], "-fipa-profile") == 0) {
+            opt_set_ipa_profile(1);
+        } else if (strcmp(argv[i], "-fno-ipa-profile") == 0) {
+            opt_set_ipa_profile(0);
+        } else if (strcmp(argv[i], "-fshrink-wrap") == 0) {
+            opt_set_shrink_wrap(1);
+        } else if (strcmp(argv[i], "-fno-shrink-wrap") == 0) {
+            opt_set_shrink_wrap(0);
+        } else if (strcmp(argv[i], "-fshrink-wrap-separate") == 0) {
+            opt_set_shrink_wrap_separate(1);
+        } else if (strcmp(argv[i], "-fno-shrink-wrap-separate") == 0) {
+            opt_set_shrink_wrap_separate(0);
+        } else if (strcmp(argv[i], "-fira-hoist-pressure") == 0) {
+            opt_set_ira_hoist_pressure(1);
+        } else if (strcmp(argv[i], "-fno-ira-hoist-pressure") == 0) {
+            opt_set_ira_hoist_pressure(0);
+        } else if (strcmp(argv[i], "-fira-share-save-slots") == 0) {
+            opt_set_ira_share_save_slots(1);
+        } else if (strcmp(argv[i], "-fno-ira-share-save-slots") == 0) {
+            opt_set_ira_share_save_slots(0);
+        } else if (strcmp(argv[i], "-fcompare-elim") == 0) {
+            opt_set_compare_elim(1);
+        } else if (strcmp(argv[i], "-fno-compare-elim") == 0) {
+            opt_set_compare_elim(0);
+        } else if (strcmp(argv[i], "-fcprop-registers") == 0) {
+            opt_set_cprop_registers(1);
+        } else if (strcmp(argv[i], "-fno-cprop-registers") == 0) {
+            opt_set_cprop_registers(0);
+        } else if (strcmp(argv[i], "-fomit-frame-pointer") == 0) {
+            opt_set_omit_frame_pointer(1);
+        } else if (strcmp(argv[i], "-fno-omit-frame-pointer") == 0) {
+            opt_set_omit_frame_pointer(0);
+        } else if (strcmp(argv[i], "-fcombine-stack-adjustments") == 0) {
+            opt_set_combine_stack_adjustments(1);
+        } else if (strcmp(argv[i], "-fno-combine-stack-adjustments") == 0) {
+            opt_set_combine_stack_adjustments(0);
+        } else if (strcmp(argv[i], "-fdse") == 0) {
+            opt_set_dse(1);
+        } else if (strcmp(argv[i], "-fno-dse") == 0) {
+            opt_set_dse(0);
+        } else if (strcmp(argv[i], "-fif-conversion2") == 0) {
+            opt_set_if_conversion2(1);
+        } else if (strcmp(argv[i], "-fno-if-conversion2") == 0) {
+            opt_set_if_conversion2(0);
+        } else if (strcmp(argv[i], "-ffold-mem-offsets") == 0) {
+            opt_set_fold_mem_offsets(1);
+        } else if (strcmp(argv[i], "-fno-fold-mem-offsets") == 0) {
+            opt_set_fold_mem_offsets(0);
+        } else if (strcmp(argv[i], "-fwrapv") == 0) {
+            opt_set_wrapv(1);
+        } else if (strcmp(argv[i], "-fno-wrapv") == 0) {
+            opt_set_wrapv(0);
+        } else if (strcmp(argv[i], "-faggressive-loop-optimizations") == 0) {
+            opt_set_aggressive_loop_optimizations(1);
+        } else if (strcmp(argv[i], "-fno-aggressive-loop-optimizations") == 0) {
+            opt_set_aggressive_loop_optimizations(0);
+        } else if (strcmp(argv[i], "-fivopts") == 0) {
+            opt_set_ivopts(1);
+        } else if (strcmp(argv[i], "-fno-ivopts") == 0) {
+            opt_set_ivopts(0);
+        } else if (strcmp(argv[i], "-fsplit-wide-types") == 0) {
+            opt_set_split_wide_types(1);
+        } else if (strcmp(argv[i], "-fno-split-wide-types") == 0) {
+            opt_set_split_wide_types(0);
+        } else if (strcmp(argv[i], "-fmalloc-dce") == 0 ||
+                   strcmp(argv[i], "-fmalloc-dce=2") == 0) {
+            opt_set_malloc_dce(2);
+        } else if (strcmp(argv[i], "-fmalloc-dce=1") == 0) {
+            opt_set_malloc_dce(1);
+        } else if (strcmp(argv[i], "-fmalloc-dce=0") == 0 ||
+                   strcmp(argv[i], "-fno-malloc-dce") == 0) {
+            opt_set_malloc_dce(0);
+        } else if (strcmp(argv[i], "-fallocation-dce") == 0) {
+            opt_set_allocation_dce(1);
+        } else if (strcmp(argv[i], "-fno-allocation-dce") == 0) {
+            opt_set_allocation_dce(0);
+        } else if (strcmp(argv[i], "-flifetime-dse") == 0 ||
+                   strcmp(argv[i], "-flifetime-dse=2") == 0) {
+            opt_set_lifetime_dse(2);
+        } else if (strcmp(argv[i], "-flifetime-dse=1") == 0) {
+            opt_set_lifetime_dse(1);
+        } else if (strcmp(argv[i], "-flifetime-dse=0") == 0 ||
+                   strcmp(argv[i], "-fno-lifetime-dse") == 0) {
+            opt_set_lifetime_dse(0);
+        } else if (strcmp(argv[i], "-fstrict-aliasing") == 0) {
+            opt_set_strict_aliasing(1);
+        } else if (strcmp(argv[i], "-fno-strict-aliasing") == 0) {
+            opt_set_strict_aliasing(0);
+        } else if (strcmp(argv[i], "-fipa-strict-aliasing") == 0) {
+            opt_set_ipa_strict_aliasing(1);
+        } else if (strcmp(argv[i], "-fno-ipa-strict-aliasing") == 0) {
+            opt_set_ipa_strict_aliasing(0);
+        } else if (strcmp(argv[i], "-fipa-stack-alignment") == 0) {
+            opt_set_ipa_stack_alignment(1);
+        } else if (strcmp(argv[i], "-fno-ipa-stack-alignment") == 0) {
+            opt_set_ipa_stack_alignment(0);
+        } else if (strcmp(argv[i], "-finline-atomics") == 0) {
+            opt_set_inline_atomics(1);
+        } else if (strcmp(argv[i], "-fno-inline-atomics") == 0) {
+            opt_set_inline_atomics(0);
+        } else if (strcmp(argv[i], "-ffunction-cse") == 0) {
+            opt_set_function_cse(1);
+        } else if (strcmp(argv[i], "-fno-function-cse") == 0) {
+            opt_set_function_cse(0);
+        } else if (strcmp(argv[i], "-fgcse-lm") == 0) {
+            opt_set_gcse_lm(1);
+        } else if (strcmp(argv[i], "-fno-gcse-lm") == 0) {
+            opt_set_gcse_lm(0);
+        } else if (strcmp(argv[i], "-freorder-blocks") == 0) {
+            opt_set_reorder_blocks(1);
+        } else if (strcmp(argv[i], "-fno-reorder-blocks") == 0) {
+            opt_set_reorder_blocks(0);
+        } else if (strcmp(argv[i], "-ftoplevel-reorder") == 0) {
+            opt_set_toplevel_reorder(1);
+        } else if (strcmp(argv[i], "-fno-toplevel-reorder") == 0) {
+            opt_set_toplevel_reorder(0);
+        } else if (strcmp(argv[i], "-fdefer-pop") == 0) {
+            opt_set_defer_pop(1);
+        } else if (strcmp(argv[i], "-fno-defer-pop") == 0) {
+            opt_set_defer_pop(0);
+        } else if (strcmp(argv[i], "-fsplit-ivs-in-unroller") == 0) {
+            opt_set_split_ivs_in_unroller(1);
+        } else if (strcmp(argv[i], "-fno-split-ivs-in-unroller") == 0) {
+            opt_set_split_ivs_in_unroller(0);
+        } else if (strcmp(argv[i], "-fschedule-fusion") == 0) {
+            opt_set_schedule_fusion(1);
+        } else if (strcmp(argv[i], "-fno-schedule-fusion") == 0) {
+            opt_set_schedule_fusion(0);
+        } else if (opt_parse_pass_flag(argv[i])) {
+            /* Table-driven GCC -O1 pass toggle (-f<pass> / -fno-<pass>). */
+        } else if (strcmp(argv[i], "-fmath-errno") == 0) {
+            opt_set_math_errno(1);
+        } else if (strcmp(argv[i], "-fno-math-errno") == 0) {
+            opt_set_math_errno(0);
+        } else if (strcmp(argv[i], "-ffreestanding") == 0) {
+            opt_set_freestanding(1);
+        } else if (strcmp(argv[i], "-fhosted") == 0) {
+            opt_set_freestanding(0);
+        } else if (strcmp(argv[i], "-fbuiltin") == 0) {
+            g_no_builtin = 0;
         } else if (strcmp(argv[i], "-fno-builtin") == 0) {
             g_no_builtin = 1;
         } else if (strncmp(argv[i], "-fno-builtin-", 13) == 0) {

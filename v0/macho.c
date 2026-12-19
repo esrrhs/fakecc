@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -42,15 +53,6 @@ int fakecc_had_error(void);
 int fakecc_error_code(void);
 const char *fakecc_error_message(void);
 SourceLoc fakecc_error_loc(void);
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long int64_t;
-typedef int bool;
 struct EmitModule;
 struct MachoDebug {
     Buffer abbrev;
@@ -141,9 +143,12 @@ void a64_sub_reg(A64Asm *a, int rd, int rn, int rm,
                  int shift, unsigned amt, int is64, int setflags);
 void a64_neg(A64Asm *a, int rd, int rm, int is64);
 int a64_and_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
+int a64_ands_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
 int a64_or_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
 int a64_eor_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
 void a64_and_reg(A64Asm *a, int rd, int rn, int rm, int is64);
+void a64_ands_reg(A64Asm *a, int rd, int rn, int rm, int is64);
+void a64_tst_reg(A64Asm *a, int rn, int rm, int is64);
 void a64_or_reg(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_eor_reg(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_lsl_imm(A64Asm *a, int rd, int rn, unsigned amt, int is64);
@@ -187,6 +192,21 @@ void a64_ldr8(A64Asm *a, int rt, int rn, int off);
 void a64_ldrsw(A64Asm *a, int rt, int rn, int off);
 void a64_ldrsb64(A64Asm *a, int rt, int rn, int off);
 void a64_ldrsh64(A64Asm *a, int rt, int rn, int off);
+enum A64IndexMode {
+    A64_IDX_POST = 1,
+    A64_IDX_PRE = 3,
+};typedef enum A64IndexMode A64IndexMode;
+void a64_str64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str32_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr32_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str16_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr16_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str8_idx (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr8_idx (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsw_idx (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsb64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsh64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
 void a64_ldr64_reg(A64Asm *a, int rt, int rn, int rm);
 void a64_str64_reg(A64Asm *a, int rt, int rn, int rm);
 void a64_ldr16_reg(A64Asm *a, int rt, int rn, int rm);
@@ -228,6 +248,42 @@ void a64_str_d(A64Asm *a, int rt, int rn, int off);
 void a64_ldr_d(A64Asm *a, int rt, int rn, int off);
 void a64_str_s(A64Asm *a, int rt, int rn, int off);
 void a64_ldr_s(A64Asm *a, int rt, int rn, int off);
+void a64_str_d_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_d_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str_s_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_s_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                     const uint32_t *pinned_offs, size_t npinned,
+                     uint32_t *out_remap);
+int a64_compare_elim(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                     const uint32_t *pinned_offs, size_t npinned,
+                     uint32_t *out_remap);
+int a64_cprop_registers(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                        const uint32_t *pinned_offs, size_t npinned,
+                        uint32_t *out_remap);
+int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                         const uint32_t *pinned_offs, size_t npinned,
+                         uint32_t *out_remap);
+int a64_combine_stack_adjustments(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                                  const uint32_t *pinned_offs, size_t npinned,
+                                  uint32_t *out_remap);
+int a64_schedule_fusion(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                        const uint32_t *pinned_offs, size_t npinned,
+                        uint32_t *out_remap);
+struct A64PrivSlot {
+    int base_reg;
+    int32_t off;
+    int32_t size;
+};typedef struct A64PrivSlot A64PrivSlot;
+int a64_dse(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+            const uint32_t *pinned_offs, size_t npinned,
+            const A64PrivSlot *priv_slots, size_t npriv_slots,
+            uint32_t *out_remap);
+int a64_if_conversion2(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                       const uint32_t *pinned_offs, size_t npinned,
+                       uint32_t *out_remap);
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;
@@ -629,6 +685,8 @@ struct IRInst {
     int *call_arg_nbytes;
     int alloca_bytes;
     int is_volatile;
+    int is_restrict;
+    int br_prob_pct;
     char **asm_constraints;
     char *asm_clobbers;
 };typedef struct IRInst IRInst;
@@ -699,6 +757,10 @@ struct IRFunction {
     int ret_is_complex_ld;
     int ret_x87_bytes;
     int is_variadic;
+    int va_opt_done;
+    int va_gpr_needed;
+    int va_fpr_needed;
+    int va_needs_save_area;
     int is_static;
     int is_weak;
     int is_hidden;
@@ -708,6 +770,15 @@ struct IRFunction {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn;
+    int ipa_cold;
+    int ipa_hot;
+    int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -768,6 +839,21 @@ struct IRModule {
     char **weak_refs;
     size_t n_weak_refs;
     size_t cap_weak_refs;
+    char **pure_attr_names;
+    size_t n_pure_attr_names;
+    size_t cap_pure_attr_names;
+    char **const_attr_names;
+    size_t n_const_attr_names;
+    size_t cap_const_attr_names;
+    char **cold_attr_names;
+    size_t n_cold_attr_names;
+    size_t cap_cold_attr_names;
+    char **hot_attr_names;
+    size_t n_hot_attr_names;
+    size_t cap_hot_attr_names;
+    char **noreturn_attr_names;
+    size_t n_noreturn_attr_names;
+    size_t cap_noreturn_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -1282,6 +1368,14 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_pure_attr;
+    int is_const_attr;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -1455,6 +1549,7 @@ struct RAResult {
     int stack_size;
     unsigned char *remat;
     int64_t *remat_imm;
+    int *remat_base;
 };typedef struct RAResult RAResult;
 struct RaRegClass {
     const int *regs;
@@ -1474,6 +1569,7 @@ void ra_result_free(RAResult *ra);
 void ra_set_reserve_va_scratch(int on);
 void ra_set_o1_mode(int on);
 void ra_set_o2_mode(int on);
+void ra_set_module(const IRModule *ir);
 void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
                             const uint32_t *xmm_masks, int count);
 enum A64GpReg {

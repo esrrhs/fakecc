@@ -207,6 +207,12 @@ typedef struct {
     /* IR_LOAD / IR_LOAD_PTR: the access is volatile and must not be DCE'd.
      * IR_ASM: volatile asm (no DCE / reordering across). */
     int      is_volatile;
+    /* IR_PARAM: pointer parameter declared restrict (pta disjointness). */
+    int      is_restrict;
+    /* Branch probability hint for the value this inst defines:
+     * 0 = unknown, else percent+1 (1..101) that the value is nonzero.
+     * Set by __builtin_expect lowering; consumed by block reordering. */
+    int      br_prob_pct;
     /* IR_ASM only: per-operand constraint strings (length call_nargs). */
     char   **asm_constraints;
     /* IR_ASM only: comma-separated clobber list, or NULL. */
@@ -319,6 +325,14 @@ typedef struct {
     /* Variadic: 1 if the function was defined with a `...` tail.  The prologue
      * emits a register-save area and the va_* builtins read/write it. */
     int   is_variadic;
+    /* -fstdarg-opt (GCC tree-stdarg.cc): when va_opt_done != 0, codegen only
+     * saves up to va_gpr_needed anonymous GP regs and va_fpr_needed anonymous
+     * FP regs, and omits the register-save area when va_needs_save_area == 0.
+     * -1 means unanalyzed / conservative full save. */
+    int   va_opt_done;
+    int   va_gpr_needed;
+    int   va_fpr_needed;
+    int   va_needs_save_area;
     int   is_static;  /* 1 = `static` function — LOCAL linkage */
     int   is_weak;    /* 1 = __attribute__((weak)); a strong def wins at link */
     int   is_hidden;  /* 1 = Mach-O private-external (hidden) */
@@ -328,6 +342,16 @@ typedef struct {
     int   ctor_prio;
     int   dtor_prio;
     int   is_naked;       /* 1 = no compiler-injected prologue/epilogue */
+    int   is_noinline;    /* 1 = __attribute__((noinline)) */
+    int   is_inline;      /* 1 = declared `inline` (-finline candidate) */
+    int   is_always_inline; /* 1 = __attribute__((always_inline)) */
+    int   is_cold_attr;   /* 1 = __attribute__((cold)) (any declaration) */
+    int   is_hot_attr;    /* 1 = __attribute__((hot)) (any declaration) */
+    int   is_noreturn;    /* 1 = __attribute__((noreturn)) (any declaration) */
+    int   ipa_cold;       /* -fipa-profile: cold / unlikely executed */
+    int   ipa_hot;        /* -fipa-profile: hot hint */
+    int   is_inline_only; /* 1 = GNU89 `extern inline` body: available for
+                           * inlining only, never emitted as a symbol */
     int   has_dyn_alloca; /* 1 = function uses dynamic alloca / VLA */
     /* GNU __builtin_apply_args: save incoming arg regs at prologue (GCC
      * migrates the save to function entry so later calls cannot clobber
@@ -413,6 +437,22 @@ typedef struct {
      * arm64 records them as N_WEAK_REF; x86 ignores the list. */
     char **weak_refs;
     size_t n_weak_refs, cap_weak_refs;
+    /* Names declared `__attribute__((pure))` / `__attribute__((const))`
+     * (declarations without a body included).  Consumed by
+     * -ftree-builtin-call-dce for external callees. */
+    char **pure_attr_names;
+    size_t n_pure_attr_names, cap_pure_attr_names;
+    char **const_attr_names;
+    size_t n_const_attr_names, cap_const_attr_names;
+    /* Names declared `__attribute__((cold))` / `__attribute__((hot))` /
+     * `__attribute__((noreturn))` (declarations without a body included).
+     * Consumed by -fipa-profile for external callees. */
+    char **cold_attr_names;
+    size_t n_cold_attr_names, cap_cold_attr_names;
+    char **hot_attr_names;
+    size_t n_hot_attr_names, cap_hot_attr_names;
+    char **noreturn_attr_names;
+    size_t n_noreturn_attr_names, cap_noreturn_attr_names;
 } IRModule;
 
 void ir_module_init(IRModule *m);

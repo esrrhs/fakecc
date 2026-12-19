@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -551,6 +562,14 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_pure_attr;
+    int is_const_attr;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -913,6 +932,13 @@ static int g_parsed_used = 0;
 static int g_parsed_mode_size = 0;
 static int g_parsed_no_instrument = 0;
 static int g_parsed_naked = 0;
+static int g_parsed_noinline = 0;
+static int g_parsed_always_inline = 0;
+static int g_parsed_pure_attr = 0;
+static int g_parsed_const_attr = 0;
+static int g_parsed_cold_attr = 0;
+static int g_parsed_hot_attr = 0;
+static int g_parsed_noreturn_attr = 0;
 static int g_parsed_constructor = 0;
 static int g_parsed_destructor = 0;
 static int g_parsed_ctor_prio = 65535;
@@ -992,8 +1018,33 @@ static int parse_attribute(Parser *p, int *align, int *packed, int *sso, int *ve
     advance(p);
     int depth = 2;
     while (!fakecc_had_error() && depth > 1 && peek(p)->kind != TK_EOF) {
+        if (peek(p)->kind == TK_KW_CONST) {
+            g_parsed_const_attr = 1;
+            advance(p);
+            continue;
+        }
         if (peek(p)->kind == TK_IDENT) {
             const char *name = peek(p)->text;
+            if (runtime.strcmp(name, "pure") == 0 || runtime.strcmp(name, "__pure__") == 0) {
+                g_parsed_pure_attr = 1;
+                advance(p);
+                continue;
+            }
+            if (runtime.strcmp(name, "cold") == 0 || runtime.strcmp(name, "__cold__") == 0) {
+                g_parsed_cold_attr = 1;
+                advance(p);
+                continue;
+            }
+            if (runtime.strcmp(name, "hot") == 0 || runtime.strcmp(name, "__hot__") == 0) {
+                g_parsed_hot_attr = 1;
+                advance(p);
+                continue;
+            }
+            if (runtime.strcmp(name, "noreturn") == 0 || runtime.strcmp(name, "__noreturn__") == 0) {
+                g_parsed_noreturn_attr = 1;
+                advance(p);
+                continue;
+            }
             if (runtime.strcmp(name, "aligned") == 0 || runtime.strcmp(name, "__aligned__") == 0) {
                 advance(p);
                 if (peek(p)->kind == TK_LPAREN) {
@@ -1148,6 +1199,14 @@ static int parse_attribute(Parser *p, int *align, int *packed, int *sso, int *ve
                 continue;
             } else if (runtime.strcmp(name, "naked") == 0 || runtime.strcmp(name, "__naked__") == 0) {
                 g_parsed_naked = 1;
+                advance(p);
+                continue;
+            } else if (runtime.strcmp(name, "noinline") == 0 || runtime.strcmp(name, "__noinline__") == 0) {
+                g_parsed_noinline = 1;
+                advance(p);
+                continue;
+            } else if (runtime.strcmp(name, "always_inline") == 0 || runtime.strcmp(name, "__always_inline__") == 0) {
+                g_parsed_always_inline = 1;
                 advance(p);
                 continue;
             } else if (runtime.strcmp(name, "constructor") == 0 || runtime.strcmp(name, "__constructor__") == 0) {
@@ -5566,7 +5625,11 @@ static FunctionDecl parse_function_decl(Parser *p) {
         if (skip_attribute(p)) continue;
         if (peek(p)->kind == TK_KW_STATIC) { advance(p); is_static = 1; }
         else if (peek(p)->kind == TK_KW_EXTERN) { advance(p); is_extern = 1; }
-        else if (peek(p)->kind == TK_KW_INLINE) { advance(p); is_inline = 1; }
+        else if (peek(p)->kind == TK_KW_INLINE) {
+            if (!(peek(p)->text && runtime.strncmp(peek(p)->text, "__extension", 11) == 0))
+                is_inline = 1;
+            advance(p);
+        }
         else break;
     }
     Type ret_ty;
@@ -5660,6 +5723,21 @@ static FunctionDecl parse_function_decl(Parser *p) {
     g_parsed_no_instrument = 0;
     fn.is_naked = g_parsed_naked;
     g_parsed_naked = 0;
+    fn.is_noinline = g_parsed_noinline;
+    g_parsed_noinline = 0;
+    fn.is_always_inline = g_parsed_always_inline;
+    g_parsed_always_inline = 0;
+    fn.is_pure_attr = g_parsed_pure_attr;
+    g_parsed_pure_attr = 0;
+    fn.is_const_attr = g_parsed_const_attr;
+    g_parsed_const_attr = 0;
+    fn.is_cold_attr = g_parsed_cold_attr;
+    g_parsed_cold_attr = 0;
+    fn.is_hot_attr = g_parsed_hot_attr;
+    g_parsed_hot_attr = 0;
+    fn.is_noreturn_attr = g_parsed_noreturn_attr;
+    g_parsed_noreturn_attr = 0;
+    fn.is_inline = is_inline;
     fn.is_constructor = g_parsed_constructor;
     fn.is_destructor = g_parsed_destructor;
     fn.ctor_prio = g_parsed_ctor_prio;
@@ -5843,6 +5921,38 @@ static FunctionDecl parse_function_decl(Parser *p) {
     if (g_parsed_naked) {
         fn.is_naked = 1;
         g_parsed_naked = 0;
+    }
+    if (g_parsed_noinline) {
+        fn.is_noinline = 1;
+        g_parsed_noinline = 0;
+    }
+    if (g_parsed_always_inline) {
+        fn.is_always_inline = 1;
+        g_parsed_always_inline = 0;
+    }
+    if (g_parsed_pure_attr) {
+        fn.is_pure_attr = 1;
+        g_parsed_pure_attr = 0;
+    }
+    if (g_parsed_const_attr) {
+        fn.is_const_attr = 1;
+        g_parsed_const_attr = 0;
+    }
+    if (g_parsed_cold_attr) {
+        fn.is_cold_attr = 1;
+        g_parsed_cold_attr = 0;
+    }
+    if (g_parsed_hot_attr) {
+        fn.is_hot_attr = 1;
+        g_parsed_hot_attr = 0;
+    }
+    if (g_parsed_noreturn_attr) {
+        fn.is_noreturn_attr = 1;
+        g_parsed_noreturn_attr = 0;
+    }
+    if (g_parsed_inline) {
+        fn.is_inline = 1;
+        g_parsed_inline = 0;
     }
     if (g_parsed_constructor) {
         fn.is_constructor = 1;
@@ -6349,7 +6459,11 @@ static int parse_in_pkg_impl(const TokenArray *tokens, TranslationUnit *tu, PkgC
     }
     while (!fakecc_had_error() && peek(&p)->kind != TK_EOF) {
         if (skip_attribute(&p)) continue;
-        if (peek(&p)->kind == TK_KW_INLINE) { advance(&p); continue; }
+        if (peek(&p)->kind == TK_KW_INLINE && peek(&p)->text
+            && runtime.strncmp(peek(&p)->text, "__extension", 11) == 0) {
+            advance(&p);
+            continue;
+        }
         if (peek(&p)->kind == TK_SEMICOLON) {
             advance(&p);
             continue;

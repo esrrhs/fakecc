@@ -1,8 +1,10 @@
 #include "fakecc/regalloc.h"
+#include "fakecc/opt.h"
 #include "fakecc/reg_arm64.h"
 #include "fakecc/target.h"
 #include "fakecc/cfg.h"
 #include "fakecc/domtree.h"
+#include "fakecc/predict.h"
 #include "fakecc/common.h"
 #include "fakecc/ast.h"
 
@@ -27,6 +29,10 @@ static int ra_reserve_va_scratch = 0;
 /* Enables -O1 register set (adds R14/R15 on x86-64) and -O1 heuristics. */
 static int ra_o1_mode = 0;
 static int ra_o2_mode = 0;
+/* -fira-share-spill-slots override: -1 = default (O1+), 0 = off, 1 = on. */
+static int g_opt_ira_share_spill_slots_override = -1;
+static int g_opt_ira_share_save_slots_override = -1;
+static const IRModule *ra_module = NULL;
 static const char **ra_callee_names;
 static const uint32_t *ra_callee_gp_masks;
 static const uint32_t *ra_callee_xmm_masks;
@@ -43,6 +49,40 @@ void ra_set_o1_mode(int on) {
 
 void ra_set_o2_mode(int on) {
     ra_o2_mode = on ? 1 : 0;
+}
+
+void opt_set_ira_share_spill_slots(int mode) {
+    g_opt_ira_share_spill_slots_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_ira_share_spill_slots_enabled(void) {
+    if (g_opt_ira_share_spill_slots_override >= 0)
+        return g_opt_ira_share_spill_slots_override;
+    return ra_o1_mode;
+}
+
+void opt_set_ira_share_save_slots(int mode) {
+    g_opt_ira_share_save_slots_override = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+int opt_ira_share_save_slots_enabled(void) {
+    if (g_opt_ira_share_save_slots_override >= 0)
+        return g_opt_ira_share_save_slots_override;
+    return ra_o1_mode;
+}
+
+void ra_set_module(const IRModule *ir) {
+    ra_module = ir;
+}
+
+static int ra_gaddr_local(const char *name) {
+    if (!ra_module || !name) return 0;
+    for (size_t i = 0; i < ra_module->globals.len; i++) {
+        const IRGlobal *g = &ra_module->globals.data[i];
+        if (g->name && strcmp(g->name, name) == 0)
+            return !g->is_tls;
+    }
+    return 0;
 }
 
 void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
@@ -100,15 +140,29 @@ static int ra_lookup_callee(const IRInst *inst, uint32_t *gp_mask,
     return 0;
 }
 
+/* Map a physical-register bitset onto allocator color bits.
+ * Written as a separate bit-test helper plus an unconditional OR of a
+ * precomputed color bit: Stage0 previously miscompiled the fused form
+ *   if (mask & (1u << r)) out |= 1u << i;
+ * into a (mask >> r) check whose result was overwritten, then a cmov on
+ * (1u << i) & 1 — so every matching phys reg collapsed to color 0.  That
+ * made IPA call-arg clobbers forbid RSI instead of RDI and let loop
+ * accumulators live in edi across calls (selfhost -O2 reorder bug). */
+static int ra_phys_bit_set(uint32_t mask, int r) {
+    if (r < 0 || r >= 32) return 0;
+    return (int)((mask >> (unsigned)r) & 1u);
+}
+
 static unsigned ra_physical_mask_to_colors(const RegClass *cls, uint32_t mask) {
     unsigned out = 0;
     for (int i = 0; i < cls->nregs; i++) {
-        int r = cls->regs[i];
-        if (r >= 0 && r < 32 && (mask & (1u << r)))
-            out |= 1u << i;
+        unsigned color_bit = 1u << (unsigned)i;
+        if (ra_phys_bit_set(mask, cls->regs[i]))
+            out |= color_bit;
     }
     return out;
 }
+
 
 static unsigned ra_call_arg_clobbers(const IRFunction *fn, const IRInst *inst,
                                      const RegClass *cls, int float_class,
@@ -465,6 +519,10 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                 case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
                     b_ok = 1;
                     break;
+                case IR_STORE: case IR_STORE_PTR:
+                    /* Stored value → movl $imm (codegen store_imm). */
+                    b_ok = 1;
+                    break;
                 case IR_SHL: case IR_SHR: case IR_ROL:
                     if (in->b >= 0 && in->b < nv && cand[in->b]
                         && cval[in->b] >= 0 && cval[in->b] < 64)
@@ -499,7 +557,11 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                     cand[in->call_callee] = 0;
                 for (int k = 0; k < in->call_nargs; k++) {
                     IRValue av = in->call_args[k];
-                    if (av >= 0 && av < nv) cand[av] = 0;
+                    if (av < 0 || av >= nv) continue;
+                    /* Keep i32 CONST candidates: ensure_reg remats mov $imm
+                     * into the ABI arg register at the call. */
+                    if (cand[av]) continue;
+                    cand[av] = 0;
                 }
             }
         }
@@ -509,6 +571,76 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
         free(def_cnt);
         free(cval);
         free(cand);
+
+        /* Sole-use GADDR/GADDR_TLS used only as a GP call register arg:
+         * codegen remats lea symb(%rip) into the ABI reg at the call
+         * (fused_skip).  Leaving them in the GP class parks a caller-saved
+         * across the whole function and pushes loop values into rbx. */
+        {
+            int *def_cnt2 = xmalloc((size_t)nv * sizeof(int));
+            char *g_cand = xmalloc((size_t)nv);
+            memset(def_cnt2, 0, (size_t)nv * sizeof(int));
+            memset(g_cand, 0, (size_t)nv);
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->dst >= 0 && in->dst < nv)
+                    def_cnt2[in->dst]++;
+                /* IR_GADDR only: TLS has no ensure_reg remat recipe, so a
+                 * pinned TLS value read outside the call-arg placer
+                 * (e.g. inlined builtin copies) would be garbage. */
+                if (in->op == IR_GADDR
+                    && in->dst >= 0 && in->dst < nv
+                    && !value_is_float_class(fn, in->dst))
+                    g_cand[in->dst] = 1;
+            }
+            for (int v = 0; v < nv; v++) {
+                if (g_cand[v] && def_cnt2[v] != 1) g_cand[v] = 0;
+            }
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
+                    continue;
+                if (in->op == IR_CALL && in->call_args) {
+                    for (int k = 0; k < in->call_nargs; k++) {
+                        IRValue av = in->call_args[k];
+                        if (av < 0 || av >= nv || !g_cand[av]) continue;
+                        unsigned char flags = (in->call_arg_on_stack
+                                               && in->call_arg_on_stack[k])
+                                              ? in->call_arg_on_stack[k] : 0;
+                        if (flags) g_cand[av] = 0; /* stack arg: need home */
+                    }
+                    if (in->call_callee >= 0 && in->call_callee < nv)
+                        g_cand[in->call_callee] = 0;
+                    continue;
+                }
+                if (in->a >= 0 && in->a < nv) g_cand[in->a] = 0;
+                if (in->op != IR_CBR && in->b >= 0 && in->b < nv)
+                    g_cand[in->b] = 0;
+                if (in->op == IR_RETURN || in->op == IR_SELECT) {
+                    if (in->c >= 0 && in->c < nv) g_cand[in->c] = 0;
+                    if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
+                        g_cand[in->d] = 0;
+                }
+            }
+            /* Must actually appear as a call arg (not a dead GADDR). */
+            char *as_arg = xmalloc((size_t)nv);
+            memset(as_arg, 0, (size_t)nv);
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_CALL || !in->call_args) continue;
+                for (int k = 0; k < in->call_nargs; k++) {
+                    IRValue av = in->call_args[k];
+                    if (av >= 0 && av < nv) as_arg[av] = 1;
+                }
+            }
+            for (int v = 0; v < nv; v++) {
+                if (g_cand[v] && as_arg[v])
+                    ra_pinned_alloca_skip[v] = 1;
+            }
+            free(as_arg);
+            free(def_cnt2);
+            free(g_cand);
+        }
     }
 }
 
@@ -550,6 +682,45 @@ static int def_op_is(const IRFunction *fn, const int *def, IRValue v, IROpcode o
     if (v < 0 || v >= fn->next_value_id || def[v] < 0) return 0;
     return fn->insts.data[def[v]].op == op;
 }
+
+/* If v is uniquely-defined ADD(param,imm) (i32 imm), return the PARAM
+ * value after COPY peel; else -1.  Used to keep the param live at call
+ * sites that rematerialize the ADD into an ABI register. */
+static IRValue ra_add_imm_param_base(const IRFunction *fn, const int *def,
+                                     const char *unique, IRValue v) {
+    if (!fn || !def || !unique || v < 0 || v >= fn->next_value_id)
+        return -1;
+    if (def[v] < 0 || !unique[v]) return -1;
+    const IRInst *d = &fn->insts.data[def[v]];
+    if (d->op != IR_ADD || d->is_float) return -1;
+    int64_t imm = 0;
+    IRValue base = -1;
+    if (d->b >= 0 && def_op_is(fn, def, d->b, IR_CONST)
+        && !fn->insts.data[def[d->b]].is_float) {
+        imm = fn->insts.data[def[d->b]].imm;
+        if (!ra_imm_fits_i32(imm)) return -1;
+        base = d->a;
+    } else if (d->a >= 0 && def_op_is(fn, def, d->a, IR_CONST)
+               && !fn->insts.data[def[d->a]].is_float) {
+        imm = fn->insts.data[def[d->a]].imm;
+        if (!ra_imm_fits_i32(imm)) return -1;
+        base = d->b;
+    } else {
+        return -1;
+    }
+    if (base < 0 || base >= fn->next_value_id || def[base] < 0) return -1;
+    IRValue bcur = base;
+    const IRInst *bd = &fn->insts.data[def[bcur]];
+    for (int peel = 0; peel < 4 && bd->op == IR_COPY && bd->a >= 0
+         && bd->a < fn->next_value_id && def[bd->a] >= 0 && unique[bd->a];
+         peel++) {
+        bcur = bd->a;
+        bd = &fn->insts.data[def[bcur]];
+    }
+    if (bd->op != IR_PARAM || bd->force_stack) return -1;
+    return bcur;
+}
+
 
 /* Exactly one SSA definition (dst or overflow `c`). */
 static char *ra_build_unique_def(const IRFunction *fn) {
@@ -684,8 +855,35 @@ static int ra_push_idx(const IRFunction *fn, const int *def, IRValue idx,
     return n;
 }
 
+/* Alignment of the alloca behind an ADDR value (peeling ADD+const layers
+ * and COPYs).  IR_ALLOCA.imm is set only for alignments >= 16; >= 32 is
+ * runtime-realigned into a register at IR_ADDR emission (lea/add/and), so
+ * folded [base+disp] accesses re-read that register and the base value
+ * must stay live at the access — unlike plain [rbp+off] stack bases. */
+static int ra_addr_base_align(const IRFunction *fn, const int *def,
+                              IRValue v, int depth) {
+    if (depth > 8 || v < 0 || v >= fn->next_value_id || def[v] < 0) return 0;
+    const IRInst *d = &fn->insts.data[def[v]];
+    if (d->op == IR_COPY)
+        return ra_addr_base_align(fn, def, d->a, depth + 1);
+    if (d->op == IR_ADDR) {
+        if (d->a >= 0 && d->a < fn->next_value_id && def[d->a] >= 0) {
+            const IRInst *al = &fn->insts.data[def[d->a]];
+            if (al->op == IR_ALLOCA) return (int)al->imm;
+        }
+        return 0;
+    }
+    if (d->op == IR_ADD) {
+        if (def_op_is(fn, def, d->b, IR_CONST))
+            return ra_addr_base_align(fn, def, d->a, depth + 1);
+        if (def_op_is(fn, def, d->a, IR_CONST))
+            return ra_addr_base_align(fn, def, d->b, depth + 1);
+    }
+    return 0;
+}
+
 /* Extra SSA operands that must stay live at LOAD_PTR/STORE_PTR so isel
- * can emit [base+index] / [rbp+off+index] without the ADD result.  Does
+   * can emit [base+index] / [rbp+off+index] without the ADD result.  Does
  * not follow COPY (pointer selects are copies of distinct locals).
  * Only GP scalar widths — vector 16-byte loads/stores are not SIB-folded.
  * Only ADDR/GADDR bases with an integer index, matching isel.
@@ -702,14 +900,21 @@ static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
         if (ptr < 0 || ptr >= fn->next_value_id || def[ptr] < 0) return n;
         int prev_def = def[ptr];
         const IRInst *pd = &fn->insts.data[prev_def];
-        if (pd->op != IR_ADD) break;
-        if (def_op_is(fn, def, pd->b, IR_CONST)
-            && !def_op_is(fn, def, pd->a, IR_CONST)) {
+        if (pd->op == IR_ADD) {
+            if (def_op_is(fn, def, pd->b, IR_CONST)
+                && !def_op_is(fn, def, pd->a, IR_CONST)) {
+                ptr = pd->a;
+                peeled_const = 1;
+            } else if (def_op_is(fn, def, pd->a, IR_CONST)
+                       && !def_op_is(fn, def, pd->b, IR_CONST)) {
+                ptr = pd->b;
+                peeled_const = 1;
+            } else
+                break;
+        } else if (pd->op == IR_SUB && !pd->is_float
+                   && def_op_is(fn, def, pd->b, IR_CONST)
+                   && !def_op_is(fn, def, pd->a, IR_CONST)) {
             ptr = pd->a;
-            peeled_const = 1;
-        } else if (def_op_is(fn, def, pd->a, IR_CONST)
-                   && !def_op_is(fn, def, pd->b, IR_CONST)) {
-            ptr = pd->b;
             peeled_const = 1;
         } else
             break;
@@ -723,10 +928,16 @@ static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
         }
         /* Keep every intermediate peeled base live: fold_gep may stop at any
          * non-adjacent ADD(base, const) layer and emit [base + disp].
-         * A GADDR is omitted here; PE adds it once below.  ELF folds a local
-         * GADDR+const to a 32-bit absolute and does not need the register. */
+         * A plain stack base folds to [rbp+off] and needs no register, but
+         * an over-aligned (>= 32) one is runtime-realigned into a register
+         * that folded accesses re-read, so it must stay live.  A GADDR base
+         * likewise stays live: disp-only folding (af_disp_only_ok) reads
+         * gp_home(base)+disp even for non-adjacent accesses instead of the
+         * rip-relative absolute form, so the register must not be reused
+         * between the GADDR's last IR use and the folded access. */
         if (ptr >= 0 && ptr < fn->next_value_id
-            && !ra_is_stack_base(fn, def, ptr, 0) && !ra_is_gaddr(fn, def, ptr)) {
+            && (!ra_is_stack_base(fn, def, ptr, 0)
+                || ra_addr_base_align(fn, def, ptr, 0) >= 32)) {
             if (n < cap) extra[n++] = ptr;
         }
     }
@@ -748,10 +959,16 @@ static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
     int b_stack = ra_is_stack_base(fn, def, d->b, 0);
     /* ADDR+const already folds to [rbp+off]; no extra live regs. */
     if ((a_stack && b_const) || (b_stack && a_const)) return 0;
-    if (a_stack && !b_const && ra_ok_index(fn, def, d->b))
+    if (a_stack && !b_const && ra_ok_index(fn, def, d->b)) {
+        if (ra_addr_base_align(fn, def, d->a, 0) >= 32 && n < cap)
+            extra[n++] = d->a;
         return ra_push_idx(fn, def, d->b, extra, n, cap);
-    if (b_stack && !a_const && ra_ok_index(fn, def, d->a))
+    }
+    if (b_stack && !a_const && ra_ok_index(fn, def, d->a)) {
+        if (ra_addr_base_align(fn, def, d->b, 0) >= 32 && n < cap)
+            extra[n++] = d->b;
         return ra_push_idx(fn, def, d->a, extra, n, cap);
+    }
     if (ra_is_gaddr(fn, def, d->a) && !b_const && ra_ok_index(fn, def, d->b)) {
         if (n < cap) extra[n++] = d->a;
         return ra_push_idx(fn, def, d->b, extra, n, cap);
@@ -904,9 +1121,11 @@ static LiveInfo *compute_liveness(const IRFunction *fn) {
     }
 
     /* Keep ADD operands live through folded [base+index] loads/stores and
-     * match_lea_local_gep ADDs (which peel MUL by 2/4/8 to inner index). */
+     * match_lea_local_gep ADDs (which peel MUL by 2/4/8 to inner index).
+     * Also: call-arg ADD(param,imm) remat keeps the PARAM live at the call. */
     {
         int *def = ra_build_defs(fn);
+        char *unique = ra_build_unique_def(fn);
         for (size_t i = 0; i < fn->insts.len; i++) {
             const IRInst *inst = &fn->insts.data[i];
             IRValue extra[12];
@@ -919,7 +1138,17 @@ static LiveInfo *compute_liveness(const IRFunction *fn) {
                 if (extra[k] >= 0 && extra[k] < nv)
                     liv_add_use(&liv[extra[k]], (int)i);
             }
+            if (ra_o1_mode && (inst->op == IR_CALL || inst->op == IR_ASM)
+                && inst->call_args) {
+                for (int k = 0; k < inst->call_nargs; k++) {
+                    IRValue av = inst->call_args[k];
+                    IRValue pb = ra_add_imm_param_base(fn, def, unique, av);
+                    if (pb >= 0 && pb < nv)
+                        liv_add_use(&liv[pb], (int)i);
+                }
+            }
         }
+        free(unique);
         free(def);
     }
 
@@ -1065,6 +1294,14 @@ static void bs_copy(BitSet *dst, const BitSet *src) {
                 if (((bs)->w[_wi] >> _bi) & 1ULL) \
                     for (int v = _base + _bi, _once = 1; _once; _once = 0)
 
+/* O1 ifcvt: SELECT of an integer compare also uses the compare operands
+ * through the mid arms, so RA must not reuse those homes for arm defs
+ * (gcc keeps t live across the true/false leas; we then emit cmp+cmov). */
+static int ra_is_int_cmp_op(int op) {
+    return op == IR_EQ || op == IR_NE || op == IR_LT
+        || op == IR_LE || op == IR_GT || op == IR_GE;
+}
+
 /* Compute per-block use[b] and def[b] sets.
  *
  * use[b]  = values read in b before being (re)defined in b
@@ -1076,6 +1313,7 @@ static void bs_copy(BitSet *dst, const BitSet *src) {
  * definition of upwards-exposed uses. */
 static void compute_use_def(const IRFunction *fn, const CFG *cfg,
                             const int *def, BitSet *use_b, BitSet *def_b) {
+    char *unique = ra_o1_mode ? ra_build_unique_def(fn) : NULL;
     for (size_t bi = 0; bi < cfg->num; bi++) {
         bs_clear(&use_b[bi]);
         bs_clear(&def_b[bi]);
@@ -1103,6 +1341,20 @@ static void compute_use_def(const IRFunction *fn, const CFG *cfg,
                 if (inst->op == IR_RETURN && inst->d >= 0 && inst->d < use_b[bi].nv &&
                     !bs_test(&def_b[bi], inst->d))
                     bs_set(&use_b[bi], inst->d);
+                /* Keep cmp operands live to SELECT for O1 ifcvt coloring. */
+                if (ra_o1_mode && inst->op == IR_SELECT && !inst->is_float
+                    && inst->c >= 0 && inst->c < use_b[bi].nv
+                    && def && def[inst->c] >= 0) {
+                    const IRInst *cmp = &fn->insts.data[def[inst->c]];
+                    if (!cmp->is_float && ra_is_int_cmp_op(cmp->op)) {
+                        if (cmp->a >= 0 && cmp->a < use_b[bi].nv
+                            && !bs_test(&def_b[bi], cmp->a))
+                            bs_set(&use_b[bi], cmp->a);
+                        if (cmp->b >= 0 && cmp->b < use_b[bi].nv
+                            && !bs_test(&def_b[bi], cmp->b))
+                            bs_set(&use_b[bi], cmp->b);
+                    }
+                }
             }
             if (inst->op == IR_CALL || inst->op == IR_ASM) {
                 if (inst->op == IR_CALL && inst->call_callee >= 0
@@ -1114,6 +1366,12 @@ static void compute_use_def(const IRFunction *fn, const CFG *cfg,
                     if (av >= 0 && av < use_b[bi].nv &&
                         !bs_test(&def_b[bi], av))
                         bs_set(&use_b[bi], av);
+                    if (unique) {
+                        IRValue pb = ra_add_imm_param_base(fn, def, unique, av);
+                        if (pb >= 0 && pb < use_b[bi].nv
+                            && !bs_test(&def_b[bi], pb))
+                            bs_set(&use_b[bi], pb);
+                    }
                 }
             } else if (inst->op == IR_VNARROW) {
                 IRValue extra[2] = { inst->c, inst->d };
@@ -1173,6 +1431,7 @@ static void compute_use_def(const IRFunction *fn, const CFG *cfg,
             }
         }
     }
+    free(unique);
 }
 
 /* Fixed-point compute in[b] / out[b]:
@@ -1256,6 +1515,114 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                     && value_in_class(fn, in->dst, float_class,
                                       cls->exclude_16byte_ld))
                     forbid_mask[in->dst] |= cs_only;
+            }
+            /* ADD(param, imm) used only as call args: keep out of CS so
+             * prologue does not push rbx/r12/… for 9-arg sinks (gcc
+             * rematerializes these into ABI temps instead). */
+            if (ra_o1_mode) {
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    const IRInst *ad = &fn->insts.data[j];
+                    if (ad->op != IR_ADD || ad->is_float || ad->dst < 0
+                        || ad->dst >= nv)
+                        continue;
+                    if (!unique_def[ad->dst]) continue;
+                    if (!value_in_class(fn, ad->dst, float_class,
+                                        cls->exclude_16byte_ld))
+                        continue;
+                    int has_imm = 0;
+                    IRValue base = -1;
+                    if (ad->b >= 0 && def_op_is(fn, ssa_def, ad->b, IR_CONST)
+                        && !fn->insts.data[ssa_def[ad->b]].is_float) {
+                        int64_t imm = fn->insts.data[ssa_def[ad->b]].imm;
+                        if (imm >= 0 && imm <= 64) {
+                            has_imm = 1; base = ad->a;
+                        }
+                    } else if (ad->a >= 0
+                               && def_op_is(fn, ssa_def, ad->a, IR_CONST)
+                               && !fn->insts.data[ssa_def[ad->a]].is_float) {
+                        int64_t imm = fn->insts.data[ssa_def[ad->a]].imm;
+                        if (imm >= 0 && imm <= 64) {
+                            has_imm = 1; base = ad->b;
+                        }
+                    }
+                    if (!has_imm || base < 0 || base >= nv
+                        || ssa_def[base] < 0)
+                        continue;
+                    IRValue bcur = base;
+                    const IRInst *bd = &fn->insts.data[ssa_def[bcur]];
+                    for (int peel = 0; peel < 4 && bd->op == IR_COPY
+                         && bd->a >= 0 && bd->a < nv && ssa_def[bd->a] >= 0
+                         && unique_def[bd->a]; peel++) {
+                        bcur = bd->a;
+                        bd = &fn->insts.data[ssa_def[bcur]];
+                    }
+                    if (bd->op != IR_PARAM || bd->force_stack) continue;
+                    int only_call = 1;
+                    int call_sites = 0;
+                    for (size_t ui = 0; ui < fn->insts.len && only_call; ui++) {
+                        const IRInst *u = &fn->insts.data[ui];
+                        if ((u->op == IR_CALL || u->op == IR_ASM)
+                            && u->call_args) {
+                            int hit = 0;
+                            for (int k = 0; k < u->call_nargs; k++)
+                                if (u->call_args[k] == ad->dst) {
+                                    hit = 1; break;
+                                }
+                            if (hit) {
+                                /* Rematerialized from the param's ABI reg at
+                                 * the call: safe only for a single call site.
+                                 * Across several calls the param home is
+                                 * clobbered by the intervening calls. */
+                                if (++call_sites > 1) only_call = 0;
+                                continue;
+                            }
+                        }
+                        if (u->op == IR_LABEL || u->op == IR_BR) continue;
+                        if (u->op != IR_ADDR && u->a == ad->dst) only_call = 0;
+                        else if (u->op != IR_CBR && u->op != IR_CALL
+                                 && u->op != IR_ASM && u->b == ad->dst)
+                            only_call = 0;
+                        else if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                                 && u->c == ad->dst)
+                            only_call = 0;
+                    }
+                    if (only_call)
+                        forbid_mask[ad->dst] |= cs_only;
+                }
+            }
+            /* Stack-incoming scalar PARAMs (7th+ SysV GP / 5th+ Win):
+             * forbid callee-saved colors so leaf sinks do not push
+             * rbx/r12/…; they rematerialize from the ABI slot instead. */
+            if (ra_o1_mode) {
+                int gp_i = 0, fp_i = 0;
+                int is_win = (target_current()->os == TOS_WINDOWS);
+                for (size_t j = 0; j < fn->insts.len; j++) {
+                    const IRInst *in = &fn->insts.data[j];
+                    if (in->op != IR_PARAM) break;
+                    if (in->dst < 0 || in->dst >= nv) continue;
+                    if (!value_in_class(fn, in->dst, float_class,
+                                        cls->exclude_16byte_ld))
+                        continue;
+                    int is_f = value_is_float_class(fn, in->dst);
+                    int is_ld = value_is_ld(fn, in->dst);
+                    int on_stack = 0;
+                    if (in->force_stack || is_ld)
+                        on_stack = 1;
+                    else if (is_f) {
+                        int lim = is_win ? 4 : 8;
+                        int slot = is_win ? (gp_i + fp_i) : fp_i;
+                        if (slot >= lim) on_stack = 1;
+                        fp_i++;
+                        if (is_win) gp_i++; /* Win shares slots */
+                    } else {
+                        int lim = is_win ? 4 : 6;
+                        int slot = is_win ? (gp_i + fp_i) : gp_i;
+                        if (slot >= lim) on_stack = 1;
+                        gp_i++;
+                    }
+                    if (on_stack && !is_f)
+                        forbid_mask[in->dst] |= cs_only;
+                }
             }
         }
     }
@@ -1346,6 +1713,21 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                 if (inst->op == IR_RETURN && inst->d >= 0 && inst->d < nv &&
                     value_in_class(fn, inst->d, float_class, cls->exclude_16byte_ld))
                     bs_set(&live, inst->d);
+                if (ra_o1_mode && !float_class && inst->op == IR_SELECT
+                    && !inst->is_float && inst->c >= 0 && inst->c < nv
+                    && ssa_def[inst->c] >= 0) {
+                    const IRInst *cmp = &fn->insts.data[ssa_def[inst->c]];
+                    if (!cmp->is_float && ra_is_int_cmp_op(cmp->op)) {
+                        if (cmp->a >= 0 && cmp->a < nv
+                            && value_in_class(fn, cmp->a, float_class,
+                                              cls->exclude_16byte_ld))
+                            bs_set(&live, cmp->a);
+                        if (cmp->b >= 0 && cmp->b < nv
+                            && value_in_class(fn, cmp->b, float_class,
+                                              cls->exclude_16byte_ld))
+                            bs_set(&live, cmp->b);
+                    }
+                }
             }
             if (inst->op == IR_CALL || inst->op == IR_ASM) {
                 if (inst->op == IR_CALL && inst->call_callee >= 0
@@ -1358,6 +1740,13 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                     if (av >= 0 && av < nv &&
                         value_in_class(fn, av, float_class, cls->exclude_16byte_ld))
                         bs_set(&live, av);
+                    if (ra_o1_mode && unique_def) {
+                        IRValue pb = ra_add_imm_param_base(fn, ssa_def, unique_def, av);
+                        if (pb >= 0 && pb < nv
+                            && value_in_class(fn, pb, float_class,
+                                              cls->exclude_16byte_ld))
+                            bs_set(&live, pb);
+                    }
                 }
             } else if (inst->op == IR_VNARROW) {
                 IRValue extra[2] = { inst->c, inst->d };
@@ -1548,6 +1937,21 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                 if (inst->op == IR_RETURN && inst->d >= 0 && inst->d < nv &&
                     value_in_class(fn, inst->d, float_class, cls->exclude_16byte_ld))
                     bs_set(&live, inst->d);
+                if (ra_o1_mode && !float_class && inst->op == IR_SELECT
+                    && !inst->is_float && inst->c >= 0 && inst->c < nv
+                    && ssa_def[inst->c] >= 0) {
+                    const IRInst *cmp = &fn->insts.data[ssa_def[inst->c]];
+                    if (!cmp->is_float && ra_is_int_cmp_op(cmp->op)) {
+                        if (cmp->a >= 0 && cmp->a < nv
+                            && value_in_class(fn, cmp->a, float_class,
+                                              cls->exclude_16byte_ld))
+                            bs_set(&live, cmp->a);
+                        if (cmp->b >= 0 && cmp->b < nv
+                            && value_in_class(fn, cmp->b, float_class,
+                                              cls->exclude_16byte_ld))
+                            bs_set(&live, cmp->b);
+                    }
+                }
             }
             if (inst->op == IR_CALL || inst->op == IR_ASM) {
                 if (inst->op == IR_CALL && inst->call_callee >= 0
@@ -1560,6 +1964,13 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                     if (av >= 0 && av < nv &&
                         value_in_class(fn, av, float_class, cls->exclude_16byte_ld))
                         bs_set(&live, av);
+                    if (ra_o1_mode && unique_def) {
+                        IRValue pb = ra_add_imm_param_base(fn, ssa_def, unique_def, av);
+                        if (pb >= 0 && pb < nv
+                            && value_in_class(fn, pb, float_class,
+                                              cls->exclude_16byte_ld))
+                            bs_set(&live, pb);
+                    }
                 }
             }
             if (inst->op == IR_LOAD_PTR || inst->op == IR_STORE_PTR) {
@@ -1724,57 +2135,8 @@ static int *compute_mcs_order(const InterfGraph *g) {
     return order;
 }
 
-/* ================================================================== */
-/* Loop-nesting depth (used for spill-cost estimation)                  */
-/* ================================================================== */
-
-static int *compute_natural_loop_depths(const CFG *cfg) {
-    size_t n = cfg->num;
-    int *depth = xmalloc((n ? n : 1) * sizeof(int));
-    memset(depth, 0, (n ? n : 1) * sizeof(int));
-    if (n == 0) return depth;
-
-    DomTree dt;
-    domtree_build_idom(&dt, cfg);
-
-    char *in_loop = xmalloc(n);
-    int *stack = xmalloc(n * sizeof(int));
-
-    for (size_t bi = 0; bi < n; bi++) {
-        const CFGBlock *b = &cfg->blocks[bi];
-        for (size_t si = 0; si < b->num_succs; si++) {
-            int h = b->succs[si];
-            if (h < 0 || (size_t)h >= n) continue;
-            if (!domtree_dominates(&dt, h, (int)bi)) continue;
-            /* Natural loop for backedge bi -> h. */
-            memset(in_loop, 0, n);
-            in_loop[h] = 1;
-            size_t sp = 0;
-            if (!in_loop[bi]) {
-                in_loop[bi] = 1;
-                stack[sp++] = (int)bi;
-            }
-            while (sp > 0) {
-                int cur = stack[--sp];
-                const CFGBlock *cb = &cfg->blocks[cur];
-                for (size_t pi = 0; pi < cb->num_preds; pi++) {
-                    int p = cb->preds[pi];
-                    if (p >= 0 && (size_t)p < n && !in_loop[p]) {
-                        in_loop[p] = 1;
-                        stack[sp++] = p;
-                    }
-                }
-            }
-            for (size_t k = 0; k < n; k++)
-                if (in_loop[k]) depth[k]++;
-        }
-    }
-
-    free(stack);
-    free(in_loop);
-    domtree_free(&dt);
-    return depth;
-}
+/* Natural-loop depth helper kept for the non-O1 spill fallback below;
+ * -O1 spill costs use BranchProfile frequencies instead. */
 
 static int estimate_loop_depth(int block_id, const CFG *cfg) {
     int depth = 0;
@@ -1838,34 +2200,40 @@ static int ssa_is_frame_ext(const IRFunction *fn, int v, const int *def_at) {
     return 0;
 }
 
-static int loop_weight(int d) {
-    if (d <= 0) return 1;
-    if (d > 5) d = 5;
-    return 1 << (d * 3); /* 1, 8, 64, 512, 4096, 32768 */
+static int freq_weight(int freq) {
+    /* Quantize static frequency onto the same 8^k ladder the previous
+     * natural-loop-depth heuristic used (1,8,64,...,32768).  Branch
+     * probability still decides the weight — a cold block inside a
+     * syntactic loop stays cheap to spill — without changing the
+     * magnitude classes RA's eviction thresholds expect. */
+    if (freq <= 0) return 1;
+    if (freq <= BR_PROB_BASE) return 1;
+    if (freq <= BR_PROB_BASE * 20) return 8;
+    if ((int64_t)freq <= (int64_t)BR_PROB_BASE * 200) return 64;
+    if ((int64_t)freq <= (int64_t)BR_PROB_BASE * 2000) return 512;
+    if ((int64_t)freq <= (int64_t)BR_PROB_BASE * 20000) return 4096;
+    return 32768;
 }
 
 static int compute_spill_cost(int v, const LiveInfo *liv, const CFG *cfg,
                               const IRFunction *fn, const int *def_at,
-                              const int *loop_depth, const int *inst_blk) {
+                              const int *inst_blk, const int *block_freq) {
     const LiveInfo *l = &liv[v];
     int64_t cost = 0;
-    if (ra_o1_mode && loop_depth && inst_blk) {
+    if (ra_o1_mode && inst_blk && block_freq) {
         for (size_t i = 0; i < l->num_uses; i++) {
             int pt = l->use_points[i];
             int blk = (pt >= 0 && (size_t)pt < fn->insts.len) ? inst_blk[pt] : 0;
-            cost += loop_weight(loop_depth[blk]);
+            cost += freq_weight(block_freq[blk]);
         }
         if (l->def_point >= 0 && (size_t)l->def_point < fn->insts.len) {
             int blk = inst_blk[l->def_point];
-            cost += loop_weight(loop_depth[blk]);
-            /* A value defined in a loop and used in another loop block is
-             * live across the body.  Reloading it every trip costs more than
-             * spilling a temporary that dies in one block. */
-            if (loop_depth[blk] > 0) {
+            cost += freq_weight(block_freq[blk]);
+            if (block_freq[blk] > BR_PROB_BASE) {
                 for (size_t i = 0; i < l->num_uses; i++) {
                     int pt = l->use_points[i];
                     int ub = (pt >= 0 && (size_t)pt < fn->insts.len) ? inst_blk[pt] : blk;
-                    if (ub != blk && loop_depth[ub] > 0) {
+                    if (ub != blk && block_freq[ub] > BR_PROB_BASE) {
                         cost *= 8;
                         break;
                     }
@@ -1879,8 +2247,22 @@ static int compute_spill_cost(int v, const LiveInfo *liv, const CFG *cfg,
             int dop = fn->insts.data[def_at[v]].op;
             if (dop == IR_CONST && !fn->insts.data[def_at[v]].is_float)
                 cost = 1;
-            else if (dop == IR_GADDR || dop == IR_GADDR_TLS || dop == IR_ADDR)
-                cost = 1;
+            else if (dop == IR_GADDR || dop == IR_GADDR_TLS || dop == IR_ADDR) {
+                /* Sole in-block lea is cheap to remat.  A GADDR reused by a
+                 * later loop (gcc ivsr &buf) must stay colored — keep the
+                 * cross-loop cost computed above. */
+                int cross = 0;
+                if (l->def_point >= 0 && (size_t)l->def_point < fn->insts.len) {
+                    int db = inst_blk[l->def_point];
+                    for (size_t ui = 0; ui < l->num_uses; ui++) {
+                        int pt = l->use_points[ui];
+                        int ub = (pt >= 0 && (size_t)pt < fn->insts.len)
+                                 ? inst_blk[pt] : db;
+                        if (ub != db) { cross = 1; break; }
+                    }
+                }
+                if (!cross) cost = 1;
+            }
         }
         if (cost <= 0) cost = 1;
         if (cost > 0x3fffffff) cost = 0x3fffffff;
@@ -1924,10 +2306,13 @@ static void greedy_color(const InterfGraph *g, const int *order,
         exit(1);
     }
 
-    int *loop_depth = NULL;
     int *inst_blk = NULL;
+    int *block_freq = NULL;
+    BranchProfile bp;
+    memset(&bp, 0, sizeof(bp));
     if (ra_o1_mode && fn) {
-        loop_depth = compute_natural_loop_depths(cfg);
+        branch_profile_compute(&bp, cfg, fn);
+        block_freq = bp.block_freq;
         inst_blk = xmalloc((fn->insts.len ? fn->insts.len : 1) * sizeof(int));
         memset(inst_blk, 0, (fn->insts.len ? fn->insts.len : 1) * sizeof(int));
         for (size_t bi = 0; bi < cfg->num; bi++) {
@@ -1941,7 +2326,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
     int *spill_cost = xmalloc(n * sizeof(int));
     for (int v = 0; v < n; v++)
         spill_cost[v] = compute_spill_cost(v, liv, cfg, fn, def_at,
-                                           loop_depth, inst_blk);
+                                           inst_blk, block_freq);
     /* Two COPY defs and nothing else is a loop phi.  It is reloaded on every
      * trip if it spills, so it outranks values that merely cross one block. */
     if (ra_o1_mode && fn && n > 0) {
@@ -2069,9 +2454,8 @@ static void greedy_color(const InterfGraph *g, const int *order,
         free(gep_cand);
         free(dc);
     }
-    free(def_at);
-    free(loop_depth);
-    free(inst_blk);
+    /* def_at / inst_blk stay alive through outgoing ABI prefs
+     * (confined-to-call-block / remat checks below), then freed. */
 
     /* O1 biased coloring metadata: copy-affinity pairs, 2-addr ALU affinity, & ABI param hints. */
     InterfGraph copy_aff;
@@ -2095,7 +2479,20 @@ static void greedy_color(const InterfGraph *g, const int *order,
                                  && (fn->insts.data[aff_def[in->a]].op == IR_LOAD_PTR
                                      || fn->insts.data[aff_def[in->a]].op == IR_LOAD)
                                  && fn->insts.data[aff_def[in->a]].width <= 2);
-            if ((in->op == IR_COPY || is_narrow_ext)
+            /* Width-4 ZEXT of BAND/BOR/BXOR (i&3 → SIB index): glue onto
+             * the AND so isel writes the index home directly — no
+             * mov %and,%idx.  Broader ZEXT affinity bloated sync CS saves. */
+            int is_zext_aff = 0;
+            if (in->op == IR_ZEXT && (int)in->imm == 4
+                && in->a >= 0 && in->a < n && aff_def[in->a] >= 0) {
+                IROpcode aop = fn->insts.data[aff_def[in->a]].op;
+                if (aop == IR_BAND || aop == IR_BOR || aop == IR_BXOR)
+                    is_zext_aff = 1;
+            }
+            /* Same-width TRUNC is a pure signedness retag — treat like COPY. */
+            int is_same_w_trunc = (in->op == IR_TRUNC && in->width > 0
+                                   && (int)in->imm == in->width);
+            if ((in->op == IR_COPY || is_narrow_ext || is_zext_aff || is_same_w_trunc)
                 && in->dst >= 0 && in->dst < n
                 && in->a >= 0 && in->a < n && in->dst != in->a
                 && value_in_class(fn, in->dst, float_class, cls->exclude_16byte_ld)
@@ -2126,6 +2523,46 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
         }
         free(aff_def);
+
+        /* SELECT: glue to true arm only when an ALU consumes it (ccp-style
+         * xor after select).  Pure COPY-to-phi uses keep false/phi affinity
+         * from alu_aff (jump-thread cmove into acc). */
+        {
+            int *sdc = xmalloc((size_t)(n ? n : 1) * sizeof(int));
+            memset(sdc, 0, (size_t)(n ? n : 1) * sizeof(int));
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->dst >= 0 && in->dst < n) sdc[in->dst]++;
+            }
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_SELECT || in->is_float) continue;
+                int u = in->dst, ta = in->a, fb = in->b;
+                if (u < 0 || u >= n || ta < 0 || ta >= n) continue;
+                if (sdc[ta] != 1) continue;
+                int false_phi = (fb >= 0 && fb < n && sdc[fb] >= 2);
+                if (!false_phi) continue;
+                int alu = 0;
+                for (size_t j = 0; j < fn->insts.len && !alu; j++) {
+                    const IRInst *uinst = &fn->insts.data[j];
+                    int hit = (uinst->a == u)
+                        || (uinst->op != IR_CBR && uinst->op != IR_CALL
+                            && uinst->op != IR_ASM && uinst->b == u);
+                    if (!hit) continue;
+                    if (uinst->op == IR_BXOR || uinst->op == IR_BAND
+                        || uinst->op == IR_BOR || uinst->op == IR_ADD
+                        || uinst->op == IR_SHL || uinst->op == IR_SHR)
+                        alu = 1;
+                }
+                if (!alu) continue;
+                if (!value_in_class(fn, u, float_class, cls->exclude_16byte_ld))
+                    continue;
+                if (!value_in_class(fn, ta, float_class, cls->exclude_16byte_ld))
+                    continue;
+                ig_add_edge(&copy_aff, u, ta);
+            }
+            free(sdc);
+        }
 
         /* ABI incoming register preferences for IR_PARAM. */
         int gp_idx = 0, fp_idx = 0;
@@ -2172,6 +2609,156 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 }
             }
         }
+        /* Outgoing SysV/Win GP call-arg preferences (combine_stack,
+         * gated CONST).  Value must DIE at this call (not live across it —
+         * that caused reorder/shrink_wrap rsi/rdi shuffles) and its live
+         * range must not be a loop-carried accumulator that only becomes a
+         * call arg after the loop (preferring rsi then inserts a per-trip
+         * copy; one exit mov is cheaper). */
+        if (is_x86 && !float_class) {
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_CALL || !in->call_args) continue;
+                int ng = 0, nf = 0;
+                for (int k = 0; k < in->call_nargs; k++) {
+                    IRValue av = in->call_args[k];
+                    if (av < 0 || av >= n) continue;
+                    unsigned char flags = (in->call_arg_on_stack
+                                           && in->call_arg_on_stack[k])
+                                          ? in->call_arg_on_stack[k] : 0;
+                    int is_f = value_is_float_class(fn, av);
+                    int is_ldv = value_is_ld(fn, av);
+                    int on_stack = 0;
+                    if (flags || is_ldv)
+                        on_stack = 1;
+                    else if (is_win) {
+                        int slot = ng + nf;
+                        if (is_f) {
+                            if (slot >= 4) on_stack = 1;
+                            else nf++;
+                        } else {
+                            if (slot >= 4) on_stack = 1;
+                            else ng++;
+                        }
+                    } else if (is_f) {
+                        if (nf >= 8) on_stack = 1;
+                        else nf++;
+                    } else {
+                        if (ng >= 6) on_stack = 1;
+                        else ng++;
+                    }
+                    if (on_stack || is_f || is_ldv) continue;
+                    int slot = ng - 1;
+                    if (pref_color[av] >= 0) continue;
+                    /* Last use must be at this call — no later use, and not
+                     * live across any other call (forbid already marks CS). */
+                    if (!liv || av >= n) continue;
+                    if (liv[av].live_end != (int)i) continue;
+                    if (forbid_mask[av] & cls->caller_saved) continue;
+                    /* Do not pull loop-carried values into rsi/rdi just so a
+                     * post-loop printf can find them there: that forces a
+                     * copy every iteration.  Prefer only when the live
+                     * range stays inside the call's block (combine_stack
+                     * lea→arg), or the arg is a rematerializable CONST
+                     * whose sole use is this call (gated(0) → mov $0,%edi).
+                     * Never prefer GADDR/GADDR_TLS: codegen remats sole-use
+                     * format strings into the ABI reg at the call; giving
+                     * them a pref lets ABI-first + reserved park rdi for the
+                     * whole function and pushes loop code into rbx/rax
+                     * staging (strength/store_motion regressions). */
+                    {
+                        if (def_at[av] >= 0) {
+                            IROpcode dop = fn->insts.data[def_at[av]].op;
+                            if (dop == IR_GADDR || dop == IR_GADDR_TLS)
+                                continue;
+                        }
+                        int confined = 0;
+                        if (inst_blk && cfg && (size_t)i < fn->insts.len) {
+                            int cb = inst_blk[i];
+                            if (cb >= 0 && (size_t)cb < cfg->num) {
+                                int bs = (int)cfg->blocks[cb].start;
+                                int be = (int)cfg->blocks[cb].end;
+                                if (liv[av].live_start >= bs
+                                    && liv[av].live_end < be)
+                                    confined = 1;
+                            }
+                        }
+                        if (!confined) {
+                            int ok_remat = 0;
+                            if (def_at[av] >= 0 && liv[av].num_uses == 1) {
+                                IROpcode dop = fn->insts.data[def_at[av]].op;
+                                if (dop == IR_CONST
+                                    && !fn->insts.data[def_at[av]].is_float)
+                                    ok_remat = 1;
+                            }
+                            if (!ok_remat) continue;
+                        }
+                    }
+                    int reg = is_win
+                        ? (slot < 4 ? win_gp_regs[slot] : -1)
+                        : (slot < 6 ? sysv_gp_regs[slot] : -1);
+                    if (reg < 0) continue;
+                    int col = find_color_for_reg(cls, reg);
+                    if (col < 0) continue;
+                    if (forbid_mask[av] & (1u << col)) continue;
+                    pref_color[av] = col;
+                }
+            }
+            /* CONST sole-use call args may still prefer (gated(0)); GADDR
+             * prefs are rejected above so format strings do not claim rdi. */
+        }
+    }
+
+    /* Drop ABI prefs that forbid_mask rejects (live across calls). */
+    if (pref_color) {
+        for (int v = 0; v < n; v++) {
+            int pc = pref_color[v];
+            if (pc >= 0 && (forbid_mask[v] & (1u << pc)))
+                pref_color[v] = -1;
+        }
+    }
+    free(def_at);
+    branch_profile_free(&bp);
+    block_freq = NULL;
+    free(inst_blk);
+    def_at = NULL;
+    inst_blk = NULL;
+
+    /* Coalesce-vars (gcc -ftree-coalesce-vars shape): union copy-related
+     * values whose live ranges do not interfere, then color each group
+     * with one color when conflict-free.  The soft affinity below only
+     * helps when the peer was colored first; the group color persists
+     * regardless of coloring order.  Merge is skipped for interfering
+     * pairs and for conflicting ABI prefs; per-node used-mask checks at
+     * assignment keep every member conflict-free even for transitive
+     * groups (a member whose group color is taken by its own neighbor
+     * simply colors independently). */
+    int *coal_parent = NULL;
+    int *coal_color = NULL;
+    if (ra_o1_mode && opt_pass_flag_enabled(OPT_PF_TREE_COALESCE_VARS) && n > 0 && pref_color) {
+        coal_parent = xmalloc((size_t)n * sizeof(int));
+        coal_color = xmalloc((size_t)n * sizeof(int));
+        for (int v = 0; v < n; v++) {
+            coal_parent[v] = v;
+            coal_color[v] = -1;
+        }
+        for (int u = 0; u < n; u++) {
+            for (size_t ei = 0; ei < copy_aff.nodes[u].degree; ei++) {
+                int v = copy_aff.nodes[u].neighbors[ei];
+                if (v <= u || v >= n) continue;
+                if (pref_color[u] >= 0 && pref_color[v] >= 0
+                    && pref_color[u] != pref_color[v])
+                    continue;
+                int interf = 0;
+                for (size_t ej = 0; ej < g->nodes[u].degree; ej++)
+                    if (g->nodes[u].neighbors[ej] == v) { interf = 1; break; }
+                if (interf) continue;
+                int ru = u, rv = v;
+                while (coal_parent[ru] != ru) ru = coal_parent[ru];
+                while (coal_parent[rv] != rv) rv = coal_parent[rv];
+                if (ru != rv) coal_parent[rv] = ru;
+            }
+        }
     }
 
     /* color = -1 means "not yet assigned / spilled pending decision"
@@ -2180,8 +2767,28 @@ static void greedy_color(const InterfGraph *g, const int *order,
 
     int next_spill = 0;
 
+    /* Color ABI-preferred values first so a printf 2nd arg claims rsi
+     * before a short-lived lea/xor temp does. */
+    const int *color_order = order;
+    int *pref_first = NULL;
+    if (pref_color && n > 0) {
+        pref_first = xmalloc((size_t)n * sizeof(int));
+        int np = 0, nq = 0;
+        /* Pass 1: values with a pref, in MCS order. */
+        for (int i = 0; i < n; i++) {
+            int v = order[i];
+            if (pref_color[v] >= 0) pref_first[np++] = v;
+        }
+        nq = np;
+        for (int i = 0; i < n; i++) {
+            int v = order[i];
+            if (pref_color[v] < 0) pref_first[nq++] = v;
+        }
+        color_order = pref_first;
+    }
+
     for (int i = 0; i < n; i++) {
-        int v = order[i];
+        int v = color_order[i];
         if (ra_pinned_alloca_skip && v < ra_pinned_alloca_nv
             && ra_pinned_alloca_skip[v]) {
             colors[v] = -2;
@@ -2207,21 +2814,33 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 used |= (1u << colors[w]);
         }
 
-        /* Pick color: at -O1, prefer a copy-affinity peer's color or ABI
-         * arrival register if available, then fall back to first free. */
+        /* Pick color: coalesced group color first, then ABI pref, then
+         * copy/alu affinity, then first free — skipping colors still
+         * wanted by an uncolored interfering ABI-pref neighbor. */
         int c = k;
+        int coal_root = -1;
+        if (coal_parent) {
+            coal_root = v;
+            while (coal_parent[coal_root] != coal_root)
+                coal_root = coal_parent[coal_root];
+            int gc = coal_color[coal_root];
+            if (gc >= 0 && gc < k && !(used & (1u << gc)))
+                c = gc;
+        }
         if (pref_color) {
-            for (size_t j = 0; j < copy_aff.nodes[v].degree; j++) {
-                int peer = copy_aff.nodes[v].neighbors[j];
-                int pc = colors[peer];
-                if (pc >= 0 && pc < k && !(used & (1u << pc))) {
-                    c = pc;
-                    break;
-                }
-            }
-            if (c == k && pref_color[v] >= 0 && pref_color[v] < k
+            if (pref_color[v] >= 0 && pref_color[v] < k
                 && !(used & (1u << pref_color[v]))) {
                 c = pref_color[v];
+            }
+            if (c == k) {
+                for (size_t j = 0; j < copy_aff.nodes[v].degree; j++) {
+                    int peer = copy_aff.nodes[v].neighbors[j];
+                    int pc = colors[peer];
+                    if (pc >= 0 && pc < k && !(used & (1u << pc))) {
+                        c = pc;
+                        break;
+                    }
+                }
             }
             if (c == k) {
                 for (size_t j = 0; j < alu_aff.nodes[v].degree; j++) {
@@ -2235,12 +2854,26 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
         }
         if (c == k) {
+            uint32_t reserved = 0;
+            if (pref_color) {
+                for (size_t j = 0; j < g->nodes[v].degree; j++) {
+                    int w = g->nodes[v].neighbors[j];
+                    if (colors[w] < 0 && pref_color[w] >= 0 && pref_color[w] < k)
+                        reserved |= (1u << pref_color[w]);
+                }
+            }
             for (c = 0; c < k; c++)
-                if (!(used & (1u << c))) break;
+                if (!(used & (1u << c)) && !(reserved & (1u << c))) break;
+            if (c >= k) {
+                for (c = 0; c < k; c++)
+                    if (!(used & (1u << c))) break;
+            }
         }
 
         if (c < k) {
             colors[v] = c;
+            if (coal_parent && coal_root >= 0 && coal_color[coal_root] < 0)
+                coal_color[coal_root] = c;
         } else if (ra_o1_mode) {
             /* Total-cost eviction: evicting multiple cheap disjoint temps is
              * strictly better than spilling a hot loop-carried variable. */
@@ -2367,7 +3000,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
             if (c < k) {
                 colors[v] = c;
-                spill_slots[v] = 0;
+                spill_slots[v] = -1;
                 recovered = 1;
             }
         }
@@ -2393,16 +3026,30 @@ static void greedy_color(const InterfGraph *g, const int *order,
      * loop counter `i_next = i + 1; phi_i = COPY i_next`) onto the same color
      * whenever the interference graph and forbid_mask allow it. */
     if (pref_color && fn) {
+        int *re_def = build_def_index(fn);
         for (int pass = 0; pass < 3; pass++) {
             int ch = 0;
             for (size_t i = 0; i < fn->insts.len; i++) {
                 const IRInst *in = &fn->insts.data[i];
                 int two_addr = in->op == IR_ADD || in->op == IR_SUB || in->op == IR_MUL
                             || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR
-                            || in->op == IR_SHL || in->op == IR_SHR || in->op == IR_ROL;
+                            || in->op == IR_SHL || in->op == IR_SHR || in->op == IR_ROL
+                            || in->op == IR_FADD || in->op == IR_FSUB
+                            || in->op == IR_FMUL || in->op == IR_FDIV;
                 int comm = in->op == IR_ADD || in->op == IR_MUL
-                        || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR;
-                if (in->op != IR_COPY && !two_addr) continue;
+                        || in->op == IR_BAND || in->op == IR_BOR || in->op == IR_BXOR
+                        || in->op == IR_FADD || in->op == IR_FMUL;
+                /* ZEXT i32→i64 after BAND/BOR/BXOR: pure rename onto the
+                 * AND home (SIB index).  Do not recolor every ZEXT — that
+                 * pulled extra CS saves in sync. */
+                int copyish = (in->op == IR_COPY);
+                if (!copyish && in->op == IR_ZEXT && (int)in->imm == 4
+                    && in->a >= 0 && in->a < n && re_def && re_def[in->a] >= 0) {
+                    IROpcode aop = fn->insts.data[re_def[in->a]].op;
+                    if (aop == IR_BAND || aop == IR_BOR || aop == IR_BXOR)
+                        copyish = 1;
+                }
+                if (!copyish && !two_addr) continue;
                 int u = in->dst, w = in->a;
                 if (u < 0 || u >= n || w < 0 || w >= n || u == w) continue;
                 int cu = colors[u], cw = colors[w];
@@ -2410,6 +3057,11 @@ static void greedy_color(const InterfGraph *g, const int *order,
                     /* 2-address ALU: overwrite the dying operand in place.
                      * Only move the result onto an operand color. */
                     if (cu < 0) continue;
+                    int fp_two = (in->op == IR_FADD || in->op == IR_FSUB
+                                  || in->op == IR_FMUL || in->op == IR_FDIV);
+                    /* Already in place on a register operand: do not move the
+                     * result onto the other operand (a folded float constant
+                     * can still carry a color and would insert a copy). */
                     int peers[2];
                     int np = 0;
                     if (cw >= 0 && cw != cu) peers[np++] = w;
@@ -2417,6 +3069,22 @@ static void greedy_color(const InterfGraph *g, const int *order,
                         int cb = colors[in->b];
                         if (cb >= 0 && cb != cu) peers[np++] = in->b;
                     }
+                    if (fp_two && re_def) {
+                        int kept = 0;
+                        for (int p = 0; p < np; p++) {
+                            int peer = peers[p];
+                            if (peer >= 0 && re_def[peer] >= 0
+                                && fn->insts.data[re_def[peer]].op == IR_CONST)
+                                continue;
+                            peers[kept++] = peer;
+                        }
+                        np = kept;
+                    }
+                    /* Prefer a dying BAND/ADD lhs over a COPY-affinity pref
+                     * that glued the result onto a multi-def phi (ifconv:
+                     * avoid `mov phi, and; xor phi, b` — want `xor and, b`). */
+                    int prefer_local = (in->op == IR_BXOR || in->op == IR_BAND
+                                        || in->op == IR_BOR || in->op == IR_ADD);
                     for (int p = 0; p < np; p++) {
                         int peer = peers[p];
                         int cp = colors[peer];
@@ -2425,7 +3093,28 @@ static void greedy_color(const InterfGraph *g, const int *order,
                         for (size_t j = 0; j < g->nodes[u].degree; j++) {
                             if (colors[g->nodes[u].neighbors[j]] == cp) { ok = 0; break; }
                         }
-                        if (ok) { colors[u] = cp; ch = 1; break; }
+                        /* Do not 2-addr-clobber a color that still holds
+                         * &global needed after this ADD (gcc ivsr: lea once,
+                         * walk a copy; second loop reuses the lea). */
+                        if (ok && liv && re_def
+                            && (in->op == IR_ADD || in->op == IR_SUB)) {
+                            for (int gv = 0; gv < n && ok; gv++) {
+                                if (colors[gv] != cp || re_def[gv] < 0)
+                                    continue;
+                                IROpcode dop = fn->insts.data[re_def[gv]].op;
+                                if (dop != IR_GADDR && dop != IR_FADDR
+                                    && dop != IR_ADDR)
+                                    continue;
+                                if (liv[gv].live_end > (int)i) ok = 0;
+                            }
+                        }
+                        if (ok) {
+                            if (pref_color[u] >= 0 && pref_color[u] == cu
+                                && cp != cu
+                                && !(prefer_local && peer == w))
+                                continue;
+                            colors[u] = cp; ch = 1; break;
+                        }
                     }
                     continue;
                 }
@@ -2449,12 +3138,426 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
             if (!ch) break;
         }
+        /* Split: if &global shares a color with a 2-addr ADD/SUB that
+         * overwrites it while &global is still live later, move the ADD
+         * result off that color (keep the lea for the later loop). */
+        if (liv) {
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_ADD && in->op != IR_SUB) continue;
+                int u = in->dst;
+                if (u < 0 || u >= n || colors[u] < 0) continue;
+                int cu = colors[u];
+                for (int gv = 0; gv < n; gv++) {
+                    if (colors[gv] != cu || re_def[gv] < 0 || gv == u)
+                        continue;
+                    IROpcode dop = fn->insts.data[re_def[gv]].op;
+                    if (dop != IR_GADDR && dop != IR_FADDR && dop != IR_ADDR)
+                        continue;
+                    if (liv[gv].live_end <= (int)i) continue;
+                    /* Find a free color for the IV/add result class. */
+                    uint32_t used = forbid_mask[u];
+                    for (size_t j = 0; j < g->nodes[u].degree; j++) {
+                        int w = g->nodes[u].neighbors[j];
+                        if (colors[w] >= 0 && colors[w] < k)
+                            used |= (1u << colors[w]);
+                    }
+                    used |= (1u << cu); /* keep GADDR's color */
+                    int nc = -1;
+                    for (int c = 0; c < k; c++)
+                        if (!(used & (1u << c))) { nc = c; break; }
+                    if (nc < 0) continue;
+                    colors[u] = nc;
+                    break;
+                }
+            }
+        }
+        free(re_def);
     }
 
+        /* SELECT coloring for cmov shape:
+     * - Sole use is COPY into a multi-def phi (jump-thread): keep/result
+     *   on the false/phi home → cmove into acc, no trailing mov.
+     * - Used by an ALU then COPYed to a phi (ccp xor): recolor onto the
+     *   single-def true arm → cmovne into lea, phi free for the xor. */
+    if (pref_color && fn) {
+        int *sdc = xmalloc((size_t)(n ? n : 1) * sizeof(int));
+        memset(sdc, 0, (size_t)(n ? n : 1) * sizeof(int));
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->dst >= 0 && in->dst < n) sdc[in->dst]++;
+        }
+        int *sdef = build_def_index(fn);
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op != IR_SELECT || in->is_float) continue;
+            int u = in->dst, ta = in->a, fb = in->b;
+            if (u < 0 || u >= n || ta < 0 || ta >= n) continue;
+            if (sdc[ta] != 1) continue;
+            int false_phi_tied = (fb >= 0 && fb < n && sdc[fb] >= 2);
+            if (!false_phi_tied && fb >= 0 && fb < n && sdc[fb] == 1
+                && sdef[fb] >= 0) {
+                const IRInst *fd = &fn->insts.data[sdef[fb]];
+                if (fd->op == IR_ADD && !fd->is_float) {
+                    if ((fd->a >= 0 && fd->a < n && sdc[fd->a] >= 2)
+                        || (fd->b >= 0 && fd->b < n && sdc[fd->b] >= 2))
+                        false_phi_tied = 1;
+                }
+            }
+            if (!false_phi_tied) continue;
+
+            /* Classify uses of SELECT result. */
+            int copy_phi = -1, alu_use = 0, other = 0;
+            for (size_t j = 0; j < fn->insts.len; j++) {
+                const IRInst *uinst = &fn->insts.data[j];
+                int hit = (uinst->a == u);
+                if (uinst->op != IR_CBR && uinst->op != IR_CALL
+                    && uinst->op != IR_ASM && uinst->b == u)
+                    hit = 1;
+                if ((uinst->op == IR_SELECT || uinst->op == IR_RETURN)
+                    && uinst->c == u)
+                    hit = 1;
+                if (!hit) continue;
+                if (uinst->op == IR_COPY && uinst->dst >= 0 && uinst->dst < n
+                    && sdc[uinst->dst] >= 2 && copy_phi < 0)
+                    copy_phi = uinst->dst;
+                else if (uinst->op == IR_BXOR || uinst->op == IR_BAND
+                         || uinst->op == IR_BOR || uinst->op == IR_ADD
+                         || uinst->op == IR_SUB || uinst->op == IR_SHL
+                         || uinst->op == IR_SHR || uinst->op == IR_MUL)
+                    alu_use = 1;
+                else
+                    other = 1;
+            }
+
+            int prefer_true = alu_use && !other;
+            int prefer_phi = (copy_phi >= 0 && !alu_use && !other);
+            if (!prefer_true && !prefer_phi) continue;
+
+            int target_color = -1;
+            if (prefer_true)
+                target_color = colors[ta];
+            else if (prefer_phi)
+                target_color = colors[copy_phi];
+            if (target_color < 0) continue;
+            int cu = colors[u];
+            if (cu < 0 || cu == target_color) continue;
+            if (forbid_mask[u] & (1u << target_color)) continue;
+            int ok = 1;
+            for (size_t j = 0; j < g->nodes[u].degree; j++) {
+                if (colors[g->nodes[u].neighbors[j]] == target_color) {
+                    ok = 0; break;
+                }
+            }
+            if (ok) colors[u] = target_color;
+        }
+        /* After SELECT leaves/occupies the phi, coalesce `phi = COPY t`
+         * for post-select xor/shl temps (ccp) or the select itself. */
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *cp = &fn->insts.data[i];
+            if (cp->op != IR_COPY) continue;
+            int d = cp->dst, tv = cp->a;
+            if (d < 0 || d >= n || tv < 0 || tv >= n) continue;
+            if (sdc[d] < 2 || sdef[tv] < 0) continue;
+            const IRInst *td = &fn->insts.data[sdef[tv]];
+            if (td->op != IR_BXOR && td->op != IR_SHL && td->op != IR_ADD
+                && td->op != IR_BOR && td->op != IR_BAND && td->op != IR_SELECT)
+                continue;
+            int cd = colors[d], ct = colors[tv];
+            if (cd < 0 || ct < 0 || cd == ct) continue;
+            if (forbid_mask[tv] & (1u << cd)) continue;
+            int ok = 1;
+            for (size_t j = 0; j < g->nodes[tv].degree; j++) {
+                if (colors[g->nodes[tv].neighbors[j]] == cd) { ok = 0; break; }
+            }
+            if (ok) colors[tv] = cd;
+        }
+        free(sdef);
+        free(sdc);
+    }
+
+    /* Prefer caller-saved colors when a value is not live across any call
+     * (omit-fp loops: keep a/b/acc out of rbx so main stays `sub $0x8`
+     * instead of `push %rbx`, matching gcc ifconv).  Prefer r8-r11/rdi
+     * before rsi so the usual and-scratch stays available; rename every
+     * value that shared the old CS color so phi+even-arm BAND stay glued. */
+    if (ra_o1_mode && fn && !float_class && cls->caller_saved) {
+        uint32_t cs = cls->caller_saved;
+        /* Prefer higher caller-saved colors first (r11..r8, rdi, rsi). */
+        int cs_prefs[32];
+        int npref = 0;
+        for (int cand = k - 1; cand >= 0; cand--) {
+            if (cs & (1u << cand)) cs_prefs[npref++] = cand;
+        }
+        for (int v = 0; v < n; v++) {
+            int c = colors[v];
+            if (c < 0 || c >= k) continue;
+            if (cs & (1u << c)) continue;
+            if (forbid_mask[v] & cs) continue;
+            uint32_t used = forbid_mask[v];
+            for (size_t j = 0; j < g->nodes[v].degree; j++) {
+                int w = g->nodes[v].neighbors[j];
+                if (colors[w] >= 0 && colors[w] < k)
+                    used |= (1u << colors[w]);
+            }
+            int nc = -1;
+            for (int pi = 0; pi < npref; pi++) {
+                int cand = cs_prefs[pi];
+                if (used & (1u << cand)) continue;
+                nc = cand;
+                break;
+            }
+            if (nc < 0) continue;
+            /* Move the whole color class c -> nc so coalesced copies follow. */
+            int blocked = 0;
+            for (int u = 0; u < n && !blocked; u++) {
+                if (colors[u] != c) continue;
+                if (forbid_mask[u] & (1u << nc)) { blocked = 1; break; }
+                for (size_t j = 0; j < g->nodes[u].degree; j++) {
+                    int w = g->nodes[u].neighbors[j];
+                    if (colors[w] == nc) { blocked = 1; break; }
+                }
+            }
+            if (blocked) continue;
+            for (int u = 0; u < n; u++)
+                if (colors[u] == c) colors[u] = nc;
+        }
+    }
+
+/* Final bitwise 2-addr: after COPY affinity has glued a BXOR result
+     * onto a phi, re-home it onto the dying lhs operand (BAND/imm) so
+     * isel is `and; xor` without a setup mov into the phi (gcc ifconv).
+     * Skip when the result already shares the other operand's color —
+     * that is the accumulator form `acc ^= tmp` (store_imm_ptr), where
+     * re-homing onto tmp yields `xor acc, tmp; mov tmp, acc` instead of
+     * in-place `xor tmp, acc`. */
+    if (pref_color && fn) {
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->op != IR_BXOR && in->op != IR_BAND && in->op != IR_BOR)
+                continue;
+            int u = in->dst, w = in->a;
+            if (u < 0 || u >= n || w < 0 || w >= n || u == w) continue;
+            int cu = colors[u], cw = colors[w];
+            if (cu < 0 || cw < 0 || cu == cw) continue;
+            /* Already coalesced onto the long-lived peer (operand b). */
+            if (in->b >= 0 && in->b < n && colors[in->b] == cu) continue;
+            if (forbid_mask[u] & (1u << cw)) continue;
+            int ok = 1;
+            for (size_t j = 0; j < g->nodes[u].degree; j++) {
+                if (colors[g->nodes[u].neighbors[j]] == cw) { ok = 0; break; }
+            }
+            if (ok) colors[u] = cw;
+        }
+    }
+
+    /* Pull call-arg values onto their ABI color; swap with a sole blocker
+     * that has no conflicting pref (format↔acc style deadlock). */
+    if (pref_color && fn) {
+        for (int pass = 0; pass < 6; pass++) {
+            int ch = 0;
+            for (int v = 0; v < n; v++) {
+                int want = pref_color[v];
+                int cur = colors[v];
+                if (want < 0 || want >= k || cur < 0 || cur == want) continue;
+                if (forbid_mask[v] & (1u << want)) continue;
+                int blocker = -1, nblock = 0;
+                for (size_t j = 0; j < g->nodes[v].degree; j++) {
+                    int w = g->nodes[v].neighbors[j];
+                    if (colors[w] == want) { blocker = w; nblock++; }
+                }
+                if (nblock == 0) { colors[v] = want; ch = 1; continue; }
+                if (nblock != 1 || blocker < 0) continue;
+                int bwant = pref_color[blocker];
+                if (bwant >= 0 && bwant != cur) continue;
+                if (forbid_mask[blocker] & (1u << cur)) continue;
+                int ok = 1;
+                for (size_t j = 0; j < g->nodes[blocker].degree; j++) {
+                    int u = g->nodes[blocker].neighbors[j];
+                    if (u != v && colors[u] == cur) { ok = 0; break; }
+                }
+                if (!ok) continue;
+                colors[blocker] = cur;
+                colors[v] = want;
+                ch = 1;
+            }
+            if (!ch) break;
+        }
+        /* Coalesce COPY onto shared ABI pref when both ends prefer it. */
+        for (int pass = 0; pass < 4; pass++) {
+            int ch = 0;
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_COPY) continue;
+                int u = in->dst, w = in->a;
+                if (u < 0 || u >= n || w < 0 || w >= n) continue;
+                int prefer = -1;
+                if (pref_color[u] >= 0) prefer = pref_color[u];
+                else if (pref_color[w] >= 0) prefer = pref_color[w];
+                if (prefer < 0) continue;
+                int ends[2] = { u, w };
+                for (int ti = 0; ti < 2; ti++) {
+                    int v = ends[ti];
+                    if (colors[v] < 0 || colors[v] == prefer) continue;
+                    if (forbid_mask[v] & (1u << prefer)) continue;
+                    int ok = 1;
+                    for (size_t j = 0; j < g->nodes[v].degree; j++) {
+                        if (colors[g->nodes[v].neighbors[j]] == prefer) {
+                            ok = 0; break;
+                        }
+                    }
+                    if (!ok) continue;
+                    colors[v] = prefer;
+                    ch = 1;
+                }
+            }
+            if (!ch) break;
+        }
+    }
+
+    /* O1: sole-use call-arg ADD(param,imm) — uncolor + remat recipe later.
+     * Param must stay colored so lea from its home is valid.
+     * x86 only: the rematerialization recipe is ensure_reg's lea; cg64
+     * has no remat=1 recipe, so on AArch64 uncolored ADD call args fell
+     * through emit_call to frame_load(spill_off==0) == [x29]. */
+    if (ra_o1_mode && !float_class && fn
+        && target_current()->arch == TARGET_ARCH_X86_64) {
+        int *ssa_def = ra_build_defs(fn);
+        char *unique_def = ra_build_unique_def(fn);
+        int demoted = 0;
+        for (size_t j = 0; j < fn->insts.len; j++) {
+            const IRInst *ad = &fn->insts.data[j];
+            if (ad->op != IR_ADD || ad->is_float || ad->dst < 0 || ad->dst >= n)
+                continue;
+            if (colors[ad->dst] < 0) continue;
+            if (!unique_def[ad->dst]) continue;
+            int has_imm = 0;
+            IRValue base = -1;
+            if (ad->b >= 0 && def_op_is(fn, ssa_def, ad->b, IR_CONST)
+                && !fn->insts.data[ssa_def[ad->b]].is_float) {
+                int64_t imm = fn->insts.data[ssa_def[ad->b]].imm;
+                if (ra_imm_fits_i32(imm)) { has_imm = 1; base = ad->a; }
+            } else if (ad->a >= 0 && def_op_is(fn, ssa_def, ad->a, IR_CONST)
+                       && !fn->insts.data[ssa_def[ad->a]].is_float) {
+                int64_t imm = fn->insts.data[ssa_def[ad->a]].imm;
+                if (ra_imm_fits_i32(imm)) { has_imm = 1; base = ad->b; }
+            }
+            if (!has_imm || base < 0 || base >= n || ssa_def[base] < 0)
+                continue;
+            IRValue bcur = base;
+            const IRInst *bd = &fn->insts.data[ssa_def[bcur]];
+            for (int peel = 0; peel < 4 && bd->op == IR_COPY && bd->a >= 0
+                 && bd->a < n && ssa_def[bd->a] >= 0 && unique_def[bd->a];
+                 peel++) {
+                bcur = bd->a;
+                bd = &fn->insts.data[ssa_def[bcur]];
+            }
+            if (bd->op != IR_PARAM || bd->force_stack) continue;
+            if (colors[bcur] < 0) continue; /* need live param home */
+            int only_call = 1;
+            for (size_t ui = 0; ui < fn->insts.len && only_call; ui++) {
+                const IRInst *u = &fn->insts.data[ui];
+                if (u->op == IR_ASM && u->call_args) {
+                    for (int k = 0; k < u->call_nargs; k++)
+                        if (u->call_args[k] == ad->dst) { only_call = 0; break; }
+                    continue;
+                }
+                if (u->op == IR_CALL && u->call_args) {
+                    int hit = 0;
+                    for (int k = 0; k < u->call_nargs; k++)
+                        if (u->call_args[k] == ad->dst) { hit = 1; break; }
+                    if (hit) {
+                        /* Special-cased builtins (__syscall, __builtin_*, etc.)
+                         * load args via ensure_reg without call-arg remat. */
+                        if (u->call_name && u->call_name[0] == '_'
+                            && u->call_name[1] == '_')
+                            only_call = 0;
+                        continue;
+                    }
+                }
+                if (u->op == IR_LABEL || u->op == IR_BR || u->op == IR_DBG_VALUE)
+                    continue;
+                if (u->op != IR_ADDR && u->a == ad->dst) only_call = 0;
+                else if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
+                         && u->b == ad->dst)
+                    only_call = 0;
+                else if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                         && u->c == ad->dst)
+                    only_call = 0;
+            }
+            if (!only_call) continue;
+            colors[ad->dst] = -2;
+            spill_slots[ad->dst] = -1;
+            demoted = 1;
+        }
+        if (demoted) {
+            next_spill = 0;
+            for (int v = 0; v < n; v++) {
+                if (colors[v] != -2) continue;
+                if (spill_slots[v] < 0) continue;
+                spill_slots[v] = next_spill++;
+            }
+        }
+        free(unique_def);
+        free(ssa_def);
+    }
+
+    if (pref_first) free(pref_first);
+    free(coal_parent);
+    free(coal_color);
     if (pref_color) {
         ig_free(&copy_aff);
         ig_free(&alu_aff);
         free(pref_color);
+    }
+    /* Drop spill homes for SSA ids with no def and no use (holes left by
+     * opt deletes).  They were still colored -2 and reserved a stack slot,
+     * inflating omit-fp frames by 16B (slot+pad) on ifconv/ccp/forwprop. */
+    if (fn) {
+        char *live_id = xmalloc((size_t)n);
+        memset(live_id, 0, (size_t)n);
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->dst >= 0 && in->dst < n) live_id[in->dst] = 1;
+            if (in->op != IR_ADDR && in->a >= 0 && in->a < n) live_id[in->a] = 1;
+            if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+                && in->b >= 0 && in->b < n)
+                live_id[in->b] = 1;
+            if ((in->op == IR_SELECT || in->op == IR_RETURN) && in->c >= 0
+                && in->c < n)
+                live_id[in->c] = 1;
+            if (in->op == IR_CALL || in->op == IR_ASM) {
+                if (in->op == IR_CALL && in->call_callee >= 0
+                    && in->call_callee < n)
+                    live_id[in->call_callee] = 1;
+                for (int k = 0; k < in->call_nargs; k++) {
+                    IRValue a = in->call_args[k];
+                    if (a >= 0 && a < n) live_id[a] = 1;
+                }
+            }
+        }
+        int compacted = 0;
+        for (int v = 0; v < n; v++) {
+            if (colors[v] != -2) continue;
+            if (live_id[v]) continue;
+            spill_slots[v] = -1;
+            colors[v] = -1;
+            compacted = 1;
+        }
+        free(live_id);
+        if (compacted) {
+            next_spill = 0;
+            for (int v = 0; v < n; v++) {
+                if (colors[v] != -2) continue;
+                if (spill_slots[v] < 0) continue;
+                spill_slots[v] = next_spill++;
+            }
+        }
+    }
+    /* Colored values must not keep a leftover slot index of 0. */
+    for (int v = 0; v < n; v++) {
+        if (colors[v] >= 0 && spill_slots[v] >= 0)
+            spill_slots[v] = -1;
     }
     *num_spills = next_spill;
     free(spill_cost);
@@ -2516,7 +3619,6 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
     int num_spills = 0;
     greedy_color(&g, order, liv, &cfg, forbid_mask,
                  colors, spill_slots, &num_spills, cls, fn, float_class);
-    free(forbid_mask);
 
     /* Map color indices (0..cls->nregs-1) to the backend's native register
      * codes (x86 ModRM codes or A64 register numbers).  Values not in this
@@ -2536,16 +3638,22 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
      * a register or a spill slot, so a hot accumulator keeps the register. */
     unsigned char *remat = NULL;
     int64_t *remat_imm = NULL;
+    int *remat_base = NULL;
     if (!float_class && fn) {
         int *def_at = build_def_index(fn);
         int any = 0;
         for (int v = 0; v < nv; v++) {
             if (colors[v] >= 0 || v >= fn->next_value_id) continue;
-            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)) continue;
             int di = def_at[v];
             if (di < 0) continue;
             const IRInst *d = &fn->insts.data[di];
             if (d->op != IR_CONST || d->is_float || d->dst != v) continue;
+            /* Pin-skipped CONSTs (ALU-imm + call remat) are not in class;
+             * still give them a remat recipe so ensure_reg can mov $imm. */
+            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)
+                && !(ra_pinned_alloca_skip && v < ra_pinned_alloca_nv
+                     && ra_pinned_alloca_skip[v]))
+                continue;
             if (!remat) {
                 remat = xmalloc((size_t)nv);
                 remat_imm = xmalloc((size_t)nv * sizeof(int64_t));
@@ -2579,6 +3687,425 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
         }
     }
 
+    /* Stack-incoming scalar PARAMs: rematerialize from the ABI incoming
+     * slot (remat=3, remat_imm = conventional rbp+16+8*k).  Drops CS homes
+     * and spill slots so omit-fp leaves can keep no frame (gcc sink9).
+     * x86 only: the reload recipe (ensure_reg) and the slot arithmetic
+     * are rbp-relative SysV/Win64 conventions.  On AArch64 the same code
+     * wrongly treated params past the 6th as stack params (lim=6), left
+     * them colorless and slotless, and cg64 homed them through
+     * spill_off()==0 -- a store to [x29] over the saved frame record
+     * (parse_trailing_qualifiers' vec_size param, Mach-O stage2 crash). */
+    if (!float_class && fn && ra_o1_mode
+        && target_current()->arch == TARGET_ARCH_X86_64) {
+        int gp_i = 0, fp_i = 0;
+        int is_win = (target_current()->os == TOS_WINDOWS);
+        int stack_k = 0;
+        int win_pos = 0;
+        int any_sp = 0;
+        for (size_t j = 0; j < fn->insts.len; j++) {
+            const IRInst *in = &fn->insts.data[j];
+            if (in->op != IR_PARAM) break;
+            if (in->dst < 0 || in->dst >= nv) continue;
+            int is_f = value_is_float_class(fn, in->dst);
+            int is_ld = value_is_ld(fn, in->dst);
+            int on_stack = 0;
+            int this_stack_off = 0;
+            /* Windows incoming slots: register params occupy homes
+             * [rbp+16+8*k] for k<4 and stack params continue at k>=4
+             * (codegen.c stack_off).  Mirror that slot counter here:
+             * the remat reload must use 16+8*win_pos, not a stack-only
+             * index, or stack params reload from the shadow homes of
+             * the register args (finish_specifiers' Parser* read from
+             * [rbp+0x28] instead of [rbp+0x48] on PE). */
+            if (in->force_stack || is_ld) {
+                on_stack = 1;
+            } else if (is_f) {
+                int lim = is_win ? 4 : 8;
+                int slot = is_win ? (gp_i + fp_i) : fp_i;
+                if (slot >= lim) on_stack = 1;
+                fp_i++;
+            } else {
+                int lim = is_win ? 4 : 6;
+                int slot = is_win ? (gp_i + fp_i) : gp_i;
+                if (slot >= lim) on_stack = 1;
+                gp_i++;
+            }
+            /* MEMORY-class blobs (force_stack + alloca_bytes) and long
+             * double occupy multiple eightbytes — match codegen.c's
+             * stack_arg_idx advance or later scalar remats read inside
+             * the blob (finish_specifiers Parser* at rbp+0x18 vs 0x80). */
+            int nslots = 1;
+            if (in->force_stack && in->alloca_bytes > 0) {
+                nslots = (in->alloca_bytes + 7) / 8;
+                if (nslots < 1) nslots = 1;
+            } else if (is_ld) {
+                nslots = 2; /* 16-byte ld slot */
+            } else if (is_f && (in->width == 16 || in->width == 32 || in->width == 64)) {
+                int vb = in->width;
+                nslots = vb >= 64 ? 8 : vb >= 32 ? 4 : 2;
+            }
+            if (is_win) {
+                if (j >= 4 && nslots > 1 && (win_pos % nslots))
+                    win_pos += nslots - (win_pos % nslots);
+                this_stack_off = 16 + 8 * win_pos;
+                win_pos += (j < 4) ? 1 : nslots;
+            } else if (on_stack) {
+                /* 16-byte align for ld / wide vectors (codegen stack_idx_align). */
+                if (nslots >= 2 && (stack_k & 1))
+                    stack_k++;
+                this_stack_off = 16 + 8 * stack_k;
+                stack_k += nslots;
+            }
+            if (!on_stack || is_f || is_ld || in->force_stack) continue;
+            if (!value_in_class(fn, in->dst, 0, cls->exclude_16byte_ld))
+                continue;
+            int v = in->dst;
+            /* Already caller-saved with a real color: keep it. */
+            if (colors[v] >= 0) {
+                int native = colors[v];
+                /* colors already mapped to native regs here? Check — this
+                 * block runs AFTER native mapping. */
+                int is_cs = (native == REG_RBX || native == REG_R12
+                             || native == REG_R13 || native == REG_R14
+                             || native == REG_R15 || native == REG_RBP);
+                if (!is_cs) continue;
+            }
+            if (!remat) {
+                remat = xmalloc((size_t)nv);
+                remat_imm = xmalloc((size_t)nv * sizeof(int64_t));
+                memset(remat, 0, (size_t)nv);
+            }
+            remat[v] = 3;
+            remat_imm[v] = this_stack_off;
+            colors[v] = -1;
+            spill_slots[v] = -1;
+            any_sp = 1;
+        }
+        if (any_sp) {
+            int nsp = 0;
+            for (int v = 0; v < nv; v++) {
+                if (colors[v] < 0 && spill_slots[v] >= 0
+                    && value_in_class(fn, v, 0, cls->exclude_16byte_ld))
+                    spill_slots[v] = nsp++;
+            }
+            num_spills = nsp;
+            {
+                int slots = num_spills;
+                if (slots % 2 != 0) slots++;
+                /* stack_size recomputed below from num_spills — update now
+                 * so later code sees the compacted count. */
+                (void)slots;
+            }
+        }
+    }
+
+    /* ADD(param,imm) remat-only (demoted above): lea from param phys home.
+     * x86 only, matching the demotion gate above. */
+    if (!float_class && fn
+        && target_current()->arch == TARGET_ARCH_X86_64) {
+        int *def_at = build_def_index(fn);
+        char *unique_def = ra_build_unique_def(fn);
+        int any_add = 0;
+        for (int v = 0; v < nv; v++) {
+            if (colors[v] >= 0 || spill_slots[v] >= 0) continue;
+            if (!value_in_class(fn, v, 0, cls->exclude_16byte_ld)) continue;
+            int di = def_at[v];
+            if (di < 0 || !unique_def[v]) continue;
+            const IRInst *d = &fn->insts.data[di];
+            if (d->op != IR_ADD || d->is_float || d->dst != v) continue;
+            int64_t imm = 0;
+            IRValue base = -1;
+            if (d->b >= 0 && def_op_is(fn, def_at, d->b, IR_CONST)
+                && !fn->insts.data[def_at[d->b]].is_float) {
+                imm = fn->insts.data[def_at[d->b]].imm;
+                if (!ra_imm_fits_i32(imm)) continue;
+                base = d->a;
+            } else if (d->a >= 0 && def_op_is(fn, def_at, d->a, IR_CONST)
+                       && !fn->insts.data[def_at[d->a]].is_float) {
+                imm = fn->insts.data[def_at[d->a]].imm;
+                if (!ra_imm_fits_i32(imm)) continue;
+                base = d->b;
+            } else continue;
+            if (base < 0 || base >= nv || def_at[base] < 0) continue;
+            IRValue bcur = base;
+            const IRInst *bd = &fn->insts.data[def_at[bcur]];
+            for (int peel = 0; peel < 4 && bd->op == IR_COPY && bd->a >= 0
+                 && bd->a < nv && def_at[bd->a] >= 0 && unique_def[bd->a];
+                 peel++) {
+                bcur = bd->a;
+                bd = &fn->insts.data[def_at[bcur]];
+            }
+            if (bd->op != IR_PARAM || bd->force_stack) continue;
+            if (colors[bcur] < 0) continue; /* phys home required */
+            if (!remat) {
+                remat = xmalloc((size_t)nv);
+                remat_imm = xmalloc((size_t)nv * sizeof(int64_t));
+                memset(remat, 0, (size_t)nv);
+            }
+            if (!remat_base) {
+                remat_base = xmalloc((size_t)nv * sizeof(int));
+                for (int i = 0; i < nv; i++) remat_base[i] = -1;
+            }
+            remat[v] = 1;
+            remat_imm[v] = imm;
+            remat_base[v] = bcur; /* PARAM SSA id; ensure_reg uses gp_home */
+            any_add = 1;
+        }
+        free(unique_def);
+        free(def_at);
+        (void)any_add;
+    }
+
+    /* Spilled local IR_GADDR (x86-64 O1): rematerialize lea symb(%rip)
+     * at each use instead of a spill slot.  Link-time constant in this TU;
+     * TLS / extern-GOT stay spilled.  A prior spill-forward of the same
+     * store+reload miscompiled when a call clobbered the home — remat
+     * avoids that class of bug. */
+    if (!float_class && fn && ra_o1_mode
+        && target_current()->arch == TARGET_ARCH_X86_64) {
+        int *def_at = build_def_index(fn);
+        char *unique_def = ra_build_unique_def(fn);
+        int any_ga = 0;
+        for (int v = 0; v < nv; v++) {
+            if (colors[v] >= 0) continue;
+            /* Pinned-skip GADDRs (call-arg pinning) have no spill slot and
+             * are out of class by construction; they still need the remat
+             * recipe or ensure_reg leaves the dst register untouched. */
+            int pinned_ga = ra_pinned_alloca_skip && v < ra_pinned_alloca_nv
+                            && ra_pinned_alloca_skip[v];
+            if (!pinned_ga && spill_slots[v] < 0) continue;
+            if (!pinned_ga
+                && !value_in_class(fn, v, 0, cls->exclude_16byte_ld))
+                continue;
+            if (remat && remat[v]) continue;
+            int di = def_at[v];
+            if (di < 0 || !unique_def[v]) continue;
+            const IRInst *d = &fn->insts.data[di];
+            if (d->op != IR_GADDR || !d->call_name || d->dst != v) continue;
+            if (!ra_gaddr_local(d->call_name)) continue;
+            if (!remat) {
+                remat = xmalloc((size_t)nv);
+                remat_imm = xmalloc((size_t)nv * sizeof(int64_t));
+                memset(remat, 0, (size_t)nv);
+            }
+            if (!remat_base) {
+                remat_base = xmalloc((size_t)nv * sizeof(int));
+                for (int i = 0; i < nv; i++) remat_base[i] = -1;
+            }
+            remat[v] = 2;
+            remat_imm[v] = 0;
+            remat_base[v] = di;
+            spill_slots[v] = -1;
+            any_ga = 1;
+        }
+        free(unique_def);
+        free(def_at);
+        if (any_ga) {
+            int nsp = 0;
+            for (int v = 0; v < nv; v++) {
+                if (colors[v] < 0 && spill_slots[v] >= 0
+                    && value_in_class(fn, v, 0, cls->exclude_16byte_ld))
+                    spill_slots[v] = nsp++;
+            }
+            num_spills = nsp;
+        }
+    }
+
+    /* -fira-share-spill-slots / -fira-share-save-slots: general
+     * interference-graph coloring over spilled values so non-interfering
+     * ordinary spills (-fira-share-spill-slots) and call-crossing save slots
+     * (-fira-share-save-slots) reuse stack slots, with copy-affinity
+     * preference to eliminate spill-to-spill IR_COPYs. */
+    int share_spill = opt_ira_share_spill_slots_enabled();
+    int share_save = opt_ira_share_save_slots_enabled();
+    if ((share_spill || share_save) && num_spills >= 2 && fn) {
+        int *dedicated = xmalloc((size_t)nv * sizeof(int));
+        int *spilled = xmalloc((size_t)nv * sizeof(int));
+        char *in_spilled = xmalloc((size_t)nv);
+        char *is_param = xmalloc((size_t)nv);
+        memset(in_spilled, 0, (size_t)nv);
+        memset(is_param, 0, (size_t)nv);
+        int nded = 0, nsp = 0;
+        for (int v = 0; v < nv; v++) {
+            if (colors[v] >= 0 || spill_slots[v] < 0) continue;
+            int is_save_slot = (cls->caller_saved != 0
+                                && (forbid_mask[v] & cls->caller_saved) != 0);
+            int allow_share = is_save_slot
+                ? (share_save && g_opt_ira_share_spill_slots_override != 0)
+                : share_spill;
+            if (!value_in_class(fn, v, float_class, cls->exclude_16byte_ld)
+                || !allow_share) {
+                dedicated[nded++] = v;
+            } else {
+                spilled[nsp++] = v;
+                in_spilled[v] = 1;
+            }
+        }
+        if (nsp >= 2) {
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op == IR_PARAM && in->dst >= 0 && in->dst < nv)
+                    is_param[in->dst] = 1;
+            }
+            int nsp_params = 0;
+            for (int i = 0; i < nsp; i++) {
+                if (is_param[spilled[i]]) nsp_params++;
+            }
+
+            /* Slot width for width-descending ordering and copy-affinity
+             * compatibility (GP slots are uniform 8B; SIMD values carry
+             * their scalar/vector byte width inside cls->spill_bytes). */
+            int *wid = xmalloc((size_t)nv * sizeof(int));
+            int *sdeg = xmalloc((size_t)nv * sizeof(int));
+            int *span = xmalloc((size_t)nv * sizeof(int));
+            memset(wid, 0, (size_t)nv * sizeof(int));
+            memset(sdeg, 0, (size_t)nv * sizeof(int));
+            memset(span, 0, (size_t)nv * sizeof(int));
+
+            for (int i = 0; i < nsp; i++) {
+                int u = spilled[i];
+                int w = cls->spill_bytes;
+                if (float_class && fn->value_width && u < fn->value_meta_cap
+                    && fn->value_width[u] > 0)
+                    w = fn->value_width[u];
+                wid[u] = w;
+                int deg = 0;
+                for (size_t j = 0; j < g.nodes[u].degree; j++) {
+                    int nb = g.nodes[u].neighbors[j];
+                    if (nb >= 0 && nb < nv && in_spilled[nb]) deg++;
+                }
+                if (is_param[u] && nsp_params > 1)
+                    deg += (nsp_params - 1);
+                sdeg[u] = deg;
+                span[u] = (liv[u].live_end >= liv[u].live_start)
+                          ? (liv[u].live_end - liv[u].live_start) : 0;
+            }
+
+            /* Copy-affinity graph among non-interfering spilled values of
+             * equal width so u = COPY v prefers the same spill slot. */
+            InterfGraph spill_copy_aff;
+            ig_init(&spill_copy_aff, nv);
+            for (size_t i = 0; i < fn->insts.len; i++) {
+                const IRInst *in = &fn->insts.data[i];
+                if (in->op != IR_COPY) continue;
+                int d = in->dst, a = in->a;
+                if (d < 0 || d >= nv || a < 0 || a >= nv || d == a) continue;
+                if (!in_spilled[d] || !in_spilled[a]) continue;
+                if (wid[d] != wid[a]) continue;
+                if (is_param[d] && is_param[a]) continue;
+                int interf = 0;
+                for (size_t j = 0; j < g.nodes[d].degree; j++) {
+                    if (g.nodes[d].neighbors[j] == a) { interf = 1; break; }
+                }
+                if (!interf)
+                    ig_add_edge(&spill_copy_aff, d, a);
+            }
+
+            /* Deterministic shellsort: descending width, descending spill-
+             * subgraph degree, descending live span, ascending SSA id. */
+            int gap = 1;
+            while (gap < nsp / 3) gap = gap * 3 + 1;
+            while (gap >= 1) {
+                for (int i = gap; i < nsp; i++) {
+                    int key = spilled[i];
+                    int j = i;
+                    while (j >= gap) {
+                        int prev = spilled[j - gap];
+                        int swap = 0;
+                        if (wid[key] != wid[prev])
+                            swap = wid[key] > wid[prev];
+                        else if (sdeg[key] != sdeg[prev])
+                            swap = sdeg[key] > sdeg[prev];
+                        else if (span[key] != span[prev])
+                            swap = span[key] > span[prev];
+                        else
+                            swap = key < prev;
+                        if (!swap) break;
+                        spilled[j] = prev;
+                        j -= gap;
+                    }
+                    spilled[j] = key;
+                }
+                gap /= 3;
+            }
+
+            /* Reset slots for all spilled values; assign dedicated slots
+             * first so values excluded from g never alias shared slots. */
+            for (int i = 0; i < nded; i++) spill_slots[dedicated[i]] = -1;
+            for (int i = 0; i < nsp; i++) spill_slots[spilled[i]] = -1;
+
+            int next_slot = 0;
+            for (int i = 0; i < nded; i++)
+                spill_slots[dedicated[i]] = next_slot++;
+            int share_base = next_slot;
+
+            int max_slots = share_base + nsp;
+            int *forbid_stamp = xmalloc((size_t)max_slots * sizeof(int));
+            memset(forbid_stamp, 0, (size_t)max_slots * sizeof(int));
+            int *param_slots = xmalloc((size_t)(nsp_params > 0 ? nsp_params : 1) * sizeof(int));
+            int n_param_slots = 0;
+            int stamp = 0;
+
+            for (int i = 0; i < nsp; i++) {
+                int u = spilled[i];
+                stamp++;
+                for (size_t j = 0; j < g.nodes[u].degree; j++) {
+                    int w = g.nodes[u].neighbors[j];
+                    if (w >= 0 && w < nv) {
+                        int sw = spill_slots[w];
+                        if (sw >= share_base && sw < max_slots)
+                            forbid_stamp[sw] = stamp;
+                    }
+                }
+                if (is_param[u]) {
+                    for (int p = 0; p < n_param_slots; p++) {
+                        int ps = param_slots[p];
+                        if (ps >= share_base && ps < max_slots)
+                            forbid_stamp[ps] = stamp;
+                    }
+                }
+
+                /* Prefer copy-affinity peer's slot when non-conflicting. */
+                int chosen = -1;
+                for (size_t j = 0; j < spill_copy_aff.nodes[u].degree; j++) {
+                    int peer = spill_copy_aff.nodes[u].neighbors[j];
+                    int ps = spill_slots[peer];
+                    if (ps >= share_base && ps < max_slots
+                        && forbid_stamp[ps] != stamp) {
+                        if (chosen < 0 || ps < chosen)
+                            chosen = ps;
+                    }
+                }
+                if (chosen < 0) {
+                    for (int s = share_base; s < next_slot; s++) {
+                        if (forbid_stamp[s] != stamp) {
+                            chosen = s;
+                            break;
+                        }
+                    }
+                }
+                if (chosen < 0)
+                    chosen = next_slot++;
+                spill_slots[u] = chosen;
+                if (is_param[u])
+                    param_slots[n_param_slots++] = chosen;
+            }
+
+            num_spills = next_slot;
+            free(param_slots);
+            free(forbid_stamp);
+            ig_free(&spill_copy_aff);
+            free(span);
+            free(sdeg);
+            free(wid);
+        }
+        free(is_param);
+        free(in_spilled);
+        free(spilled);
+        free(dedicated);
+    }
+
     /* Build result. */
     RAResult *ra = xmalloc(sizeof(RAResult));
     ra->reg = colors;
@@ -2587,6 +4114,7 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
     ra->num_values = nv;
     ra->remat = remat;
     ra->remat_imm = remat_imm;
+    ra->remat_base = remat_base;
 
     /* SIMD slots are one class-width each (32/64 bytes on x86 with YMM/ZMM,
      * 16 bytes for an arm64 Q register); GP slots are 8 bytes and kept in
@@ -2600,6 +4128,7 @@ static RAResult *ra_alloc_class(const IRFunction *fn, int float_class,
     }
 
     /* Cleanup. */
+    free(forbid_mask);
     free(order);
     ig_free(&g);
     liv_free(liv, nv);
@@ -2629,5 +4158,6 @@ void ra_result_free(RAResult *ra) {
     free(ra->spill_slot);
     free(ra->remat);
     free(ra->remat_imm);
+    free(ra->remat_base);
     free(ra);
 }

@@ -98,10 +98,15 @@ typedef struct {
     int num_spill_slots;   /* total number of spill slots needed */
     int num_values;        /* fn->next_value_id — number of SSA values */
     int stack_size;        /* total stack allocation (16-byte aligned) for spills */
-    /* remat[v] != 0: spilled integer constant, reload with a mov-imm.
-     * 4 = movl imm32 (zero-extends), 8 = mov imm64. remat_imm holds the bits. */
+    /* remat[v] != 0: rematerialize instead of spill-reload.
+     * 4 = movl imm32, 8 = mov imm64 (remat_imm = bits).
+     * 1 = lea remat_base[v] + remat_imm (ADD(param,imm) sole call-arg).
+     * 2 = lea/GOT of IR_GADDR (remat_base = defining inst index; x86-64
+     *     local non-TLS globals only — codegen remats PC32 lea at uses).
+     * 3 = stack-incoming PARAM (remat_imm = rbp+16+8*k). */
     unsigned char *remat;
     int64_t *remat_imm;
+    int *remat_base;       /* PARAM SSA id for remat==1; GADDR def idx for 2 */
 } RAResult;
 
 /* ------------------------------------------------------------------ */
@@ -174,6 +179,8 @@ void ra_set_reserve_va_scratch(int on);
  * register set and codegen stream stay unchanged. */
 void ra_set_o1_mode(int on);
 void ra_set_o2_mode(int on);
+/* Optional IR module for O1 remat decisions (local GADDR). */
+void ra_set_module(const IRModule *ir);
 void ra_set_callee_clobbers(const char **names, const uint32_t *gp_masks,
                             const uint32_t *xmm_masks, int count);
 

@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -42,15 +53,6 @@ int fakecc_had_error(void);
 int fakecc_error_code(void);
 const char *fakecc_error_message(void);
 SourceLoc fakecc_error_loc(void);
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long int64_t;
-typedef int bool;
 typedef int IRValue;
 enum IROpcode {
     IR_CONST,
@@ -152,6 +154,8 @@ struct IRInst {
     int *call_arg_nbytes;
     int alloca_bytes;
     int is_volatile;
+    int is_restrict;
+    int br_prob_pct;
     char **asm_constraints;
     char *asm_clobbers;
 };typedef struct IRInst IRInst;
@@ -222,6 +226,10 @@ struct IRFunction {
     int ret_is_complex_ld;
     int ret_x87_bytes;
     int is_variadic;
+    int va_opt_done;
+    int va_gpr_needed;
+    int va_fpr_needed;
+    int va_needs_save_area;
     int is_static;
     int is_weak;
     int is_hidden;
@@ -231,6 +239,15 @@ struct IRFunction {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn;
+    int ipa_cold;
+    int ipa_hot;
+    int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -291,6 +308,21 @@ struct IRModule {
     char **weak_refs;
     size_t n_weak_refs;
     size_t cap_weak_refs;
+    char **pure_attr_names;
+    size_t n_pure_attr_names;
+    size_t cap_pure_attr_names;
+    char **const_attr_names;
+    size_t n_const_attr_names;
+    size_t cap_const_attr_names;
+    char **cold_attr_names;
+    size_t n_cold_attr_names;
+    size_t cap_cold_attr_names;
+    char **hot_attr_names;
+    size_t n_hot_attr_names;
+    size_t cap_hot_attr_names;
+    char **noreturn_attr_names;
+    size_t n_noreturn_attr_names;
+    size_t cap_noreturn_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -805,6 +837,14 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_pure_attr;
+    int is_const_attr;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -942,6 +982,138 @@ static inline int ir_call_ret_ptr_live_after(const IRInst *inst) {
 static inline int ir_op_with_overflow(IROpcode op) {
     return op == IR_ADDO || op == IR_SUBO || op == IR_MULO;
 }
+void opt(IRModule *ir, int opt_level, int want_debug);
+void opt_set_printf_return_value(int mode);
+int opt_printf_return_value_enabled(void);
+void opt_set_stdarg_opt(int mode);
+int opt_stdarg_opt_enabled(void);
+void opt_set_branch_count_reg(int mode);
+int opt_branch_count_reg_enabled(void);
+void opt_set_bit_tests(int mode);
+int opt_bit_tests_enabled(void);
+void opt_set_ira_share_spill_slots(int mode);
+int opt_ira_share_spill_slots_enabled(void);
+void opt_set_ira_share_save_slots(int mode);
+int opt_ira_share_save_slots_enabled(void);
+void opt_set_ira_hoist_pressure(int mode);
+int opt_ira_hoist_pressure_enabled(void);
+void opt_set_inline(int mode);
+int opt_inline_enabled(void);
+void opt_set_tree_builtin_call_dce(int mode);
+int opt_tree_builtin_call_dce_enabled(void);
+void opt_set_ipa_modref(int mode);
+int opt_ipa_modref_enabled(void);
+void opt_set_ipa_pure_const(int mode);
+int opt_ipa_pure_const_enabled(void);
+void opt_set_ipa_reference(int mode);
+int opt_ipa_reference_enabled(void);
+void opt_set_ipa_reference_addressable(int mode);
+int opt_ipa_reference_addressable_enabled(void);
+void opt_set_ipa_profile(int mode);
+int opt_ipa_profile_enabled(void);
+void opt_set_shrink_wrap(int mode);
+int opt_shrink_wrap_enabled(void);
+void opt_set_shrink_wrap_separate(int mode);
+int opt_shrink_wrap_separate_enabled(void);
+void opt_set_compare_elim(int mode);
+int opt_compare_elim_enabled(void);
+void opt_set_cprop_registers(int mode);
+int opt_cprop_registers_enabled(void);
+void opt_set_omit_frame_pointer(int mode);
+int opt_omit_frame_pointer_enabled(void);
+void opt_set_combine_stack_adjustments(int mode);
+int opt_combine_stack_adjustments_enabled(void);
+void opt_set_dse(int mode);
+int opt_dse_enabled(void);
+void opt_set_if_conversion2(int mode);
+int opt_if_conversion2_enabled(void);
+void opt_set_fold_mem_offsets(int mode);
+int opt_fold_mem_offsets_enabled(void);
+void opt_set_wrapv(int on);
+int opt_wrapv_enabled(void);
+void opt_set_aggressive_loop_optimizations(int mode);
+int opt_aggressive_loop_optimizations_enabled(void);
+void opt_set_ivopts(int mode);
+int opt_ivopts_enabled(void);
+void opt_set_split_wide_types(int mode);
+int opt_split_wide_types_enabled(void);
+int ipa_profile_is_cold(const char *name);
+int ipa_profile_is_hot(const char *name);
+void opt_set_math_errno(int on);
+int opt_math_errno(void);
+void opt_set_malloc_dce(int mode);
+int opt_malloc_dce_level(void);
+void opt_set_allocation_dce(int mode);
+int opt_allocation_dce_enabled(void);
+void opt_set_lifetime_dse(int mode);
+int opt_lifetime_dse_level(void);
+void opt_set_strict_aliasing(int mode);
+int opt_strict_aliasing_enabled(void);
+void opt_set_ipa_strict_aliasing(int mode);
+int opt_ipa_strict_aliasing_enabled(void);
+void opt_set_ipa_stack_alignment(int mode);
+int opt_ipa_stack_alignment_enabled(void);
+int ipa_fn_required_stack_align(const char *name);
+void opt_set_inline_atomics(int mode);
+int opt_inline_atomics_enabled(void);
+void opt_set_function_cse(int mode);
+int opt_function_cse_enabled(void);
+void opt_set_gcse_lm(int mode);
+int opt_gcse_lm_enabled(void);
+void opt_set_reorder_blocks(int mode);
+int opt_reorder_blocks_enabled(void);
+void opt_set_toplevel_reorder(int mode);
+int opt_toplevel_reorder_enabled(void);
+void opt_set_defer_pop(int mode);
+int opt_defer_pop_enabled(void);
+void opt_set_split_ivs_in_unroller(int mode);
+int opt_split_ivs_in_unroller_enabled(void);
+void opt_set_schedule_fusion(int mode);
+int opt_schedule_fusion_enabled(void);
+enum OptPassFlag {
+    OPT_PF_TREE_CCP = 0,
+    OPT_PF_TREE_BIT_CCP,
+    OPT_PF_TREE_COPY_PROP,
+    OPT_PF_TREE_DCE,
+    OPT_PF_TREE_DSE,
+    OPT_PF_TREE_DOMINATOR_OPTS,
+    OPT_PF_TREE_FORWPROP,
+    OPT_PF_TREE_FRE,
+    OPT_PF_TREE_LOOP_IM,
+    OPT_PF_TREE_LOOP_IVCANON,
+    OPT_PF_TREE_LOOP_OPTIMIZE,
+    OPT_PF_TREE_CH,
+    OPT_PF_TREE_PTA,
+    OPT_PF_TREE_REASSOC,
+    OPT_PF_TREE_SCEV_CPROP,
+    OPT_PF_TREE_SINK,
+    OPT_PF_TREE_SLSR,
+    OPT_PF_TREE_SRA,
+    OPT_PF_TREE_PHIPROP,
+    OPT_PF_TREE_COALESCE_VARS,
+    OPT_PF_TREE_TER,
+    OPT_PF_SSA_PHIOPT,
+    OPT_PF_SSA_BACKPROP,
+    OPT_PF_THREAD_JUMPS,
+    OPT_PF_MOVE_LOOP_INVARIANTS,
+    OPT_PF_MOVE_LOOP_STORES,
+    OPT_PF_FORWARD_PROPAGATE,
+    OPT_PF_PEEPHOLE,
+    OPT_PF_JUMP_TABLES,
+    OPT_PF_EARLY_INLINING,
+    OPT_PF_INLINE_FUNCTIONS_CALLED_ONCE,
+    OPT_PF_GUESS_BRANCH_PROBABILITY,
+    OPT_PF_DCE,
+    OPT_PF_IF_CONVERSION,
+    OPT_PF_COUNT
+};typedef enum OptPassFlag OptPassFlag;
+void opt_set_level(int opt_level);
+int opt_get_level(void);
+void opt_set_pass_flag(OptPassFlag flag, int mode);
+int opt_pass_flag_enabled(OptPassFlag flag);
+int opt_parse_pass_flag(const char *arg);
+const char *opt_pass_flag_name(OptPassFlag flag);
+void opt_set_freestanding(int on);
 enum TargetArch {
     TARGET_ARCH_UNKNOWN = 0,
     TARGET_ARCH_X86_64 = 1,
@@ -1108,6 +1280,21 @@ void ir_module_init(IRModule *m) {
     m->weak_refs = ((void*)0);
     m->n_weak_refs = 0;
     m->cap_weak_refs = 0;
+    m->pure_attr_names = ((void*)0);
+    m->n_pure_attr_names = 0;
+    m->cap_pure_attr_names = 0;
+    m->const_attr_names = ((void*)0);
+    m->n_const_attr_names = 0;
+    m->cap_const_attr_names = 0;
+    m->cold_attr_names = ((void*)0);
+    m->n_cold_attr_names = 0;
+    m->cap_cold_attr_names = 0;
+    m->hot_attr_names = ((void*)0);
+    m->n_hot_attr_names = 0;
+    m->cap_hot_attr_names = 0;
+    m->noreturn_attr_names = ((void*)0);
+    m->n_noreturn_attr_names = 0;
+    m->cap_noreturn_attr_names = 0;
 }
 void ir_module_free(IRModule *m) {
     for (size_t i = 0; i < m->functions.len; i++) {
@@ -1165,6 +1352,26 @@ void ir_module_free(IRModule *m) {
     m->weak_refs = ((void*)0);
     m->n_weak_refs = 0;
     m->cap_weak_refs = 0;
+    for (size_t i = 0; i < m->n_pure_attr_names; i++) runtime.free(m->pure_attr_names[i]);
+    runtime.free(m->pure_attr_names);
+    m->pure_attr_names = ((void*)0);
+    m->n_pure_attr_names = 0;
+    for (size_t i = 0; i < m->n_const_attr_names; i++) runtime.free(m->const_attr_names[i]);
+    runtime.free(m->const_attr_names);
+    m->const_attr_names = ((void*)0);
+    m->n_const_attr_names = 0;
+    for (size_t i = 0; i < m->n_cold_attr_names; i++) runtime.free(m->cold_attr_names[i]);
+    runtime.free(m->cold_attr_names);
+    m->cold_attr_names = ((void*)0);
+    m->n_cold_attr_names = 0;
+    for (size_t i = 0; i < m->n_hot_attr_names; i++) runtime.free(m->hot_attr_names[i]);
+    runtime.free(m->hot_attr_names);
+    m->hot_attr_names = ((void*)0);
+    m->n_hot_attr_names = 0;
+    for (size_t i = 0; i < m->n_noreturn_attr_names; i++) runtime.free(m->noreturn_attr_names[i]);
+    runtime.free(m->noreturn_attr_names);
+    m->noreturn_attr_names = ((void*)0);
+    m->n_noreturn_attr_names = 0;
     m->functions.data = ((void*)0);
     m->functions.len = 0;
     m->functions.cap = 0;
@@ -1201,6 +1408,18 @@ static void ir_add_weak_ref(IRModule *m, const char *name) {
         m->cap_weak_refs = nc;
     }
     m->weak_refs[m->n_weak_refs++] = xstrdup(name);
+}
+static void ir_add_attr_name(char ***arr, size_t *n, size_t *cap, const char *name) {
+    if (!name) return;
+    for (size_t i = 0; i < *n; i++)
+        if (runtime.strcmp((*arr)[i], name) == 0) return;
+    if (*n >= *cap) {
+        size_t nc = *cap ? *cap * 2 : 4;
+        *arr = runtime.realloc(*arr, nc * sizeof(char *));
+        if (!*arr) { runtime.fprintf(runtime.stderr, "fakecc: OOM\n"); runtime.exit(1); }
+        *cap = nc;
+    }
+    (*arr)[(*n)++] = xstrdup(name);
 }
 static IRGlobal *ir_module_push_global(IRModule *m, const char *name,
                                        int size, char *init_bytes,
@@ -1469,6 +1688,32 @@ static IRValue emit_fakecc_cas_old(IRFunction *fn, IRValue addr, IRValue expecte
     inst.call_args[2] = desired;
     ir_inst_array_push(&fn->insts, inst);
     set_value_type(fn, dst, width, is_unsigned);
+    return dst;
+}
+static IRValue emit_fakecc_cas_bool(IRFunction *fn, IRValue addr, IRValue expected,
+                                   IRValue desired, int kind, int width,
+                                   SourceLoc loc) {
+    IRValue dst = new_value(fn);
+    IRInst inst;
+    runtime.memset(&inst, 0, sizeof(inst));
+    inst.c = -1;
+    inst.d = -1;
+    inst.op = IR_CALL;
+    inst.dst = dst;
+    inst.a = -1;
+    inst.b = -1;
+    inst.imm = kind;
+    inst.loc = loc;
+    inst.width = width;
+    inst.is_unsigned = 1;
+    inst.call_name = xstrdup("__fakecc_cas_bool");
+    inst.call_callee = -1;
+    ir_call_reserve_args(&inst, 3);
+    inst.call_args[0] = addr;
+    inst.call_args[1] = expected;
+    inst.call_args[2] = desired;
+    ir_inst_array_push(&fn->insts, inst);
+    set_value_type(fn, dst, 4, 0);
     return dst;
 }
 static int get_value_width(const IRFunction *fn, IRValue v) {
@@ -3462,10 +3707,8 @@ static IRValue i128_nz(IRFunction *fn, IRValue a, SourceLoc loc) {
 IRValue lo;
 IRValue hi;
     i128_load2(fn, a, &lo, &hi, loc);
-    IRValue z = i64imm(fn, 0, loc);
-    IRValue nlo = emit_bin_w(fn, IR_NE, lo, z, 8, 1, loc);
-    IRValue nhi = emit_bin_w(fn, IR_NE, hi, z, 8, 1, loc);
-    return emit_bin_w(fn, IR_BOR, nlo, nhi, 4, 0, loc);
+    IRValue any = emit_bin_w(fn, IR_BOR, lo, hi, 8, 1, loc);
+    return emit_bin_w(fn, IR_NE, any, i64imm(fn, 0, loc), 8, 1, loc);
 }
 static void i128_shl(IRFunction *fn, IRValue dst, IRValue a, IRValue n8,
                     SourceLoc loc) {
@@ -3564,40 +3807,13 @@ IRValue ahi;
 }
 static void i128_divmod(IRFunction *fn, IRValue qdst, IRValue rdst,
                        IRValue n, IRValue d, int is_unsigned, SourceLoc loc) {
-    IRValue nsign = i64imm(fn, 0, loc);
-    IRValue dsign = i64imm(fn, 0, loc);
-    IRValue nabs = i128_alloc(fn, loc);
-    IRValue dabs = i128_alloc(fn, loc);
-    emit_struct_copy(fn, nabs, n, 16, loc);
-    emit_struct_copy(fn, dabs, d, 16, loc);
-    if (!is_unsigned) {
-IRValue nlo;
-IRValue nhi;
-        i128_load2(fn, n, &nlo, &nhi, loc);
-        nsign = emit_bin_w(fn, IR_LT, nhi, i64imm(fn, 0, loc), 8, 0, loc);
-        int Ln = new_label(fn), Lafter = new_label(fn);
-        emit_cbr(fn, nsign, Ln, Lafter, loc);
-        emit_label(fn, Ln, loc);
-        i128_neg(fn, nabs, n, loc);
-        emit_br(fn, Lafter, loc);
-        emit_label(fn, Lafter, loc);
-IRValue dlo;
-IRValue dhi;
-        i128_load2(fn, d, &dlo, &dhi, loc);
-        dsign = emit_bin_w(fn, IR_LT, dhi, i64imm(fn, 0, loc), 8, 0, loc);
-        int Ld = new_label(fn), Lafterd = new_label(fn);
-        emit_cbr(fn, dsign, Ld, Lafterd, loc);
-        emit_label(fn, Ld, loc);
-        i128_neg(fn, dabs, d, loc);
-        emit_br(fn, Lafterd, loc);
-        emit_label(fn, Lafterd, loc);
-    }
 IRValue nlo;
 IRValue nhi;
 IRValue dlo;
 IRValue dhi;
-    i128_load2(fn, nabs, &nlo, &nhi, loc);
-    i128_load2(fn, dabs, &dlo, &dhi, loc);
+    i128_load2(fn, n, &nlo, &nhi, loc);
+    i128_load2(fn, d, &dlo, &dhi, loc);
+    IRValue uns = i64imm(fn, is_unsigned ? 1 : 0, loc);
     IRValue qlo_s = emit_alloca(fn, 8, 8, 1, loc);
     IRValue qhi_s = emit_alloca(fn, 8, 8, 1, loc);
     IRValue rlo_s = emit_alloca(fn, 8, 8, 1, loc);
@@ -3615,17 +3831,19 @@ IRValue dhi;
     inst.a = -1;
     inst.b = -1;
     inst.loc = loc;
-    inst.call_name = xstrdup("__fakecc_udivmodti4");
+    inst.call_name = xstrdup("__fakecc_divmodti4");
     inst.call_callee = -1;
-    ir_call_reserve_args(&inst, 8);
+    ir_call_reserve_args(&inst, 9);
     inst.call_args[0] = nlo;
     inst.call_args[1] = nhi;
     inst.call_args[2] = dlo;
     inst.call_args[3] = dhi;
-    inst.call_args[4] = qlo_p;
-    inst.call_args[5] = qhi_p;
-    inst.call_args[6] = rlo_p;
-    inst.call_args[7] = rhi_p;
+    inst.call_args[4] = uns;
+    inst.call_args[5] = qlo_p;
+    inst.call_args[6] = qhi_p;
+    inst.call_args[7] = rlo_p;
+    inst.call_args[8] = rhi_p;
+    inst.call_nargs = 9;
     ir_inst_array_push(&fn->insts, inst);
     IRValue qlo = new_value(fn);
     emit_inst_w(fn, IR_LOAD_PTR, qlo, qlo_p, -1, 0, 8, 1, loc);
@@ -3637,21 +3855,6 @@ IRValue dhi;
     emit_inst_w(fn, IR_LOAD_PTR, rhi, rhi_p, -1, 0, 8, 1, loc);
     i128_store2(fn, qdst, qlo, qhi, loc);
     i128_store2(fn, rdst, rlo, rhi, loc);
-    if (!is_unsigned) {
-        IRValue qneg = emit_bin_w(fn, IR_NE, nsign, dsign, 4, 0, loc);
-        int Lqn = new_label(fn), Laq = new_label(fn);
-        emit_cbr(fn, qneg, Lqn, Laq, loc);
-        emit_label(fn, Lqn, loc);
-        i128_neg(fn, qdst, qdst, loc);
-        emit_br(fn, Laq, loc);
-        emit_label(fn, Laq, loc);
-        int Lrn = new_label(fn), Lar = new_label(fn);
-        emit_cbr(fn, nsign, Lrn, Lar, loc);
-        emit_label(fn, Lrn, loc);
-        i128_neg(fn, rdst, rdst, loc);
-        emit_br(fn, Lar, loc);
-        emit_label(fn, Lar, loc);
-    }
 }
 static IRValue i128_cmp(IRFunction *fn, BinOp op, IRValue a, IRValue b,
                        int is_unsigned, SourceLoc loc) {
@@ -3661,40 +3864,29 @@ IRValue blo;
 IRValue bhi;
     i128_load2(fn, a, &alo, &ahi, loc);
     i128_load2(fn, b, &blo, &bhi, loc);
-    if (op == BOP_EQ) {
-        IRValue el = emit_bin_w(fn, IR_EQ, alo, blo, 8, 1, loc);
-        IRValue eh = emit_bin_w(fn, IR_EQ, ahi, bhi, 8, 1, loc);
-        return emit_bin_w(fn, IR_BAND, el, eh, 4, 0, loc);
-    }
-    if (op == BOP_NE) {
-        IRValue el = emit_bin_w(fn, IR_NE, alo, blo, 8, 1, loc);
-        IRValue eh = emit_bin_w(fn, IR_NE, ahi, bhi, 8, 1, loc);
-        return emit_bin_w(fn, IR_BOR, el, eh, 4, 0, loc);
+    if (op == BOP_EQ || op == BOP_NE) {
+        IRValue xl = emit_bin_w(fn, IR_BXOR, alo, blo, 8, 1, loc);
+        IRValue xh = emit_bin_w(fn, IR_BXOR, ahi, bhi, 8, 1, loc);
+        IRValue diff = emit_bin_w(fn, IR_BOR, xl, xh, 8, 1, loc);
+        return emit_bin_w(fn, op == BOP_EQ ? IR_EQ : IR_NE,
+                          diff, i64imm(fn, 0, loc), 8, 1, loc);
     }
     int hu = is_unsigned ? 1 : 0;
-    IRValue hi_lt = emit_bin_w(fn, IR_LT, ahi, bhi, 8, hu, loc);
-    IRValue hi_gt = emit_bin_w(fn, IR_GT, ahi, bhi, 8, hu, loc);
     IRValue hi_eq = emit_bin_w(fn, IR_EQ, ahi, bhi, 8, 1, loc);
-    IRValue lo_lt = emit_bin_w(fn, IR_LT, alo, blo, 8, 1, loc);
-    IRValue lo_le = emit_bin_w(fn, IR_LE, alo, blo, 8, 1, loc);
-    IRValue lo_gt = emit_bin_w(fn, IR_GT, alo, blo, 8, 1, loc);
-    IRValue lo_ge = emit_bin_w(fn, IR_GE, alo, blo, 8, 1, loc);
-    IRValue lt = emit_bin_w(fn, IR_BOR, hi_lt,
-                            emit_bin_w(fn, IR_BAND, hi_eq, lo_lt, 4, 0, loc),
-                            4, 0, loc);
-    IRValue le = emit_bin_w(fn, IR_BOR, hi_lt,
-                            emit_bin_w(fn, IR_BAND, hi_eq, lo_le, 4, 0, loc),
-                            4, 0, loc);
-    IRValue gt = emit_bin_w(fn, IR_BOR, hi_gt,
-                            emit_bin_w(fn, IR_BAND, hi_eq, lo_gt, 4, 0, loc),
-                            4, 0, loc);
-    IRValue ge = emit_bin_w(fn, IR_BOR, hi_gt,
-                            emit_bin_w(fn, IR_BAND, hi_eq, lo_ge, 4, 0, loc),
-                            4, 0, loc);
-    if (op == BOP_LT) return lt;
-    if (op == BOP_LE) return le;
-    if (op == BOP_GT) return gt;
-    return ge;
+    if (op == BOP_LT || op == BOP_LE) {
+        IRValue hi_lt = emit_bin_w(fn, IR_LT, ahi, bhi, 8, hu, loc);
+        IRValue lo_c = emit_bin_w(fn, op == BOP_LT ? IR_LT : IR_LE,
+                                  alo, blo, 8, 1, loc);
+        return emit_bin_w(fn, IR_BOR, hi_lt,
+                          emit_bin_w(fn, IR_BAND, hi_eq, lo_c, 4, 0, loc),
+                          4, 0, loc);
+    }
+    IRValue hi_gt = emit_bin_w(fn, IR_GT, ahi, bhi, 8, hu, loc);
+    IRValue lo_c = emit_bin_w(fn, op == BOP_GT ? IR_GT : IR_GE,
+                              alo, blo, 8, 1, loc);
+    return emit_bin_w(fn, IR_BOR, hi_gt,
+                      emit_bin_w(fn, IR_BAND, hi_eq, lo_c, 4, 0, loc),
+                      4, 0, loc);
 }
 static IRValue lower_i128_binop(IRFunction *fn, IRValue la, IRValue ra,
                                Type lt, Type rt, BinOp bop, Type res_ty,
@@ -3889,6 +4081,7 @@ static IRValue lower_sizeof_type(IRFunction *fn, IRSymTable *st, Type t, SourceL
 static int switch_emit_jump_table(IRFunction *fn, IRValue v, int vw,
                                   SwitchCase *cases, int n, int default_lbl,
                                   SourceLoc loc) {
+    if (!opt_pass_flag_enabled(OPT_PF_JUMP_TABLES)) return 0;
     if (n <= 0 || vw <= 0 || vw > 8) return 0;
     int nd = 0;
     for (int i = 0; i < n; i++)
@@ -3959,6 +4152,495 @@ static int switch_emit_jump_table(IRFunction *fn, IRValue v, int vw,
         inst.call_args[i] = table[i];
     ir_inst_array_push(&fn->insts, inst);
     runtime.free(table);
+    return 1;
+}
+static IRValue coerce(IRFunction *fn, IRValue v, int src_w, int src_u,
+                      int dst_w, int dst_u, SourceLoc loc);
+enum {
+    SW_CL_SIMPLE = 0,
+    SW_CL_BIT_TEST = 1,
+    SW_CL_JUMP_TABLE = 2
+};
+struct SwRange {
+    uint64_t lo_u;
+    uint64_t hi_u;
+    uint64_t lo_key;
+    uint64_t hi_key;
+    int tgt;
+};typedef struct SwRange SwRange;
+struct SwCluster {
+    int kind;
+    int start;
+    int end;
+};typedef struct SwCluster SwCluster;
+struct SwBtTarget {
+    int tgt;
+    uint64_t mask;
+    int count;
+};typedef struct SwBtTarget SwBtTarget;
+static int sw_stmt_is_empty(const Stmt *st) {
+    if (!st) return 1;
+    if (st->kind == ST_BLOCK && st->u.block.len == 0) return 1;
+    if (st->kind == ST_EXPR && st->u.expr == ((void*)0)) return 1;
+    return 0;
+}
+static int sw_leading_label(const Stmt *st) {
+    if (!st || st->kind != ST_LABEL || !st->u.label_s.name) return -1;
+    return labelmap_find(g_ir_label_map, st->u.label_s.name);
+}
+static int sw_trailing_empty_label(const Stmt *st) {
+    if (!st || st->kind != ST_LABEL) return -1;
+    if (sw_stmt_is_empty(st->u.label_s.stmt))
+        return sw_leading_label(st);
+    if (st->u.label_s.stmt && st->u.label_s.stmt->kind == ST_LABEL)
+        return sw_trailing_empty_label(st->u.label_s.stmt);
+    return -1;
+}
+static int sw_vla_compatible(int a, int b) {
+    if (g_ir_entry_sp_slot < 0) return 1;
+    if (a < 0 || b < 0) return 0;
+    if (a >= g_ir_label_vla_id_count || b >= g_ir_label_vla_id_count) return 0;
+    return g_ir_label_vla_id[a] == g_ir_label_vla_id[b];
+}
+static void sw_collect_aliases(const Stmt *st, int *alias, int n_lbl) {
+    if (!st) return;
+    switch (st->kind) {
+    case ST_SWITCH:
+        return;
+    case ST_LABEL: {
+        int id = sw_leading_label(st);
+        if (id >= 0 && id < n_lbl && st->u.label_s.stmt
+            && st->u.label_s.stmt->kind == ST_LABEL) {
+            int nid = sw_leading_label(st->u.label_s.stmt);
+            if (nid >= 0 && nid < n_lbl && nid != id
+                && sw_vla_compatible(id, nid))
+                alias[id] = nid;
+        }
+        sw_collect_aliases(st->u.label_s.stmt, alias, n_lbl);
+        break;
+    }
+    case ST_BLOCK:
+        for (size_t i = 0; i < st->u.block.len; i++) {
+            sw_collect_aliases(&st->u.block.data[i], alias, n_lbl);
+            if (i + 1 < st->u.block.len) {
+                int tid = sw_trailing_empty_label(&st->u.block.data[i]);
+                int nid = sw_leading_label(&st->u.block.data[i + 1]);
+                if (tid >= 0 && tid < n_lbl && nid >= 0 && nid < n_lbl
+                    && tid != nid && sw_vla_compatible(tid, nid))
+                    alias[tid] = nid;
+            }
+        }
+        break;
+    case ST_IF:
+        sw_collect_aliases(st->u.if_s.then_s, alias, n_lbl);
+        sw_collect_aliases(st->u.if_s.else_s, alias, n_lbl);
+        break;
+    case ST_WHILE:
+        sw_collect_aliases(st->u.while_s.body, alias, n_lbl);
+        break;
+    case ST_DO_WHILE:
+        sw_collect_aliases(st->u.do_s.body, alias, n_lbl);
+        break;
+    case ST_FOR:
+        sw_collect_aliases(st->u.for_s.body, alias, n_lbl);
+        break;
+    default:
+        break;
+    }
+}
+static int sw_canon_label(const int *alias, int n_lbl, int id) {
+    int steps = 0;
+    while (id >= 0 && id < n_lbl && alias[id] >= 0 && steps < n_lbl) {
+        id = alias[id];
+        steps++;
+    }
+    return id;
+}
+static uint64_t sw_norm_u64(int64_t val, int vw, int vu) {
+    if (vw == 1)
+        return vu ? (uint64_t)(uint8_t)val : (uint64_t)(int64_t)(int8_t)val;
+    if (vw == 2)
+        return vu ? (uint64_t)(uint16_t)val : (uint64_t)(int64_t)(int16_t)val;
+    if (vw == 4)
+        return vu ? (uint64_t)(uint32_t)val : (uint64_t)(int64_t)(int32_t)val;
+    return (uint64_t)val;
+}
+static uint64_t sw_to_key(uint64_t u, int vu) {
+    if (vu) return u;
+    return u ^ ((uint64_t)1 << 63);
+}
+static void sw_sort_ranges(SwRange *a, int n) {
+    for (int gap = n / 2; gap > 0; gap /= 2) {
+        for (int i = gap; i < n; i++) {
+            SwRange tmp = a[i];
+            int j = i;
+            while (j >= gap && a[j - gap].lo_key > tmp.lo_key) {
+                a[j] = a[j - gap];
+                j -= gap;
+            }
+            a[j] = tmp;
+        }
+    }
+}
+static int sw_eval_bit_test(const SwRange *r, int i, int j, int *cost_out) {
+    if (j <= i) return 0;
+    uint64_t range = r[j].hi_key - r[i].lo_key;
+    if (range >= 64) return 0;
+    int tgts[3];
+    int nt = 0;
+    int total_cases = 0;
+    for (int k = i; k <= j; k++) {
+        int found = 0;
+        for (int t = 0; t < nt; t++) {
+            if (tgts[t] == r[k].tgt) { found = 1; break; }
+        }
+        if (!found) {
+            if (nt >= 3) return 0;
+            tgts[nt++] = r[k].tgt;
+        }
+        total_cases += (int)(r[k].hi_key - r[k].lo_key + 1);
+    }
+    int n_ranges = j - i + 1;
+    int ok = 0;
+    if (nt == 1 && (total_cases >= 4 || n_ranges >= 3)) ok = 1;
+    else if (nt == 2 && total_cases >= 5) ok = 1;
+    else if (nt == 3 && total_cases >= 6) ok = 1;
+    if (!ok) return 0;
+    *cost_out = 10 + 6 * nt;
+    return 1;
+}
+static int sw_eval_jump_table(const SwRange *r, int i, int j, int *cost_out) {
+    if (!opt_pass_flag_enabled(OPT_PF_JUMP_TABLES)) return 0;
+    if (j <= i) return 0;
+    uint64_t range = r[j].hi_key - r[i].lo_key;
+    if (range < 3 || range > 255) return 0;
+    int span = (int)(range + 1);
+    int filled = 0;
+    int first_tgt = r[i].tgt;
+    int multi_tgt = 0;
+    for (int k = i; k <= j; k++) {
+        if (r[k].tgt != first_tgt) multi_tgt = 1;
+        filled += (int)(r[k].hi_key - r[k].lo_key + 1);
+    }
+    if (!multi_tgt || filled < 3 || filled * 2 < span) return 0;
+    *cost_out = 18;
+    return 1;
+}
+static void sw_emit_simple(IRFunction *fn, IRValue v, int vw, int vu,
+                           const SwRange *r, int miss_lbl, SourceLoc loc) {
+    if (r->lo_key == r->hi_key) {
+        IRValue cmp_val = new_value(fn);
+        emit_inst_w(fn, IR_CONST, cmp_val, -1, -1, (int64_t)r->lo_u, vw, vu, loc);
+        IRValue eq = emit_bin_w(fn, IR_EQ, v, cmp_val, vw, vu, loc);
+        emit_cbr(fn, eq, r->tgt, miss_lbl, loc);
+        return;
+    }
+    uint64_t range = r->hi_key - r->lo_key;
+    if (range == ~(uint64_t)0) {
+        emit_br(fn, r->tgt, loc);
+        return;
+    }
+    int off_w = (vw < 4) ? 4 : vw;
+    IRValue vx = (off_w != vw) ? coerce(fn, v, vw, vu, off_w, vu, loc) : v;
+    IRValue off = vx;
+    if (r->lo_u != 0) {
+        IRValue cmin = new_value(fn);
+        emit_inst_w(fn, IR_CONST, cmin, -1, -1, (int64_t)r->lo_u, off_w, 1, loc);
+        off = emit_bin_w(fn, IR_SUB, vx, cmin, off_w, 1, loc);
+    }
+    IRValue clim = new_value(fn);
+    emit_inst_w(fn, IR_CONST, clim, -1, -1, (int64_t)range, off_w, 1, loc);
+    IRValue in_rng = emit_bin_w(fn, IR_LE, off, clim, off_w, 1, loc);
+    emit_cbr(fn, in_rng, r->tgt, miss_lbl, loc);
+}
+static void sw_emit_bit_test(IRFunction *fn, IRValue v, int vw, int vu,
+                             const SwRange *r, int start, int end,
+                             int default_lbl, int miss_lbl, SourceLoc loc) {
+    uint64_t min_key = r[start].lo_key;
+    uint64_t range = r[end].hi_key - min_key;
+    int bt_w = (vw == 4 && range < 32) ? 4 : 8;
+    IRValue vx = (vw < bt_w) ? coerce(fn, v, vw, vu, bt_w, vu, loc) : v;
+    int64_t min_c = (bt_w == 4) ? (int64_t)(uint32_t)r[start].lo_u
+                                : (int64_t)r[start].lo_u;
+    IRValue off = vx;
+    if (min_c != 0) {
+        IRValue cmin = new_value(fn);
+        emit_inst_w(fn, IR_CONST, cmin, -1, -1, min_c, bt_w, 1, loc);
+        off = emit_bin_w(fn, IR_SUB, vx, cmin, bt_w, 1, loc);
+    }
+    IRValue clim = new_value(fn);
+    emit_inst_w(fn, IR_CONST, clim, -1, -1, (int64_t)range, bt_w, 1, loc);
+    IRValue too_big = emit_bin_w(fn, IR_GT, off, clim, bt_w, 1, loc);
+    int L_in_range = new_label(fn);
+    emit_cbr(fn, too_big, miss_lbl, L_in_range, loc);
+    emit_label(fn, L_in_range, loc);
+    SwBtTarget tgts[3];
+    int nt = 0;
+    for (int k = start; k <= end; k++) {
+        int ti = -1;
+        for (int t = 0; t < nt; t++) {
+            if (tgts[t].tgt == r[k].tgt) { ti = t; break; }
+        }
+        if (ti < 0) {
+            ti = nt++;
+            tgts[ti].tgt = r[k].tgt;
+            tgts[ti].mask = 0;
+            tgts[ti].count = 0;
+        }
+        uint64_t bit_lo = r[k].lo_key - min_key;
+        uint64_t bit_hi = r[k].hi_key - min_key;
+        for (uint64_t b = bit_lo; b <= bit_hi; b++) {
+            tgts[ti].mask |= ((uint64_t)1 << b);
+            tgts[ti].count++;
+        }
+    }
+    for (int a = 1; a < nt; a++) {
+        SwBtTarget cur = tgts[a];
+        int b = a - 1;
+        while (b >= 0 && tgts[b].count < cur.count) {
+            tgts[b + 1] = tgts[b];
+            b--;
+        }
+        tgts[b + 1] = cur;
+    }
+    if (nt == 1) {
+        IRValue cmask = new_value(fn);
+        emit_inst_w(fn, IR_CONST, cmask, -1, -1, (int64_t)tgts[0].mask,
+                    bt_w, 1, loc);
+        IRValue shifted = emit_bin_w(fn, IR_SHR, cmask, off, bt_w, 1, loc);
+        IRValue cone = new_value(fn);
+        emit_inst_w(fn, IR_CONST, cone, -1, -1, 1, bt_w, 1, loc);
+        IRValue hit = emit_bin_w(fn, IR_BAND, shifted, cone, bt_w, 1, loc);
+        emit_cbr(fn, hit, tgts[0].tgt, default_lbl, loc);
+    } else {
+        IRValue cone = new_value(fn);
+        emit_inst_w(fn, IR_CONST, cone, -1, -1, 1, bt_w, 1, loc);
+        IRValue bit = emit_bin_w(fn, IR_SHL, cone, off, bt_w, 1, loc);
+        for (int t = 0; t < nt; t++) {
+            int L_next = (t + 1 < nt) ? new_label(fn) : default_lbl;
+            IRValue cmask = new_value(fn);
+            emit_inst_w(fn, IR_CONST, cmask, -1, -1, (int64_t)tgts[t].mask,
+                        bt_w, 1, loc);
+            IRValue hit = emit_bin_w(fn, IR_BAND, bit, cmask, bt_w, 1, loc);
+            emit_cbr(fn, hit, tgts[t].tgt, L_next, loc);
+            if (t + 1 < nt) emit_label(fn, L_next, loc);
+        }
+    }
+}
+static void sw_emit_jump_table_cl(IRFunction *fn, IRValue v, int vw, int vu,
+                                  const SwRange *r, int start, int end,
+                                  int default_lbl, int miss_lbl, SourceLoc loc) {
+    uint64_t min_key = r[start].lo_key;
+    int span = (int)(r[end].hi_key - min_key + 1);
+    int *table = xmalloc((size_t)span * sizeof(int));
+    for (int i = 0; i < span; i++) table[i] = default_lbl;
+    for (int k = start; k <= end; k++) {
+        int lo_idx = (int)(r[k].lo_key - min_key);
+        int hi_idx = (int)(r[k].hi_key - min_key);
+        for (int idx = lo_idx; idx <= hi_idx; idx++)
+            table[idx] = r[k].tgt;
+    }
+    int idx_w = (vw < 4) ? 4 : vw;
+    IRValue vx = (idx_w != vw) ? coerce(fn, v, vw, vu, idx_w, vu, loc) : v;
+    IRValue idx = vx;
+    if (r[start].lo_u != 0) {
+        IRValue cmin = new_value(fn);
+        emit_inst_w(fn, IR_CONST, cmin, -1, -1, (int64_t)r[start].lo_u,
+                    idx_w, 1, loc);
+        idx = emit_bin_w(fn, IR_SUB, vx, cmin, idx_w, 1, loc);
+    }
+    IRValue clim = new_value(fn);
+    emit_inst_w(fn, IR_CONST, clim, -1, -1, (int64_t)span - 1, idx_w, 1, loc);
+    IRValue too_big = emit_bin_w(fn, IR_GT, idx, clim, idx_w, 1, loc);
+    int Ldispatch = new_label(fn);
+    emit_cbr(fn, too_big, miss_lbl, Ldispatch, loc);
+    emit_label(fn, Ldispatch, loc);
+    IRInst inst;
+    runtime.memset(&inst, 0, sizeof(inst));
+    inst.c = -1;
+    inst.d = -1;
+    inst.op = IR_BR_TABLE;
+    inst.dst = -1;
+    inst.a = idx;
+    inst.b = -1;
+    inst.imm = default_lbl;
+    inst.width = 0;
+    inst.loc = loc;
+    inst.call_callee = -1;
+    ir_call_reserve_args(&inst, span);
+    for (int i = 0; i < span; i++)
+        inst.call_args[i] = table[i];
+    ir_inst_array_push(&fn->insts, inst);
+    runtime.free(table);
+}
+static void sw_emit_cluster(IRFunction *fn, IRValue v, int vw, int vu,
+                            const SwRange *r, const SwCluster *cl,
+                            int default_lbl, int miss_lbl, SourceLoc loc) {
+    if (cl->kind == SW_CL_BIT_TEST) {
+        sw_emit_bit_test(fn, v, vw, vu, r, cl->start, cl->end,
+                         default_lbl, miss_lbl, loc);
+    } else if (cl->kind == SW_CL_JUMP_TABLE) {
+        sw_emit_jump_table_cl(fn, v, vw, vu, r, cl->start, cl->end,
+                              default_lbl, miss_lbl, loc);
+    } else {
+        sw_emit_simple(fn, v, vw, vu, &r[cl->start], miss_lbl, loc);
+    }
+}
+static void sw_emit_tree(IRFunction *fn, IRValue v, int vw, int vu,
+                         const SwRange *r, const SwCluster *cl,
+                         int lo_c, int hi_c, int default_lbl, SourceLoc loc) {
+    if (lo_c > hi_c) {
+        emit_br(fn, default_lbl, loc);
+        return;
+    }
+    if (lo_c == hi_c) {
+        sw_emit_cluster(fn, v, vw, vu, r, &cl[lo_c], default_lbl, default_lbl, loc);
+        return;
+    }
+    if (hi_c - lo_c <= 2) {
+        for (int c = lo_c; c <= hi_c; c++) {
+            int miss = (c < hi_c) ? new_label(fn) : default_lbl;
+            sw_emit_cluster(fn, v, vw, vu, r, &cl[c], default_lbl, miss, loc);
+            if (c < hi_c) emit_label(fn, miss, loc);
+        }
+        return;
+    }
+    int mid = lo_c + (hi_c - lo_c + 1) / 2;
+    uint64_t piv_u = r[cl[mid].start].lo_u;
+    IRValue cpiv = new_value(fn);
+    emit_inst_w(fn, IR_CONST, cpiv, -1, -1, (int64_t)piv_u, vw, vu, loc);
+    IRValue lt = emit_bin_w(fn, IR_LT, v, cpiv, vw, vu, loc);
+    int L_left = new_label(fn);
+    int L_right = new_label(fn);
+    emit_cbr(fn, lt, L_left, L_right, loc);
+    emit_label(fn, L_left, loc);
+    sw_emit_tree(fn, v, vw, vu, r, cl, lo_c, mid - 1, default_lbl, loc);
+    emit_label(fn, L_right, loc);
+    sw_emit_tree(fn, v, vw, vu, r, cl, mid, hi_c, default_lbl, loc);
+}
+static int switch_emit_clustered(IRFunction *fn, IRValue v, int vw, int vu,
+                                 const Stmt *body, SwitchCase *cases, int n,
+                                 int default_lbl, int allow_bit_tests,
+                                 SourceLoc loc) {
+    if (n <= 0 || vw <= 0 || vw > 8) return 0;
+    if (vw < 4) {
+        v = coerce(fn, v, vw, vu, 4, 0, loc);
+        vw = 4;
+        vu = 0;
+    }
+    int n_lbl = fn->next_label_id;
+    int *alias = ((void*)0);
+    if (body && n_lbl > 0) {
+        alias = xmalloc((size_t)n_lbl * sizeof(int));
+        for (int i = 0; i < n_lbl; i++) alias[i] = -1;
+        sw_collect_aliases(body, alias, n_lbl);
+    }
+    int canon_def = alias ? sw_canon_label(alias, n_lbl, default_lbl) : default_lbl;
+    SwRange *ranges = xmalloc((size_t)n * sizeof(SwRange));
+    int nr = 0;
+    for (int i = 0; i < n; i++) {
+        SwitchCase *arm = &cases[i];
+        if (arm->is_default) continue;
+        if (!arm->label_name) {
+            runtime.free(ranges);
+            runtime.free(alias);
+            return 0;
+        }
+        int tgt = labelmap_find(g_ir_label_map, arm->label_name);
+        if (tgt < 0) {
+            runtime.free(ranges);
+            runtime.free(alias);
+            return 0;
+        }
+        if (alias) tgt = sw_canon_label(alias, n_lbl, tgt);
+        uint64_t lo_u = sw_norm_u64(arm->value, vw, vu);
+        uint64_t hi_u = arm->is_range ? sw_norm_u64(arm->high_value, vw, vu) : lo_u;
+        uint64_t lo_key = sw_to_key(lo_u, vu);
+        uint64_t hi_key = sw_to_key(hi_u, vu);
+        if (lo_key > hi_key) continue;
+        if (tgt == canon_def) continue;
+        ranges[nr].lo_u = lo_u;
+        ranges[nr].hi_u = hi_u;
+        ranges[nr].lo_key = lo_key;
+        ranges[nr].hi_key = hi_key;
+        ranges[nr].tgt = tgt;
+        nr++;
+    }
+    runtime.free(alias);
+    if (nr == 0) {
+        runtime.free(ranges);
+        emit_br(fn, canon_def, loc);
+        return 1;
+    }
+    sw_sort_ranges(ranges, nr);
+    for (int i = 1; i < nr; i++) {
+        if (ranges[i].lo_key <= ranges[i - 1].hi_key) {
+            runtime.free(ranges);
+            return 0;
+        }
+    }
+    int m = 0;
+    for (int i = 0; i < nr; i++) {
+        if (m > 0 && ranges[m - 1].tgt == ranges[i].tgt
+            && ranges[m - 1].hi_key != ~(uint64_t)0
+            && ranges[m - 1].hi_key + 1 == ranges[i].lo_key) {
+            ranges[m - 1].hi_u = ranges[i].hi_u;
+            ranges[m - 1].hi_key = ranges[i].hi_key;
+        } else {
+            ranges[m++] = ranges[i];
+        }
+    }
+    int *dp = xmalloc((size_t)(m + 1) * sizeof(int));
+    int *choice_end = xmalloc((size_t)m * sizeof(int));
+    int *choice_kind = xmalloc((size_t)m * sizeof(int));
+    dp[m] = 0;
+    for (int i = m - 1; i >= 0; i--) {
+        int best_cost = 10 + dp[i + 1];
+        int best_end = i;
+        int best_kind = SW_CL_SIMPLE;
+        int max_j = i + 256;
+        if (max_j >= m) max_j = m - 1;
+        for (int j = i + 1; j <= max_j; j++) {
+            uint64_t span_m1 = ranges[j].hi_key - ranges[i].lo_key;
+            if (span_m1 > 255) break;
+            int c = 0;
+            if (sw_eval_jump_table(ranges, i, j, &c)) {
+                int total = c + dp[j + 1];
+                if (total < best_cost) {
+                    best_cost = total;
+                    best_end = j;
+                    best_kind = SW_CL_JUMP_TABLE;
+                }
+            }
+            if (allow_bit_tests && span_m1 < 64
+                && sw_eval_bit_test(ranges, i, j, &c)) {
+                int total = c + dp[j + 1];
+                if (total < best_cost) {
+                    best_cost = total;
+                    best_end = j;
+                    best_kind = SW_CL_BIT_TEST;
+                }
+            }
+        }
+        dp[i] = best_cost;
+        choice_end[i] = best_end;
+        choice_kind[i] = best_kind;
+    }
+    SwCluster *clusters = xmalloc((size_t)m * sizeof(SwCluster));
+    int nc = 0;
+    for (int i = 0; i < m; ) {
+        clusters[nc].kind = choice_kind[i];
+        clusters[nc].start = i;
+        clusters[nc].end = choice_end[i];
+        nc++;
+        i = choice_end[i] + 1;
+    }
+    sw_emit_tree(fn, v, vw, vu, ranges, clusters, 0, nc - 1, canon_def, loc);
+    runtime.free(clusters);
+    runtime.free(dp);
+    runtime.free(choice_end);
+    runtime.free(choice_kind);
+    runtime.free(ranges);
     return 1;
 }
 static void lower_stmt(IRFunction *fn, IRSymTable *st, const Stmt *s,
@@ -7756,6 +8438,7 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
         if (lv->kind == EX_VAR) {
             const IRSlot *entry = irsymtable_find(st, lv->u.var.name);
             if (!entry) return -1;
+            int lv_vol = lv->type.is_volatile || entry->ty.is_volatile;
             if (entry->is_global) {
                 IRValue addr = emit_gaddr(fn, slot_global_name(entry), e->loc, entry->is_tls);
                 emit_inst_w(fn, IR_STORE_PTR, -1, addr, coerced, 0, lw, lu, e->loc);
@@ -7765,10 +8448,12 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
             } else {
                 emit_inst_w(fn, IR_STORE, -1, entry->slot, coerced, 0, lw, lu, e->loc);
             }
+            mark_last_volatile(fn, lv_vol);
             return coerced;
         } else if (lv->kind == EX_DEREF) {
             IRValue ptr = lower_expr(fn, st, lv->u.deref.operand);
             emit_inst_w(fn, IR_STORE_PTR, -1, ptr, coerced, 0, lw, lu, e->loc);
+            mark_last_volatile(fn, lv->type.is_volatile);
             return coerced;
         } else if (lv->kind == EX_INDEX || lv->kind == EX_MEMBER) {
             IRValue addr = lower_lvalue_addr(fn, st, lv);
@@ -7803,6 +8488,7 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                 && lv->type.kind != TY_STRUCT && lv->type.kind != TY_ARRAY)
                 to_store = emit_bswap_val(fn, coerced, lw, e->loc);
             emit_inst_w(fn, IR_STORE_PTR, -1, addr, to_store, 0, lw, lu, e->loc);
+            mark_last_volatile(fn, lv->type.is_volatile);
             return coerced;
         }
         return coerced;
@@ -7955,6 +8641,9 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                 IRValue old_expected = lower_expr(fn, st, e->u.call.args.data[1]);
                 IRValue new_desired = lower_expr(fn, st, e->u.call.args.data[2]);
                 if (!is_f && (val_sz == 1 || val_sz == 2 || val_sz == 4 || val_sz == 8)) {
+                    if (is_bool)
+                        return emit_fakecc_cas_bool(fn, addr, old_expected, new_desired,
+                                                   3, val_sz, e->loc);
                     IRValue oldv = emit_fakecc_cas_old(fn, addr, old_expected, new_desired,
                                                       3, val_sz, val_u, e->loc);
                     if (val_sz < 8 && !(val_u && val_sz == 4)) {
@@ -7964,8 +8653,6 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                         set_value_type(fn, n, val_sz, val_u);
                         oldv = n;
                     }
-                    if (is_bool)
-                        return emit_bin_w(fn, IR_EQ, oldv, old_expected, 4, 0, e->loc);
                     return oldv;
                 }
                 IRValue cur_val = new_value(fn);
@@ -8069,6 +8756,193 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                 is_f = p0->type.pointee->kind == TY_FLOAT;
             }
             IRValue addr = lower_expr(fn, st, p0);
+            if (!opt_inline_atomics_enabled()
+                && (sz == 1 || sz == 2 || sz == 4 || sz == 8)) {
+                char rtname[64];
+                if (runtime.strcmp(sname, "__atomic_load_n") == 0) {
+                    IRValue mo = (e->u.call.args.len > 1)
+                        ? lower_expr(fn, st, e->u.call.args.data[1])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 1) {
+                        emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, mo, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_load_%d", sz);
+                    IRValue rargs[2] = { addr, mo };
+                    IRValue v = emit_runtime_call(fn, rtname, rargs, 2, sz, is_f ? 1 : 0, e->loc);
+                    set_value_type(fn, v, sz, is_u);
+                    if (is_f) set_value_float(fn, v, 1);
+                    return v;
+                }
+                if (runtime.strcmp(sname, "__atomic_load") == 0 && e->u.call.args.len >= 2) {
+                    IRValue retp = lower_expr(fn, st, e->u.call.args.data[1]);
+                    IRValue mo = (e->u.call.args.len > 2)
+                        ? lower_expr(fn, st, e->u.call.args.data[2])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 2) {
+                        emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, mo, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_load_%d", sz);
+                    IRValue rargs[2] = { addr, mo };
+                    IRValue v = emit_runtime_call(fn, rtname, rargs, 2, sz, is_f ? 1 : 0, e->loc);
+                    set_value_type(fn, v, sz, is_u);
+                    if (is_f) set_value_float(fn, v, 1);
+                    emit_inst_w(fn, IR_STORE_PTR, -1, retp, v, 0, sz, is_u, e->loc);
+                    return -1;
+                }
+                if (runtime.strcmp(sname, "__atomic_store_n") == 0 && e->u.call.args.len >= 2) {
+                    IRValue val = lower_expr(fn, st, e->u.call.args.data[1]);
+                    IRValue mo = (e->u.call.args.len > 2)
+                        ? lower_expr(fn, st, e->u.call.args.data[2])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 2) {
+                        emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, mo, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_store_%d", sz);
+                    IRValue rargs[3] = { addr, val, mo };
+                    emit_runtime_call_void(fn, rtname, rargs, 3, e->loc);
+                    return -1;
+                }
+                if (runtime.strcmp(sname, "__atomic_store") == 0 && e->u.call.args.len >= 2) {
+                    IRValue valp = lower_expr(fn, st, e->u.call.args.data[1]);
+                    IRValue val = new_value(fn);
+                    emit_inst_w(fn, IR_LOAD_PTR, val, valp, -1, 0, sz, is_u, e->loc);
+                    set_value_type(fn, val, sz, is_u);
+                    if (is_f) set_value_float(fn, val, 1);
+                    IRValue mo = (e->u.call.args.len > 2)
+                        ? lower_expr(fn, st, e->u.call.args.data[2])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 2) {
+                        emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, mo, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_store_%d", sz);
+                    IRValue rargs[3] = { addr, val, mo };
+                    emit_runtime_call_void(fn, rtname, rargs, 3, e->loc);
+                    return -1;
+                }
+                if (runtime.strcmp(sname, "__atomic_exchange_n") == 0 && e->u.call.args.len >= 2) {
+                    IRValue val = lower_expr(fn, st, e->u.call.args.data[1]);
+                    IRValue mo = (e->u.call.args.len > 2)
+                        ? lower_expr(fn, st, e->u.call.args.data[2])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 2) {
+                        emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, mo, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_exchange_%d", sz);
+                    IRValue rargs[3] = { addr, val, mo };
+                    IRValue oldv = emit_runtime_call(fn, rtname, rargs, 3, sz, is_f ? 1 : 0, e->loc);
+                    set_value_type(fn, oldv, sz, is_u);
+                    if (is_f) set_value_float(fn, oldv, 1);
+                    return oldv;
+                }
+                if (runtime.strcmp(sname, "__atomic_exchange") == 0 && e->u.call.args.len >= 3) {
+                    IRValue valp = lower_expr(fn, st, e->u.call.args.data[1]);
+                    IRValue retp = lower_expr(fn, st, e->u.call.args.data[2]);
+                    IRValue val = new_value(fn);
+                    emit_inst_w(fn, IR_LOAD_PTR, val, valp, -1, 0, sz, is_u, e->loc);
+                    set_value_type(fn, val, sz, is_u);
+                    if (is_f) set_value_float(fn, val, 1);
+                    IRValue mo = (e->u.call.args.len > 3)
+                        ? lower_expr(fn, st, e->u.call.args.data[3])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 3) {
+                        emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, mo, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_exchange_%d", sz);
+                    IRValue rargs[3] = { addr, val, mo };
+                    IRValue oldv = emit_runtime_call(fn, rtname, rargs, 3, sz, is_f ? 1 : 0, e->loc);
+                    set_value_type(fn, oldv, sz, is_u);
+                    if (is_f) set_value_float(fn, oldv, 1);
+                    emit_inst_w(fn, IR_STORE_PTR, -1, retp, oldv, 0, sz, is_u, e->loc);
+                    return -1;
+                }
+                if ((runtime.strcmp(sname, "__atomic_compare_exchange_n") == 0 ||
+                     runtime.strcmp(sname, "__atomic_compare_exchange") == 0) &&
+                    e->u.call.args.len >= 3) {
+                    int is_n = runtime.strcmp(sname, "__atomic_compare_exchange_n") == 0;
+                    IRValue exp_ptr = lower_expr(fn, st, e->u.call.args.data[1]);
+                    IRValue desired;
+                    if (is_n) {
+                        desired = lower_expr(fn, st, e->u.call.args.data[2]);
+                    } else {
+                        IRValue dp = lower_expr(fn, st, e->u.call.args.data[2]);
+                        desired = new_value(fn);
+                        emit_inst_w(fn, IR_LOAD_PTR, desired, dp, -1, 0, sz, is_u, e->loc);
+                        set_value_type(fn, desired, sz, is_u);
+                        if (is_f) set_value_float(fn, desired, 1);
+                    }
+                    IRValue weak_v = (e->u.call.args.len > 3)
+                        ? lower_expr(fn, st, e->u.call.args.data[3])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 3) {
+                        emit_inst_w(fn, IR_CONST, weak_v, -1, -1, 0, 4, 0, e->loc);
+                        set_value_type(fn, weak_v, 4, 0);
+                    }
+                    IRValue succ_v = (e->u.call.args.len > 4)
+                        ? lower_expr(fn, st, e->u.call.args.data[4])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 4) {
+                        emit_inst_w(fn, IR_CONST, succ_v, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, succ_v, 4, 0);
+                    }
+                    IRValue fail_v = (e->u.call.args.len > 5)
+                        ? lower_expr(fn, st, e->u.call.args.data[5])
+                        : new_value(fn);
+                    if (e->u.call.args.len <= 5) {
+                        emit_inst_w(fn, IR_CONST, fail_v, -1, -1, 5, 4, 0, e->loc);
+                        set_value_type(fn, fail_v, 4, 0);
+                    }
+                    runtime.snprintf(rtname, sizeof(rtname), "__atomic_compare_exchange_%d", sz);
+                    IRValue rargs[6] = { addr, exp_ptr, desired, weak_v, succ_v, fail_v };
+                    IRValue ok = emit_runtime_call(fn, rtname, rargs, 6, 1, 0, e->loc);
+                    set_value_type(fn, ok, 1, 1);
+                    return ok;
+                }
+                if (!is_f && e->u.call.args.len >= 2) {
+                    const char *op_nm = ((void*)0);
+                    int fetch_old = 0, opc = 0, is_nand = 0;
+                    if (runtime.strcmp(sname, "__atomic_fetch_add") == 0) { op_nm = "add"; fetch_old = 1; opc = IR_ADD; }
+                    else if (runtime.strcmp(sname, "__atomic_add_fetch") == 0) { op_nm = "add"; opc = IR_ADD; }
+                    else if (runtime.strcmp(sname, "__atomic_fetch_sub") == 0) { op_nm = "sub"; fetch_old = 1; opc = IR_SUB; }
+                    else if (runtime.strcmp(sname, "__atomic_sub_fetch") == 0) { op_nm = "sub"; opc = IR_SUB; }
+                    else if (runtime.strcmp(sname, "__atomic_fetch_and") == 0) { op_nm = "and"; fetch_old = 1; opc = IR_BAND; }
+                    else if (runtime.strcmp(sname, "__atomic_and_fetch") == 0) { op_nm = "and"; opc = IR_BAND; }
+                    else if (runtime.strcmp(sname, "__atomic_fetch_or") == 0) { op_nm = "or"; fetch_old = 1; opc = IR_BOR; }
+                    else if (runtime.strcmp(sname, "__atomic_or_fetch") == 0) { op_nm = "or"; opc = IR_BOR; }
+                    else if (runtime.strcmp(sname, "__atomic_fetch_xor") == 0) { op_nm = "xor"; fetch_old = 1; opc = IR_BXOR; }
+                    else if (runtime.strcmp(sname, "__atomic_xor_fetch") == 0) { op_nm = "xor"; opc = IR_BXOR; }
+                    else if (runtime.strcmp(sname, "__atomic_fetch_nand") == 0) { op_nm = "nand"; fetch_old = 1; is_nand = 1; }
+                    else if (runtime.strcmp(sname, "__atomic_nand_fetch") == 0) { op_nm = "nand"; is_nand = 1; }
+                    if (op_nm) {
+                        IRValue delta = lower_expr(fn, st, e->u.call.args.data[1]);
+                        IRValue mo = (e->u.call.args.len > 2)
+                            ? lower_expr(fn, st, e->u.call.args.data[2])
+                            : new_value(fn);
+                        if (e->u.call.args.len <= 2) {
+                            emit_inst_w(fn, IR_CONST, mo, -1, -1, 5, 4, 0, e->loc);
+                            set_value_type(fn, mo, 4, 0);
+                        }
+                        runtime.snprintf(rtname, sizeof(rtname), "__atomic_fetch_%s_%d", op_nm, sz);
+                        IRValue rargs[3] = { addr, delta, mo };
+                        IRValue oldv = emit_runtime_call(fn, rtname, rargs, 3, sz, 0, e->loc);
+                        set_value_type(fn, oldv, sz, is_u);
+                        if (fetch_old) return oldv;
+                        if (is_nand) {
+                            IRValue both = emit_bin_w(fn, IR_BAND, oldv, delta, sz, is_u, e->loc);
+                            IRValue res = new_value(fn);
+                            emit_inst_w(fn, IR_BNOT, res, both, -1, 0, sz, is_u, e->loc);
+                            set_value_type(fn, res, sz, is_u);
+                            return res;
+                        }
+                        return emit_bin_w(fn, opc, oldv, delta, sz, is_u, e->loc);
+                    }
+                }
+            }
             if (runtime.strcmp(sname, "__atomic_load_n") == 0) {
                 long long ord = 5;
                 if (e->u.call.args.len > 1) {
@@ -8472,9 +9346,26 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
         }
         if (e->u.call.callee->kind == EX_VAR && runtime.strcmp(e->u.call.callee->u.var.name, "__builtin_expect") == 0) {
             if (e->u.call.args.len >= 2) {
-                IRValue exp = lower_expr(fn, st, e->u.call.args.data[1]);
-                (void)exp;
-                return lower_expr(fn, st, e->u.call.args.data[0]);
+                IRValue expv = lower_expr(fn, st, e->u.call.args.data[1]);
+                IRValue val = lower_expr(fn, st, e->u.call.args.data[0]);
+                int pct = -1;
+                if (expv >= 0) {
+                    for (size_t ei = fn->insts.len; ei-- > 0;) {
+                        IRInst *di = &fn->insts.data[ei];
+                        if (di->dst == expv) {
+                            if (di->op == IR_CONST && di->imm == 0) pct = 10;
+                            else if (di->op == IR_CONST) pct = 90;
+                            break;
+                        }
+                    }
+                }
+                if (pct >= 0 && val >= 0) {
+                    for (size_t ei = fn->insts.len; ei-- > 0;) {
+                        IRInst *di = &fn->insts.data[ei];
+                        if (di->dst == val) { di->br_prob_pct = pct + 1; break; }
+                    }
+                }
+                return val;
             }
             if (e->u.call.args.len >= 1)
                 return lower_expr(fn, st, e->u.call.args.data[0]);
@@ -10334,9 +11225,15 @@ IRValue hi;
                           (!m_is_unsigned && !lv->type.is_bool) ? 0 : lv->type.is_unsigned,
                           e->loc);
         }
+        int lv_vol = lv->type.is_volatile;
+        if (!lv_vol && lv->kind == EX_VAR) {
+            const IRSlot *ve = irsymtable_find(st, lv->u.var.name);
+            if (ve && ve->ty.is_volatile) lv_vol = 1;
+        }
         IRValue rhs = lower_expr(fn, st, e->u.comp.rvalue);
         IRValue old = new_value(fn);
         emit_inst_w(fn, IR_LOAD_PTR, old, addr, -1, 0, lw, lu, e->loc);
+        mark_last_volatile(fn, lv_vol);
         if (is_float) set_value_float(fn, old, 1);
         IRValue scaled;
         int op_w = is_float ? lw : arith_w;
@@ -10373,6 +11270,7 @@ IRValue hi;
             back = coerce(fn, back, 4, 0, lw, lu, e->loc);
         }
         emit_inst_w(fn, IR_STORE_PTR, -1, addr, back, 0, lw, lu, e->loc);
+        mark_last_volatile(fn, lv_vol);
         return back;
     }
     case EX_COMMA: {
@@ -11481,9 +12379,17 @@ static void lower_stmt(IRFunction *fn, IRSymTable *st, const Stmt *s,
                 }
             }
             int used_jt = 0;
-            if (!is_i128)
-                used_jt = switch_emit_jump_table(fn, v, vw, s->u.switch_s.cases, n,
-                                                 fallthrough_label, s->loc);
+            if (!is_i128) {
+                if (!g_ir_pin_locals) {
+                    used_jt = switch_emit_clustered(fn, v, vw, vu, s->u.switch_s.body,
+                                                    s->u.switch_s.cases, n,
+                                                    fallthrough_label,
+                                                    opt_bit_tests_enabled(), s->loc);
+                } else {
+                    used_jt = switch_emit_jump_table(fn, v, vw, s->u.switch_s.cases, n,
+                                                     fallthrough_label, s->loc);
+                }
+            }
             if (!used_jt) {
                 for (int i = 0; i < n; i++) {
                     SwitchCase *arm = &s->u.switch_s.cases[i];
@@ -12962,10 +13868,31 @@ static void lower_init_list(IRFunction *fn, IRSymTable *st, IRValue base,
         coerced = (rw == sw) ? rv : convert_numeric(fn, rv, rw, sw, su, 1, loc);
     else
         coerced = coerce(fn, rv, rw, ru, sw, su, loc);
+    if (sw == 16 && !df) {
+IRValue lo8;
+IRValue hi8;
+        if (type_is_i128(e->type)) {
+            i128_load2(fn, rv, &lo8, &hi8, loc);
+        } else {
+            lo8 = coerce(fn, rv, rw, ru, 8, su, loc);
+            if (su) {
+                hi8 = new_value(fn);
+                emit_inst_w(fn, IR_CONST, hi8, -1, -1, 0, 8, 1, loc);
+            } else {
+                IRValue c63 = new_value(fn);
+                emit_inst_w(fn, IR_CONST, c63, -1, -1, 63, 8, 1, loc);
+                hi8 = emit_bin_w(fn, IR_SHR, lo8, c63, 8, 0, loc);
+            }
+        }
+        i128_store2(fn, base, lo8, hi8, loc);
+        return;
+    }
     emit_inst_w(fn, IR_STORE_PTR, -1, base, coerced, 0, sw, su, loc);
     if (df) fn->insts.data[fn->insts.len - 1].is_float = 1;
 }
 int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
+    if (pin_locals) opt_set_level(0);
+    else if (opt_get_level() <= 0) opt_set_level(1);
     fakecc_clear_error();
     g_ir_module = ir;
     g_str_counter = 0;
@@ -12973,6 +13900,24 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
     g_ir_structs = &tu->structs;
     g_ir_tu = tu;
     g_ir_pin_locals = pin_locals;
+    for (size_t i = 0; i < tu->functions.len; i++) {
+        const FunctionDecl *afd = &tu->functions.data[i];
+        if (afd->is_pure_attr)
+            ir_add_attr_name(&ir->pure_attr_names, &ir->n_pure_attr_names,
+                             &ir->cap_pure_attr_names, afd->name);
+        if (afd->is_const_attr)
+            ir_add_attr_name(&ir->const_attr_names, &ir->n_const_attr_names,
+                             &ir->cap_const_attr_names, afd->name);
+        if (afd->is_cold_attr)
+            ir_add_attr_name(&ir->cold_attr_names, &ir->n_cold_attr_names,
+                             &ir->cap_cold_attr_names, afd->name);
+        if (afd->is_hot_attr)
+            ir_add_attr_name(&ir->hot_attr_names, &ir->n_hot_attr_names,
+                             &ir->cap_hot_attr_names, afd->name);
+        if (afd->is_noreturn_attr)
+            ir_add_attr_name(&ir->noreturn_attr_names, &ir->n_noreturn_attr_names,
+                             &ir->cap_noreturn_attr_names, afd->name);
+    }
     irsymtable_init(&g_ir_globals_st);
     for (size_t g = 0; g < tu->globals.len; g++) {
         const Stmt *gs = &tu->globals.data[g];
@@ -13055,9 +14000,22 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
             ir->aliases.data[ir->aliases.len - 1].is_weak = fd->is_weak;
             continue;
         }
+        int inline_only = 0;
         if (fd->is_extern) {
-            if (fd->is_weak) ir_add_weak_ref(ir, fd->name);
-            continue;
+            if (fd->body.len == 0) {
+                if (fd->is_weak) ir_add_weak_ref(ir, fd->name);
+                continue;
+            }
+            int has_external_def = 0;
+            for (size_t j = 0; j < tu->functions.len; j++) {
+                const FunctionDecl *od = &tu->functions.data[j];
+                if (j != i && od->name && fd->name && runtime.strcmp(od->name, fd->name) == 0
+                    && !od->is_extern && !od->alias_target)
+                    has_external_def = 1;
+            }
+            if (has_external_def) continue;
+            if (fn_uses_va_arg_pack(fd)) continue;
+            inline_only = 1;
         }
         IRFunction irfn;
         runtime.memset(&irfn, 0, sizeof(irfn));
@@ -13083,6 +14041,10 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
         irfn.ret_is_complex_ld = type_is_complex_ldouble(fd->ret_type);
         irfn.ret_x87_bytes = 0;
         irfn.is_variadic = fd->is_variadic;
+        irfn.va_opt_done = 0;
+        irfn.va_gpr_needed = -1;
+        irfn.va_fpr_needed = -1;
+        irfn.va_needs_save_area = fd->is_variadic ? 1 : 0;
         irfn.is_static = fd->is_static;
         irfn.is_weak = fd->is_weak;
         irfn.is_hidden = fd->is_hidden;
@@ -13090,6 +14052,40 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
         irfn.is_constructor = fd->is_constructor;
         irfn.is_destructor = fd->is_destructor;
         irfn.is_naked = fd->is_naked;
+        irfn.is_noinline = fd->is_noinline;
+        irfn.is_inline_only = inline_only;
+        {
+            int m_inline = fd->is_inline || inline_only;
+            int m_always = fd->is_always_inline;
+            int m_noinline = fd->is_noinline;
+            for (size_t j = 0; j < tu->functions.len && fd->name; j++) {
+                const FunctionDecl *od = &tu->functions.data[j];
+                if (!od->name || runtime.strcmp(od->name, fd->name) != 0) continue;
+                if (od->is_inline) m_inline = 1;
+                if (od->is_always_inline) m_always = 1;
+                if (od->is_noinline) m_noinline = 1;
+            }
+            irfn.is_inline = m_inline;
+            irfn.is_always_inline = m_always;
+            irfn.is_noinline = m_noinline;
+        }
+        {
+            int m_cold = fd->is_cold_attr;
+            int m_hot = fd->is_hot_attr;
+            int m_noreturn = fd->is_noreturn_attr;
+            for (size_t j = 0; j < tu->functions.len && fd->name; j++) {
+                const FunctionDecl *od = &tu->functions.data[j];
+                if (!od->name || runtime.strcmp(od->name, fd->name) != 0) continue;
+                if (od->is_cold_attr) m_cold = 1;
+                if (od->is_hot_attr) m_hot = 1;
+                if (od->is_noreturn_attr) m_noreturn = 1;
+            }
+            irfn.is_cold_attr = m_cold;
+            irfn.is_hot_attr = m_hot;
+            irfn.is_noreturn = m_noreturn;
+            irfn.ipa_cold = 0;
+            irfn.ipa_hot = 0;
+        }
         irfn.ctor_prio = fd->ctor_prio ? fd->ctor_prio : 65535;
         irfn.dtor_prio = fd->dtor_prio ? fd->dtor_prio : 65535;
         irfn.sret_value = -1;
@@ -13178,6 +14174,7 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
                     param_ebs[p][0] = new_value(&irfn);
                     emit_inst_w(&irfn, IR_PARAM, param_ebs[p][0], -1, -1,
                                 next_pidx++, 8, 1, ploc);
+                    irfn.insts.data[irfn.insts.len - 1].is_restrict = pty.is_restrict;
                     if (used_gp < abi_gp_nregs()) used_gp++;
                     else if (!abi_sret_uses_gp())
                         irfn.insts.data[irfn.insts.len - 1].force_stack = 1;
@@ -13190,6 +14187,7 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
                     param_ebs[p][0] = new_value(&irfn);
                     emit_inst_w(&irfn, IR_PARAM, param_ebs[p][0], -1, -1,
                                 next_pidx++, 8, 1, ploc);
+                    irfn.insts.data[irfn.insts.len - 1].is_restrict = pty.is_restrict;
                     irfn.insts.data[irfn.insts.len - 1].force_stack = 1;
                     irfn.insts.data[irfn.insts.len - 1].alloca_bytes = total;
                     {
@@ -13227,6 +14225,7 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
                     }
                     emit_inst_w(&irfn, IR_PARAM, param_ebs[p][k], -1, -1,
                                 next_pidx++, pw, 1, ploc);
+                    irfn.insts.data[irfn.insts.len - 1].is_restrict = pty.is_restrict;
                     if (!fits)
                         irfn.insts.data[irfn.insts.len - 1].force_stack = 1;
                     if (!fits && k == 0) {
@@ -13249,6 +14248,7 @@ int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
                 param_ebs[p][0] = new_value(&irfn);
                 emit_inst_w(&irfn, IR_PARAM, param_ebs[p][0], -1, -1,
                             next_pidx++, pw, pu, ploc);
+                irfn.insts.data[irfn.insts.len - 1].is_restrict = pty.is_restrict;
                 if (pty.kind == TY_FLOAT) {
                     set_value_float(&irfn, param_ebs[p][0], pty.is_decimal ? 2 : 1);
                     if (pty.width != 16 && used_xmm < 8) used_xmm++;
