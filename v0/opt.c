@@ -9229,11 +9229,91 @@ static int64_t opt_loop_latch_trips(IRFunction *fn, const CFG *cfg, const DomTre
     }
     return best;
 }
+static const IRModule *g_mod_ht_ir = ((void*)0);
+static const IRFunction *g_mod_fn_ht_data = ((void*)0);
+static size_t g_mod_fn_ht_n = 0;
+static int *g_mod_fn_ht = ((void*)0);
+static size_t g_mod_fn_ht_cap = 0;
+static const IRAlias *g_mod_al_ht_data = ((void*)0);
+static size_t g_mod_al_ht_n = 0;
+static int *g_mod_al_ht = ((void*)0);
+static size_t g_mod_al_ht_cap = 0;
+static void opt_mod_ht_reset(void) {
+    runtime.free(g_mod_fn_ht); g_mod_fn_ht = ((void*)0); g_mod_fn_ht_cap = 0;
+    g_mod_fn_ht_data = ((void*)0); g_mod_fn_ht_n = 0;
+    runtime.free(g_mod_al_ht); g_mod_al_ht = ((void*)0); g_mod_al_ht_cap = 0;
+    g_mod_al_ht_data = ((void*)0); g_mod_al_ht_n = 0;
+    g_mod_ht_ir = ((void*)0);
+}
+static void opt_mod_ht_ensure(const IRModule *ir) {
+    if (!ir) return;
+    if (g_mod_ht_ir != ir) {
+        opt_mod_ht_reset();
+        g_mod_ht_ir = ir;
+    }
+    if (g_mod_fn_ht_data != ir->functions.data || g_mod_fn_ht_n != ir->functions.len
+        || (ir->functions.len > 0 && !g_mod_fn_ht)) {
+        runtime.free(g_mod_fn_ht);
+        g_mod_fn_ht = ((void*)0);
+        g_mod_fn_ht_cap = 0;
+        g_mod_fn_ht_data = ir->functions.data;
+        g_mod_fn_ht_n = ir->functions.len;
+        if (ir->functions.len > 0) {
+            size_t cap = ipa_ht_cap_for(ir->functions.len);
+            g_mod_fn_ht = xmalloc(cap * sizeof(int));
+            for (size_t i = 0; i < cap; i++) g_mod_fn_ht[i] = -1;
+            size_t mask = cap - 1;
+            for (size_t i = 0; i < ir->functions.len; i++) {
+                const char *nm = ir->functions.data[i].name;
+                if (!nm) continue;
+                size_t slot = ipa_hash_str(nm) & mask;
+                while (g_mod_fn_ht[slot] >= 0) {
+                    if (runtime.strcmp(ir->functions.data[g_mod_fn_ht[slot]].name, nm) == 0)
+                        break;
+                    slot = (slot + 1) & mask;
+                }
+                if (g_mod_fn_ht[slot] < 0) g_mod_fn_ht[slot] = (int)i;
+            }
+            g_mod_fn_ht_cap = cap;
+        }
+    }
+    if (g_mod_al_ht_data != ir->aliases.data || g_mod_al_ht_n != ir->aliases.len
+        || (ir->aliases.len > 0 && !g_mod_al_ht)) {
+        runtime.free(g_mod_al_ht);
+        g_mod_al_ht = ((void*)0);
+        g_mod_al_ht_cap = 0;
+        g_mod_al_ht_data = ir->aliases.data;
+        g_mod_al_ht_n = ir->aliases.len;
+        if (ir->aliases.len > 0) {
+            size_t cap = ipa_ht_cap_for(ir->aliases.len);
+            g_mod_al_ht = xmalloc(cap * sizeof(int));
+            for (size_t i = 0; i < cap; i++) g_mod_al_ht[i] = -1;
+            size_t mask = cap - 1;
+            for (size_t i = 0; i < ir->aliases.len; i++) {
+                const char *nm = ir->aliases.data[i].name;
+                if (!nm) continue;
+                size_t slot = ipa_hash_str(nm) & mask;
+                while (g_mod_al_ht[slot] >= 0) {
+                    if (runtime.strcmp(ir->aliases.data[g_mod_al_ht[slot]].name, nm) == 0)
+                        break;
+                    slot = (slot + 1) & mask;
+                }
+                if (g_mod_al_ht[slot] < 0) g_mod_al_ht[slot] = (int)i;
+            }
+            g_mod_al_ht_cap = cap;
+        }
+    }
+}
 static const IRFunction *licm_find_fn(const IRModule *ir, const char *name) {
-    if (!ir || !name) return ((void*)0);
-    for (size_t i = 0; i < ir->functions.len; i++) {
-        const IRFunction *f = &ir->functions.data[i];
+    if (!ir || !name || ir->functions.len == 0) return ((void*)0);
+    opt_mod_ht_ensure(ir);
+    if (!g_mod_fn_ht || g_mod_fn_ht_cap == 0) return ((void*)0);
+    size_t mask = g_mod_fn_ht_cap - 1;
+    size_t slot = ipa_hash_str(name) & mask;
+    while (g_mod_fn_ht[slot] >= 0) {
+        const IRFunction *f = &ir->functions.data[g_mod_fn_ht[slot]];
         if (f->name && runtime.strcmp(f->name, name) == 0) return f;
+        slot = (slot + 1) & mask;
     }
     return ((void*)0);
 }
@@ -24023,13 +24103,16 @@ int opt_math_errno(void) { return g_opt_math_errno; }
 void opt_set_freestanding(int on) { g_opt_freestanding = on ? 1 : 0; }
 static int bcdce_tu_defines(const IRModule *ir, const char *name) {
     if (!ir || !name) return 0;
-    for (size_t i = 0; i < ir->functions.len; i++) {
-        const IRFunction *f = &ir->functions.data[i];
-        if (f->name && runtime.strcmp(f->name, name) == 0) return 1;
-    }
-    for (size_t i = 0; i < ir->aliases.len; i++) {
-        if (ir->aliases.data[i].name && runtime.strcmp(ir->aliases.data[i].name, name) == 0)
-            return 1;
+    if (licm_find_fn(ir, name) != ((void*)0)) return 1;
+    if (ir->aliases.len == 0) return 0;
+    opt_mod_ht_ensure(ir);
+    if (!g_mod_al_ht || g_mod_al_ht_cap == 0) return 0;
+    size_t mask = g_mod_al_ht_cap - 1;
+    size_t slot = ipa_hash_str(name) & mask;
+    while (g_mod_al_ht[slot] >= 0) {
+        const char *an = ir->aliases.data[g_mod_al_ht[slot]].name;
+        if (an && runtime.strcmp(an, name) == 0) return 1;
+        slot = (slot + 1) & mask;
     }
     return 0;
 }
@@ -32787,192 +32870,191 @@ static int opt_gaddr_only_store_chain(const IRFunction *fn, const int *udef,
     }
     return 1;
 }
-static int opt_fn_refs_global(const IRFunction *fn, const char *gname) {
-    for (size_t i = 0; i < fn->insts.len; i++) {
-        const IRInst *in = &fn->insts.data[i];
-        if ((in->op == IR_GADDR || in->op == IR_GADDR_TLS)
-            && in->call_name && runtime.strcmp(in->call_name, gname) == 0)
-            return 1;
-    }
-    return 0;
-}
 static int opt_dse_unloaded_static(IRModule *ir) {
     if (!opt_pass_flag_enabled(OPT_PF_TREE_DSE)) return 0;
-    if (!ir) return 0;
-    int changed = 0;
-    for (size_t gi = 0; gi < ir->globals.len; gi++) {
+    if (!ir || ir->globals.len == 0 || ir->functions.len == 0) return 0;
+    size_t ng = ir->globals.len;
+    size_t nf = ir->functions.len;
+    size_t ht_cap = ipa_ht_cap_for(ng);
+    int *g_ht = xmalloc(ht_cap * sizeof(int));
+    for (size_t i = 0; i < ht_cap; i++) g_ht[i] = -1;
+    size_t ht_mask = ht_cap - 1;
+    size_t ncand = 0;
+    for (size_t gi = 0; gi < ng; gi++) {
         IRGlobal *g = &ir->globals.data[gi];
         if (!g->name || !g->is_static || g->is_tls || g->is_weak || g->is_used)
             continue;
-        int ok = 1;
-        int any_ref = 0;
-        for (size_t fi = 0; fi < ir->functions.len && ok; fi++) {
-            IRFunction *fn = &ir->functions.data[fi];
-            int nv = fn->next_value_id;
-            if (nv <= 0 || !opt_fn_refs_global(fn, g->name)) continue;
-            any_ref = 1;
-            int *def_cnt = xmalloc((size_t)nv * sizeof(int));
-            int *udef = xmalloc((size_t)nv * sizeof(int));
-            opt_build_def_counts(fn, def_cnt, udef, ((void*)0), ((void*)0));
-            for (size_t i = 0; i < fn->insts.len && ok; i++) {
-                IRInst *in = &fn->insts.data[i];
-                if ((in->op == IR_GADDR || in->op == IR_GADDR_TLS)
-                    && in->call_name && runtime.strcmp(in->call_name, g->name) == 0) {
-                    if (in->op == IR_GADDR_TLS || in->dst < 0
-                        || !opt_gaddr_only_store_chain(fn, udef, nv, in->dst, 0))
-                        ok = 0;
-                }
-            }
-            runtime.free(def_cnt); runtime.free(udef);
+        size_t slot = ipa_hash_str(g->name) & ht_mask;
+        while (g_ht[slot] >= 0) {
+            if (runtime.strcmp(ir->globals.data[g_ht[slot]].name, g->name) == 0) break;
+            slot = (slot + 1) & ht_mask;
         }
-        if (!ok || !any_ref) continue;
-        for (size_t fi = 0; fi < ir->functions.len; fi++) {
-            IRFunction *fn = &ir->functions.data[fi];
-            int nv = fn->next_value_id;
-            if (nv <= 0 || fn->insts.len == 0 || !opt_fn_refs_global(fn, g->name))
-                continue;
-            int *def_cnt = xmalloc((size_t)nv * sizeof(int));
-            int *udef = xmalloc((size_t)nv * sizeof(int));
-            char *is_const = xmalloc((size_t)nv);
-            int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
-            opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
-            CFG cfg;
-            cfg_build(&cfg, &fn->insts);
-            DomTree dt;
-            domtree_build_idom(&dt, &cfg);
-            char *in_any_loop = xmalloc(cfg.num ? cfg.num : 1);
-            runtime.memset(in_any_loop, 0, cfg.num ? cfg.num : 1);
-            char *inloop = xmalloc(cfg.num ? cfg.num : 1);
-            int *stk = xmalloc((cfg.num ? cfg.num : 1) * sizeof(int));
-            for (size_t latch = 0; latch < cfg.num; latch++) {
-                for (size_t s = 0; s < cfg.blocks[latch].num_succs; s++) {
-                    int header = cfg.blocks[latch].succs[s];
-                    if (header < 0 || (size_t)header >= cfg.num) continue;
-                    if (!domtree_dominates(&dt, header, (int)latch)) continue;
-                    runtime.memset(inloop, 0, cfg.num);
-                    size_t sp = 0;
-                    inloop[header] = 1;
-                    in_any_loop[header] = 1;
-                    if ((int)latch != header) {
-                        inloop[latch] = 1;
-                        in_any_loop[latch] = 1;
-                        stk[sp++] = (int)latch;
+        if (g_ht[slot] < 0) { g_ht[slot] = (int)gi; ncand++; }
+    }
+    if (ncand == 0) { runtime.free(g_ht); return 0; }
+    char *g_bad = xmalloc(ng);
+    char *g_any_ref = xmalloc(ng);
+    runtime.memset(g_bad, 0, ng);
+    runtime.memset(g_any_ref, 0, ng);
+    size_t edge_len = 0, edge_cap = 64;
+    size_t *edge_gi = xmalloc(edge_cap * sizeof(size_t));
+    size_t *edge_fi = xmalloc(edge_cap * sizeof(size_t));
+    size_t *seen_stamp = xmalloc(ng * sizeof(size_t));
+    runtime.memset(seen_stamp, 0, ng * sizeof(size_t));
+    for (size_t fi = 0; fi < nf; fi++) {
+        IRFunction *fn = &ir->functions.data[fi];
+        int nv = fn->next_value_id;
+        if (nv <= 0 || fn->insts.len == 0) continue;
+        size_t stamp = fi + 1;
+        int fn_has_cand = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if ((in->op == IR_GADDR || in->op == IR_GADDR_TLS) && in->call_name) {
+                size_t slot = ipa_hash_str(in->call_name) & ht_mask;
+                while (g_ht[slot] >= 0) {
+                    int gi = g_ht[slot];
+                    if (runtime.strcmp(ir->globals.data[gi].name, in->call_name) == 0) {
+                        if (!g_bad[gi]) fn_has_cand = 1;
+                        break;
                     }
-                    while (sp > 0) {
-                        int cur = stk[--sp];
-                        for (size_t pi = 0; pi < cfg.blocks[cur].num_preds; pi++) {
-                            int p = cfg.blocks[cur].preds[pi];
-                            if (p < 0 || (size_t)p >= cfg.num || inloop[p]) continue;
-                            if (!domtree_dominates(&dt, header, p)) continue;
-                            inloop[p] = 1;
-                            in_any_loop[p] = 1;
-                            stk[sp++] = p;
-                        }
+                    slot = (slot + 1) & ht_mask;
+                }
+                if (fn_has_cand) break;
+            }
+        }
+        if (!fn_has_cand) continue;
+        int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+        int *udef = xmalloc((size_t)nv * sizeof(int));
+        opt_build_def_counts(fn, def_cnt, udef, ((void*)0), ((void*)0));
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            IRInst *in = &fn->insts.data[i];
+            if ((in->op != IR_GADDR && in->op != IR_GADDR_TLS) || !in->call_name)
+                continue;
+            int gi = -1;
+            size_t slot = ipa_hash_str(in->call_name) & ht_mask;
+            while (g_ht[slot] >= 0) {
+                int cand = g_ht[slot];
+                if (runtime.strcmp(ir->globals.data[cand].name, in->call_name) == 0) {
+                    gi = cand;
+                    break;
+                }
+                slot = (slot + 1) & ht_mask;
+            }
+            if (gi < 0 || g_bad[gi]) continue;
+            g_any_ref[gi] = 1;
+            if (in->op == IR_GADDR_TLS || in->dst < 0
+                || !opt_gaddr_only_store_chain(fn, udef, nv, in->dst, 0)) {
+                g_bad[gi] = 1;
+            } else if (seen_stamp[gi] != stamp) {
+                seen_stamp[gi] = stamp;
+                if (edge_len == edge_cap) {
+                    edge_cap *= 2;
+                    edge_gi = xrealloc(edge_gi, edge_cap * sizeof(size_t));
+                    edge_fi = xrealloc(edge_fi, edge_cap * sizeof(size_t));
+                }
+                edge_gi[edge_len] = (size_t)gi;
+                edge_fi[edge_len] = fi;
+                edge_len++;
+            }
+        }
+        runtime.free(def_cnt); runtime.free(udef);
+    }
+    runtime.free(g_ht);
+    runtime.free(seen_stamp);
+    int changed = 0;
+    for (size_t ei = 0; ei < edge_len; ei++) {
+        size_t gi = edge_gi[ei];
+        if (g_bad[gi] || !g_any_ref[gi]) continue;
+        IRGlobal *g = &ir->globals.data[gi];
+        IRFunction *fn = &ir->functions.data[edge_fi[ei]];
+        int nv = fn->next_value_id;
+        if (nv <= 0 || fn->insts.len == 0) continue;
+        int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+        int *udef = xmalloc((size_t)nv * sizeof(int));
+        char *is_const = xmalloc((size_t)nv);
+        int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+        opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+        CFG cfg;
+        cfg_build(&cfg, &fn->insts);
+        DomTree dt;
+        domtree_build_idom(&dt, &cfg);
+        char *in_any_loop = xmalloc(cfg.num ? cfg.num : 1);
+        runtime.memset(in_any_loop, 0, cfg.num ? cfg.num : 1);
+        char *inloop = xmalloc(cfg.num ? cfg.num : 1);
+        int *stk = xmalloc((cfg.num ? cfg.num : 1) * sizeof(int));
+        for (size_t latch = 0; latch < cfg.num; latch++) {
+            for (size_t s = 0; s < cfg.blocks[latch].num_succs; s++) {
+                int header = cfg.blocks[latch].succs[s];
+                if (header < 0 || (size_t)header >= cfg.num) continue;
+                if (!domtree_dominates(&dt, header, (int)latch)) continue;
+                runtime.memset(inloop, 0, cfg.num);
+                size_t sp = 0;
+                inloop[header] = 1;
+                in_any_loop[header] = 1;
+                if ((int)latch != header) {
+                    inloop[latch] = 1;
+                    in_any_loop[latch] = 1;
+                    stk[sp++] = (int)latch;
+                }
+                while (sp > 0) {
+                    int cur = stk[--sp];
+                    for (size_t pi = 0; pi < cfg.blocks[cur].num_preds; pi++) {
+                        int p = cfg.blocks[cur].preds[pi];
+                        if (p < 0 || (size_t)p >= cfg.num || inloop[p]) continue;
+                        if (!domtree_dominates(&dt, header, p)) continue;
+                        inloop[p] = 1;
+                        in_any_loop[p] = 1;
+                        stk[sp++] = p;
                     }
                 }
             }
-            runtime.free(inloop);
-            runtime.free(stk);
-            int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
-            for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
-            for (size_t b = 0; b < cfg.num; b++)
-                for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++)
-                    inst_blk[i] = (int)b;
-            char *dead = xmalloc(fn->insts.len);
-            runtime.memset(dead, 0, fn->insts.len);
-            int local_ch = 0;
+        }
+        runtime.free(inloop);
+        runtime.free(stk);
+        int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
+        for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
+        for (size_t b = 0; b < cfg.num; b++)
+            for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++)
+                inst_blk[i] = (int)b;
+        char *dead = xmalloc(fn->insts.len);
+        runtime.memset(dead, 0, fn->insts.len);
+        int local_ch = 0;
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            IRInst *st = &fn->insts.data[i];
+            if (st->op != IR_STORE_PTR || st->is_volatile) continue;
+            int sb = inst_blk[i];
+            if (sb < 0) continue;
+            MemKey k;
+            mem_decompose_ptr(fn, udef, is_const, cval, st->a, &k);
+            if (!(k.obj_kind == 1 && k.gname && runtime.strcmp(k.gname, g->name) == 0))
+                continue;
+            if (in_any_loop[sb]) {
+                dead[i] = 1; local_ch = 1; continue;
+            }
+            if (st->b >= 0 && st->b < nv && !is_const[st->b]) {
+                dead[i] = 1; local_ch = 1;
+            }
+        }
+        runtime.free(inst_blk); runtime.free(in_any_loop);
+        domtree_free(&dt); cfg_free(&cfg);
+        if (local_ch) {
+            size_t w = 0;
             for (size_t i = 0; i < fn->insts.len; i++) {
-                IRInst *st = &fn->insts.data[i];
-                if (st->op != IR_STORE_PTR || st->is_volatile) continue;
-                int sb = inst_blk[i];
-                if (sb < 0) continue;
-                MemKey k;
-                mem_decompose_ptr(fn, udef, is_const, cval, st->a, &k);
-                if (!(k.obj_kind == 1 && k.gname && runtime.strcmp(k.gname, g->name) == 0))
+                if (dead[i]) {
+                    opt_free_inst_aux(&fn->insts.data[i]);
                     continue;
-                if (in_any_loop[sb]) {
-                    dead[i] = 1; local_ch = 1; continue;
                 }
-                if (st->b >= 0 && st->b < nv && !is_const[st->b]) {
-                    dead[i] = 1; local_ch = 1;
-                }
+                if (w != i) fn->insts.data[w] = fn->insts.data[i];
+                w++;
             }
-            runtime.free(inst_blk); runtime.free(in_any_loop);
-            domtree_free(&dt); cfg_free(&cfg);
-            if (local_ch) {
-                size_t w = 0;
-                for (size_t i = 0; i < fn->insts.len; i++) {
-                    if (dead[i]) {
-                        opt_free_inst_aux(&fn->insts.data[i]);
-                        continue;
-                    }
-                    if (w != i) fn->insts.data[w] = fn->insts.data[i];
-                    w++;
-                }
-                fn->insts.len = w;
-                changed = 1;
-            }
-            runtime.free(dead); runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
+            fn->insts.len = w;
+            changed = 1;
         }
+        runtime.free(dead); runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
     }
+    runtime.free(edge_gi); runtime.free(edge_fi);
+    runtime.free(g_bad); runtime.free(g_any_ref);
     return changed;
-}
-static int opt_asm_mentions_sym(const char *tmpl, const char *sym) {
-    if (!tmpl || !sym || !sym[0]) return 0;
-    size_t n = runtime.strlen(sym);
-    for (const char *p = tmpl; *p; p++) {
-        if ((unsigned char)p[0] != (unsigned char)sym[0]) continue;
-        if (runtime.strncmp(p, sym, n) != 0) continue;
-        if (p > tmpl) {
-            unsigned char c = (unsigned char)p[-1];
-            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-                || (c >= '0' && c <= '9') || c == '_')
-                continue;
-        }
-        {
-            unsigned char r = (unsigned char)p[n];
-            if ((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
-                || (r >= '0' && r <= '9') || r == '_')
-                continue;
-        }
-        return 1;
-    }
-    return 0;
-}
-static int opt_fn_refs_sym(const IRFunction *fn, const char *sym) {
-    if (!fn || !sym) return 0;
-    for (size_t i = 0; i < fn->insts.len; i++) {
-        const IRInst *in = &fn->insts.data[i];
-        if ((in->op == IR_CALL || in->op == IR_FADDR) && in->call_name
-            && runtime.strcmp(in->call_name, sym) == 0)
-            return 1;
-        if (in->op == IR_ASM && opt_asm_mentions_sym(in->call_name, sym))
-            return 1;
-    }
-    return 0;
-}
-static int opt_module_refs_sym(const IRModule *ir, const char *sym,
-                               size_t skip_fi) {
-    if (!ir || !sym) return 0;
-    for (size_t fi = 0; fi < ir->functions.len; fi++) {
-        if (fi == skip_fi) continue;
-        if (opt_fn_refs_sym(&ir->functions.data[fi], sym))
-            return 1;
-    }
-    for (size_t ai = 0; ai < ir->aliases.len; ai++) {
-        const IRAlias *al = &ir->aliases.data[ai];
-        if (al->name && runtime.strcmp(al->name, sym) == 0) return 1;
-        if (al->target && runtime.strcmp(al->target, sym) == 0) return 1;
-    }
-    for (size_t gi = 0; gi < ir->globals.len; gi++) {
-        const IRGlobal *g = &ir->globals.data[gi];
-        for (int f = 0; f < g->num_fixups; f++) {
-            const GlobalFixup *fx = &g->fixups[f];
-            if (fx->sym && runtime.strcmp(fx->sym, sym) == 0) return 1;
-            if (fx->sub && runtime.strcmp(fx->sub, sym) == 0) return 1;
-        }
-    }
-    return 0;
 }
 static void opt_free_function_contents(IRFunction *fn) {
     if (!fn) return;
@@ -33056,36 +33138,117 @@ static void opt_toplevel_reorder(IRModule *ir) {
         runtime.free(tmp);
     }
 }
+static void opt_unref_mark_name(const IRModule *ir, const int *ht, size_t mask,
+                                const char *sym, char *live,
+                                size_t *q, size_t *qtail) {
+    if (!sym || !sym[0]) return;
+    size_t slot = ipa_hash_str(sym) & mask;
+    while (ht[slot] >= 0) {
+        int fi = ht[slot];
+        if (runtime.strcmp(ir->functions.data[fi].name, sym) == 0) {
+            if (!live[fi]) {
+                live[fi] = 1;
+                q[(*qtail)++] = (size_t)fi;
+            }
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
 static int opt_remove_unref_static(IRModule *ir) {
-    if (!ir) return 0;
-    int any = 0;
-    int changed = 1;
-    while (changed) {
-        changed = 0;
-        for (size_t fi = 0; fi < ir->functions.len; ) {
-            IRFunction *fn = &ir->functions.data[fi];
-            if (!fn->is_static || !fn->name
-                || fn->is_used || fn->is_weak || fn->is_naked
-                || fn->is_constructor || fn->is_destructor
-                || runtime.strcmp(fn->name, "main") == 0) {
-                fi++;
-                continue;
-            }
-            if (opt_module_refs_sym(ir, fn->name, fi)) {
-                fi++;
-                continue;
-            }
-            opt_free_function_contents(fn);
-            if (fi + 1 < ir->functions.len) {
-                runtime.memmove(&ir->functions.data[fi],
-                        &ir->functions.data[fi + 1],
-                        (ir->functions.len - fi - 1) * sizeof(IRFunction));
-            }
-            ir->functions.len--;
-            changed = 1;
-            any = 1;
+    if (!ir || ir->functions.len == 0) return 0;
+    size_t nf = ir->functions.len;
+    size_t ht_cap = ipa_ht_cap_for(nf);
+    int *ht = xmalloc(ht_cap * sizeof(int));
+    for (size_t i = 0; i < ht_cap; i++) ht[i] = -1;
+    size_t mask = ht_cap - 1;
+    for (size_t fi = 0; fi < nf; fi++) {
+        const char *nm = ir->functions.data[fi].name;
+        if (!nm) continue;
+        size_t slot = ipa_hash_str(nm) & mask;
+        while (ht[slot] >= 0) {
+            if (runtime.strcmp(ir->functions.data[ht[slot]].name, nm) == 0) break;
+            slot = (slot + 1) & mask;
+        }
+        if (ht[slot] < 0) ht[slot] = (int)fi;
+    }
+    char *live = xmalloc(nf);
+    runtime.memset(live, 0, nf);
+    size_t *q = xmalloc(nf * sizeof(size_t));
+    size_t qhead = 0, qtail = 0;
+    for (size_t fi = 0; fi < nf; fi++) {
+        IRFunction *fn = &ir->functions.data[fi];
+        if (!fn->is_static || !fn->name
+            || fn->is_used || fn->is_weak || fn->is_naked
+            || fn->is_constructor || fn->is_destructor
+            || runtime.strcmp(fn->name, "main") == 0) {
+            live[fi] = 1;
+            q[qtail++] = fi;
         }
     }
+    for (size_t ai = 0; ai < ir->aliases.len; ai++) {
+        const IRAlias *al = &ir->aliases.data[ai];
+        opt_unref_mark_name(ir, ht, mask, al->name, live, q, &qtail);
+        opt_unref_mark_name(ir, ht, mask, al->target, live, q, &qtail);
+    }
+    for (size_t gi = 0; gi < ir->globals.len; gi++) {
+        const IRGlobal *g = &ir->globals.data[gi];
+        for (int f = 0; f < g->num_fixups; f++) {
+            const GlobalFixup *fx = &g->fixups[f];
+            opt_unref_mark_name(ir, ht, mask, fx->sym, live, q, &qtail);
+            opt_unref_mark_name(ir, ht, mask, fx->sub, live, q, &qtail);
+        }
+    }
+    while (qhead < qtail) {
+        size_t fi = q[qhead++];
+        const IRFunction *fn = &ir->functions.data[fi];
+        for (size_t i = 0; i < fn->insts.len; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if ((in->op == IR_CALL || in->op == IR_FADDR) && in->call_name) {
+                opt_unref_mark_name(ir, ht, mask, in->call_name, live, q, &qtail);
+            } else if (in->op == IR_ASM && in->call_name) {
+                const char *p = in->call_name;
+                while (*p) {
+                    unsigned char c = (unsigned char)*p;
+                    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+                        const char *st = p++;
+                        while (*p) {
+                            unsigned char d = (unsigned char)*p;
+                            if ((d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z')
+                                || (d >= '0' && d <= '9') || d == '_')
+                                p++;
+                            else break;
+                        }
+                        size_t len = (size_t)(p - st);
+                        char tok[256];
+                        if (len < sizeof(tok)) {
+                            runtime.memcpy(tok, st, len);
+                            tok[len] = 0;
+                            opt_unref_mark_name(ir, ht, mask, tok, live, q, &qtail);
+                        }
+                    } else {
+                        p++;
+                    }
+                }
+            }
+        }
+    }
+    runtime.free(ht);
+    runtime.free(q);
+    int any = 0;
+    size_t w = 0;
+    for (size_t fi = 0; fi < nf; fi++) {
+        if (!live[fi]) {
+            opt_free_function_contents(&ir->functions.data[fi]);
+            any = 1;
+            continue;
+        }
+        if (w != fi) ir->functions.data[w] = ir->functions.data[fi];
+        w++;
+    }
+    ir->functions.len = w;
+    runtime.free(live);
+    if (any) opt_mod_ht_reset();
     return any;
 }
 static int opt_allocation_dce(IRFunction *fn) {
@@ -35272,6 +35435,8 @@ struct IpaProfNode {
 };typedef struct IpaProfNode IpaProfNode;
 static IpaProfNode *g_ipap = ((void*)0);
 static size_t g_ipap_n = 0;
+static int *g_ipap_ht = ((void*)0);
+static size_t g_ipap_ht_cap = 0;
 static char **g_ipap_ext_cold = ((void*)0);
 static size_t g_ipap_ext_cold_n = 0;
 static int g_opt_ipa_profile_override = -1;
@@ -35290,6 +35455,9 @@ static void ipa_profile_reset(void) {
     runtime.free(g_ipap);
     g_ipap = ((void*)0);
     g_ipap_n = 0;
+    runtime.free(g_ipap_ht);
+    g_ipap_ht = ((void*)0);
+    g_ipap_ht_cap = 0;
     for (size_t i = 0; i < g_ipap_ext_cold_n; i++) runtime.free(g_ipap_ext_cold[i]);
     runtime.free(g_ipap_ext_cold);
     g_ipap_ext_cold = ((void*)0);
@@ -35297,9 +35465,14 @@ static void ipa_profile_reset(void) {
     g_ipap_active = 0;
 }
 static int ipap_find(const char *name) {
-    if (!name) return -1;
-    for (size_t i = 0; i < g_ipap_n; i++)
-        if (runtime.strcmp(g_ipap[i].name, name) == 0) return (int)i;
+    if (!name || !g_ipap_ht || g_ipap_ht_cap == 0) return -1;
+    size_t mask = g_ipap_ht_cap - 1;
+    size_t slot = ipa_hash_str(name) & mask;
+    while (g_ipap_ht[slot] >= 0) {
+        int idx = g_ipap_ht[slot];
+        if (runtime.strcmp(g_ipap[idx].name, name) == 0) return idx;
+        slot = (slot + 1) & mask;
+    }
     return -1;
 }
 static int ipap_name_in(char **arr, size_t n, const char *name) {
@@ -35682,15 +35855,23 @@ static void ipa_profile_module(IRModule *ir) {
     size_t nf = ir->functions.len;
     g_ipap = xmalloc((nf ? nf : 1) * sizeof(IpaProfNode));
     g_ipap_n = 0;
+    g_ipap_ht_cap = ipa_ht_cap_for(nf ? nf : 1);
+    g_ipap_ht = xmalloc(g_ipap_ht_cap * sizeof(int));
+    for (size_t i = 0; i < g_ipap_ht_cap; i++) g_ipap_ht[i] = -1;
+    size_t ipap_mask = g_ipap_ht_cap - 1;
     for (size_t i = 0; i < nf; i++) {
         IRFunction *fn = &ir->functions.data[i];
         fn->ipa_cold = 0;
         fn->ipa_hot = 0;
         if (!fn->name) continue;
         if (ipap_find(fn->name) >= 0) continue;
+        int idx = (int)g_ipap_n;
         IpaProfNode *nd = &g_ipap[g_ipap_n++];
         runtime.memset(nd, 0, sizeof(*nd));
         nd->name = xstrdup(fn->name);
+        size_t slot = ipa_hash_str(fn->name) & ipap_mask;
+        while (g_ipap_ht[slot] >= 0) slot = (slot + 1) & ipap_mask;
+        g_ipap_ht[slot] = idx;
         nd->explicit_cold = fn->is_cold_attr
             || ipap_name_in(ir->cold_attr_names, ir->n_cold_attr_names, fn->name);
         nd->explicit_hot = fn->is_hot_attr
@@ -36451,5 +36632,6 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     ipa_compute_stack_alignment(ir);
     ipa_free_readonly();
     ipa_free_modref();
+    opt_mod_ht_reset();
     ra_set_o1_mode(0);
 }
