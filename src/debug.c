@@ -96,6 +96,7 @@
 
 #define DW_CFA_def_cfa            0x0c
 #define DW_CFA_offset             0x80
+#define DW_CFA_restore          0xc0
 #define DW_CFA_advance_loc        0x40
 #define DW_CFA_def_cfa_offset     0x0e
 #define DW_CFA_def_cfa_register   0x0d
@@ -1289,6 +1290,26 @@ static void emit_debug_frame_arm64(const EmitModule *m, uint64_t text_base,
             d_u8(frame, (uint8_t)(DW_CFA_offset | 30)); d_uleb(frame, (n - 8) / 8);
             cfa_advance(frame, mov_end / 4);
             d_u8(frame, DW_CFA_def_cfa_register); d_uleb(frame, 29);
+        } else if (f->num_cfa_events > 0) {
+            size_t cur_pc = f->start_pc;
+            for (size_t ci = 0; ci < f->num_cfa_events; ci++) {
+                size_t epc = f->cfa_events[ci].pc;
+                if (epc < cur_pc || epc > f->end_pc) continue;
+                if (epc > cur_pc) {
+                    cfa_advance(frame, (epc - cur_pc) / 4);
+                    cur_pc = epc;
+                }
+                d_u8(frame, DW_CFA_def_cfa_offset);
+                d_uleb(frame, f->cfa_events[ci].cfa_off);
+                if (f->frame_size > 0) {
+                    if (f->cfa_events[ci].cfa_off > 0) {
+                        d_u8(frame, (uint8_t)(DW_CFA_offset | 30));
+                        d_uleb(frame, f->frame_size / 8);
+                    } else {
+                        d_u8(frame, (uint8_t)(DW_CFA_restore | 30));
+                    }
+                }
+            }
         }
 
         while ((frame->len - fde_start) & 7) d_u8(frame, DW_CFA_nop);

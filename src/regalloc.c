@@ -411,7 +411,10 @@ static int value_is_float_class(const IRFunction *fn, int v) {
     if (v < 0) return 0;
     if (!fn->value_is_float || fn->value_meta_cap <= 0) return 0;
     if (v >= fn->value_meta_cap) return 0;
-    return fn->value_is_float[v];
+    int cls = fn->value_is_float[v];
+    if (cls == 2 && target_current()->arch == TARGET_ARCH_ARM64)
+        return 0;
+    return cls;
 }
 
 /* True if SSA value `v` is a long double (TY_FLOAT width 16).  Long doubles
@@ -1666,7 +1669,9 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                 && value_in_class(fn, inst->a, float_class, cls->exclude_16byte_ld))
                 bs_set(&live, inst->a);
 
-            if (inst->op == IR_CALL || inst->op == IR_ASM) {
+            if (inst->op == IR_CALL || inst->op == IR_ASM
+                || (inst->op == IR_GADDR_TLS
+                    && target_current()->arch == TARGET_ARCH_ARM64)) {
                 BS_FOREACH(&live, over) {
                     unsigned call_clobbers = (inst->op == IR_CALL)
                         ? ra_call_clobbers(fn, inst, cls, float_class, (int)over)

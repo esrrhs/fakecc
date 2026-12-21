@@ -371,6 +371,18 @@ static void reinsert_markers(IRFunction *fn, ExtractedMarker *markers, int nmark
     }
     free(fn->insts.data);
     fn->insts = out;
+    /* reg_alloc() recorded instruction indices in ra->remat_base[v] for
+     * remat[v] == 2 (IR_GADDR) on the marker-free array; re-inserting
+     * IR_DBG_VALUE markers shifts those indices, so refresh them now. */
+    RAResult *ra = (RAResult *)fn->ra;
+    if (ra && ra->remat && ra->remat_base) {
+        for (size_t k = 0; k < fn->insts.len; k++) {
+            const IRInst *in = &fn->insts.data[k];
+            if (in->op == IR_GADDR && in->dst >= 0 && in->dst < ra->num_values
+                && ra->remat[in->dst] == 2)
+                ra->remat_base[in->dst] = (int)k;
+        }
+    }
 }
 
 static int fn_uses_va_arg(const IRFunction *fn) {
@@ -396,7 +408,8 @@ static int fn_needs_r11_scratch(const IRFunction *fn) {
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *in = &fn->insts.data[i];
         if (in->op == IR_ADDO || in->op == IR_SUBO || in->op == IR_MULO
-            || in->op == IR_JMP_PTR || in->op == IR_ASM)
+            || in->op == IR_JMP_PTR || in->op == IR_ASM
+            || in->op == IR_DYN_ALLOCA)
             return 1;
         if (in->op == IR_CALL && in->call_name) {
             if (strstr(in->call_name, "clrsb") != NULL)

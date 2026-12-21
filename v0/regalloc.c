@@ -1622,7 +1622,10 @@ static int value_is_float_class(const IRFunction *fn, int v) {
     if (v < 0) return 0;
     if (!fn->value_is_float || fn->value_meta_cap <= 0) return 0;
     if (v >= fn->value_meta_cap) return 0;
-    return fn->value_is_float[v];
+    int cls = fn->value_is_float[v];
+    if (cls == 2 && target_current()->arch == TARGET_ARCH_ARM64)
+        return 0;
+    return cls;
 }
 static int value_is_ld(const IRFunction *fn, int v) {
     if (!value_is_float_class(fn, v)) return 0;
@@ -2626,7 +2629,9 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                 && inst->a < nv
                 && value_in_class(fn, inst->a, float_class, cls->exclude_16byte_ld))
                 bs_set(&live, inst->a);
-            if (inst->op == IR_CALL || inst->op == IR_ASM) {
+            if (inst->op == IR_CALL || inst->op == IR_ASM
+                || (inst->op == IR_GADDR_TLS
+                    && target_current()->arch == TARGET_ARCH_ARM64)) {
                 for (int _wi = 0; _wi < (&live)->num_words; _wi++) if ((&live)->w[_wi] != 0) for (int _bi = 0, _base = _wi << 6; _bi < 64 && _base + _bi < (&live)->nv; _bi++) if (((&live)->w[_wi] >> _bi) & 1ULL) for (int over = _base + _bi, _once = 1; _once; _once = 0) {
                     unsigned call_clobbers = (inst->op == IR_CALL)
                         ? ra_call_clobbers(fn, inst, cls, float_class, (int)over)

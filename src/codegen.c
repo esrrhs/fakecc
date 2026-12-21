@@ -14037,7 +14037,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             && !fn->needs_apply && !fn->needs_apply_args
             && ld_area == 0 && !has_align16_alloca
             && bottom_extra == 0 && !stack_params && !needs_frame_addr
-            && target_current()->arch == TARGET_ARCH_X86_64) {
+            && target_current()->arch == TARGET_ARCH_X86_64
+            && target_current()->os != TOS_WINDOWS) {
             omit_fp = 1;
         }
         if (omit_fp) {
@@ -14318,8 +14319,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 for (int uk = 0; uk < u->call_nargs; uk++)
                     if (u->call_args[uk] >= 0) raw_uses[u->call_args[uk]]++;
             }
-            if (u->op == IR_CALL) {
-                if (u->call_callee >= 0) raw_uses[u->call_callee]++;
+            if (u->op == IR_CALL || u->op == IR_ASM) {
+                if (u->op == IR_CALL && u->call_callee >= 0) raw_uses[u->call_callee]++;
                 for (int uk = 0; uk < u->call_nargs; uk++)
                     if (u->call_args[uk] >= 0) raw_uses[u->call_args[uk]]++;
             }
@@ -21770,8 +21771,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 emit_byte(&out->text, 0xF0);
                 /* Windows commits stack a page at a time.  A dynalloca
                  * larger than the guard page must touch every page or the
-                 * first write raises STATUS_STACK_OVERFLOW.  rax is the
-                 * byte count; r11 and rcx are volatile here. */
+                 * first write raises STATUS_STACK_OVERFLOW.  Use only rax
+                 * and r11 (reserved by fn_needs_r11_scratch) so live
+                 * allocatable registers like rcx are never clobbered. */
                 if (target_current()->os == TOS_WINDOWS) {
                     emit_byte(&out->text, 0x49); emit_byte(&out->text, 0x89);
                     emit_byte(&out->text, 0xE3);                 /* mov r11, rsp */
@@ -21783,15 +21785,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     size_t jb_at = out->text.len;
                     emit_byte(&out->text, 0);                    /* patched */
                     emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x89);
-                    emit_byte(&out->text, 0xE1);                 /* mov rcx, rsp */
+                    emit_byte(&out->text, 0xE0);                 /* mov rax, rsp */
                     size_t probe = out->text.len;
-                    emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x81);
-                    emit_byte(&out->text, 0xE9);
-                    emit_int32(&out->text, 0x1000);              /* sub rcx, 0x1000 */
-                    emit_byte(&out->text, 0x80); emit_byte(&out->text, 0x39);
-                    emit_byte(&out->text, 0x00);                 /* cmp byte [rcx], 0 */
+                    emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x2D);
+                    emit_int32(&out->text, 0x1000);              /* sub rax, 0x1000 */
+                    emit_byte(&out->text, 0x80); emit_byte(&out->text, 0x38);
+                    emit_byte(&out->text, 0x00);                 /* cmp byte [rax], 0 */
                     emit_byte(&out->text, 0x4C); emit_byte(&out->text, 0x39);
-                    emit_byte(&out->text, 0xD9);                 /* cmp rcx, r11 */
+                    emit_byte(&out->text, 0xD8);                 /* cmp rax, r11 */
                     emit_byte(&out->text, 0x77);                 /* ja probe */
                     {
                         int rel = (int)probe - (int)(out->text.len + 1);
@@ -21799,11 +21800,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                     int skip = (int)out->text.len - (int)jb_at - 1;
                     out->text.data[jb_at] = (uint8_t)skip;
+                    emit_byte(&out->text, 0x4C); emit_byte(&out->text, 0x89);
+                    emit_byte(&out->text, 0xDC);                 /* mov rsp, r11 */
+                } else {
+                    /* sub %rax, %rsp: 48 29 C4 */
+                    emit_byte(&out->text, 0x48);
+                    emit_byte(&out->text, 0x29);
+                    emit_byte(&out->text, 0xC4);
                 }
-                /* sub %rax, %rsp: 48 29 C4 */
-                emit_byte(&out->text, 0x48);
-                emit_byte(&out->text, 0x29);
-                emit_byte(&out->text, 0xC4);
                 /* result is %rsp */
                 int target = dr >= 0 ? dr : REG_RAX;
                 emit_mov_rr(&out->text, target, REG_RSP);

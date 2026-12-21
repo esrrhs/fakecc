@@ -118,6 +118,7 @@ typedef struct {
     /* Local copy of runtime/int128.c's restoring division.  The arm64
      * image does not link the Linux runtime, and external BL is T14. */
     int               udiv_label;
+    int               sdiv_label;
     /* Exec-mode TLV descriptors live in __DATA,__thread_vars.  -1 means this
      * global has no descriptor. */
     int              *tlv_off;
@@ -481,7 +482,7 @@ static void value_home64(C64 *c, int v, DebugLocKind *kind,
         if (c64_fold_ptr_off(c, v, &off, &aln, &addend, 0) && off != 0
             && aln <= 16) {
             *kind = DBG_LOC_FBREG_VALUE;
-            *fbreg = off + addend;
+            *fbreg = (c->omit_fp ? c->frame_locals : 0) + off + addend;
             return;
         }
     }
@@ -493,7 +494,10 @@ static void value_home64(C64 *c, int v, DebugLocKind *kind,
             *dwarf_reg = DBG_DWARF_V0 + c->ra_fp->reg[v];
         } else {
             int off = fp_spill(c, v);
-            if (off) { *kind = DBG_LOC_FBREG; *fbreg = off; }
+            if (off) {
+                *kind = DBG_LOC_FBREG;
+                *fbreg = (c->omit_fp ? c->frame_locals : 0) + off;
+            }
         }
         return;
     }
@@ -504,7 +508,10 @@ static void value_home64(C64 *c, int v, DebugLocKind *kind,
         *dwarf_reg = c->ra->reg[v];
     } else {
         int off = spill_off(c, v);
-        if (off) { *kind = DBG_LOC_FBREG; *fbreg = off; }
+        if (off) {
+            *kind = DBG_LOC_FBREG;
+            *fbreg = (c->omit_fp ? c->frame_locals : 0) + off;
+        }
     }
 }
 
@@ -3718,7 +3725,12 @@ static void emit_call(C64 *c, const IRInst *s) {
         a64_word(a, base | ((uint32_t)(rs & 31) << 16)
                        | ((uint32_t)(p & 31) << 5)
                        | (uint32_t)(des & 31));
-        a64_cmp_reg(a, rs, exp, w == 8);
+        int exp_cmp = exp;
+        if (w == 1 || w == 2) {
+            exp_cmp = safe_tmp(rs, exp, ep, -1);
+            a64_uxt(a, exp_cmp, exp, (unsigned)w, 0);
+        }
+        a64_cmp_reg(a, rs, exp_cmp, w == 8);
         int home = s->dst >= 0 ? dst_reg(c, s->dst) : SCR0;
         int flag = home;
         if (flag == rs || flag == ep || flag == p || flag == des || flag == exp)
@@ -3803,7 +3815,12 @@ static void emit_call(C64 *c, const IRInst *s) {
         a64_word(a, base | ((uint32_t)(rs & 31) << 16)
                        | ((uint32_t)(p & 31) << 5)
                        | (uint32_t)(des & 31));
-        a64_cmp_reg(a, rs, exp, w == 8);
+        int exp_cmp = exp;
+        if (w == 1 || w == 2) {
+            exp_cmp = safe_tmp(rs, exp, -1, -1);
+            a64_uxt(a, exp_cmp, exp, (unsigned)w, 0);
+        }
+        a64_cmp_reg(a, rs, exp_cmp, w == 8);
         int home = s->dst >= 0 ? dst_reg(c, s->dst) : SCR0;
         int flag = home;
         if (flag == rs || flag == exp || flag == p || flag == des)
@@ -4161,6 +4178,12 @@ static void emit_call(C64 *c, const IRInst *s) {
         if (c->udiv_label < 0)
             c->udiv_label = a64_new_label(a);
         a64_bl(a, c->udiv_label);
+    } else if (s->call_name && strcmp(s->call_name, "__fakecc_divmodti4") == 0) {
+        if (c->udiv_label < 0)
+            c->udiv_label = a64_new_label(a);
+        if (c->sdiv_label < 0)
+            c->sdiv_label = a64_new_label(a);
+        a64_bl(a, c->sdiv_label);
     } else if (!(s->call_name && (emit_alloc_builtin(c, s->call_name)
                                  || emit_mem_builtin(c, s->call_name)
                                  || emit_exit_builtin(c, s->call_name)
@@ -4764,6 +4787,10 @@ static void emit_binop_ex(C64 *c, const IRInst *s, int setflags) {
                     a64_add_imm12(a, d, ra_imm, (unsigned)imm, 0, is64, setflags);
                 else
                     a64_sub_imm12(a, d, ra_imm, (unsigned)(-imm), 0, is64, setflags);
+                if (s->width == 1 || s->width == 2) {
+                    if (s->is_unsigned) a64_uxt(a, d, d, (unsigned)s->width, 0);
+                    else                a64_sxt(a, d, d, (unsigned)s->width, 0);
+                }
                 commit(c, s->dst, d);
                 return;
             }
@@ -4826,6 +4853,10 @@ static void emit_binop_ex(C64 *c, const IRInst *s, int setflags) {
     default:
         c64_die(c, s, "binary op");
         return;
+    }
+    if (s->width == 1 || s->width == 2) {
+        if (s->is_unsigned) a64_uxt(a, d, d, (unsigned)s->width, 0);
+        else                a64_sxt(a, d, d, (unsigned)s->width, 0);
     }
     commit(c, s->dst, d);
 }
@@ -5984,8 +6015,13 @@ static void emit_function(C64 *c, int fi) {
             if (ci->call_name &&
                 (strcmp(ci->call_name, "setjmp") == 0 ||
                  strcmp(ci->call_name, "_setjmp") == 0 ||
-                 strcmp(ci->call_name, "sigsetjmp") == 0))
+                 strcmp(ci->call_name, "sigsetjmp") == 0 ||
+                 strcmp(ci->call_name, "longjmp") == 0 ||
+                 strcmp(ci->call_name, "_longjmp") == 0 ||
+                 strcmp(ci->call_name, "siglongjmp") == 0))
                 omit_fp_blocked = 1;
+        } else if (ci->op == IR_GADDR_TLS) {
+            has_call = 1;
         } else if (ci->op == IR_FRAME_ADDR || ci->op == IR_RETURN_ADDR ||
                    ci->op == IR_DYN_ALLOCA || ci->op == IR_STACK_SAVE ||
                    ci->op == IR_STACK_RESTORE || ci->op == IR_LONGJMP ||
@@ -6228,6 +6264,14 @@ static void emit_function(C64 *c, int fi) {
                         } \
                         if ((nvcs & 1) && !sep_plan.vcs_sep[nvcs - 1]) \
                             str_q(a, vcs[nvcs - 1], _sb, qbase + 32 * (nvcs / 2)); \
+                    } \
+                } \
+                if (dbg_func_idx >= 0) { \
+                    emit_module_dbg_func_add_cfa(c->out, dbg_func_idx, a->code.len, (uint32_t)total_frame); \
+                    if (has_call && ncs > 0 && cs[ncs - 1] == A64_LR && !sep_plan.cs_sep[ncs - 1]) { \
+                        int _lr_off = save_total - 8 * (ncs - 1); \
+                        if (_lr_off > 0) \
+                            emit_module_dbg_func_frame64(c->out, dbg_func_idx, 0, 0, (size_t)_lr_off); \
                     } \
                 } \
             } \
@@ -6741,7 +6785,6 @@ static void emit_function(C64 *c, int fi) {
             }
             int ra = load_op(c, s->a, -1);
             int d = dst_reg(c, s->dst);
-            int fromw = vw(c, s->a);
             /* A register keeps its high bits, so narrowing must re-establish
              * the value-of-width-W invariant, matching the x86 backend's
              * mask_to_width: a signed cast sign-extends (SXTB/SXTH), an
@@ -6749,7 +6792,7 @@ static void emit_function(C64 *c, int fi) {
              * move left the discarded bits behind and the compare opcodes use
              * the register as-is -- (unsigned char)(x & 256) then read 256.
              * The 4-byte target is a plain W move, which clears the top word. */
-            if (s->width < 4 && fromw > s->width) {
+            if (s->width < 4) {
                 if (s->is_unsigned)
                     a64_uxt(a, d, ra, (unsigned)s->width, 0);
                 else
@@ -6763,7 +6806,7 @@ static void emit_function(C64 *c, int fi) {
         case IR_SEXT: {
             int ra = load_op(c, s->a, -1);
             int d = dst_reg(c, s->dst);
-            int fromw = vw(c, s->a);
+            int fromw = s->imm > 0 ? (int)s->imm : vw(c, s->a);
             if (fromw >= (int)s->width)
                 a64_mov_reg(a, d, ra, s->width == 8);
             else
@@ -6774,7 +6817,7 @@ static void emit_function(C64 *c, int fi) {
         case IR_ZEXT: {
             int ra = load_op(c, s->a, -1);
             int d = dst_reg(c, s->dst);
-            int fromw = vw(c, s->a);
+            int fromw = s->imm > 0 ? (int)s->imm : vw(c, s->a);
             if (fromw >= (int)s->width)
                 a64_mov_reg(a, d, ra, s->width == 8);
             else
@@ -6796,6 +6839,10 @@ static void emit_function(C64 *c, int fi) {
             int ra = load_op(c, s->a, -1);
             int d = dst_reg(c, s->dst);
             a64_neg(a, d, ra, s->width == 8);
+            if (s->width == 1 || s->width == 2) {
+                if (s->is_unsigned) a64_uxt(a, d, d, (unsigned)s->width, 0);
+                else                a64_sxt(a, d, d, (unsigned)s->width, 0);
+            }
             commit(c, s->dst, d);
             break;
         }
@@ -6803,6 +6850,10 @@ static void emit_function(C64 *c, int fi) {
             int ra = load_op(c, s->a, -1);
             int d = dst_reg(c, s->dst);
             a64_mvn(a, d, ra, s->width == 8);
+            if (s->width == 1 || s->width == 2) {
+                if (s->is_unsigned) a64_uxt(a, d, d, (unsigned)s->width, 0);
+                else                a64_sxt(a, d, d, (unsigned)s->width, 0);
+            }
             commit(c, s->dst, d);
             break;
         }
@@ -7582,6 +7633,8 @@ static void emit_function(C64 *c, int fi) {
                 }
             }
             add_sp_bytes(a, (unsigned)total_frame);
+            if (dbg_func_idx >= 0)
+                emit_module_dbg_func_add_cfa(c->out, dbg_func_idx, a->code.len, 0);
         }
         a64_ret(a, A64_LR);
     } else {
@@ -7905,7 +7958,7 @@ static void emit_function(C64 *c, int fi) {
                 /* Still in memory: an array, something address-taken, or any
                  * local at -O0.  One slot covers its whole lifetime. */
                 dv.loc_kind = DBG_LOC_FBREG;
-                dv.rbp_offset = c->alloca_off[idv->alloca_ssa];
+                dv.rbp_offset = (c->omit_fp ? c->frame_locals : 0) + c->alloca_off[idv->alloca_ssa];
             } else if (idv->const_len > 0 && idv->const_bytes) {
                 dv.loc_kind = DBG_LOC_IMPLICIT;
                 dv.implicit = idv->const_bytes;
@@ -7922,7 +7975,7 @@ static void emit_function(C64 *c, int fi) {
                     dv.dwarf_reg = arrive_reg[p];
                     dv.entry_dwarf_reg = arrive_reg[p];
                 } else {
-                    dv.rbp_offset = arrive_off[p];
+                    dv.rbp_offset = (c->omit_fp ? c->frame_locals : 0) + arrive_off[p];
                 }
             }
 
@@ -7960,7 +8013,7 @@ static void emit_function(C64 *c, int fi) {
                     /* DCE dropped the IR_ADDR and left the alloca id in
                      * the marker.  The pointer's value is that slot. */
                     lk = DBG_LOC_FBREG_VALUE;
-                    off = c->alloca_off[dbg_obs[k].addr_slot];
+                    off = (c->omit_fp ? c->frame_locals : 0) + c->alloca_off[dbg_obs[k].addr_slot];
                     dreg = -1;
                 } else {
                     value_home64(c, dbg_obs[k].value, &lk, &off, &dreg);
@@ -7999,6 +8052,82 @@ static void emit_function(C64 *c, int fi) {
  * runtime/int128.c __fakecc_udivmodti4: x0..x3 are the two 128-bit
  * values (lo, hi), x4..x7 are pointers to q_lo, q_hi, r_lo, r_hi.
  * A zero divisor yields quotient 0 and remainder = numerator. */
+/* Signed 128/128 division wrapper around emit_udivmodti4. */
+static void emit_divmodti4(A64Asm *a, int label, int udiv_label) {
+    a64_bind(a, label);
+    int La_pos = a64_new_label(a);
+    int Lb_pos = a64_new_label(a);
+    int Lq_done = a64_new_label(a);
+    int Lr_done = a64_new_label(a);
+
+    a64_stp64(a, A64_FP, A64_LR, A64_SP, -64, A64_PAIR_PRE);
+    a64_stp64(a, A64_X19, A64_X20, A64_SP, 16, A64_PAIR_OFFSET);
+    a64_stp64(a, A64_X21, A64_X22, A64_SP, 32, A64_PAIR_OFFSET);
+    a64_stp64(a, A64_X23, A64_X24, A64_SP, 48, A64_PAIR_OFFSET);
+
+    a64_mov_reg(a, A64_X19, A64_X4, 1); /* q_lo* */
+    a64_mov_reg(a, A64_X20, A64_X5, 1); /* q_hi* */
+    a64_mov_reg(a, A64_X21, A64_X6, 1); /* r_lo* */
+    a64_mov_reg(a, A64_X22, A64_X7, 1); /* r_hi* */
+
+    a64_lsr_imm(a, A64_X23, A64_X1, 63, 1);           /* sign_a */
+    a64_eor_reg(a, A64_X24, A64_X1, A64_X3, 1);
+    a64_lsr_imm(a, A64_X24, A64_X24, 63, 1);          /* sign_q */
+
+    /* If a < 0, negate (x0, x1): lo = -lo; hi = ~hi + (lo == 0 ? 1 : 0) */
+    a64_cbz(a, A64_X23, La_pos, 1);
+    a64_cmp_imm12(a, A64_X0, 0, 0, 1);
+    a64_cset(a, A64_X14, A64_EQ, 1);
+    a64_neg(a, A64_X0, A64_X0, 1);
+    a64_mvn(a, A64_X1, A64_X1, 1);
+    a64_add_reg(a, A64_X1, A64_X1, A64_X14, A64_LSL, 0, 1, 0);
+    a64_bind(a, La_pos);
+
+    /* If b < 0, negate (x2, x3) */
+    a64_lsr_imm(a, A64_X15, A64_X3, 63, 1);
+    a64_cbz(a, A64_X15, Lb_pos, 1);
+    a64_cmp_imm12(a, A64_X2, 0, 0, 1);
+    a64_cset(a, A64_X14, A64_EQ, 1);
+    a64_neg(a, A64_X2, A64_X2, 1);
+    a64_mvn(a, A64_X3, A64_X3, 1);
+    a64_add_reg(a, A64_X3, A64_X3, A64_X14, A64_LSL, 0, 1, 0);
+    a64_bind(a, Lb_pos);
+
+    a64_bl(a, udiv_label);
+
+    /* Negate quotient if sign_q */
+    a64_cbz(a, A64_X24, Lq_done, 1);
+    a64_ldr64(a, A64_X9, A64_X19, 0);
+    a64_ldr64(a, A64_X10, A64_X20, 0);
+    a64_cmp_imm12(a, A64_X9, 0, 0, 1);
+    a64_cset(a, A64_X14, A64_EQ, 1);
+    a64_neg(a, A64_X9, A64_X9, 1);
+    a64_mvn(a, A64_X10, A64_X10, 1);
+    a64_add_reg(a, A64_X10, A64_X10, A64_X14, A64_LSL, 0, 1, 0);
+    a64_str64(a, A64_X9, A64_X19, 0);
+    a64_str64(a, A64_X10, A64_X20, 0);
+    a64_bind(a, Lq_done);
+
+    /* Negate remainder if sign_a */
+    a64_cbz(a, A64_X23, Lr_done, 1);
+    a64_ldr64(a, A64_X9, A64_X21, 0);
+    a64_ldr64(a, A64_X10, A64_X22, 0);
+    a64_cmp_imm12(a, A64_X9, 0, 0, 1);
+    a64_cset(a, A64_X14, A64_EQ, 1);
+    a64_neg(a, A64_X9, A64_X9, 1);
+    a64_mvn(a, A64_X10, A64_X10, 1);
+    a64_add_reg(a, A64_X10, A64_X10, A64_X14, A64_LSL, 0, 1, 0);
+    a64_str64(a, A64_X9, A64_X21, 0);
+    a64_str64(a, A64_X10, A64_X22, 0);
+    a64_bind(a, Lr_done);
+
+    a64_ldp64(a, A64_X23, A64_X24, A64_SP, 48, A64_PAIR_OFFSET);
+    a64_ldp64(a, A64_X21, A64_X22, A64_SP, 32, A64_PAIR_OFFSET);
+    a64_ldp64(a, A64_X19, A64_X20, A64_SP, 16, A64_PAIR_OFFSET);
+    a64_ldp64(a, A64_FP, A64_LR, A64_SP, 64, A64_PAIR_POST);
+    a64_ret(a, A64_LR);
+}
+
 static void emit_udivmodti4(A64Asm *a, int label) {
     a64_bind(a, label);
     int Lzero = a64_new_label(a);
@@ -8150,6 +8279,7 @@ void codegen64(const IRModule *ir, EmitModule *out, int want_debug) {
     c.as = &a;
     c.ir = ir;
     c.udiv_label = -1;
+    c.sdiv_label = -1;
     c.environ_off = -1;
     c.want_debug = want_debug;
     c.out = out;
@@ -8459,6 +8589,8 @@ void codegen64(const IRModule *ir, EmitModule *out, int want_debug) {
     }
     if (c.udiv_label >= 0)
         emit_udivmodti4(&a, c.udiv_label);
+    if (c.sdiv_label >= 0)
+        emit_divmodti4(&a, c.sdiv_label, c.udiv_label);
     /* Two ways to reach a sibling TU's function, and they are not
      * interchangeable.  Under -c the module is a real object that dyld
      * relocates through the GOT, which is what an indirect branch

@@ -1549,6 +1549,8 @@ static void test_opt_o1_iv_to_pointer_hoisted_gaddr(void) {
 static void inspect_printf_fn(const char *src, int opt_level, int prv_mode,
                               int *out_calls, int *out_const_ret,
                               int64_t *out_ret_val) {
+    const TargetDesc *saved_tgt = target_current();
+    target_set_current(target_x86_64_linux());
     opt_set_printf_return_value(prv_mode);
     TokenArray tokens;
     token_array_init(&tokens);
@@ -1609,6 +1611,7 @@ static void inspect_printf_fn(const char *src, int opt_level, int prv_mode,
     tu_free(&tu);
     token_array_free(&tokens);
     opt_set_printf_return_value(-1);
+    target_set_current(saved_tgt);
 }
 
 static void test_opt_o1_printf_return_value_exact(void) {
@@ -1850,6 +1853,8 @@ static int text_has_xmm_va_save(const uint8_t *buf, size_t len) {
 static void inspect_stdarg_fn(const char *src, int opt_level, int stdarg_mode,
                               int *out_done, int *out_gpr, int *out_fpr,
                               int *out_need_area, int *out_has_xmm_save) {
+    const TargetDesc *saved_tgt = target_current();
+    target_set_current(target_x86_64_linux());
     opt_set_stdarg_opt(stdarg_mode);
     TokenArray tokens;
     token_array_init(&tokens);
@@ -1884,6 +1889,7 @@ static void inspect_stdarg_fn(const char *src, int opt_level, int stdarg_mode,
     tu_free(&tu);
     token_array_free(&tokens);
     opt_set_stdarg_opt(-1);
+    target_set_current(saved_tgt);
 }
 
 static void test_opt_o1_stdarg_no_va_start(void) {
@@ -2129,6 +2135,8 @@ static int text_has_x64_sub1_jne(const uint8_t *buf, size_t len) {
 static void inspect_bcr_fn(const char *src, int opt_level, int bcr_override,
                            int *out_has_countdown, int *out_sub_width,
                            int *out_has_x64_sub_jne) {
+    const TargetDesc *saved_tgt = target_current();
+    target_set_current(target_x86_64_linux());
     opt_set_branch_count_reg(bcr_override);
     TokenArray tokens;
     token_array_init(&tokens);
@@ -2196,6 +2204,7 @@ static void inspect_bcr_fn(const char *src, int opt_level, int bcr_override,
     tu_free(&tu);
     token_array_free(&tokens);
     opt_set_branch_count_reg(-1);
+    target_set_current(saved_tgt);
 }
 
 static void test_opt_o1_branch_count_reg_basic(void) {
@@ -2568,6 +2577,8 @@ static void test_opt_o1_bit_tests_multi_target_and_flags(void) {
 static int inspect_spill_slots_for_fn(const char *src, const char *fn_name,
                                       int opt_level, int share_mode,
                                       int *out_spilled_vals) {
+    const TargetDesc *saved_tgt = target_current();
+    target_set_current(target_x86_64_linux());
     TokenArray tokens;
     token_array_init(&tokens);
     T_ASSERT_EQ_INT(lex(src, "<spill>", &tokens), FAKECC_OK);
@@ -2608,6 +2619,7 @@ static int inspect_spill_slots_for_fn(const char *src, const char *fn_name,
     tu_free(&tu);
     token_array_free(&tokens);
     if (out_spilled_vals) *out_spilled_vals = nsp_vals;
+    target_set_current(saved_tgt);
     return slots;
 }
 
@@ -3617,6 +3629,8 @@ static void sw_inspect_x64_fn(const char *src, const char *fn_name,
                               int opt_level, int sw_mode,
                               int *starts_with_push, int *bare_rets_before_push,
                               int *found_push) {
+    const TargetDesc *saved_tgt = target_current();
+    target_set_current(target_x86_64_linux());
     *starts_with_push = 0;
     *bare_rets_before_push = 0;
     *found_push = 0;
@@ -3670,6 +3684,7 @@ static void sw_inspect_x64_fn(const char *src, const char *fn_name,
     token_array_free(&tokens);
     opt_set_shrink_wrap(-1);
     codegen_set_o1_mode(0);
+    target_set_current(saved_tgt);
 }
 
 #if defined(__x86_64__) && defined(__linux__)
@@ -4877,6 +4892,8 @@ static void test_opt_o1_ira_share_save_slots(void) {
 /* ------------------------------------------------------------------ */
 static int x64_count_entry_cs_pushes(const char *src, const char *fn_name,
                                      int sw_mode, int sep_mode) {
+    const TargetDesc *saved_tgt = target_current();
+    target_set_current(target_x86_64_linux());
     emit_set_object_mode(1);
     opt_set_shrink_wrap(sw_mode);
     opt_set_shrink_wrap_separate(sep_mode);
@@ -4934,6 +4951,7 @@ static int x64_count_entry_cs_pushes(const char *src, const char *fn_name,
     codegen_set_o1_mode(0);
     ra_set_o1_mode(0);
     emit_set_object_mode(0);
+    target_set_current(saved_tgt);
     return pushes;
 }
 

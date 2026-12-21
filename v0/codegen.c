@@ -13401,7 +13401,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             && !fn->needs_apply && !fn->needs_apply_args
             && ld_area == 0 && !has_align16_alloca
             && bottom_extra == 0 && !stack_params && !needs_frame_addr
-            && target_current()->arch == TARGET_ARCH_X86_64) {
+            && target_current()->arch == TARGET_ARCH_X86_64
+            && target_current()->os != TOS_WINDOWS) {
             omit_fp = 1;
         }
         if (omit_fp) {
@@ -13626,8 +13627,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 for (int uk = 0; uk < u->call_nargs; uk++)
                     if (u->call_args[uk] >= 0) raw_uses[u->call_args[uk]]++;
             }
-            if (u->op == IR_CALL) {
-                if (u->call_callee >= 0) raw_uses[u->call_callee]++;
+            if (u->op == IR_CALL || u->op == IR_ASM) {
+                if (u->op == IR_CALL && u->call_callee >= 0) raw_uses[u->call_callee]++;
                 for (int uk = 0; uk < u->call_nargs; uk++)
                     if (u->call_args[uk] >= 0) raw_uses[u->call_args[uk]]++;
             }
@@ -19888,15 +19889,14 @@ int add_r;
                     size_t jb_at = out->text.len;
                     emit_byte(&out->text, 0);
                     emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x89);
-                    emit_byte(&out->text, 0xE1);
+                    emit_byte(&out->text, 0xE0);
                     size_t probe = out->text.len;
-                    emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x81);
-                    emit_byte(&out->text, 0xE9);
+                    emit_byte(&out->text, 0x48); emit_byte(&out->text, 0x2D);
                     emit_int32(&out->text, 0x1000);
-                    emit_byte(&out->text, 0x80); emit_byte(&out->text, 0x39);
+                    emit_byte(&out->text, 0x80); emit_byte(&out->text, 0x38);
                     emit_byte(&out->text, 0x00);
                     emit_byte(&out->text, 0x4C); emit_byte(&out->text, 0x39);
-                    emit_byte(&out->text, 0xD9);
+                    emit_byte(&out->text, 0xD8);
                     emit_byte(&out->text, 0x77);
                     {
                         int rel = (int)probe - (int)(out->text.len + 1);
@@ -19904,10 +19904,13 @@ int add_r;
                     }
                     int skip = (int)out->text.len - (int)jb_at - 1;
                     out->text.data[jb_at] = (uint8_t)skip;
+                    emit_byte(&out->text, 0x4C); emit_byte(&out->text, 0x89);
+                    emit_byte(&out->text, 0xDC);
+                } else {
+                    emit_byte(&out->text, 0x48);
+                    emit_byte(&out->text, 0x29);
+                    emit_byte(&out->text, 0xC4);
                 }
-                emit_byte(&out->text, 0x48);
-                emit_byte(&out->text, 0x29);
-                emit_byte(&out->text, 0xC4);
                 int target = dr >= 0 ? dr : REG_RAX;
                 emit_mov_rr(&out->text, target, REG_RSP);
                 if (dr < 0)
