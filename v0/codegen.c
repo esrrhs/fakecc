@@ -3578,7 +3578,7 @@ static int x87_inst_uses_v(const IRInst *n, int v) {
 static int x87_is_barrier(const IRInst *n) {
     switch (n->op) {
     case IR_LABEL: case IR_BR: case IR_CBR: case IR_CALL:
-    case IR_RETURN: case IR_JMP_PTR: case IR_BR_TABLE:
+    case IR_ASM: case IR_RETURN: case IR_JMP_PTR: case IR_BR_TABLE:
         return 1;
     default:
         return 0;
@@ -4099,7 +4099,7 @@ static void emit_sse_psrlw8(Buffer *b, int xmm) {
     emit_byte(b, 8);
 }
 static void emit_store_via_ptr(Buffer *b, int ptr, int src, int width) {
-    src = peep_narrow_store_src(b, src, width);
+    if (src != ptr) src = peep_narrow_store_src(b, src, width);
     ptr = rcp_oldest_gp(b, ptr, 8, 1, 0);
     src = rcp_oldest_gp(b, src, width, 0, 0);
     int sfk = spill_fwd_begin_keep();
@@ -4189,7 +4189,7 @@ static void emit_load_disp(Buffer *b, int dst, int base, int off, int width, int
         rcp_mark_zext32(b, dst);
 }
 static void emit_store_disp(Buffer *b, int base, int src, int off, int width) {
-    src = peep_narrow_store_src(b, src, width);
+    if (src != base) src = peep_narrow_store_src(b, src, width);
     int orig_base = base, orig_off = off;
     int eff_w = (width == 1 || width == 2 || width == 4) ? width : 8;
     if (base != REG_RBP && base != REG_RSP)
@@ -4906,7 +4906,7 @@ static void emit_load_sib(Buffer *b, int dst, int base, int index, int scale2,
 }
 static void emit_store_sib(Buffer *b, int base, int index, int scale2,
                            int off, int src, int width) {
-    src = peep_narrow_store_src(b, src, width);
+    if (src != base && src != index) src = peep_narrow_store_src(b, src, width);
     if (base != REG_RBP && base != REG_RSP)
         base = rcp_oldest_gp(b, base, 8, 1, 0);
     index = rcp_oldest_gp(b, index, 8, 0, 1);
@@ -5101,7 +5101,7 @@ static size_t emit_store_imm_abs32(Buffer *b, int32_t imm, int index,
 }
 static size_t emit_store_abs32(Buffer *b, int src, int index, int scale2,
                                int width) {
-    src = peep_narrow_store_src(b, src, width);
+    if (src != index) src = peep_narrow_store_src(b, src, width);
     if (index >= 0 && scale2 == 0 && (index & 7) != 4) {
         switch (width) {
         case 1: {
@@ -8400,7 +8400,9 @@ static void x64_post_fold_mem_offsets(
         uint16_t live_out_gp = ended_with_ret
             ? (uint16_t)((1u << REG_RAX) | (1u << REG_RDX) | (1u << REG_RBX) |
                          (1u << REG_RBP) | (1u << REG_RSP) | (1u << REG_R12) |
-                         (1u << REG_R13) | (1u << REG_R14) | (1u << REG_R15))
+                         (1u << REG_R13) | (1u << REG_R14) | (1u << REG_R15) |
+                         (target_current()->os == TOS_WINDOWS
+                              ? ((1u << REG_RSI) | (1u << REG_RDI)) : 0u))
             : 0xFFFFu;
         int live_out_flags = ended_with_ret ? 0 : 1;
         uint8_t valid[16];
@@ -12807,6 +12809,72 @@ static int asm_constr_is_mem(const char *c) {
 static int asm_constr_is_rw(const char *c) {
     return c && runtime.strchr(c, '+') != ((void*)0);
 }
+static int asm_constr_x87(const char *c) {
+    if (!c) return -1;
+    while (*c == '=' || *c == '+' || *c == '&' || *c == '%' || *c == '*') c++;
+    while (*c) {
+        if (*c == 't') return 0;
+        if (*c == 'u') return 1;
+        if (*c == 'f') return 2;
+        if (*c == 'r' || *c == 'm' || *c == 'o' || *c == 'a' || *c == 'b' ||
+            *c == 'c' || *c == 'd' || *c == 'S' || *c == 'D' || *c == 'i' ||
+            *c == 'n' || *c == 'N' || *c == 'q' || *c == 'Q' || *c == 'g' ||
+            *c == 'x' || *c == 'v') return -1;
+        if (*c == ',') { c++; continue; }
+        break;
+    }
+    return -1;
+}
+static int asm_clobber_x87_mask(const char *cl) {
+    int mask = 0;
+    if (!cl) return 0;
+    const char *p = cl;
+    while (*p) {
+        while (*p == ' ' || *p == ',') p++;
+        if (!*p) break;
+        const char *q = p;
+        if (*q == '%') q++;
+        if (q[0] == 's' && q[1] == 't') {
+            if (q[2] == 0 || q[2] == ',' || q[2] == ' ')
+                mask |= 1 << 0;
+            else if (q[2] == '(' && q[3] >= '0' && q[3] <= '7' && q[4] == ')')
+                mask |= 1 << (q[3] - '0');
+        }
+        while (*p && *p != ',') p++;
+    }
+    return mask;
+}
+static void emit_x87_mem_reg(Buffer *b, uint8_t opcode, int reg_ext, int addr_reg) {
+    if (addr_reg >= 8) emit_byte(b, 0x41);
+    emit_byte(b, opcode);
+    if ((addr_reg & 7) == 4) {
+        emit_modrm(b, 0, reg_ext, 4);
+        emit_byte(b, 0x24);
+    } else if ((addr_reg & 7) == 5) {
+        emit_modrm(b, 1, reg_ext, 5);
+        emit_byte(b, 0);
+    } else {
+        emit_modrm(b, 0, reg_ext, addr_reg & 7);
+    }
+}
+static void emit_x87_fld_mem(Buffer *b, int addr_reg, int width) {
+    if (width == 4) emit_x87_mem_reg(b, 0xD9, 0, addr_reg);
+    else if (width == 16) emit_x87_mem_reg(b, 0xDB, 5, addr_reg);
+    else emit_x87_mem_reg(b, 0xDD, 0, addr_reg);
+}
+static void emit_x87_fstp_mem(Buffer *b, int addr_reg, int width) {
+    if (width == 4) emit_x87_mem_reg(b, 0xD9, 3, addr_reg);
+    else if (width == 16) emit_x87_mem_reg(b, 0xDB, 7, addr_reg);
+    else emit_x87_mem_reg(b, 0xDD, 3, addr_reg);
+}
+static void emit_sse_store_rsp0(Buffer *b, int xmm, int width) {
+    emit_byte(b, width == 4 ? 0xF3 : 0xF2);
+    if (xmm >= 8) emit_byte(b, 0x44);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0x11);
+    emit_modrm(b, 0, xmm & 7, 4);
+    emit_byte(b, 0x24);
+}
 static int asm_clobber_reg(const char *name) {
     if (!name || !*name) return -1;
     while (*name == ' ' || *name == '%') name++;
@@ -12873,7 +12941,9 @@ static int asm_try_const(const IRFunction *fn, IRValue v, int64_t *out) {
 }
 static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
                         const IRInst *inst, const RAResult *ra,
-                        const int *ssa_def, const int *alloca_off) {
+                        const RAResult *ra_xmm, int gp_spill_area,
+                        const int *ssa_def, const int *alloca_off,
+                        const int *ld_off) {
     int n_out = (int)inst->imm;
     int n_in = inst->call_nargs - n_out;
     if (n_out < 0) n_out = 0;
@@ -12884,6 +12954,18 @@ static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
     int used = 0;
     int i;
     int clobber_m = asm_clobber_mask(inst->asm_clobbers);
+    int x87_clobber_m = asm_clobber_x87_mask(inst->asm_clobbers);
+    int x87_out_slot[8];
+    int x87_in_val[8];
+    int x87_in_w[8];
+    int x87_in_rw_out[8];
+    int x87_max_slot = -1;
+    for (i = 0; i < 8; i++) {
+        x87_out_slot[i] = -1;
+        x87_in_val[i] = -1;
+        x87_in_w[i] = 8;
+        x87_in_rw_out[i] = -1;
+    }
     for (i = 0; i < n_out; i++) out_addr[i] = -1;
     int hard_demand = clobber_m;
     for (i = 0; i < nops; i++) {
@@ -12921,6 +13003,24 @@ static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
             ops[i].reg = addr_r;
             continue;
         }
+        int x87_c = asm_constr_x87(c);
+        if (x87_c >= 0) {
+            int slot = x87_c;
+            if (slot > 1) {
+                slot = 0;
+                while (slot < 8 && x87_out_slot[slot] >= 0) slot++;
+                if (slot >= 8) slot = 0;
+            }
+            ops[i].kind = 4;
+            ops[i].reg = slot;
+            if (slot >= 0 && slot < 8) {
+                x87_out_slot[slot] = i;
+                if (asm_constr_is_rw(c))
+                    x87_in_rw_out[slot] = i;
+                if (slot > x87_max_slot) x87_max_slot = slot;
+            }
+            continue;
+        }
         int hard = asm_constr_hardreg(c);
         if (hard < 0) {
             hard = asm_pick_scratch(used | hard_demand);
@@ -12938,7 +13038,7 @@ static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
                 else emit_modrm(text, 0, hard & 7, addr_r & 7);
             } else {
                 if (ww == 2) emit_byte(text, 0x66);
-                emit_rex_wrb(text, ww == 8 ? 1 : 0, hard, addr_r);
+                emit_rex_wrb(text, ww >= 8 ? 1 : 0, hard, addr_r);
                 emit_byte(text, 0x8B);
                 if ((addr_r & 7) == 4) { emit_modrm(text, 0, hard & 7, 4); emit_byte(text, 0x24); }
                 else if ((addr_r & 7) == 5) { emit_modrm(text, 1, hard & 7, 5); emit_byte(text, 0); }
@@ -12978,9 +13078,40 @@ static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
             } else if (asm_constr_is_mem(c)) {
                 kind_of[i] = 2;
             } else {
-                int hard = asm_constr_hardreg(c);
                 const char *q = c;
                 while (*q == '=' || *q == '+' || *q == '&' || *q == '%') q++;
+                if (*q >= '0' && *q <= '9') {
+                    int m = *q - '0';
+                    if (m >= 0 && m < n_out && ops[m].kind == 4) {
+                        int slot = ops[m].reg;
+                        kind_of[i] = 4;
+                        hard_of[i] = slot;
+                        if (slot >= 0 && slot < 8) {
+                            x87_in_val[slot] = v;
+                            x87_in_w[slot] = w;
+                            if (slot > x87_max_slot) x87_max_slot = slot;
+                        }
+                        continue;
+                    }
+                }
+                int x87_c = asm_constr_x87(c);
+                if (x87_c >= 0) {
+                    int slot = x87_c;
+                    if (slot > 1) {
+                        slot = 0;
+                        while (slot < 8 && x87_in_val[slot] >= 0) slot++;
+                        if (slot >= 8) slot = 0;
+                    }
+                    kind_of[i] = 4;
+                    hard_of[i] = slot;
+                    if (slot >= 0 && slot < 8) {
+                        x87_in_val[slot] = v;
+                        x87_in_w[slot] = w;
+                        if (slot > x87_max_slot) x87_max_slot = slot;
+                    }
+                    continue;
+                }
+                int hard = asm_constr_hardreg(c);
                 if (*q >= '0' && *q <= '9') {
                     int m = *q - '0';
                     if (m >= 0 && m < n_out && ops[m].kind == 0)
@@ -12998,7 +13129,7 @@ static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
             }
         }
         for (i = n_in - 1; i >= 0; i--) {
-            if (kind_of[i] == 1) continue;
+            if (kind_of[i] == 1 || kind_of[i] == 4) continue;
             int oi = n_out + i;
             IRValue v = inst->call_args[oi];
             int64_t cimm = 0;
@@ -13033,6 +13164,11 @@ static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
                 ops[oi].imm = imm_of[i];
                 continue;
             }
+            if (kind_of[i] == 4) {
+                ops[oi].kind = 4;
+                ops[oi].reg = hard_of[i];
+                continue;
+            }
             int dest;
             if (hard_of[i] >= 0) {
                 dest = hard_of[i];
@@ -13059,6 +13195,31 @@ static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
             }
         }
     }
+    for (int s = x87_max_slot; s >= 0; s--) {
+        if (x87_in_val[s] >= 0) {
+            IRValue v = x87_in_val[s];
+            int w = x87_in_w[s];
+            if (value_is_ld(fn, v)) {
+                emit_ld_load_op(text, out, fn, ssa_def, v, ld_off);
+            } else if (value_is_float_class(fn, v)) {
+                ensure_reg_xmm(text, v, 14, ra_xmm, gp_spill_area);
+                emit_sub_rsp_imm32(text, 8);
+                emit_sse_store_rsp0(text, 14, w);
+                emit_x87_fld_mem(text, REG_RSP, w);
+                emit_add_rsp_imm32(text, 8);
+            } else {
+                int tmp = asm_pick_scratch(used | hard_demand);
+                ensure_reg(text, v, tmp, ra);
+                emit_push_r(text, tmp);
+                emit_x87_fld_mem(text, REG_RSP, w);
+                emit_add_rsp_imm32(text, 8);
+            }
+        } else if (x87_in_rw_out[s] >= 0) {
+            int oi = x87_in_rw_out[s];
+            if (out_addr[oi] >= 0)
+                emit_x87_fld_mem(text, out_addr[oi], ops[oi].width);
+        }
+    }
     for (i = 0; i < n_out; i++) {
         if (out_addr[i] >= 0)
             emit_push_r(text, out_addr[i]);
@@ -13072,6 +13233,16 @@ static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
     for (i = n_out - 1; i >= 0; i--) {
         if (out_addr[i] >= 0)
             emit_pop_r(text, out_addr[i]);
+    }
+    for (int s = 0; s <= x87_max_slot; s++) {
+        if (x87_out_slot[s] >= 0) {
+            int oi = x87_out_slot[s];
+            if (out_addr[oi] >= 0)
+                emit_x87_fstp_mem(text, out_addr[oi], ops[oi].width);
+        } else if ((x87_in_val[s] >= 0 || x87_in_rw_out[s] >= 0)
+                   && !(x87_clobber_m & (1 << s))) {
+            emit_x87_fstp_st0(text);
+        }
     }
     for (i = 0; i < n_out; i++) {
         if (ops[i].kind != 0) continue;
@@ -13087,7 +13258,7 @@ static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
             else emit_modrm(text, 0, hard & 7, addr & 7);
         } else {
             if (w == 2) emit_byte(text, 0x66);
-            emit_rex_wrb(text, w == 8 ? 1 : 0, hard, addr);
+            emit_rex_wrb(text, w >= 8 ? 1 : 0, hard, addr);
             emit_byte(text, 0x89);
             if ((addr & 7) == 4) { emit_modrm(text, 0, hard & 7, 4); emit_byte(text, 0x24); }
             else if ((addr & 7) == 5) { emit_modrm(text, 1, hard & 7, 5); emit_byte(text, 0); }
@@ -13791,12 +13962,23 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         cmp_gap_ok = 0;
                         break;
                     }
-                    if (gi->op == IR_COPY && gi->dst >= 0) {
+                    if ((gi->op == IR_COPY || gi->op == IR_CONST) && gi->dst >= 0) {
                         int dh = gp_home(ra, gi->dst);
                         if (dh >= 0 && (dh == gp_home(ra, w->a)
                                         || dh == gp_home(ra, w->b))) {
                             cmp_gap_ok = 0;
                             break;
+                        }
+                        if (ra && ra->spill_slot && gi->dst < ra->num_values
+                            && ra->spill_slot[gi->dst] >= 0) {
+                            int ds = ra->spill_slot[gi->dst];
+                            if ((w->a >= 0 && w->a < ra->num_values
+                                 && ra->spill_slot[w->a] == ds)
+                                || (w->b >= 0 && w->b < ra->num_values
+                                    && ra->spill_slot[w->b] == ds)) {
+                                cmp_gap_ok = 0;
+                                break;
+                            }
                         }
                     }
                 }
@@ -14197,6 +14379,26 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                     if (gi->op != IR_COPY && gi->op != IR_CONST
                                         && gi->op != IR_DBG_VALUE) {
                                         gap_ok = 0; break;
+                                    }
+                                    if ((gi->op == IR_COPY || gi->op == IR_CONST) && gi->dst >= 0) {
+                                        if (gi->dst == b0->a || gi->dst == b0->b) {
+                                            gap_ok = 0; break;
+                                        }
+                                        int dh = gp_home(ra, gi->dst);
+                                        if (dh >= 0 && (dh == gp_home(ra, b0->a)
+                                                        || dh == gp_home(ra, b0->b))) {
+                                            gap_ok = 0; break;
+                                        }
+                                        if (ra && ra->spill_slot && gi->dst < ra->num_values
+                                            && ra->spill_slot[gi->dst] >= 0) {
+                                            int ds = ra->spill_slot[gi->dst];
+                                            if ((b0->a >= 0 && b0->a < ra->num_values
+                                                 && ra->spill_slot[b0->a] == ds)
+                                                || (b0->b >= 0 && b0->b < ra->num_values
+                                                    && ra->spill_slot[b0->b] == ds)) {
+                                                gap_ok = 0; break;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -19453,10 +19655,11 @@ int add_r;
                     break;
                 }
                 if (dr >= 0) {
-                    if (trunc_nop) {
+                    if (trunc_nop && inst->dst >= 0 && inst->dst < nvals_f
+                        && raw_uses[inst->dst] == 1) {
                         int sh = gp_home(ra, inst->a);
                         int store_at = -1;
-                        if (sh >= 0 && sh != REG_RSP && inst->dst >= 0) {
+                        if (sh >= 0 && sh != REG_RSP) {
                             for (size_t uj = (size_t)j + 1; uj < fn->insts.len;
                                  uj++) {
                                 if (skip_body[uj] || fused_skip[uj]) continue;
@@ -19479,10 +19682,11 @@ int add_r;
                     if (!trunc_nop)
                         mask_to_width(&out->text, dr, inst->width, trunc_u);
                 } else {
-                    if (trunc_nop) {
+                    if (trunc_nop && inst->dst >= 0 && inst->dst < nvals_f
+                        && raw_uses[inst->dst] == 1) {
                         int sh = gp_home(ra, inst->a);
                         int store_at = -1;
-                        if (sh >= 0 && sh != REG_RSP && inst->dst >= 0) {
+                        if (sh >= 0 && sh != REG_RSP) {
                             for (size_t uj = (size_t)j + 1; uj < fn->insts.len;
                                  uj++) {
                                 if (skip_body[uj] || fused_skip[uj]) continue;
@@ -19576,6 +19780,9 @@ int add_r;
                 break;
             }
             case IR_STORE: {
+                if (!(inst->a >= 0 && inst->a < nvals_f && raw_uses[inst->a] == 1
+                      && value_unique_def(fn, inst->a)))
+                    last_mov_dst = -1;
                 if ((inst->a >= 0 && value_is_ld(fn, inst->a)) || (inst->b >= 0 && value_is_ld(fn, inst->b))) {
                     {
     int __ix = x87_find(&x87, inst->b);
@@ -20198,6 +20405,9 @@ int add_r;
                 break;
             }
             case IR_STORE_PTR: {
+                if (!(inst->b >= 0 && inst->b < nvals_f && raw_uses[inst->b] == 1
+                      && value_unique_def(fn, inst->b)))
+                    last_mov_dst = -1;
                 int ptr_off = 0;
                 int folded = fold_ptr_off(fn, ssa_def, alloca_off, inst->a, &ptr_off, 0);
                 IRValue af_base = -1, af_idx = -1;
@@ -23330,7 +23540,10 @@ int add_r;
             }
             case IR_ASM: {
                 fn_has_asm = 1;
-                emit_ir_asm(&out->text, out, fn, inst, ra, ssa_def, alloca_off);
+                if (x87.depth > 0)
+                    x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
+                emit_ir_asm(&out->text, out, fn, inst, ra, ra_xmm, gp_spill_area,
+                            ssa_def, alloca_off, ld_off);
                 break;
             }
             case IR_RETURN: {

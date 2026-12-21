@@ -221,6 +221,9 @@ static char *expand_template(const char *tmpl, const IAsmOperand *ops, int nops)
                 snprintf(buf, sizeof buf, "(%s)", rn64[op->reg & 15]);
             } else if (op->kind == 3 && op->sym) {
                 snprintf(buf, sizeof buf, "%s", op->sym);
+            } else if (op->kind == 4) {
+                if (op->reg == 0) snprintf(buf, sizeof buf, "%%st");
+                else snprintf(buf, sizeof buf, "%%st(%d)", op->reg & 7);
             } else {
                 /* register */
                 static const char *r8[] = {

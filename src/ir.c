@@ -12106,7 +12106,7 @@ static void lower_stmt(IRFunction *fn, IRSymTable *st, const Stmt *s,
                 Type ty = op->expr->type;
                 int sz = type_size(ty);
                 if (sz <= 0) sz = 8;
-                if (sz > 8) sz = 8;
+                if (sz > 8 && !(ty.kind == TY_FLOAT && sz == 16)) sz = 8;
                 inst.call_arg_nbytes[i] = sz;
             }
             if (inst.asm_constraints)
@@ -12131,7 +12131,7 @@ static void lower_stmt(IRFunction *fn, IRSymTable *st, const Stmt *s,
                 Type ty = op->expr->type;
                 int sz = type_size(ty);
                 if (sz <= 0) sz = 8;
-                if (sz > 8) sz = 8;
+                if (sz > 8 && !(ty.kind == TY_FLOAT && sz == 16)) sz = 8;
                 inst.call_arg_nbytes[n_out + i] = sz;
             }
             if (inst.asm_constraints)

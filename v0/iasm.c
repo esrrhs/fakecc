@@ -538,6 +538,9 @@ static char *expand_template(const char *tmpl, const IAsmOperand *ops, int nops)
                 runtime.snprintf(buf, sizeof buf, "(%s)", rn64[op->reg & 15]);
             } else if (op->kind == 3 && op->sym) {
                 runtime.snprintf(buf, sizeof buf, "%s", op->sym);
+            } else if (op->kind == 4) {
+                if (op->reg == 0) runtime.snprintf(buf, sizeof buf, "%%st");
+                else runtime.snprintf(buf, sizeof buf, "%%st(%d)", op->reg & 7);
             } else {
                 static const char *r8[] = {
                     "al","cl","dl","bl","spl","bpl","sil","dil",
