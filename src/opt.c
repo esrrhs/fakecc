@@ -36289,13 +36289,14 @@ static int opt_dup_latch_br(IRFunction *fn) {
             /* CONST/LABEL are free to clone; budget real ALU / CF only. */
             if (in->op != IR_CONST && in->op != IR_LABEL)
                 nreal++;
-            if (in->dst >= 0 && in->dst < nv && in->op != IR_COPY
-                && in->op != IR_CONST)
+            if (in->dst >= 0 && in->dst < nv && in->op != IR_COPY)
                 join_def[in->dst] = 1;
         }
         if (!ok || nreal < 3 || nreal > 24) { free(join_def); continue; }
 
-        /* Temps defined in join (non-COPY) must not be used outside join. */
+        /* Temps defined in join (non-COPY, including IR_CONST) must not be
+         * used outside join, since duplicating join into br_pred leaves the
+         * original join no longer dominating blocks reached from br_pred. */
         for (size_t i = 0; i < fn->insts.len && ok; i++) {
             if (i >= jb->start && i < jb->end) continue;
             const IRInst *in = &fn->insts.data[i];
@@ -36307,6 +36308,14 @@ static int opt_dup_latch_br(IRFunction *fn) {
             }
             if (in->a >= 0 && in->a < nv && join_def[in->a]) ok = 0;
             if (in->b >= 0 && in->b < nv && join_def[in->b]) ok = 0;
+            if (in->c >= 0 && in->c < nv && join_def[in->c]) ok = 0;
+            if (in->d >= 0 && in->d < nv && join_def[in->d]) ok = 0;
+            if (in->call_callee >= 0 && in->call_callee < nv
+                && join_def[in->call_callee]) ok = 0;
+            for (int ak = 0; ak < in->call_nargs && ok; ak++) {
+                IRValue av = in->call_args[ak];
+                if (av >= 0 && av < nv && join_def[av]) ok = 0;
+            }
         }
         free(join_def);
         if (!ok) continue;

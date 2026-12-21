@@ -341,6 +341,12 @@ static int scalar_fp_val(const C64 *c, IRValue v) {
     return w == 4 || w == 8;
 }
 
+static int is_decimal_val(const C64 *c, IRValue v) {
+    const IRFunction *fn = c->fn;
+    return fn && v >= 0 && fn->value_is_float && v < fn->value_meta_cap &&
+           fn->value_is_float[v] == 2;
+}
+
 /* Darwin vector_size(16): one Q register (value_is_float == 4, width 16). */
 static int vec16_val(const C64 *c, IRValue v) {
     const IRFunction *fn = c->fn;
@@ -6190,7 +6196,7 @@ static void emit_function(C64 *c, int fi) {
             }
             continue;
         }
-        if (s2->is_float == 1 && !s2->force_stack) {
+        if (s2->is_float == 1 && !is_decimal_val(c, s2->dst) && !s2->force_stack) {
             mv[p].src_vec = fp_idx++;
         } else if (is_sret) {
             mv[p].src_reg = A64_X8;
@@ -6629,14 +6635,105 @@ static void emit_function(C64 *c, int fi) {
             }
         }
     }
+    /* For -g: compute per-BB reachability from any IR_CALL so caller-saved
+     * parameter homes in pre-call blocks laid out after a call (e.g. an
+     * unwrapped early-return block) are not wrongly clipped by debug.c's
+     * linear call_pc scan. */
+    CFG dbg_cfg;
+    int dbg_cfg_ok = 0;
+    uint8_t *dbg_bb_after_call = NULL;
+    int *dbg_inst_blk = NULL;
+    int *dbg_param_obs_val = NULL;
+    uint8_t *dbg_param_reassigned = NULL;
+    if (c->want_debug && fn->num_dbg_vars > 0 && fn->insts.len > 0) {
+        cfg_build(&dbg_cfg, &fn->insts);
+        dbg_cfg_ok = 1;
+        size_t nb = dbg_cfg.num;
+        dbg_inst_blk = xmalloc(fn->insts.len * sizeof(int));
+        for (size_t bi = 0; bi < fn->insts.len; bi++) dbg_inst_blk[bi] = -1;
+        uint8_t *bb_has_call = xmalloc(nb ? nb : 1);
+        dbg_bb_after_call = xmalloc(nb ? nb : 1);
+        memset(bb_has_call, 0, nb ? nb : 1);
+        memset(dbg_bb_after_call, 0, nb ? nb : 1);
+        for (size_t b = 0; b < nb; b++) {
+            for (size_t k = dbg_cfg.blocks[b].start; k < dbg_cfg.blocks[b].end; k++) {
+                dbg_inst_blk[k] = (int)b;
+                if (fn->insts.data[k].op == IR_CALL) bb_has_call[b] = 1;
+            }
+        }
+        int changed_ac = 1;
+        while (changed_ac) {
+            changed_ac = 0;
+            for (size_t b = 0; b < nb; b++) {
+                if (!dbg_bb_after_call[b] && !bb_has_call[b]) continue;
+                for (size_t si = 0; si < dbg_cfg.blocks[b].num_succs; si++) {
+                    int succ = dbg_cfg.blocks[b].succs[si];
+                    if (succ >= 0 && (size_t)succ < nb && !dbg_bb_after_call[succ]) {
+                        dbg_bb_after_call[succ] = 1;
+                        changed_ac = 1;
+                    }
+                }
+            }
+        }
+        free(bb_has_call);
+        dbg_param_obs_val = xmalloc(fn->num_dbg_vars * sizeof(int));
+        dbg_param_reassigned = xmalloc(fn->num_dbg_vars);
+        for (size_t vi = 0; vi < fn->num_dbg_vars; vi++) {
+            dbg_param_obs_val[vi] = -1;
+            dbg_param_reassigned[vi] = 0;
+        }
+        for (size_t k = 0; k < fn->insts.len; k++) {
+            const IRInst *in2 = &fn->insts.data[k];
+            if (in2->op == IR_DBG_VALUE && in2->imm >= 0
+                && (size_t)in2->imm < fn->num_dbg_vars
+                && fn->dbg_vars[in2->imm].kind == IR_DBG_PARAM) {
+                if (in2->d != 1 && in2->d != 2 && in2->d != 3 && in2->a >= 0) {
+                    if (dbg_param_obs_val[in2->imm] < 0)
+                        dbg_param_obs_val[in2->imm] = in2->a;
+                    else if (dbg_param_obs_val[in2->imm] != in2->a)
+                        dbg_param_reassigned[in2->imm] = 1;
+                } else {
+                    dbg_param_reassigned[in2->imm] = 1;
+                }
+            }
+        }
+    }
+    int dbg_seen_call_linear = 0;
+
     int sw_cur_wrap = 1;
     int sw_prolog_emitted = 0;
     for (size_t j = nparams; j < fn->insts.len; j++) {
         const IRInst *s = &fn->insts.data[j];
+        if (s->op == IR_CALL) dbg_seen_call_linear = 1;
+        if (s->op == IR_LABEL && dbg_cfg_ok && dbg_seen_call_linear) {
+            int cb = dbg_inst_blk[j];
+            if (cb >= 0 && !dbg_bb_after_call[cb]) {
+                for (size_t vi = 0; vi < fn->num_dbg_vars; vi++) {
+                    if (fn->dbg_vars[vi].kind != IR_DBG_PARAM) continue;
+                    if (dbg_param_reassigned[vi] || dbg_param_obs_val[vi] < 0) continue;
+                    if (num_dbg_obs >= cap_dbg_obs) {
+                        cap_dbg_obs = cap_dbg_obs ? cap_dbg_obs * 2 : 8;
+                        dbg_obs = xrealloc(dbg_obs, cap_dbg_obs * sizeof(C64DbgObs));
+                    }
+                    dbg_obs[num_dbg_obs].var = (int)vi;
+                    dbg_obs[num_dbg_obs].value = dbg_param_obs_val[vi];
+                    dbg_obs[num_dbg_obs].addr_slot = -1;
+                    dbg_obs[num_dbg_obs].pc = a->code.len;
+                    dbg_obs[num_dbg_obs].is_const = 0;
+                    dbg_obs[num_dbg_obs].const_imm = 0;
+                    num_dbg_obs++;
+                }
+            }
+        }
         if (sw_plan.active) {
             int cur_b = sw_plan.inst_block[j];
             int want_wrap = (cur_b >= 0) ? (int)sw_plan.in_wrap[cur_b] : 1;
             if (want_wrap != sw_cur_wrap) {
+                if (sw_prolog_emitted && dbg_func_idx >= 0) {
+                    emit_module_dbg_func_add_cfa(c->out, dbg_func_idx,
+                                                 a->code.len,
+                                                 want_wrap ? (uint32_t)save_total : 0u);
+                }
                 a64_sw_set_wrap(&sw_plan, (RAResult *)c->ra, (RAResult *)c->ra_fp, want_wrap);
                 sw_cur_wrap = want_wrap;
             }
@@ -6697,7 +6794,7 @@ static void emit_function(C64 *c, int fi) {
                 a64_word(a, 0xD503201Fu);
                 break;
             }
-            if (scalar_fp_val(c, s->dst) || s->is_float == 1) {
+            if (scalar_fp_val(c, s->dst) || (s->is_float == 1 && !is_decimal_val(c, s->dst))) {
                 if (s->width != 4 && s->width != 8)
                     c64_die(c, s, "long double");
                 int isd = s->width == 8;
@@ -8052,6 +8149,11 @@ static void emit_function(C64 *c, int fi) {
             free(dv.members);
         }
     }
+    if (dbg_cfg_ok) cfg_free(&dbg_cfg);
+    free(dbg_bb_after_call);
+    free(dbg_inst_blk);
+    free(dbg_param_obs_val);
+    free(dbg_param_reassigned);
     free(dbg_obs);
     free(arrive_kind);
     free(arrive_reg);

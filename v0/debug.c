@@ -1479,6 +1479,26 @@ static void emit_debug_frame_arm64(const EmitModule *m, uint64_t text_base,
             d_u8(frame, (uint8_t)(0x80 | 30)); d_uleb(frame, (n - 8) / 8);
             cfa_advance(frame, mov_end / 4);
             d_u8(frame, 0x0d); d_uleb(frame, 29);
+            if (f->num_cfa_events > 0) {
+                size_t cur_pc = f->after_push_rbp_pc + mov_end;
+                for (size_t ci = 0; ci < f->num_cfa_events; ci++) {
+                    size_t epc = f->cfa_events[ci].pc;
+                    if (epc < cur_pc || epc > f->end_pc) continue;
+                    if (epc > cur_pc) {
+                        cfa_advance(frame, (epc - cur_pc) / 4);
+                        cur_pc = epc;
+                    }
+                    if (f->cfa_events[ci].cfa_off == 0) {
+                        d_u8(frame, 0x0c); d_uleb(frame, 31); d_uleb(frame, 0);
+                        d_u8(frame, (uint8_t)(0xc0 | 29));
+                        d_u8(frame, (uint8_t)(0xc0 | 30));
+                    } else {
+                        d_u8(frame, 0x0c); d_uleb(frame, 29); d_uleb(frame, n);
+                        d_u8(frame, (uint8_t)(0x80 | 29)); d_uleb(frame, n / 8);
+                        d_u8(frame, (uint8_t)(0x80 | 30)); d_uleb(frame, (n - 8) / 8);
+                    }
+                }
+            }
         } else if (f->num_cfa_events > 0) {
             size_t cur_pc = f->start_pc;
             for (size_t ci = 0; ci < f->num_cfa_events; ci++) {

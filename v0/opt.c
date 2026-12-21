@@ -33874,8 +33874,7 @@ static int opt_dup_latch_br(IRFunction *fn) {
             if (!latch_join_op_ok(in->op)) { ok = 0; break; }
             if (in->op != IR_CONST && in->op != IR_LABEL)
                 nreal++;
-            if (in->dst >= 0 && in->dst < nv && in->op != IR_COPY
-                && in->op != IR_CONST)
+            if (in->dst >= 0 && in->dst < nv && in->op != IR_COPY)
                 join_def[in->dst] = 1;
         }
         if (!ok || nreal < 3 || nreal > 24) { runtime.free(join_def); continue; }
@@ -33890,6 +33889,14 @@ static int opt_dup_latch_br(IRFunction *fn) {
             }
             if (in->a >= 0 && in->a < nv && join_def[in->a]) ok = 0;
             if (in->b >= 0 && in->b < nv && join_def[in->b]) ok = 0;
+            if (in->c >= 0 && in->c < nv && join_def[in->c]) ok = 0;
+            if (in->d >= 0 && in->d < nv && join_def[in->d]) ok = 0;
+            if (in->call_callee >= 0 && in->call_callee < nv
+                && join_def[in->call_callee]) ok = 0;
+            for (int ak = 0; ak < in->call_nargs && ok; ak++) {
+                IRValue av = in->call_args[ak];
+                if (av >= 0 && av < nv && join_def[av]) ok = 0;
+            }
         }
         runtime.free(join_def);
         if (!ok) continue;

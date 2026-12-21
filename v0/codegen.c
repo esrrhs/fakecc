@@ -19003,10 +19003,10 @@ int add_r;
                     int ah0 = gp_home(ra, inst->a);
                     int bh0 = gp_home(ra, inst->b);
                     int dest0 = (dr >= 0 && dr != REG_RSP) ? dr : REG_RAX;
-                    int mr = REG_RDI;
+                    int mr = REG_RDX;
                     {
-                        int cands[4] = { REG_RDI, REG_RDX, REG_RAX, REG_RSI };
-                        for (int ci = 0; ci < 4; ci++) {
+                        int cands[3] = { REG_RDX, REG_RAX, REG_RCX };
+                        for (int ci = 0; ci < 3; ci++) {
                             int c = cands[ci];
                             if (c == REG_RCX || c == ah0 || c == bh0 || c == dest0)
                                 continue;
@@ -19208,11 +19208,11 @@ int add_r;
                         if (!b_const) {
                             int rh = gp_home(ra, cmp->b);
                             if (rh >= 0 && rh < 16 && (written & (1u << rh))) {
-                                s2 = (s1 == REG_RCX) ? REG_RSI : REG_RCX;
+                                s2 = (s1 == REG_RCX) ? REG_RDX : REG_RCX;
                                 emit_movq_gp_xmm(&out->text, s2, 15);
                             } else {
                                 s2 = (rh >= 0 && rh != REG_RSP && rh != s1) ? rh : REG_RCX;
-                                if (s2 == s1) s2 = (s1 == REG_RCX) ? REG_RSI : REG_RCX;
+                                if (s2 == s1) s2 = (s1 == REG_RCX) ? REG_RDX : REG_RCX;
                                 if (rh != s2)
                                     ensure_reg(&out->text, cmp->b, s2, ra);
                             }
@@ -21344,11 +21344,11 @@ int add_r;
                                 }
                             }
                         }
-                        int mr = REG_RSI;
+                        int mr = REG_RDX;
                         if (!remat_testmem_mask(&out->text, fn, ssa_def, ra,
                                                 alloca_off, mask_v, mr)) {
                             int mh = gp_home(ra, mask_v);
-                            mr = (mh >= 0) ? mh : REG_RSI;
+                            mr = (mh >= 0) ? mh : REG_RDX;
                             ensure_reg(&out->text, mask_v, mr, ra);
                         }
                         if (lfolded) {
