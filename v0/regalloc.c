@@ -1781,13 +1781,15 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                 if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE)
                     continue;
                 if (in->op == IR_CALL && in->call_args) {
+                    int is_sp_builtin = (in->call_name && in->call_name[0] == '_'
+                                         && in->call_name[1] == '_');
                     for (int k = 0; k < in->call_nargs; k++) {
                         IRValue av = in->call_args[k];
                         if (av < 0 || av >= nv || !g_cand[av]) continue;
                         unsigned char flags = (in->call_arg_on_stack
                                                && in->call_arg_on_stack[k])
                                               ? in->call_arg_on_stack[k] : 0;
-                        if (flags) g_cand[av] = 0;
+                        if (flags || is_sp_builtin) g_cand[av] = 0;
                     }
                     if (in->call_callee >= 0 && in->call_callee < nv)
                         g_cand[in->call_callee] = 0;

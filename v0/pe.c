@@ -155,7 +155,9 @@ enum DebugLocKind {
     DBG_LOC_ENTRY_VALUE = 4,
     DBG_LOC_FBREG_VALUE = 5,
     DBG_LOC_CONST = 6,
-    DBG_LOC_IMPLICIT = 7
+    DBG_LOC_IMPLICIT = 7,
+    DBG_LOC_REG_DIV = 8,
+    DBG_LOC_FBREG_DIV = 9
 };typedef enum DebugLocKind DebugLocKind;
 struct DebugLocRange {
     size_t pc_start;
@@ -237,6 +239,9 @@ struct DebugFunc {
     DebugCallSite *call_sites;
     size_t num_call_sites;
     size_t cap_call_sites;
+    struct { size_t pc; uint32_t cfa_off; } *cfa_events;
+    size_t num_cfa_events;
+    size_t cap_cfa_events;
 };typedef struct DebugFunc DebugFunc;
 struct EmitModule {
     int is_user_tu;
@@ -385,6 +390,8 @@ void emit_module_add_dbg_var(EmitModule *m, int func_idx, const DebugVar *v);
 void emit_module_add_dbg_global(EmitModule *m, const DebugVar *v);
 void emit_module_add_dbg_call_site(EmitModule *m, int func_idx,
                                    const DebugCallSite *cs);
+void emit_module_dbg_func_add_cfa(EmitModule *m, int func_idx,
+                                  size_t pc, uint32_t cfa_off);
 void debug_var_release(DebugVar *v);
 void debug_call_site_release(DebugCallSite *cs);
 typedef struct FILE FILE;
@@ -1548,6 +1555,15 @@ static int apply_relocs(const Lay *L, EmitModule **mods, size_t nmods,
             } else if (rel->type == 102) {
                 uint16_t snum = 1;
                 runtime.memcpy(place, &snum, 2);
+            } else if (rel->type == 2) {
+                uint64_t P = 0x140000000ULL + rva;
+                int64_t disp = (int64_t)S + (int64_t)rel->addend - (int64_t)P;
+                if (disp < (int64_t)(-2147483647-1) || disp > (int64_t)2147483647) {
+                    runtime.fprintf(runtime.stderr, "fakecc: PC data relocation out of range\n");
+                    return -1;
+                }
+                int32_t v = (int32_t)disp;
+                runtime.memcpy(place, &v, 4);
             } else {
                 runtime.fprintf(runtime.stderr, "fakecc: data relocation type %u is not "
                         "supported on the x86_64-windows target\n", rel->type);
@@ -2781,6 +2797,11 @@ Buffer debug_loc;
                     cs.call_pc += mod_text[i];
                     cs.return_pc += mod_text[i];
                     emit_module_add_dbg_call_site(&dbg, fi, &cs);
+                }
+                for (size_t k = 0; k < f->num_cfa_events; k++) {
+                    emit_module_dbg_func_add_cfa(&dbg, fi,
+                        mod_text[i] + f->cfa_events[k].pc,
+                        f->cfa_events[k].cfa_off);
                 }
             }
             for (size_t j = 0; j < m->num_dbg_globals; j++) {

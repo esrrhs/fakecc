@@ -1346,6 +1346,15 @@ static int apply_relocs(const Lay *L, EmitModule **mods, size_t nmods,
             } else if (rel->type == R_PE_SECTION) {
                 uint16_t snum = 1;
                 memcpy(place, &snum, 2);
+            } else if (rel->type == R_X86_64_PC32) {
+                uint64_t P = IMAGE_BASE + rva;
+                int64_t disp = (int64_t)S + (int64_t)rel->addend - (int64_t)P;
+                if (disp < (int64_t)INT32_MIN || disp > (int64_t)INT32_MAX) {
+                    fprintf(stderr, "fakecc: PC data relocation out of range\n");
+                    return -1;
+                }
+                int32_t v = (int32_t)disp;
+                memcpy(place, &v, 4);
             } else {
                 fprintf(stderr, "fakecc: data relocation type %u is not "
                         "supported on the x86_64-windows target\n", rel->type);
@@ -2663,6 +2672,11 @@ int pe_link_ex(EmitModule **mods, size_t nmods, const char *path,
                     cs.call_pc += mod_text[i];
                     cs.return_pc += mod_text[i];
                     emit_module_add_dbg_call_site(&dbg, fi, &cs);
+                }
+                for (size_t k = 0; k < f->num_cfa_events; k++) {
+                    emit_module_dbg_func_add_cfa(&dbg, fi,
+                        mod_text[i] + f->cfa_events[k].pc,
+                        f->cfa_events[k].cfa_off);
                 }
             }
             for (size_t j = 0; j < m->num_dbg_globals; j++) {

@@ -4086,7 +4086,9 @@ int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
         }
         a64_off_state_bottom(&in_st[0]);
 
-        for (int round = 0; round < 32; round++) {
+        int max_rounds = (int)nb * 4 + 64;
+        int df_conv = 0;
+        for (int round = 0; round < max_rounds; round++) {
             int df_ch = 0;
             for (size_t b = 0; b < nb; b++) {
                 if (in_st[b].r[0].state == 0) continue; /* unreachable so far */
@@ -4105,8 +4107,9 @@ int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                         df_ch = 1;
                 }
             }
-            if (!df_ch) break;
+            if (!df_ch) { df_conv = 1; break; }
         }
+        if (!df_conv) break;
 
         /* 2. Rewrite foldable memory operands using converged available offsets. */
         for (size_t b = 0; b < nb; b++) {
@@ -4137,7 +4140,8 @@ int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
         memset(live_in_nzcv, 0, nb);
         memset(live_out_nzcv, 0, nb);
 
-        for (int round = 0; round < 32; round++) {
+        int lv_conv = 0;
+        for (int round = 0; round < max_rounds; round++) {
             int lv_ch = 0;
             for (size_t bi = nb; bi > 0; bi--) {
                 size_t b = bi - 1;
@@ -4184,8 +4188,9 @@ int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                     lv_ch = 1;
                 }
             }
-            if (!lv_ch) break;
+            if (!lv_ch) { lv_conv = 1; break; }
         }
+        if (!lv_conv) break;
 
         /* 4. Handle intra-BB in-place (rd == rn) ADD/SUB when all uses before
          *    redef/death are foldable mem ops and the def itself becomes dead. */

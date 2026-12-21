@@ -66,15 +66,19 @@
 #define DW_ATE_unsigned_char      0x08
 
 #define DW_OP_addr                0x03
+#define DW_OP_deref               0x06
 #define DW_OP_constu              0x10
 #define DW_OP_consts              0x11
+#define DW_OP_div                 0x1b
 #define DW_OP_plus                0x22
 #define DW_OP_minus               0x1c
 #define DW_OP_neg                 0x29
 #define DW_OP_lit0                0x30
 #define DW_OP_reg0                0x50
+#define DW_OP_breg0               0x70
 #define DW_OP_fbreg               0x91
 #define DW_OP_regx                0x90
+#define DW_OP_bregx               0x92
 #define DW_OP_implicit_value      0x9e
 #define DW_OP_stack_value         0x9f
 #define DW_OP_entry_value         0xa3
@@ -332,6 +336,24 @@ static void debug_call_site_copy(DebugCallSite *dst, const DebugCallSite *src) {
     }
 }
 
+void emit_module_dbg_func_add_cfa(EmitModule *m, int func_idx,
+                                  size_t pc, uint32_t cfa_off) {
+    if (func_idx < 0 || (size_t)func_idx >= m->num_dbg_funcs) return;
+    DebugFunc *f = &m->dbg_funcs[func_idx];
+    if (f->num_cfa_events > 0 && f->cfa_events[f->num_cfa_events - 1].pc == pc) {
+        f->cfa_events[f->num_cfa_events - 1].cfa_off = cfa_off;
+        return;
+    }
+    if (f->num_cfa_events >= f->cap_cfa_events) {
+        f->cap_cfa_events = f->cap_cfa_events ? f->cap_cfa_events * 2 : 8;
+        f->cfa_events = xrealloc(f->cfa_events,
+                                 f->cap_cfa_events * sizeof(*f->cfa_events));
+    }
+    f->cfa_events[f->num_cfa_events].pc = pc;
+    f->cfa_events[f->num_cfa_events].cfa_off = cfa_off;
+    f->num_cfa_events++;
+}
+
 void emit_module_add_dbg_call_site(EmitModule *m, int func_idx,
                                    const DebugCallSite *cs) {
     if (func_idx < 0 || (size_t)func_idx >= m->num_dbg_funcs) return;
@@ -525,7 +547,7 @@ static int deser_var(const unsigned char **p, const unsigned char *end, DebugVar
 
 void debug_serialize(const EmitModule *m, Buffer *out) {
     d_bytes(out, "FDBG", 4);
-    d_u32(out, 5);   /* v5: constant and implicit-value locations */
+    d_u32(out, 6);   /* v5: constant and implicit-value locations */
     ser_str(out, m->dbg_tu_name);
     d_u32(out, (uint32_t)m->num_dbg_lines);
     for (size_t i = 0; i < m->num_dbg_lines; i++) {
@@ -564,6 +586,11 @@ void debug_serialize(const EmitModule *m, Buffer *out) {
                             cs->params[k].value_expr_len);
             }
         }
+        d_u32(out, (uint32_t)f->num_cfa_events);
+        for (size_t j = 0; j < f->num_cfa_events; j++) {
+            d_u64(out, (uint64_t)f->cfa_events[j].pc);
+            d_u32(out, f->cfa_events[j].cfa_off);
+        }
     }
     d_u32(out, (uint32_t)m->num_dbg_globals);
     for (size_t i = 0; i < m->num_dbg_globals; i++)
@@ -574,7 +601,8 @@ int debug_deserialize(EmitModule *m, const unsigned char *data, size_t len) {
     const unsigned char *p = data, *end = data + len;
     if (len < 8 || memcmp(p, "FDBG", 4) != 0) return -1;
     p += 4;
-    if (rd32(&p) != 5) return -1;
+    uint32_t fdbg_ver = rd32(&p);
+    if (fdbg_ver != 5 && fdbg_ver != 6) return -1;
     if (deser_str(&p, end, &m->dbg_tu_name) < 0) return -1;
     if (p + 4 > end) return -1;
     uint32_t nlines = rd32(&p);
@@ -643,6 +671,16 @@ int debug_deserialize(EmitModule *m, const unsigned char *data, size_t len) {
             }
             emit_module_add_dbg_call_site(m, fi, &cs);
             debug_call_site_release(&cs);
+        }
+        if (fdbg_ver >= 6) {
+            if (p + 4 > end) return -1;
+            uint32_t ncfa = rd32(&p);
+            for (uint32_t j = 0; j < ncfa; j++) {
+                if (p + 12 > end) return -1;
+                uint64_t cpc = rd64(&p);
+                uint32_t coff = rd32(&p);
+                emit_module_dbg_func_add_cfa(m, fi, (size_t)cpc, coff);
+            }
         }
     }
     if (p + 4 > end) return -1;
@@ -864,7 +902,8 @@ static uint32_t type_for_var(TypeDieCache *c, Buffer *info, const DebugVar *v) {
 /* Write one DWARF location expression for a register/stack/entry-value home. */
 static void emit_loc_bytes(Buffer *expr, DebugLocKind kind, int rbp_offset,
                            int dwarf_reg, int64_t const_imm,
-                           const unsigned char *implicit, int implicit_len) {
+                           const unsigned char *implicit, int implicit_len,
+                           DebugTypeTag type_tag, int width) {
     if (kind == DBG_LOC_FBREG) {
         d_u8(expr, DW_OP_fbreg); d_sleb(expr, rbp_offset);
     } else if (kind == DBG_LOC_REG) {
@@ -875,16 +914,48 @@ static void emit_loc_bytes(Buffer *expr, DebugLocKind kind, int rbp_offset,
         d_u8(expr, DW_OP_fbreg); d_sleb(expr, rbp_offset);
         d_u8(expr, DW_OP_stack_value);
     } else if (kind == DBG_LOC_CONST) {
-        /* The bits are the variable's value.  consts covers both a negative
-         * signed immediate and an unsigned value that still fits in int64
-         * (4000000000).  The DIE's type tells the debugger how to print it. */
-        if (const_imm < 0) {
-            d_u8(expr, DW_OP_consts);
-            d_sleb(expr, const_imm);
+        if (type_tag == DBG_TY_FLOAT && (width == 4 || width == 8)) {
+            size_t flen = (size_t)width;
+            unsigned char fbytes[8];
+            uint64_t bits = (uint64_t)const_imm;
+            for (size_t bi = 0; bi < flen; bi++)
+                fbytes[bi] = (unsigned char)(bits >> (8 * bi));
+            d_u8(expr, DW_OP_implicit_value);
+            d_uleb(expr, flen);
+            d_bytes(expr, fbytes, flen);
         } else {
-            d_u8(expr, DW_OP_constu);
-            d_uleb(expr, (uint64_t)const_imm);
+            /* The bits are the variable's value.  consts covers both a negative
+             * signed immediate and an unsigned value that still fits in int64
+             * (4000000000).  The DIE's type tells the debugger how to print it. */
+            if (const_imm < 0) {
+                d_u8(expr, DW_OP_consts);
+                d_sleb(expr, const_imm);
+            } else {
+                d_u8(expr, DW_OP_constu);
+                d_uleb(expr, (uint64_t)const_imm);
+            }
+            d_u8(expr, DW_OP_stack_value);
         }
+    } else if (kind == DBG_LOC_REG_DIV && const_imm > 1) {
+        if (dwarf_reg >= 0 && dwarf_reg <= 31) {
+            d_u8(expr, (uint8_t)(DW_OP_breg0 + dwarf_reg));
+            d_sleb(expr, 0);
+        } else {
+            d_u8(expr, DW_OP_bregx);
+            d_uleb(expr, (uint64_t)dwarf_reg);
+            d_sleb(expr, 0);
+        }
+        d_u8(expr, DW_OP_consts);
+        d_sleb(expr, const_imm);
+        d_u8(expr, DW_OP_div);
+        d_u8(expr, DW_OP_stack_value);
+    } else if (kind == DBG_LOC_FBREG_DIV && const_imm > 1) {
+        d_u8(expr, DW_OP_fbreg);
+        d_sleb(expr, rbp_offset);
+        d_u8(expr, DW_OP_deref);
+        d_u8(expr, DW_OP_consts);
+        d_sleb(expr, const_imm);
+        d_u8(expr, DW_OP_div);
         d_u8(expr, DW_OP_stack_value);
     } else if (kind == DBG_LOC_IMPLICIT && implicit && implicit_len > 0) {
         d_u8(expr, DW_OP_implicit_value);
@@ -918,7 +989,7 @@ static void emit_location_expr(Buffer *b, const DebugVar *v,
         d_u8(&expr, DW_OP_addr); d_u64(&expr, addr);
     } else {
         emit_loc_bytes(&expr, v->loc_kind, v->rbp_offset, v->dwarf_reg,
-                       v->const_imm, v->implicit, v->implicit_len);
+                       v->const_imm, v->implicit, v->implicit_len, v->type_tag, v->width);
     }
     d_uleb(b, expr.len);
     d_bytes(b, expr.data, expr.len);
@@ -937,7 +1008,7 @@ static uint32_t emit_loclist(Buffer *loc, const DebugVar *v,
         const DebugLocRange *r = &v->ranges[i];
         Buffer expr; buffer_init(&expr);
         emit_loc_bytes(&expr, r->loc_kind, r->rbp_offset, r->dwarf_reg,
-                       r->const_imm, NULL, 0);
+                       r->const_imm, NULL, 0, v->type_tag, v->width);
         d_u64(loc, (uint64_t)r->pc_start);
         d_u64(loc, (uint64_t)r->pc_end);
         d_u16(loc, (uint16_t)expr.len);
@@ -1274,6 +1345,18 @@ static void emit_debug_frame(const EmitModule *m, uint64_t text_base, Buffer *fr
             d_u8(frame, (uint8_t)(DW_CFA_offset | 6)); d_uleb(frame, 2);
             cfa_advance(frame, mov_end);
             d_u8(frame, DW_CFA_def_cfa_register); d_uleb(frame, 6);
+        } else if (f->num_cfa_events > 0) {
+            size_t cur_pc = f->start_pc;
+            for (size_t ci = 0; ci < f->num_cfa_events; ci++) {
+                size_t epc = f->cfa_events[ci].pc;
+                if (epc < cur_pc || epc > f->end_pc) continue;
+                if (epc > cur_pc) {
+                    cfa_advance(frame, epc - cur_pc);
+                    cur_pc = epc;
+                }
+                d_u8(frame, DW_CFA_def_cfa_offset);
+                d_uleb(frame, f->cfa_events[ci].cfa_off);
+            }
         }
 
         while ((frame->len - fde_start) & 7) d_u8(frame, DW_CFA_nop);

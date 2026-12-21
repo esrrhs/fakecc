@@ -648,6 +648,11 @@ static void finalize_sections(
                     cs.return_pc += mod_text_off[i];
                     emit_module_add_dbg_call_site(&dbg, fi, &cs);
                 }
+                for (size_t k = 0; k < f->num_cfa_events; k++) {
+                    emit_module_dbg_func_add_cfa(&dbg, fi,
+                        mod_text_off[i] + f->cfa_events[k].pc,
+                        f->cfa_events[k].cfa_off);
+                }
             }
             for (size_t j = 0; j < m->num_dbg_globals; j++)
                 emit_module_add_dbg_global(&dbg, &m->dbg_globals[j]);

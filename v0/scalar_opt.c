@@ -1487,7 +1487,8 @@ static void mark_used_int_consts(IRFunction *fn) {
     for (int i = 0; i < nv; i++) defi[i] = -1;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *in = &fn->insts.data[i];
-        if (in->op == IR_CONST && !in->is_float && in->dst >= 0 && in->dst < nv)
+        if (in->op == IR_CONST && (!in->is_float || in->width == 0 || in->width == 4 || in->width == 8)
+            && in->dst >= 0 && in->dst < nv)
             defi[in->dst] = (int)i;
     }
     for (size_t i = 0; i < fn->insts.len; i++) {
@@ -1641,9 +1642,23 @@ static int scalar_dce_o1(IRFunction *fn) {
         if (di >= 0 && def_next[di] < 0) {
             int idx = def_inst[di];
             IRInst *def = &fn->insts.data[idx];
-            if (def->op == IR_CONST && !def->is_float) {
+            if (def->op == IR_CONST && (!def->is_float || def->width == 0 || def->width == 4 || def->width == 8)) {
                 if (live_inst[idx] || def->alloca_bytes) {
-                    dv->float_imm = def->imm;
+                    if (def->is_float) {
+                        if (def->width == 4) {
+                            double dval = 0.0;
+                            runtime.memcpy(&dval, &def->float_imm, 8);
+                            float fval = (float)dval;
+                            uint32_t fbits = 0;
+                            runtime.memcpy(&fbits, &fval, 4);
+                            dv->float_imm = (int64_t)(uint64_t)fbits;
+                        } else {
+                            dv->float_imm = def->float_imm;
+                        }
+                    } else {
+                        int64_t scale = (dv->d == 3 && dv->float_imm > 1) ? dv->float_imm : 1;
+                        dv->float_imm = (scale > 1) ? (def->imm / scale) : def->imm;
+                    }
                     dv->is_unsigned = def->is_unsigned;
                     dv->a = -1;
                     dv->b = -1;

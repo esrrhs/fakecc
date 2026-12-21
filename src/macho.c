@@ -3491,6 +3491,11 @@ int macho_link_objects(EmitModule **mods, size_t n, const char *path,
                         cs.return_pc += text_base[i];
                         emit_module_add_dbg_call_site(&dm, fi, &cs);
                     }
+                    for (size_t k = 0; k < f->num_cfa_events; k++) {
+                        emit_module_dbg_func_add_cfa(&dm, fi,
+                            text_base[i] + f->cfa_events[k].pc,
+                            f->cfa_events[k].cfa_off);
+                    }
                 }
                 /* A global's address was recorded as an offset inside its own
                  * module's section; the merged image puts that module's bytes

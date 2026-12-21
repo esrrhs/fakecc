@@ -5670,10 +5670,15 @@ static void isel_shift(Buffer *b, const IRInst *inst, const IRFunction *fn,
             && (width == 4 || width == 8)) {
             int src = gp_home(ra, inst->a);
             int dst = dr >= 0 ? dr : pick_alu_acc(-1, -1);
-            if (src < 0) {
+            /* Mirror the shl path below: a sole-use frame LOAD may be
+             * fused into its consumer, so the allocator home register can
+             * hold an unrelated later value.  Rematerialize from the frame
+             * first; only then fall back to the home / ensure_reg. */
+            if (remat_sole_frame_load(b, fn, def, alloca_off, inst->a, dst)) {
+                src = dst;
+            } else if (src < 0) {
                 src = pick_alu_acc(dst == REG_RAX ? REG_RCX : REG_RAX, -1);
-                if (!remat_sole_frame_load(b, fn, def, alloca_off, inst->a, src))
-                    ensure_reg(b, inst->a, src, ra);
+                ensure_reg(b, inst->a, src, ra);
             }
             int ok = 0;
             if (imm == 1)
@@ -5836,10 +5841,11 @@ static size_t emit_sse_load_rip(Buffer *b, int dst, int is_float) {
  * +0.0 uses pxor.  Other constants load from .rodata with movss/movsd
  * [rip+disp], matching gcc -O1 (one instruction, and %rax is not clobbered). */
 
-/* +0.0 float/double constant, possibly reached through copies. */
+/* +0.0 float/double constant, possibly reached through unique-def copies. */
 static int value_is_plus_zero_fp(const IRFunction *fn, const int *ssa_def, int v) {
     for (int hop = 0; hop < 4; hop++) {
         if (!ssa_def || v < 0 || v >= fn->next_value_id || ssa_def[v] < 0) return 0;
+        if (!value_unique_def(fn, v)) return 0;
         const IRInst *d = &fn->insts.data[ssa_def[v]];
         if (d->op == IR_COPY && d->a >= 0) { v = d->a; continue; }
         if (d->op != IR_CONST || !d->is_float) return 0;
@@ -6404,6 +6410,19 @@ static void relax_fn_branches(
         if (df->after_mov_rbp_pc >= fn_start && df->after_mov_rbp_pc <= fn_end)
             df->after_mov_rbp_pc =
                 rel_map(remap, fn_start, fn_end, df->after_mov_rbp_pc);
+        for (size_t ci = 0; ci < df->num_cfa_events; ci++) {
+            if (df->cfa_events[ci].pc >= fn_start && df->cfa_events[ci].pc <= fn_end)
+                df->cfa_events[ci].pc =
+                    rel_map(remap, fn_start, fn_end, df->cfa_events[ci].pc);
+        }
+        for (size_t ci = 0; ci < df->num_call_sites; ci++) {
+            if (df->call_sites[ci].call_pc >= fn_start && df->call_sites[ci].call_pc <= fn_end)
+                df->call_sites[ci].call_pc =
+                    rel_map(remap, fn_start, fn_end, df->call_sites[ci].call_pc);
+            if (df->call_sites[ci].return_pc >= fn_start && df->call_sites[ci].return_pc <= fn_end)
+                df->call_sites[ci].return_pc =
+                    rel_map(remap, fn_start, fn_end, df->call_sites[ci].return_pc);
+        }
     }
 
     free(remap);
@@ -6640,6 +6659,19 @@ static void x64_apply_code_edits(
         if (df->after_mov_rbp_pc >= fn_start && df->after_mov_rbp_pc <= fn_end)
             df->after_mov_rbp_pc =
                 rel_map(remap, fn_start, fn_end, df->after_mov_rbp_pc);
+        for (size_t ci = 0; ci < df->num_cfa_events; ci++) {
+            if (df->cfa_events[ci].pc >= fn_start && df->cfa_events[ci].pc <= fn_end)
+                df->cfa_events[ci].pc =
+                    rel_map(remap, fn_start, fn_end, df->cfa_events[ci].pc);
+        }
+        for (size_t ci = 0; ci < df->num_call_sites; ci++) {
+            if (df->call_sites[ci].call_pc >= fn_start && df->call_sites[ci].call_pc <= fn_end)
+                df->call_sites[ci].call_pc =
+                    rel_map(remap, fn_start, fn_end, df->call_sites[ci].call_pc);
+            if (df->call_sites[ci].return_pc >= fn_start && df->call_sites[ci].return_pc <= fn_end)
+                df->call_sites[ci].return_pc =
+                    rel_map(remap, fn_start, fn_end, df->call_sites[ci].return_pc);
+        }
     }
 
     /* Remap X64PostLog event offsets for subsequent post-RA passes. */
@@ -14801,6 +14833,41 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     && ssa_const_imm_chain(fn, ssa_def, band->b, &d2))
                     continue;
             }
+            /* The TEST is emitted at the SELECT, reading x from its
+             * allocator home.  If x's home register is redefined between
+             * the BAND and the SELECT (e.g. an in-place `x & 7` arm that
+             * reuses x's register once x's last other use is gone), the
+             * delayed TEST would observe the new value.  Only fuse when
+             * the home is untouched across the gap. */
+            {
+                IRValue xv0 = band->a;
+                int64_t bi_imm = 0;
+                if (ssa_const_imm_chain(fn, ssa_def, band->b, &bi_imm))
+                    xv0 = band->a;
+                else if (ssa_const_imm_chain(fn, ssa_def, band->a, &bi_imm))
+                    xv0 = band->b;
+                int xh0 = gp_home(ra, xv0);
+                int clob = 0;
+                if (xh0 >= 0 && xh0 < 16) {
+                    for (size_t k = (size_t)bi + 1; k < uj && !clob; k++) {
+                        if (skip_body[k] || fused_skip[k]) continue;
+                        const IRInst *mid = &fn->insts.data[k];
+                        if (mid->op == IR_CALL || mid->op == IR_ASM) {
+                            clob = 1;
+                            break;
+                        }
+                        int defs[2] = { mid->dst,
+                            (mid->op == IR_ADDO || mid->op == IR_SUBO
+                             || mid->op == IR_MULO) ? mid->c : -1 };
+                        for (int di = 0; di < 2; di++) {
+                            int dv = defs[di];
+                            if (dv < 0 || dv >= nvals_f || dv == xv0) continue;
+                            if (gp_home(ra, dv) == xh0) { clob = 1; break; }
+                        }
+                    }
+                }
+                if (clob) continue;
+            }
             fused_test_at[uj] = bi;
             fused_test_ld[uj] = -1;
             fused_inv_at[uj] = 0;
@@ -17520,11 +17587,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     if (uj == gj) continue;
                     if (skip_body[uj] || fused_skip[uj]) continue;
                     const IRInst *u = &fn->insts.data[uj];
+                    if (u->op == IR_DBG_VALUE) continue;
                     if (u->op == IR_CALL && u->call_args) {
                         for (int k = 0; k < u->call_nargs; k++) {
                             if (u->call_args[k] != ga->dst) continue;
-                            if (u->call_arg_on_stack
-                                && u->call_arg_on_stack[k]) {
+                            if ((u->call_arg_on_stack
+                                 && u->call_arg_on_stack[k])
+                                || (u->call_name && u->call_name[0] == '_'
+                                    && u->call_name[1] == '_')) {
                                 other_use = 1;
                                 break;
                             }
@@ -17540,6 +17610,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         || u->dst == ga->dst) {
                         other_use = 1;
                         break;
+                    }
+                    if (u->op == IR_ASM && u->call_args) {
+                        for (int k = 0; k < u->call_nargs; k++)
+                            if (u->call_args[k] == ga->dst) { other_use = 1; break; }
+                        if (other_use) break;
                     }
                     if (u->call_callee == ga->dst) {
                         other_use = 1;
@@ -17572,6 +17647,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     if (uj == gj) continue;
                     if (skip_body[uj] || fused_skip[uj]) continue;
                     const IRInst *u = &fn->insts.data[uj];
+                    if (u->op == IR_DBG_VALUE) continue;
                     int hits = 0;
                     if (u->op != IR_ADDR && u->a == ga->dst) hits = 1;
                     if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
@@ -17581,8 +17657,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         && u->c == ga->dst)
                         hits = 1;
                     if (u->op == IR_RETURN && u->d == ga->dst) hits = 1;
-                    if (u->op == IR_CALL) {
-                        if (u->call_callee == ga->dst) hits = 1;
+                    if (u->op == IR_CALL || u->op == IR_ASM) {
+                        if (u->op == IR_CALL && u->call_callee == ga->dst) hits = 1;
                         if (u->call_args) {
                             for (int k = 0; k < u->call_nargs; k++)
                                 if (u->call_args[k] == ga->dst) hits = 1;
@@ -17955,6 +18031,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             } \
             if (prologue_stack_emit != 0) \
                 emit_sub_rsp_imm32(&out->text, prologue_stack_emit); \
+            if (!naked && omit_fp && want_debug && dbg_func_idx >= 0) { \
+                uint32_t _pcfa = 8u + (uint32_t)(cs_count * 8) + (uint32_t)prologue_stack_emit; \
+                if (_pcfa > 8u) \
+                    emit_module_dbg_func_add_cfa(out, dbg_func_idx, out->text.len, _pcfa); \
+            } \
             curr_rsp_delta = 0; \
             after_sub_rsp_pc = out->text.len; \
         } while (0)
@@ -19177,8 +19258,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     dbg_obs[num_dbg_obs].addr_slot = (inst->d == 1) ? inst->b : -1;
                     dbg_obs[num_dbg_obs].pc = out->text.len;
                     dbg_obs[num_dbg_obs].rsp_delta = curr_rsp_delta;
-                    dbg_obs[num_dbg_obs].is_const = (inst->d == 2);
-                    dbg_obs[num_dbg_obs].const_imm = (inst->d == 2) ? inst->float_imm : 0;
+                    dbg_obs[num_dbg_obs].is_const = (inst->d == 2) ? 1 : (inst->d == 3 ? 2 : 0);
+                    dbg_obs[num_dbg_obs].const_imm = (inst->d == 2 || inst->d == 3) ? inst->float_imm : 0;
                     num_dbg_obs++;
                 }
                 continue;
@@ -19296,8 +19377,25 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                          * source line still has a PC.  A nop (not a mov)
                          * does not take a register, and it is emitted with
                          * or without -g. */
-                        if (inst->dst >= 0 && inst->dst < nvals_f
-                            && raw_uses[inst->dst] == 0 && inst->loc.line > 0) {
+                        int _need_line_nop = (inst->dst >= 0 && inst->dst < nvals_f
+                            && raw_uses[inst->dst] == 0 && inst->loc.line > 0);
+                        if (!_need_line_nop && inst->dst >= 0 && inst->dst < nvals_f
+                            && inst->loc.line > 0) {
+                            int _other = 0;
+                            for (size_t _li = 0; _li < fn->insts.len; _li++) {
+                                IROpcode _op = fn->insts.data[_li].op;
+                                if (_op == IR_BR || _op == IR_CBR || _op == IR_BR_TABLE) { _other = 1; break; }
+                            }
+                            for (size_t _li = 0; _li < fn->insts.len; _li++) {
+                                if (_li == j) continue;
+                                const IRInst *_lu = &fn->insts.data[_li];
+                                if (_lu->op == IR_DBG_VALUE) continue;
+                                if (_lu->loc.line != inst->loc.line) continue;
+                                if (_lu->op != IR_CONST || _li < j) { _other = 1; break; }
+                            }
+                            if (!_other) _need_line_nop = 1;
+                        }
+                        if (_need_line_nop) {
                             if (want_debug && inst->loc.file) {
                                 if (!prologue_end_found
                                     && inst->loc.line != fn->loc.line) {
@@ -19449,29 +19547,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     /* long double constant: loaded from .rodata at each use
                      * via fldt .LC(%rip).  No frame materialization. */
                 } else if (inst->is_float) {
-                    /* +0.0 whose every use is a memory store is written as
-                     * movq/movl $0 there, so the pxor is dead. */
-                    if (inst->float_imm == 0 && inst->dst >= 0 && (inst->width == 4 || inst->width == 8)) {
-                        int uses = 0, store_uses = 0;
-                        for (size_t ui = 0; ui < fn->insts.len; ui++) {
-                            const IRInst *u = &fn->insts.data[ui];
-                            if (u->op == IR_DBG_VALUE) continue;
-                            int hit = 0;
-                            if (u->a == inst->dst) hit = 1;
-                            if (u->b == inst->dst && u->op != IR_CBR) hit = 1;
-                            if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == inst->dst) hit = 1;
-                            if (u->op == IR_CALL || u->op == IR_ASM) {
-                                for (int k = 0; k < u->call_nargs; k++)
-                                    if (u->call_args[k] == inst->dst) hit = 1;
-                            }
-                            if (!hit) continue;
-                            uses++;
-                            if ((u->op == IR_STORE_PTR || u->op == IR_STORE) && u->b == inst->dst)
-                                store_uses++;
-                        }
-                        if (uses > 0 && uses == store_uses)
-                            break;
-                    }
                     /* Float constant: bit pattern in float_imm.  Materialize via
                      * RAX (movabs) then movq into the XMM file. */
                     if (dr >= 0) {
@@ -20122,10 +20197,19 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             }
                             if (uadd) {
                                 /* gcc /7: mov src,edx; imulq $mag,%rdx; shr $32;
-                                 * mov src,eax; sub edx,eax; shr; add; shr. */
+                                 * mov src,eax; sub edx,eax; shr; add; shr.
+                                 * imulq imm32 sign-extends, so umag >= 2^31 must
+                                 * zero-extend through movl $umag, %eax first. */
                                 emit_movl_rr(&out->text, REG_RDX, src);
-                                emit_imul_imm_w(&out->text, REG_RDX,
-                                                (int32_t)umag, 8);
+                                if (umag <= 0x7fffffffU) {
+                                    emit_imul_imm_w(&out->text, REG_RDX,
+                                                    (int32_t)umag, 8);
+                                } else {
+                                    emit_mov_imm32(&out->text, REG_RAX,
+                                                   (int32_t)umag);
+                                    emit_imul_rr_w(&out->text, REG_RDX,
+                                                   REG_RAX, 8);
+                                }
                                 emit_shift_imm_w(&out->text, 5, REG_RDX, 32, 8);
                                 emit_movl_rr(&out->text, REG_RAX, src);
                                 emit_arith_rr_w(&out->text, 0x29, REG_RAX,
@@ -25631,6 +25715,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         epi_off = out->text.len;
                     emit_epilogue(&out->text, prologue_stack_emit, cs_used,
                                   fn->has_dyn_alloca, omit_fp);
+                    if (!naked && omit_fp && want_debug && dbg_func_idx >= 0
+                        && (cs_count > 0 || prologue_stack_emit != 0)) {
+                        emit_module_dbg_func_add_cfa(out, dbg_func_idx, out->text.len - 1, 8u);
+                        if (!sw_plan.active && j + 1 < fn->insts.len) {
+                            uint32_t _pcfa = 8u + (uint32_t)(cs_count * 8) + (uint32_t)prologue_stack_emit;
+                            emit_module_dbg_func_add_cfa(out, dbg_func_idx, out->text.len, _pcfa);
+                        }
+                    }
                 }
                 }
                 break;
@@ -26539,6 +26631,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (share_epi && epi_off == (size_t)-1)
                     epi_off = out->text.len;
                 emit_epilogue(&out->text, prologue_stack_emit, cs_used, fn->has_dyn_alloca, omit_fp);
+                if (!naked && omit_fp && want_debug && dbg_func_idx >= 0
+                    && (cs_count > 0 || prologue_stack_emit != 0)) {
+                    emit_module_dbg_func_add_cfa(out, dbg_func_idx, out->text.len - 1, 8u);
+                }
             }
         }
         if (share_epi && n_epi_jmps > 0 && epi_off != (size_t)-1) {
@@ -26747,11 +26843,30 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     DebugLocKind lk;
                     int off, dreg;
                     int64_t cimm = 0;
-                    if (dbg_obs[k].is_const) {
+                    if (dbg_obs[k].is_const == 1) {
                         lk = DBG_LOC_CONST;
                         off = 0;
                         dreg = -1;
                         cimm = dbg_obs[k].const_imm;
+                    } else if (dbg_obs[k].value >= 0 && dbg_obs[k].value < nvals_f
+                               && ssa_def[dbg_obs[k].value] >= 0
+                               && fn->insts.data[ssa_def[dbg_obs[k].value]].op == IR_CONST
+                               && fn->insts.data[ssa_def[dbg_obs[k].value]].is_float
+                               && (dv.width == 4 || dv.width == 8)) {
+                        const IRInst *fc = &fn->insts.data[ssa_def[dbg_obs[k].value]];
+                        lk = DBG_LOC_CONST;
+                        off = 0;
+                        dreg = -1;
+                        if (dv.width == 4) {
+                            double dval = 0.0;
+                            memcpy(&dval, &fc->float_imm, 8);
+                            float fval = (float)dval;
+                            uint32_t fbits = 0;
+                            memcpy(&fbits, &fval, 4);
+                            cimm = (int64_t)(uint64_t)fbits;
+                        } else {
+                            cimm = fc->float_imm;
+                        }
                     } else if (dbg_obs[k].addr_slot >= 0
                         && dbg_obs[k].addr_slot < fn->next_value_id
                         && alloca_off[dbg_obs[k].addr_slot] != 0) {
@@ -26785,6 +26900,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         value_home(fn, dbg_obs[k].value, gp_spill_area,
                                    ssa_def, alloca_off, dbg_obs[k].rsp_delta,
                                    &lk, &off, &dreg);
+                    }
+                    if (dbg_obs[k].is_const == 2 && dbg_obs[k].const_imm > 1) {
+                        if (lk == DBG_LOC_REG) {
+                            lk = DBG_LOC_REG_DIV;
+                            cimm = dbg_obs[k].const_imm;
+                        } else if (lk == DBG_LOC_FBREG) {
+                            lk = DBG_LOC_FBREG_DIV;
+                            cimm = dbg_obs[k].const_imm;
+                        }
                     }
                     dbg_var_add_range(&dv, dbg_obs[k].pc, end, lk, off, dreg, cimm);
                 }

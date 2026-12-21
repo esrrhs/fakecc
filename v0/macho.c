@@ -352,7 +352,9 @@ enum DebugLocKind {
     DBG_LOC_ENTRY_VALUE = 4,
     DBG_LOC_FBREG_VALUE = 5,
     DBG_LOC_CONST = 6,
-    DBG_LOC_IMPLICIT = 7
+    DBG_LOC_IMPLICIT = 7,
+    DBG_LOC_REG_DIV = 8,
+    DBG_LOC_FBREG_DIV = 9
 };typedef enum DebugLocKind DebugLocKind;
 struct DebugLocRange {
     size_t pc_start;
@@ -434,6 +436,9 @@ struct DebugFunc {
     DebugCallSite *call_sites;
     size_t num_call_sites;
     size_t cap_call_sites;
+    struct { size_t pc; uint32_t cfa_off; } *cfa_events;
+    size_t num_cfa_events;
+    size_t cap_cfa_events;
 };typedef struct DebugFunc DebugFunc;
 struct EmitModule {
     int is_user_tu;
@@ -582,6 +587,8 @@ void emit_module_add_dbg_var(EmitModule *m, int func_idx, const DebugVar *v);
 void emit_module_add_dbg_global(EmitModule *m, const DebugVar *v);
 void emit_module_add_dbg_call_site(EmitModule *m, int func_idx,
                                    const DebugCallSite *cs);
+void emit_module_dbg_func_add_cfa(EmitModule *m, int func_idx,
+                                  size_t pc, uint32_t cfa_off);
 void debug_var_release(DebugVar *v);
 void debug_call_site_release(DebugCallSite *cs);
 typedef int IRValue;
@@ -4418,6 +4425,11 @@ int macho_link_objects(EmitModule **mods, size_t n, const char *path,
                         cs.call_pc += text_base[i];
                         cs.return_pc += text_base[i];
                         emit_module_add_dbg_call_site(&dm, fi, &cs);
+                    }
+                    for (size_t k = 0; k < f->num_cfa_events; k++) {
+                        emit_module_dbg_func_add_cfa(&dm, fi,
+                            text_base[i] + f->cfa_events[k].pc,
+                            f->cfa_events[k].cfa_off);
                     }
                 }
                 for (size_t j = 0; j < m->num_dbg_globals; j++) {

@@ -2002,6 +2002,13 @@ int scev_cprop(IRFunction *fn) {
             arena_free(&ctx.arena);
             continue;
         }
+        /* Keep short constant-bound loops (< 8 iterations) rolled, matching
+         * opt_loop_unroll2's cutoff so line breakpoints hit each iteration
+         * identically with and without -g. */
+        if (niter.is_const && niter.const_val < 8) {
+            arena_free(&ctx.arena);
+            continue;
+        }
 
         IRValue *esc_vals = NULL;
         ScevExpr **esc_exprs = NULL;

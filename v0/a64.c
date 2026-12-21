@@ -3695,7 +3695,9 @@ int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
             a64_off_state_top(&out_st[b]);
         }
         a64_off_state_bottom(&in_st[0]);
-        for (int round = 0; round < 32; round++) {
+        int max_rounds = (int)nb * 4 + 64;
+        int df_conv = 0;
+        for (int round = 0; round < max_rounds; round++) {
             int df_ch = 0;
             for (size_t b = 0; b < nb; b++) {
                 if (in_st[b].r[0].state == 0) continue;
@@ -3714,8 +3716,9 @@ int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                         df_ch = 1;
                 }
             }
-            if (!df_ch) break;
+            if (!df_ch) { df_conv = 1; break; }
         }
+        if (!df_conv) break;
         for (size_t b = 0; b < nb; b++) {
             A64OffState cur = in_st[b];
             if (cur.r[0].state == 0) a64_off_state_bottom(&cur);
@@ -3741,7 +3744,8 @@ int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
         runtime.memset(live_out_gp, 0, nb * sizeof(uint32_t));
         runtime.memset(live_in_nzcv, 0, nb);
         runtime.memset(live_out_nzcv, 0, nb);
-        for (int round = 0; round < 32; round++) {
+        int lv_conv = 0;
+        for (int round = 0; round < max_rounds; round++) {
             int lv_ch = 0;
             for (size_t bi = nb; bi > 0; bi--) {
                 size_t b = bi - 1;
@@ -3786,8 +3790,9 @@ int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                     lv_ch = 1;
                 }
             }
-            if (!lv_ch) break;
+            if (!lv_ch) { lv_conv = 1; break; }
         }
+        if (!lv_conv) break;
         for (size_t b = 0; b < nb; b++) {
             for (size_t i = bb_start[b]; i < bb_end[b]; i++) {
                 if (deleted[i] || pinned[i]) continue;

@@ -2921,6 +2921,10 @@ int scev_cprop(IRFunction *fn) {
             arena_free(&ctx.arena);
             continue;
         }
+        if (niter.is_const && niter.const_val < 8) {
+            arena_free(&ctx.arena);
+            continue;
+        }
         IRValue *esc_vals = ((void*)0);
         ScevExpr **esc_exprs = ((void*)0);
         int n_esc = 0, n_rep = 0, esc_cap = 0;

@@ -141,7 +141,11 @@ typedef enum {
     DBG_LOC_CONST = 6,
     /* DW_OP_implicit_value.  The object's bytes are `implicit` (a constant
      * array or struct that SROA removed from the frame). */
-    DBG_LOC_IMPLICIT = 7
+    DBG_LOC_IMPLICIT = 7,
+    /* Scaled induction variable (value = reg / const_imm) after IV scaling. */
+    DBG_LOC_REG_DIV = 8,
+    /* Spilled scaled induction variable (value = *fbreg / const_imm). */
+    DBG_LOC_FBREG_DIV = 9
 } DebugLocKind;
 
 /* One entry of a DWARF location list: over [pc_start, pc_end) within the
@@ -260,6 +264,9 @@ typedef struct {
     size_t num_vars, cap_vars;
     DebugCallSite *call_sites;
     size_t num_call_sites, cap_call_sites;
+    /* Frameless (omit-fp / shrink-wrap) x86-64 CFA offset changes: CFA = rsp + cfa_off. */
+    struct { size_t pc; uint32_t cfa_off; } *cfa_events;
+    size_t num_cfa_events, cap_cfa_events;
 } DebugFunc;
 
 /* ------------------------------------------------------------------ */

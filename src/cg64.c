@@ -5996,7 +5996,7 @@ static void emit_function(C64 *c, int fi) {
     int omit_fp = opt_omit_frame_pointer_enabled() && !fn->is_naked &&
                   !fn->is_variadic && !fn->has_dyn_alloca &&
                   c->dyn_sp_off == -1 && !fn->needs_apply &&
-                  !fn->needs_apply_args && !c->want_debug && !omit_fp_blocked;
+                  !fn->needs_apply_args && !omit_fp_blocked;
     c->omit_fp = omit_fp;
 
     /* Callee-saved registers actually used (native codes x19..x28;
@@ -6495,6 +6495,10 @@ static void emit_function(C64 *c, int fi) {
             if (scalar_fp_val(c, cmp->a) || vec16_val(c, cmp->a) ||
                 scalar_fp_val(c, cmp->b) || vec16_val(c, cmp->b))
                 continue;
+            int ha = (c->ra && cmp->a >= 0 && cmp->a < c->ra->num_values) ? c->ra->reg[cmp->a] : -1;
+            int sa = (c->ra && cmp->a >= 0 && cmp->a < c->ra->num_values) ? c->ra->spill_slot[cmp->a] : -1;
+            int hb = (c->ra && cmp->b >= 0 && cmp->b < c->ra->num_values) ? c->ra->reg[cmp->b] : -1;
+            int sb = (c->ra && cmp->b >= 0 && cmp->b < c->ra->num_values) ? c->ra->spill_slot[cmp->b] : -1;
             int blocked = 0;
             for (int k = cmp_i + 1; k < (int)fi; k++) {
                 const IRInst *m = &fn->insts.data[k];
@@ -6504,11 +6508,24 @@ static void emit_function(C64 *c, int fi) {
                     || m->op == IR_LONGJMP) {
                     blocked = 1; break;
                 }
-                if ((m->dst == cmp->a || m->dst == cmp->b)
-                    && m->op != IR_STORE && m->op != IR_STORE_PTR
-                    && m->op != IR_DBG_VALUE) {
-                    blocked = 1; break;
+                if (m->op == IR_STORE || m->op == IR_STORE_PTR
+                    || m->op == IR_DBG_VALUE)
+                    continue;
+                int defs[2] = { m->dst, (m->op == IR_ADDO || m->op == IR_SUBO || m->op == IR_MULO) ? m->c : -1 };
+                for (int di = 0; di < 2; di++) {
+                    int dv = defs[di];
+                    if (dv < 0) continue;
+                    if (dv == cmp->a || dv == cmp->b) { blocked = 1; break; }
+                    if (c->ra && dv < c->ra->num_values) {
+                        int hm = c->ra->reg[dv];
+                        int sm = c->ra->spill_slot[dv];
+                        if ((ha >= 0 && hm == ha) || (sa >= 0 && sm == sa) ||
+                            (hb >= 0 && hm == hb) || (sb >= 0 && sm == sb)) {
+                            blocked = 1; break;
+                        }
+                    }
                 }
+                if (blocked) break;
             }
             if (blocked) continue;
             skip_inst[cmp_i] = 1;
@@ -6600,8 +6617,8 @@ static void emit_function(C64 *c, int fi) {
                 dbg_obs[num_dbg_obs].value = (s->d == 2) ? -1 : s->a;
                 dbg_obs[num_dbg_obs].addr_slot = (s->d == 1) ? s->b : -1;
                 dbg_obs[num_dbg_obs].pc = a->code.len;
-                dbg_obs[num_dbg_obs].is_const = (s->d == 2);
-                dbg_obs[num_dbg_obs].const_imm = (s->d == 2) ? s->float_imm : 0;
+                dbg_obs[num_dbg_obs].is_const = (s->d == 2) ? 1 : (s->d == 3 ? 2 : 0);
+                dbg_obs[num_dbg_obs].const_imm = (s->d == 2 || s->d == 3) ? s->float_imm : 0;
                 num_dbg_obs++;
             }
             continue;
@@ -7932,7 +7949,7 @@ static void emit_function(C64 *c, int fi) {
                 DebugLocKind lk;
                 int off, dreg;
                 int64_t cimm = 0;
-                if (dbg_obs[k].is_const) {
+                if (dbg_obs[k].is_const == 1) {
                     lk = DBG_LOC_CONST;
                     off = 0;
                     dreg = -1;
@@ -7947,6 +7964,15 @@ static void emit_function(C64 *c, int fi) {
                     dreg = -1;
                 } else {
                     value_home64(c, dbg_obs[k].value, &lk, &off, &dreg);
+                }
+                if (dbg_obs[k].is_const == 2 && dbg_obs[k].const_imm > 1) {
+                    if (lk == DBG_LOC_REG) {
+                        lk = DBG_LOC_REG_DIV;
+                        cimm = dbg_obs[k].const_imm;
+                    } else if (lk == DBG_LOC_FBREG) {
+                        lk = DBG_LOC_FBREG_DIV;
+                        cimm = dbg_obs[k].const_imm;
+                    }
                 }
                 dbg_var_add_range64(&dv, dbg_obs[k].pc, end, lk, off, dreg, cimm);
             }

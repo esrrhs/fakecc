@@ -2749,6 +2749,7 @@ static void test_opt_o1_ira_share_spill_slots_overlap_and_loop(void) {
     T_ASSERT(ov_slots_on >= 18);
     T_ASSERT(ov_slots_on <= ov_slots_off);
 
+#if defined(__x86_64__) && defined(__linux__)
     /* 2. Loop back-edge: values live across the back-edge must interfere with
      * body spills so they are never clobbered on subsequent iterations. */
     const char *src_loop =
@@ -2779,7 +2780,6 @@ static void test_opt_o1_ira_share_spill_slots_overlap_and_loop(void) {
         "  return h(arr) == 950 ? 0 : 1;\n"
         "}\n";
 
-#if defined(__x86_64__) && defined(__linux__)
     T_ASSERT_EQ_INT(compile_and_run_c(src_overlap, 1, -1), 0);
     T_ASSERT_EQ_INT(compile_and_run_c(src_loop, 1, -1), 0);
 #endif
