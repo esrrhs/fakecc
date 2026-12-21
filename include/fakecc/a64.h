@@ -54,6 +54,13 @@ typedef struct {
     size_t        nlabels, cap_labels;
     A64Fixup     *fixups;
     size_t        nfixups, cap_fixups;
+    /* Bound label ids in nondecreasing `pos` order, maintained by
+     * a64_bind / a64_init / a64_free.  Binds happen at the current end of
+     * the stream and compaction only deletes words (a monotone remap), so
+     * per-function label scans can binary-search their range instead of
+     * walking every label of the module. */
+    int          *lab_order;
+    size_t        n_lab_order, cap_lab_order;
     /* Emit every conditional branch in its wide form (see a64_bcond).  Set
      * once per function, before that function's first word is emitted. */
     int           wide_cond;

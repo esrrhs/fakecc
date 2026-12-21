@@ -1292,6 +1292,9 @@ struct A64Asm {
     A64Fixup *fixups;
     size_t nfixups;
     size_t cap_fixups;
+    int *lab_order;
+    size_t n_lab_order;
+    size_t cap_lab_order;
     int wide_cond;
     uint32_t base_off;
 };typedef struct A64Asm A64Asm;
@@ -2487,12 +2490,63 @@ static int find_global_idx(const IRModule *ir, const char *name) {
             return (int)k;
     return -1;
 }
+static const IRModule *g_fidx_ir = ((void*)0);
+static unsigned long g_fidx_epoch = 0;
+static const void *g_fidx_data = ((void*)0);
+static size_t g_fidx_len = 0;
+static int *g_fidx_ht = ((void*)0);
+static size_t g_fidx_cap = 0;
+static uint32_t fidx_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
 static int find_function(const IRModule *ir, const char *name, int *idx_out) {
-    for (size_t i = 0; i < ir->functions.len; i++)
+    if (!name) {
+        for (size_t i = 0; i < ir->functions.len; i++)
+            if (ir->functions.data[i].name == ((void*)0)) {
+                *idx_out = (int)i;
+                return 0;
+            }
+        return -1;
+    }
+    if (g_fidx_ir != ir || g_fidx_epoch != fakecc_compile_epoch
+        || g_fidx_data != (const void *)ir->functions.data
+        || g_fidx_len != ir->functions.len || !g_fidx_ht) {
+        size_t cap = 16;
+        while (cap < (ir->functions.len + 1) * 2) cap <<= 1;
+        runtime.free(g_fidx_ht);
+        g_fidx_ht = xmalloc(cap * sizeof(int));
+        g_fidx_cap = cap;
+        for (size_t k = 0; k < cap; k++) g_fidx_ht[k] = 0;
+        size_t mask = cap - 1;
+        for (size_t i = 0; i < ir->functions.len; i++) {
+            const char *n = ir->functions.data[i].name;
+            if (!n) continue;
+            size_t slot = fidx_hash(n) & mask;
+            while (g_fidx_ht[slot] != 0
+                   && runtime.strcmp(ir->functions.data[g_fidx_ht[slot] - 1].name, n) != 0)
+                slot = (slot + 1) & mask;
+            if (g_fidx_ht[slot] == 0) g_fidx_ht[slot] = (int)i + 1;
+        }
+        g_fidx_ir = ir;
+        g_fidx_epoch = fakecc_compile_epoch;
+        g_fidx_data = (const void *)ir->functions.data;
+        g_fidx_len = ir->functions.len;
+    }
+    size_t mask = g_fidx_cap - 1;
+    size_t slot = fidx_hash(name) & mask;
+    while (g_fidx_ht[slot] != 0) {
+        int i = g_fidx_ht[slot] - 1;
         if (runtime.strcmp(ir->functions.data[i].name, name) == 0) {
-            *idx_out = (int)i;
+            *idx_out = i;
             return 0;
         }
+        slot = (slot + 1) & mask;
+    }
     return -1;
 }
 static void emit_syscall(C64 *c, const IRInst *s);
@@ -8742,6 +8796,7 @@ static int fn_needs_wide_cond(const IRFunction *fn) {
     return bound > (900u * 1024u);
 }
 void codegen64(const IRModule *ir, EmitModule *out, int want_debug) {
+    fakecc_compile_epoch++;
     int main_id = -1;
     int have_main = find_function(ir, "main", &main_id) == 0;
     if (!have_main && !emit_object_mode() && !emit_multi_tu())

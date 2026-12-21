@@ -35526,19 +35526,54 @@ struct IpaStackAlignEntry {
 };typedef struct IpaStackAlignEntry IpaStackAlignEntry;
 static IpaStackAlignEntry *g_ipa_sa = ((void*)0);
 static size_t g_ipa_sa_n = 0;
+static int *g_ipa_sa_ht = ((void*)0);
+static size_t g_ipa_sa_ht_cap = 0;
+static int *g_ipa_fn_ht = ((void*)0);
+static size_t g_ipa_fn_ht_cap = 0;
+static void ipa_sa_ht_put(int *ht, size_t cap, const char * *names,
+                         size_t idx) {
+    const char *n = names[idx];
+    if (!n) return;
+    size_t mask = cap - 1;
+    size_t slot = ipa_hash_str(n) & mask;
+    while (ht[slot] != 0) {
+        if (runtime.strcmp(names[ht[slot] - 1], n) == 0) return;
+        slot = (slot + 1) & mask;
+    }
+    ht[slot] = (int)idx + 1;
+}
+static int ipa_sa_ht_get(const int *ht, size_t cap, const char * *names,
+                         const char *name) {
+    if (!ht || cap == 0 || !name) return -1;
+    size_t mask = cap - 1;
+    size_t slot = ipa_hash_str(name) & mask;
+    while (ht[slot] != 0) {
+        const char *n = names[ht[slot] - 1];
+        if (n && runtime.strcmp(n, name) == 0) return ht[slot] - 1;
+        slot = (slot + 1) & mask;
+    }
+    return -1;
+}
+static const char **g_ipa_fn_names = ((void*)0);
+static const char **g_ipa_sa_names = ((void*)0);
 static void ipa_free_stack_alignment(void) {
     for (size_t i = 0; i < g_ipa_sa_n; i++)
         runtime.free(g_ipa_sa[i].name);
     runtime.free(g_ipa_sa);
     g_ipa_sa = ((void*)0);
     g_ipa_sa_n = 0;
+    runtime.free(g_ipa_sa_ht);
+    g_ipa_sa_ht = ((void*)0);
+    g_ipa_sa_ht_cap = 0;
+    runtime.free(g_ipa_sa_names);
+    g_ipa_sa_names = ((void*)0);
 }
 int ipa_fn_required_stack_align(const char *name) {
     if (!name || !opt_ipa_stack_alignment_enabled() || !g_ipa_sa || g_ipa_sa_n == 0)
         return 16;
-    for (size_t i = 0; i < g_ipa_sa_n; i++) {
-        if (runtime.strcmp(g_ipa_sa[i].name, name) == 0)
-            return g_ipa_sa[i].req_align;
+    {
+        int i = ipa_sa_ht_get(g_ipa_sa_ht, g_ipa_sa_ht_cap, g_ipa_sa_names, name);
+        if (i >= 0) return g_ipa_sa[i].req_align;
     }
     return 16;
 }
@@ -35552,6 +35587,18 @@ static void ipa_compute_stack_alignment(const IRModule *ir) {
     g_ipa_sa_n = n;
     char *addr_taken = xmalloc(n);
     runtime.memset(addr_taken, 0, n);
+    {
+        size_t cap = ipa_ht_cap_for(n);
+        runtime.free(g_ipa_fn_ht);
+        runtime.free(g_ipa_fn_names);
+        g_ipa_fn_ht_cap = cap;
+        g_ipa_fn_ht = xmalloc(cap * sizeof(int));
+        g_ipa_fn_names = xmalloc(n * sizeof(char *));
+        for (size_t k = 0; k < cap; k++) g_ipa_fn_ht[k] = 0;
+        for (size_t k = 0; k < n; k++) g_ipa_fn_names[k] = ir->functions.data[k].name;
+        for (size_t k = 0; k < n; k++)
+            ipa_sa_ht_put(g_ipa_fn_ht, cap, g_ipa_fn_names, k);
+    }
     for (size_t i = 0; i < n; i++) {
         const IRFunction *fn = &ir->functions.data[i];
         g_ipa_sa[i].name = xstrdup(fn->name ? fn->name : "");
@@ -35559,12 +35606,10 @@ static void ipa_compute_stack_alignment(const IRModule *ir) {
         for (size_t k = 0; k < fn->insts.len; k++) {
             const IRInst *in = &fn->insts.data[k];
             if (in->op == IR_FADDR && in->call_name) {
-                for (size_t j = 0; j < n; j++) {
-                    if (ir->functions.data[j].name
-                        && runtime.strcmp(ir->functions.data[j].name, in->call_name) == 0) {
-                        addr_taken[j] = 1;
-                        break;
-                    }
+                {
+                    int j = ipa_sa_ht_get(g_ipa_fn_ht, g_ipa_fn_ht_cap, g_ipa_fn_names,
+                                          in->call_name);
+                    if (j >= 0) addr_taken[j] = 1;
                 }
             }
         }
@@ -35573,12 +35618,10 @@ static void ipa_compute_stack_alignment(const IRModule *ir) {
         const IRGlobal *g = &ir->globals.data[gi];
         for (int fi = 0; fi < g->num_fixups; fi++) {
             if (!g->fixups[fi].sym) continue;
-            for (size_t j = 0; j < n; j++) {
-                if (ir->functions.data[j].name
-                    && runtime.strcmp(ir->functions.data[j].name, g->fixups[fi].sym) == 0) {
-                    addr_taken[j] = 1;
-                    break;
-                }
+            {
+                int j = ipa_sa_ht_get(g_ipa_fn_ht, g_ipa_fn_ht_cap, g_ipa_fn_names,
+                                      g->fixups[fi].sym);
+                if (j >= 0) addr_taken[j] = 1;
             }
         }
     }
@@ -35613,14 +35656,8 @@ static void ipa_compute_stack_alignment(const IRModule *ir) {
                 if (in->call_callee >= 0 || !in->call_name) {
                     if (req < 16) req = 16;
                 } else {
-                    int found = 0;
-                    for (size_t j = 0; j < n; j++) {
-                        if (ir->functions.data[j].name
-                            && runtime.strcmp(ir->functions.data[j].name, in->call_name) == 0) {
-                            found = 1;
-                            break;
-                        }
-                    }
+                    int found = ipa_sa_ht_get(g_ipa_fn_ht, g_ipa_fn_ht_cap, g_ipa_fn_names,
+                                              in->call_name) >= 0;
                     if (!found && req < 16) req = 16;
                 }
             }
@@ -35635,14 +35672,15 @@ static void ipa_compute_stack_alignment(const IRModule *ir) {
                 const IRInst *in = &fn->insts.data[k];
                 if (in->op != IR_CALL || in->call_callee >= 0 || !in->call_name)
                     continue;
-                for (size_t j = 0; j < n; j++) {
-                    if (ir->functions.data[j].name
-                        && runtime.strcmp(ir->functions.data[j].name, in->call_name) == 0) {
-                        if (g_ipa_sa[j].req_align > g_ipa_sa[i].req_align) {
-                            g_ipa_sa[i].req_align = g_ipa_sa[j].req_align;
+                {
+                    int j = ipa_sa_ht_get(g_ipa_fn_ht, g_ipa_fn_ht_cap, g_ipa_fn_names,
+                                          in->call_name);
+                    if (j >= 0) {
+                        size_t uj = (size_t)j;
+                        if (g_ipa_sa[uj].req_align > g_ipa_sa[i].req_align) {
+                            g_ipa_sa[i].req_align = g_ipa_sa[uj].req_align;
                             ch = 1;
                         }
-                        break;
                     }
                 }
             }
@@ -35650,6 +35688,23 @@ static void ipa_compute_stack_alignment(const IRModule *ir) {
         if (!ch) break;
     }
     runtime.free(addr_taken);
+    runtime.free(g_ipa_fn_ht);
+    g_ipa_fn_ht = ((void*)0);
+    g_ipa_fn_ht_cap = 0;
+    runtime.free(g_ipa_fn_names);
+    g_ipa_fn_names = ((void*)0);
+    {
+        size_t cap = ipa_ht_cap_for(n);
+        runtime.free(g_ipa_sa_ht);
+        runtime.free(g_ipa_sa_names);
+        g_ipa_sa_ht_cap = cap;
+        g_ipa_sa_ht = xmalloc(cap * sizeof(int));
+        g_ipa_sa_names = xmalloc(n * sizeof(char *));
+        for (size_t k = 0; k < cap; k++) g_ipa_sa_ht[k] = 0;
+        for (size_t k = 0; k < n; k++) g_ipa_sa_names[k] = g_ipa_sa[k].name;
+        for (size_t k = 0; k < n; k++)
+            ipa_sa_ht_put(g_ipa_sa_ht, cap, g_ipa_sa_names, k);
+    }
 }
 static int ipap_block_has_cold_or_noreturn(const IRModule *ir,
                                            const IRFunction *fn,
@@ -36101,6 +36156,7 @@ static int ipap_inline_blocked(const IRModule *ir, const IRFunction *caller,
     return !cold_site;
 }
 void opt(IRModule *ir, int opt_level, int want_debug) {
+    fakecc_compile_epoch++;
     g_opt_o2_mode = opt_level >= 2;
     g_opt_level_cur = opt_level;
     g_bcdce_module = ir;

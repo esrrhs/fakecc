@@ -14,6 +14,8 @@ void a64_init(A64Asm *a) {
     a->nlabels = a->cap_labels = 0;
     a->fixups = NULL;
     a->nfixups = a->cap_fixups = 0;
+    a->lab_order = NULL;
+    a->n_lab_order = a->cap_lab_order = 0;
     a->base_off = 0;
     a->wide_cond = 0;
 }
@@ -22,8 +24,11 @@ void a64_free(A64Asm *a) {
     buffer_free(&a->code);
     free(a->labels);
     free(a->fixups);
+    free(a->lab_order);
     a->labels = NULL;
     a->fixups = NULL;
+    a->lab_order = NULL;
+    a->n_lab_order = a->cap_lab_order = 0;
 }
 
 void a64_word(A64Asm *a, uint32_t w) {
@@ -42,8 +47,22 @@ int a64_new_label(A64Asm *a) {
 }
 
 void a64_bind(A64Asm *a, int label) {
+    int rebind = a->labels[label].bound;
     a->labels[label].pos = (uint32_t)a->code.len;
     a->labels[label].bound = 1;
+    if (rebind) {
+        /* Bound again: drop the stale entry; it is re-appended below at the
+         * position matching the new (current end) offset. */
+        size_t w = 0;
+        for (size_t i = 0; i < a->n_lab_order; i++)
+            if (a->lab_order[i] != label) a->lab_order[w++] = a->lab_order[i];
+        a->n_lab_order = w;
+    }
+    if (a->n_lab_order == a->cap_lab_order) {
+        a->cap_lab_order = a->cap_lab_order ? a->cap_lab_order * 2 : 8;
+        a->lab_order = xrealloc(a->lab_order, a->cap_lab_order * sizeof(int));
+    }
+    a->lab_order[a->n_lab_order++] = label;
 }
 
 /* Record a fixup for the word just emitted at byte offset `at`. */
@@ -798,6 +817,49 @@ void a64_ldr_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode) { ls_i
 /*   - Enforces all ARMv8-A constraints: Rt != Xn writeback hazard,    */
 /*     adds/subs flag preservation, 64-bit-only base updates, SP       */
 /*     16-byte alignment & adjacency, relocation/ADRP+ADD pinning.     */
+/* ------------------------------------------------------------------ */
+/* Range restriction for per-function label / fixup scans.             */
+/*                                                                    */
+/* Fixups are appended when their word is emitted, and deletions keep   */
+/* relative order, so fixups[] is nondecreasing in `at`.  Bound labels  */
+/* are kept in nondecreasing `pos` order in lab_order[].  A pass that   */
+/* works on one function [fn_start, fn_end) can therefore binary-search  */
+/* the entries that belong to it; scanning the whole module once per    */
+/* function made these passes quadratic in the number of functions.     */
+/* ------------------------------------------------------------------ */
+
+static size_t a64_fixup_lb(const A64Asm *a, uint32_t key) {
+    size_t lo = 0, hi = a->nfixups;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (a->fixups[mid].at < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+/* First entry of lab_order whose bound position is >= key. */
+static size_t a64_labord_lb(const A64Asm *a, uint32_t key) {
+    size_t lo = 0, hi = a->n_lab_order;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (a->labels[a->lab_order[mid]].pos < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+/* First entry of lab_order whose bound position is > key. */
+static size_t a64_labord_ub(const A64Asm *a, uint32_t key) {
+    size_t lo = 0, hi = a->n_lab_order;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (a->labels[a->lab_order[mid]].pos <= key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
 /* ================================================================== */
 
 typedef struct {
@@ -1351,7 +1413,8 @@ int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
 
     /* Pin fixup words (including the +4 ADD of ADRP+ADD) and caller-pinned
      * offsets (global page relocs, external calls). */
-    for (size_t i = 0; i < a->nfixups; i++) {
+    size_t fx_lo = a64_fixup_lb(a, fn_start), fx_hi = a64_fixup_lb(a, fn_end);
+    for (size_t i = fx_lo; i < fx_hi; i++) {
         uint32_t at = a->fixups[i].at;
         if (at >= fn_start && at < fn_end) {
             size_t wi = (at - fn_start) / 4u;
@@ -1368,7 +1431,9 @@ int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
 
     /* Basic-block leaders: entry, bound label targets, post-branch words. */
     leader[0] = 1;
-    for (size_t i = 0; i < a->nlabels; i++) {
+    size_t lo_lo = a64_labord_lb(a, fn_start), lo_hi = a64_labord_lb(a, fn_end);
+    for (size_t oi = lo_lo; oi < lo_hi; oi++) {
+        size_t i = (size_t)a->lab_order[oi];
         if (!a->labels[i].bound) continue;
         uint32_t pos = a->labels[i].pos;
         if (pos >= fn_start && pos < fn_end)
@@ -1403,7 +1468,8 @@ int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
     /* Map branch fixup word index -> target basic block index. */
     int *br_target_bb = xmalloc(nwords * sizeof(int));
     for (size_t i = 0; i < nwords; i++) br_target_bb[i] = -1;
-    for (size_t i = 0; i < a->nfixups; i++) {
+    size_t fx2_lo = a64_fixup_lb(a, fn_start), fx2_hi = a64_fixup_lb(a, fn_end);
+    for (size_t i = fx2_lo; i < fx2_hi; i++) {
         A64Fixup *f = &a->fixups[i];
         if (f->kind != A64_FIX_B26 && f->kind != A64_FIX_B19) continue;
         if (f->at < fn_start || f->at >= fn_end) continue;
@@ -1750,7 +1816,8 @@ int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
         a->code.len = out_off + tail;
 
         uint32_t delta_bytes = fn_end - out_off;
-        for (size_t i = 0; i < a->nlabels; i++) {
+        for (size_t oi = a64_labord_lb(a, fn_start); oi < a->n_lab_order; oi++) {
+            size_t i = (size_t)a->lab_order[oi];
             if (!a->labels[i].bound) continue;
             uint32_t p = a->labels[i].pos;
             if (p >= fn_start && p <= fn_end)
@@ -1758,7 +1825,7 @@ int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
             else if (p > fn_end)
                 a->labels[i].pos = p - delta_bytes;
         }
-        for (size_t i = 0; i < a->nfixups; i++) {
+        for (size_t i = a64_fixup_lb(a, fn_start); i < a->nfixups; i++) {
             uint32_t p = a->fixups[i].at;
             if (p >= fn_start && p < fn_end)
                 a->fixups[i].at = remap[(p - fn_start) / 4u];
@@ -1786,6 +1853,7 @@ int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
     return merges;
 }
 
+
 /* ================================================================== */
 /* Shared post-emission helpers for A64 machine-code passes           */
 /* ================================================================== */
@@ -1807,7 +1875,8 @@ static void a64_mark_pinned_and_leaders(const A64Asm *a, uint32_t fn_start,
     memset(pinned, 0, nwords);
     memset(leader, 0, nwords);
 
-    for (size_t i = 0; i < a->nfixups; i++) {
+    size_t fx_lo = a64_fixup_lb(a, fn_start), fx_hi = a64_fixup_lb(a, fn_end);
+    for (size_t i = fx_lo; i < fx_hi; i++) {
         uint32_t at = a->fixups[i].at;
         if (at >= fn_start && at < fn_end) {
             size_t wi = (at - fn_start) / 4u;
@@ -1823,7 +1892,9 @@ static void a64_mark_pinned_and_leaders(const A64Asm *a, uint32_t fn_start,
     }
 
     leader[0] = 1;
-    for (size_t i = 0; i < a->nlabels; i++) {
+    size_t lo_lo = a64_labord_lb(a, fn_start), lo_hi = a64_labord_lb(a, fn_end);
+    for (size_t oi = lo_lo; oi < lo_hi; oi++) {
+        size_t i = (size_t)a->lab_order[oi];
         if (!a->labels[i].bound) continue;
         uint32_t pos = a->labels[i].pos;
         if (pos >= fn_start && pos < fn_end)
@@ -1858,7 +1929,8 @@ static void a64_compact_words(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
         a->code.len = out_off + tail;
 
         uint32_t delta_bytes = fn_end - out_off;
-        for (size_t i = 0; i < a->nlabels; i++) {
+        for (size_t oi = a64_labord_lb(a, fn_start); oi < a->n_lab_order; oi++) {
+            size_t i = (size_t)a->lab_order[oi];
             if (!a->labels[i].bound) continue;
             uint32_t p = a->labels[i].pos;
             if (p >= fn_start && p <= fn_end)
@@ -1866,7 +1938,7 @@ static void a64_compact_words(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
             else if (p > fn_end)
                 a->labels[i].pos = p - delta_bytes;
         }
-        for (size_t i = 0; i < a->nfixups; i++) {
+        for (size_t i = a64_fixup_lb(a, fn_start); i < a->nfixups; i++) {
             uint32_t p = a->fixups[i].at;
             if (p >= fn_start && p < fn_end)
                 a->fixups[i].at = remap[(p - fn_start) / 4u];
@@ -3457,13 +3529,18 @@ int a64_if_conversion2(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
     int *fix_at = xmalloc(nwords * sizeof(int));
     uint32_t *in_br = xmalloc((nwords + 1) * sizeof(uint32_t));
     uint8_t *has_lbl = xmalloc(nwords + 1);
-    uint8_t *drop_fix = a->nfixups ? xmalloc(a->nfixups) : NULL;
+    size_t drop_lo = a64_fixup_lb(a, fn_start);
+    size_t drop_hi = drop_lo;
+    uint8_t *drop_fix = a->nfixups ? xmalloc(a->nfixups - drop_lo) : NULL;
 
     memset(ext_pinned, 0, nwords);
     memset(deleted, 0, nwords);
     memset(in_br, 0, (nwords + 1) * sizeof(uint32_t));
     memset(has_lbl, 0, nwords + 1);
-    if (drop_fix) memset(drop_fix, 0, a->nfixups);
+    if (drop_fix) {
+        drop_hi = a64_fixup_lb(a, fn_end);
+        memset(drop_fix, 0, drop_hi - drop_lo);
+    }
     for (size_t i = 0; i < nwords; i++) fix_at[i] = -1;
 
     for (size_t i = 0; i < npinned; i++) {
@@ -3471,13 +3548,20 @@ int a64_if_conversion2(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
         if (at >= fn_start && at < fn_end)
             ext_pinned[(at - fn_start) / 4u] = 1;
     }
-    for (size_t i = 0; i < a->nlabels; i++) {
+    size_t lo_lo = a64_labord_lb(a, fn_start), lo_hi = a64_labord_ub(a, fn_end);
+    for (size_t oi = lo_lo; oi < lo_hi; oi++) {
+        size_t i = (size_t)a->lab_order[oi];
         if (!a->labels[i].bound) continue;
         uint32_t pos = a->labels[i].pos;
         if (pos >= fn_start && pos <= fn_end)
             has_lbl[(pos - fn_start) / 4u] = 1;
     }
-    for (size_t i = 0; i < a->nfixups; i++) {
+    /* Fixups located in this function.  Branch fixups elsewhere cannot
+     * target a label inside it: intra-function fixups are resolved to
+     * labels of the same function, and branches between functions go
+     * through relocations (c->xcall), which are pinned separately. */
+    size_t fx_lo = a64_fixup_lb(a, fn_start), fx_hi = a64_fixup_lb(a, fn_end);
+    for (size_t i = fx_lo; i < fx_hi; i++) {
         uint32_t at = a->fixups[i].at;
         int kind = a->fixups[i].kind;
         if (at >= fn_start && at < fn_end) {
@@ -3547,7 +3631,7 @@ int a64_if_conversion2(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                 if (matched) {
                     words[i] = csel_w;
                     deleted[i + 1] = 1;
-                    drop_fix[fi0] = 1;
+                    drop_fix[fi0 - drop_lo] = 1;
                     ndel++;
                     changes++;
                     i += 1;
@@ -3572,7 +3656,7 @@ int a64_if_conversion2(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                 words[i] = words[i + 1];
                 words[i + 1] = csel_w;
                 deleted[i + 2] = 1;
-                drop_fix[fi0] = 1;
+                drop_fix[fi0 - drop_lo] = 1;
                 ndel++;
                 changes++;
                 i += 2;
@@ -3654,8 +3738,8 @@ int a64_if_conversion2(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                             deleted[i + 1] = 1;
                             deleted[i + 2] = 1;
                             deleted[i + 3] = 1;
-                            drop_fix[fi0] = 1;
-                            drop_fix[fi2] = 1;
+                            drop_fix[fi0 - drop_lo] = 1;
+                            drop_fix[fi2 - drop_lo] = 1;
                             ndel += 3;
                             changes++;
                             i += 3;
@@ -3665,8 +3749,8 @@ int a64_if_conversion2(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
                             words[i + 1] = out1;
                             deleted[i + 2] = 1;
                             deleted[i + 3] = 1;
-                            drop_fix[fi0] = 1;
-                            drop_fix[fi2] = 1;
+                            drop_fix[fi0 - drop_lo] = 1;
+                            drop_fix[fi2 - drop_lo] = 1;
                             ndel += 2;
                             changes++;
                             i += 3;
@@ -3680,11 +3764,16 @@ int a64_if_conversion2(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
 
     if (ndel > 0) {
         if (drop_fix) {
-            size_t wf = 0;
-            for (size_t k = 0; k < a->nfixups; k++) {
-                if (!drop_fix[k]) a->fixups[wf++] = a->fixups[k];
+            /* Only fixups located in this function can be dropped; keep the
+             * prefix, compact the function's range, shift the suffix. */
+            size_t wf = drop_lo;
+            for (size_t k = drop_lo; k < drop_hi; k++) {
+                if (!drop_fix[k - drop_lo]) a->fixups[wf++] = a->fixups[k];
             }
-            a->nfixups = wf;
+            if (wf != drop_hi && drop_hi < a->nfixups)
+                memmove(&a->fixups[wf], &a->fixups[drop_hi],
+                        (a->nfixups - drop_hi) * sizeof(A64Fixup));
+            a->nfixups = wf + (a->nfixups - drop_hi);
         }
         a64_compact_words(a, fn_start, fn_end, words, deleted, nwords,
                           out_remap);
@@ -4023,7 +4112,8 @@ int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
     /* Map each word index to its branch fixup target label (or -1). */
     int *fix_lbl = xmalloc(nwords * sizeof(int));
     for (size_t i = 0; i < nwords; i++) fix_lbl[i] = -1;
-    for (size_t fi = 0; fi < a->nfixups; fi++) {
+    size_t fx_lo = a64_fixup_lb(a, fn_start), fx_hi = a64_fixup_lb(a, fn_end);
+    for (size_t fi = fx_lo; fi < fx_hi; fi++) {
         uint32_t at = a->fixups[fi].at;
         if (at >= fn_start && at < fn_end && ((at - fn_start) & 3u) == 0 &&
             a->fixups[fi].kind != A64_FIX_ADRP &&

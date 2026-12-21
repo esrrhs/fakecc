@@ -963,9 +963,51 @@ struct FunTable {
     FunSig *data;
     size_t len;
     size_t cap;
+    int *ht;
+    size_t ht_cap;
+    size_t ht_len;
 };typedef struct FunTable FunTable;
 static FunTable g_sema_ft;
-static void ftab_init(FunTable *t) { t->data = ((void*)0); t->len = 0; t->cap = 0; }
+static void ftab_init(FunTable *t) {
+    t->data = ((void*)0); t->len = 0; t->cap = 0;
+    t->ht = ((void*)0); t->ht_cap = 0; t->ht_len = 0;
+}
+static uint32_t ftab_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
+static void ftab_ht_insert(FunTable *t, size_t idx) {
+    const char *n = t->data[idx].name;
+    if (!n) return;
+    size_t mask = t->ht_cap - 1;
+    size_t slot = ftab_hash(n) & mask;
+    while (t->ht[slot] != 0) {
+        if (runtime.strcmp(t->data[t->ht[slot] - 1].name, n) == 0) return;
+        slot = (slot + 1) & mask;
+    }
+    t->ht[slot] = (int)idx + 1;
+}
+static void ftab_ht_sync(FunTable *t) {
+    if (t->ht_len > t->len) {
+        runtime.free(t->ht);
+        t->ht = ((void*)0); t->ht_cap = 0; t->ht_len = 0;
+    }
+    if (!t->ht || (t->len + 1) * 2 > t->ht_cap) {
+        size_t cap = t->ht_cap ? t->ht_cap : 16;
+        while (cap < (t->len + 1) * 2) cap <<= 1;
+        runtime.free(t->ht);
+        t->ht = xmalloc(cap * sizeof(int));
+        t->ht_cap = cap;
+        for (size_t k = 0; k < cap; k++) t->ht[k] = 0;
+        t->ht_len = 0;
+    }
+    for (; t->ht_len < t->len; t->ht_len++)
+        ftab_ht_insert(t, t->ht_len);
+}
 static void ftab_free(FunTable *t) {
     if (t->data) {
         for (size_t i = 0; i < t->len; i++) {
@@ -978,6 +1020,10 @@ static void ftab_free(FunTable *t) {
         runtime.free(t->data);
         t->data = ((void*)0);
     }
+    runtime.free(t->ht);
+    t->ht = ((void*)0);
+    t->ht_cap = 0;
+    t->ht_len = 0;
     t->len = 0;
     t->cap = 0;
 }
@@ -1012,10 +1058,14 @@ static const FunSig *ftab_find(const FunTable *t, const char *name) {
                 t->len);
         runtime.exit(1);
     }
-    for (size_t i = 0; i < t->len; i++) {
-        const char *n = t->data[i].name;
-        if (!n) continue;
-        if (runtime.strcmp(n, name) == 0) return &t->data[i];
+    if (!name) return ((void*)0);
+    ftab_ht_sync((FunTable *)t);
+    size_t mask = t->ht_cap - 1;
+    size_t slot = ftab_hash(name) & mask;
+    while (t->ht[slot] != 0) {
+        const FunSig *s = &t->data[t->ht[slot] - 1];
+        if (runtime.strcmp(s->name, name) == 0) return s;
+        slot = (slot + 1) & mask;
     }
     return ((void*)0);
 }

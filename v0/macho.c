@@ -117,6 +117,9 @@ struct A64Asm {
     A64Fixup *fixups;
     size_t nfixups;
     size_t cap_fixups;
+    int *lab_order;
+    size_t n_lab_order;
+    size_t cap_lab_order;
     int wide_cond;
     uint32_t base_off;
 };typedef struct A64Asm A64Asm;

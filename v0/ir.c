@@ -1173,6 +1173,7 @@ int g_str_counter = 0;
 int g_flt_counter = 0;
 const StructRegistry *g_ir_structs = ((void*)0);
 const TranslationUnit *g_ir_tu = ((void*)0);
+unsigned long fakecc_compile_epoch = 0;
 static int g_ir_pin_locals = 0;
 static IRValue g_call_ret_into = -1;
 static int g_call_ret_forward = 0;
@@ -1227,20 +1228,102 @@ const StructRegistry *get_ir_structs(void) {
 const TranslationUnit *get_ir_tu(void) {
     return g_ir_tu;
 }
+struct IrTuNameEnt {
+    const char *name;
+    int first_fn;
+    int first_alias_fn;
+    int last_body_fn;
+    int first_alias_g;
+};typedef struct IrTuNameEnt IrTuNameEnt;
+static IrTuNameEnt *g_tuix_ent = ((void*)0);
+static size_t g_tuix_nent = 0;
+static int *g_tuix_ht = ((void*)0);
+static size_t g_tuix_cap = 0;
+static const TranslationUnit *g_tuix_tu = ((void*)0);
+static unsigned long g_tuix_epoch = 0;
+static const void *g_tuix_fdata = ((void*)0), *g_tuix_gdata = ((void*)0);
+static size_t g_tuix_flen = 0, g_tuix_glen = 0;
+static uint32_t tuix_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
+static IrTuNameEnt *tuix_slot(const char *name, int create) {
+    size_t mask = g_tuix_cap - 1;
+    size_t slot = tuix_hash(name) & mask;
+    while (g_tuix_ht[slot] != 0) {
+        IrTuNameEnt *e = &g_tuix_ent[g_tuix_ht[slot] - 1];
+        if (runtime.strcmp(e->name, name) == 0) return e;
+        slot = (slot + 1) & mask;
+    }
+    if (!create) return ((void*)0);
+    IrTuNameEnt *e = &g_tuix_ent[g_tuix_nent];
+    e->name = name;
+    e->first_fn = e->first_alias_fn = e->last_body_fn = e->first_alias_g = -1;
+    g_tuix_ht[slot] = (int)g_tuix_nent + 1;
+    g_tuix_nent++;
+    return e;
+}
+static void tuix_sync(void) {
+    const TranslationUnit *tu = g_ir_tu;
+    if (!tu) return;
+    if (g_tuix_tu == tu && g_tuix_ht && g_tuix_epoch == fakecc_compile_epoch
+        && g_tuix_fdata == (const void *)tu->functions.data
+        && g_tuix_gdata == (const void *)tu->globals.data
+        && g_tuix_flen == tu->functions.len && g_tuix_glen == tu->globals.len)
+        return;
+    runtime.free(g_tuix_ent);
+    runtime.free(g_tuix_ht);
+    size_t n = tu->functions.len + tu->globals.len;
+    size_t cap = 16;
+    while (cap < (n + 1) * 2) cap <<= 1;
+    g_tuix_cap = cap;
+    g_tuix_ht = xmalloc(cap * sizeof(int));
+    for (size_t k = 0; k < cap; k++) g_tuix_ht[k] = 0;
+    g_tuix_ent = xmalloc((n + 1) * sizeof(IrTuNameEnt));
+    g_tuix_nent = 0;
+    for (size_t i = 0; i < tu->functions.len; i++) {
+        const FunctionDecl *fd = &tu->functions.data[i];
+        if (!fd->name) continue;
+        IrTuNameEnt *e = tuix_slot(fd->name, 1);
+        if (e->first_fn < 0) e->first_fn = (int)i;
+        if (fd->alias_target && e->first_alias_fn < 0) e->first_alias_fn = (int)i;
+        if (fd->body.len > 0) e->last_body_fn = (int)i;
+    }
+    for (size_t i = 0; i < tu->globals.len; i++) {
+        const Stmt *st = &tu->globals.data[i];
+        if (st->kind == ST_DECL && st->u.decl.name && st->u.decl.alias_target) {
+            IrTuNameEnt *e = tuix_slot(st->u.decl.name, 1);
+            if (e->first_alias_g < 0) e->first_alias_g = (int)i;
+        }
+    }
+    g_tuix_tu = tu;
+    g_tuix_epoch = fakecc_compile_epoch;
+    g_tuix_fdata = (const void *)tu->functions.data;
+    g_tuix_gdata = (const void *)tu->globals.data;
+    g_tuix_flen = tu->functions.len;
+    g_tuix_glen = tu->globals.len;
+}
+static const FunctionDecl *find_fn_with_body(const char *name) {
+    if (!g_ir_tu || !name) return ((void*)0);
+    tuix_sync();
+    IrTuNameEnt *e = tuix_slot(name, 0);
+    if (!e || e->last_body_fn < 0) return ((void*)0);
+    return &g_ir_tu->functions.data[e->last_body_fn];
+}
 static const char *lookup_asm_alias(const char *name) {
     if (fakecc_had_error()) return ((void*)0);
     if (!g_ir_tu || !name) return ((void*)0);
-    for (size_t i = 0; i < g_ir_tu->functions.len; i++) {
-        if (runtime.strcmp(g_ir_tu->functions.data[i].name, name) == 0 &&
-            g_ir_tu->functions.data[i].alias_target)
-            return g_ir_tu->functions.data[i].alias_target;
-    }
-    for (size_t i = 0; i < g_ir_tu->globals.len; i++) {
-        const Stmt *s = &g_ir_tu->globals.data[i];
-        if (s->kind == ST_DECL && s->u.decl.name && s->u.decl.alias_target &&
-            runtime.strcmp(s->u.decl.name, name) == 0)
-            return s->u.decl.alias_target;
-    }
+    tuix_sync();
+    IrTuNameEnt *e = tuix_slot(name, 0);
+    if (!e) return ((void*)0);
+    if (e->first_alias_fn >= 0)
+        return g_ir_tu->functions.data[e->first_alias_fn].alias_target;
+    if (e->first_alias_g >= 0)
+        return g_ir_tu->globals.data[e->first_alias_g].u.decl.alias_target;
     return ((void*)0);
 }
 struct LoopFrame {
@@ -6920,16 +7003,6 @@ static int fn_uses_va_arg_pack(const FunctionDecl *fd) {
         if (stmt_has_va_arg_pack(&fd->body.data[i])) return 1;
     return 0;
 }
-static const FunctionDecl *find_fn_with_body(const char *name) {
-    const FunctionDecl *found = ((void*)0);
-    if (!g_ir_tu || !name) return ((void*)0);
-    for (size_t i = 0; i < g_ir_tu->functions.len; i++) {
-        const FunctionDecl *fd = &g_ir_tu->functions.data[i];
-        if (fd->name && runtime.strcmp(fd->name, name) == 0 && fd->body.len > 0)
-            found = fd;
-    }
-    return found;
-}
 static void vapack_store_value(IRFunction *fn, IRSymTable *st, IRValue slot,
                                Type ty, const Expr *src, SourceLoc loc) {
     int pw = ty.kind == TY_PTR ? 8 : (ty.width ? ty.width : 4);
@@ -8228,8 +8301,11 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                 return v;
             }
             if (g_ir_tu) {
-                for (size_t i = 0; i < g_ir_tu->functions.len; i++) {
-                    if (runtime.strcmp(g_ir_tu->functions.data[i].name, e->u.var.name) == 0) {
+                tuix_sync();
+                IrTuNameEnt *te = e->u.var.name ? tuix_slot(e->u.var.name, 0) : ((void*)0);
+                if (te && te->first_fn >= 0) {
+                    size_t i = (size_t)te->first_fn;
+                    {
                         const char *target_name = g_ir_tu->functions.data[i].alias_target
                                                 ? g_ir_tu->functions.data[i].alias_target
                                                 : e->u.var.name;
@@ -10513,12 +10589,9 @@ IRValue hi;
                 } else if (e->u.call.callee->u.var.pkg) {
                     is_direct = 1;
                 } else if (g_ir_tu) {
-                    for (size_t i = 0; i < g_ir_tu->functions.len; i++) {
-                        if (runtime.strcmp(g_ir_tu->functions.data[i].name, cname) == 0) {
-                            is_direct = 1;
-                            break;
-                        }
-                    }
+                    tuix_sync();
+                    IrTuNameEnt *te = cname ? tuix_slot(cname, 0) : ((void*)0);
+                    if (te && te->first_fn >= 0) is_direct = 1;
                 }
                 if (is_direct) {
                     const char *aliased = lookup_asm_alias(cname);
@@ -13891,6 +13964,7 @@ IRValue hi8;
     if (df) fn->insts.data[fn->insts.len - 1].is_float = 1;
 }
 int ir_generate(const TranslationUnit *tu, IRModule *ir, int pin_locals) {
+    fakecc_compile_epoch++;
     if (pin_locals) opt_set_level(0);
     else if (opt_get_level() <= 0) opt_set_level(1);
     fakecc_clear_error();

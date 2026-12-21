@@ -136,8 +136,91 @@ static int pta_is_setjmp_name(const char *n) {
         || strcmp(n, "sigsetjmp") == 0 || strcmp(n, "__sigsetjmp") == 0;
 }
 
+/* Module-level name index for pta_global_distinct_ok: alias names and
+ * alias targets map to "aliased", global names to their first index.
+ * Built once per (module, table sizes) instead of rescanning the alias and
+ * global tables for every global address in every function. */
+extern unsigned long fakecc_compile_epoch;
+static unsigned long g_pta_nm_epoch = 0;
+static const IRModule *g_pta_nm_ir = NULL;
+static const void *g_pta_nm_gdata = NULL;
+static const void *g_pta_nm_adata = NULL;
+static size_t g_pta_nm_glen = 0, g_pta_nm_alen = 0;
+static int *g_pta_nm_ht = NULL;     /* encoded: >0 global index+1, <0 alias */
+static size_t g_pta_nm_cap = 0;
+static const char **g_pta_nm_keys = NULL;
+
+static uint32_t pta_nm_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void pta_nm_put(const char *key, int val) {
+    if (!key) return;
+    size_t mask = g_pta_nm_cap - 1;
+    size_t slot = pta_nm_hash(key) & mask;
+    while (g_pta_nm_ht[slot] != 0) {
+        if (strcmp(g_pta_nm_keys[slot], key) == 0) {
+            /* An alias mention dominates any global entry of the same name;
+             * among globals the first index wins. */
+            if (val < 0) g_pta_nm_ht[slot] = -1;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+    g_pta_nm_ht[slot] = val;
+    g_pta_nm_keys[slot] = key;
+}
+
+static void pta_nm_build(const IRModule *ir) {
+    if (g_pta_nm_ir == ir && g_pta_nm_epoch == fakecc_compile_epoch && g_pta_nm_gdata == (const void *)ir->globals.data
+        && g_pta_nm_adata == (const void *)ir->aliases.data
+        && g_pta_nm_glen == ir->globals.len && g_pta_nm_alen == ir->aliases.len
+        && g_pta_nm_ht)
+        return;
+    free(g_pta_nm_ht);
+    free(g_pta_nm_keys);
+    size_t n = ir->globals.len + 2 * ir->aliases.len;
+    size_t cap = 16;
+    while (cap < (n + 1) * 2) cap <<= 1;
+    g_pta_nm_cap = cap;
+    g_pta_nm_ht = xmalloc(cap * sizeof(int));
+    g_pta_nm_keys = xmalloc(cap * sizeof(char *));
+    for (size_t k = 0; k < cap; k++) { g_pta_nm_ht[k] = 0; g_pta_nm_keys[k] = NULL; }
+    for (size_t i = 0; i < ir->globals.len; i++)
+        pta_nm_put(ir->globals.data[i].name, (int)i + 1);
+    for (size_t i = 0; i < ir->aliases.len; i++) {
+        pta_nm_put(ir->aliases.data[i].name, -1);
+        pta_nm_put(ir->aliases.data[i].target, -1);
+    }
+    g_pta_nm_ir = ir;
+    g_pta_nm_epoch = fakecc_compile_epoch;
+    g_pta_nm_gdata = (const void *)ir->globals.data;
+    g_pta_nm_adata = (const void *)ir->aliases.data;
+    g_pta_nm_glen = ir->globals.len;
+    g_pta_nm_alen = ir->aliases.len;
+}
+
 static int pta_global_distinct_ok(const IRModule *ir, const char *name) {
     if (!ir || !name) return 0;
+    pta_nm_build(ir);
+    {
+        size_t mask = g_pta_nm_cap - 1;
+        size_t slot = pta_nm_hash(name) & mask;
+        while (g_pta_nm_ht[slot] != 0) {
+            if (strcmp(g_pta_nm_keys[slot], name) == 0) {
+                int v = g_pta_nm_ht[slot];
+                if (v < 0) return 0;
+                return !ir->globals.data[v - 1].is_weak;
+            }
+            slot = (slot + 1) & mask;
+        }
+        return 0;
+    }
     for (size_t i = 0; i < ir->aliases.len; i++) {
         if ((ir->aliases.data[i].name && strcmp(ir->aliases.data[i].name, name) == 0)
             || (ir->aliases.data[i].target && strcmp(ir->aliases.data[i].target, name) == 0))
