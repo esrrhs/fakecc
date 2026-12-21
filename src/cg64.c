@@ -4748,6 +4748,10 @@ static void emit_binop_ex(C64 *c, const IRInst *s, int setflags) {
                 int rc = setflags ? a64_ands_imm(a, d, ra_imm, mask, is64)
                                   : a64_and_imm(a, d, ra_imm, mask, is64);
                 if (rc == 0) {
+                    if (s->width == 1 || s->width == 2) {
+                        if (s->is_unsigned) a64_uxt(a, d, d, (unsigned)s->width, 0);
+                        else                a64_sxt(a, d, d, (unsigned)s->width, 0);
+                    }
                     commit(c, s->dst, d);
                     return;
                 }
@@ -6029,10 +6033,13 @@ static void emit_function(C64 *c, int fi) {
             omit_fp_blocked = 1;
         }
     }
+    /* Apple's macOS arm64 ABI requires non-leaf functions to maintain the
+     * x29/x30 frame record chain (used by lldb and Darwin unwinders). */
     int omit_fp = opt_omit_frame_pointer_enabled() && !fn->is_naked &&
                   !fn->is_variadic && !fn->has_dyn_alloca &&
                   c->dyn_sp_off == -1 && !fn->needs_apply &&
-                  !fn->needs_apply_args && !omit_fp_blocked;
+                  !fn->needs_apply_args && !omit_fp_blocked &&
+                  !(has_call && target_current()->os == TOS_MACOS);
     c->omit_fp = omit_fp;
 
     /* Callee-saved registers actually used (native codes x19..x28;
@@ -6183,7 +6190,7 @@ static void emit_function(C64 *c, int fi) {
             }
             continue;
         }
-        if (s2->is_float && !s2->force_stack) {
+        if (s2->is_float == 1 && !s2->force_stack) {
             mv[p].src_vec = fp_idx++;
         } else if (is_sret) {
             mv[p].src_reg = A64_X8;
@@ -6690,7 +6697,7 @@ static void emit_function(C64 *c, int fi) {
                 a64_word(a, 0xD503201Fu);
                 break;
             }
-            if (scalar_fp_val(c, s->dst) || s->is_float) {
+            if (scalar_fp_val(c, s->dst) || s->is_float == 1) {
                 if (s->width != 4 && s->width != 8)
                     c64_die(c, s, "long double");
                 int isd = s->width == 8;
@@ -6706,7 +6713,8 @@ static void emit_function(C64 *c, int fi) {
             if (is_remat_int(c, s->dst))
                 break;
             int d = dst_reg(c, s->dst);
-            emit_mov_imm_w(a, d, s->imm, s->width == 8);
+            int64_t cimm = s->is_float ? s->float_imm : s->imm;
+            emit_mov_imm_w(a, d, cimm, s->width == 8);
             commit(c, s->dst, d);
             break;
         }
@@ -7722,6 +7730,11 @@ static void emit_function(C64 *c, int fi) {
                         if (df->after_mov_rbp_pc >= fn_code_start && \
                             df->after_mov_rbp_pc <= fn_code_end) \
                             df->after_mov_rbp_pc = remap[(df->after_mov_rbp_pc - fn_code_start) / 4u]; \
+                        for (size_t k = 0; k < df->num_cfa_events; k++) { \
+                            size_t epc = df->cfa_events[k].pc; \
+                            if (epc >= fn_code_start && epc <= fn_code_end) \
+                                df->cfa_events[k].pc = remap[(epc - fn_code_start) / 4u]; \
+                        } \
                         for (size_t k = 0; k < df->num_call_sites; k++) { \
                             size_t cpc = df->call_sites[k].call_pc; \
                             size_t rpc = df->call_sites[k].return_pc; \
@@ -7869,6 +7882,11 @@ static void emit_function(C64 *c, int fi) {
                             if (df->after_mov_rbp_pc >= fn_code_start &&
                                 df->after_mov_rbp_pc <= fn_code_end)
                                 df->after_mov_rbp_pc = remap[(df->after_mov_rbp_pc - fn_code_start) / 4u];
+                            for (size_t k = 0; k < df->num_cfa_events; k++) {
+                                size_t epc = df->cfa_events[k].pc;
+                                if (epc >= fn_code_start && epc <= fn_code_end)
+                                    df->cfa_events[k].pc = remap[(epc - fn_code_start) / 4u];
+                            }
                             for (size_t k = 0; k < df->num_call_sites; k++) {
                                 size_t cpc = df->call_sites[k].call_pc;
                                 size_t rpc = df->call_sites[k].return_pc;
@@ -8052,11 +8070,15 @@ static void emit_function(C64 *c, int fi) {
  * runtime/int128.c __fakecc_udivmodti4: x0..x3 are the two 128-bit
  * values (lo, hi), x4..x7 are pointers to q_lo, q_hi, r_lo, r_hi.
  * A zero divisor yields quotient 0 and remainder = numerator. */
-/* Signed 128/128 division wrapper around emit_udivmodti4. */
+/* Signed/unsigned 128/128 division wrapper around emit_udivmodti4.
+ * Matches runtime/int128.c __fakecc_divmodti4(nlo, nhi, dlo, dhi, is_unsigned,
+ * &qlo, &qhi, &rlo, &rhi): x0..x3 = operands, w4 = is_unsigned, x5..x7 =
+ * &qlo, &qhi, &rlo, [sp+0] at entry = &rhi. */
 static void emit_divmodti4(A64Asm *a, int label, int udiv_label) {
     a64_bind(a, label);
     int La_pos = a64_new_label(a);
     int Lb_pos = a64_new_label(a);
+    int Lcall_udiv = a64_new_label(a);
     int Lq_done = a64_new_label(a);
     int Lr_done = a64_new_label(a);
 
@@ -8065,10 +8087,14 @@ static void emit_divmodti4(A64Asm *a, int label, int udiv_label) {
     a64_stp64(a, A64_X21, A64_X22, A64_SP, 32, A64_PAIR_OFFSET);
     a64_stp64(a, A64_X23, A64_X24, A64_SP, 48, A64_PAIR_OFFSET);
 
-    a64_mov_reg(a, A64_X19, A64_X4, 1); /* q_lo* */
-    a64_mov_reg(a, A64_X20, A64_X5, 1); /* q_hi* */
-    a64_mov_reg(a, A64_X21, A64_X6, 1); /* r_lo* */
-    a64_mov_reg(a, A64_X22, A64_X7, 1); /* r_hi* */
+    a64_mov_reg(a, A64_X19, A64_X5, 1); /* q_lo* */
+    a64_mov_reg(a, A64_X20, A64_X6, 1); /* q_hi* */
+    a64_mov_reg(a, A64_X21, A64_X7, 1); /* r_lo* */
+    a64_ldr64(a, A64_X22, A64_SP, 64);  /* r_hi* (9th arg on stack) */
+
+    a64_movz(a, A64_X23, 0, 0, 1);      /* sign_a = 0 */
+    a64_movz(a, A64_X24, 0, 0, 1);      /* sign_q = 0 */
+    a64_cbnz(a, A64_X4, Lcall_udiv, 0); /* unsigned: skip sign handling */
 
     a64_lsr_imm(a, A64_X23, A64_X1, 63, 1);           /* sign_a */
     a64_eor_reg(a, A64_X24, A64_X1, A64_X3, 1);
@@ -8093,6 +8119,11 @@ static void emit_divmodti4(A64Asm *a, int label, int udiv_label) {
     a64_add_reg(a, A64_X3, A64_X3, A64_X14, A64_LSL, 0, 1, 0);
     a64_bind(a, Lb_pos);
 
+    a64_bind(a, Lcall_udiv);
+    a64_mov_reg(a, A64_X4, A64_X19, 1);
+    a64_mov_reg(a, A64_X5, A64_X20, 1);
+    a64_mov_reg(a, A64_X6, A64_X21, 1);
+    a64_mov_reg(a, A64_X7, A64_X22, 1);
     a64_bl(a, udiv_label);
 
     /* Negate quotient if sign_q */

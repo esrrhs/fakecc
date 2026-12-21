@@ -448,6 +448,7 @@ static int encode_limm(uint64_t v, int is64,
     int datasize = is64 ? 64 : 32;
     uint64_t vmask = is64 ? ~0ULL : 0xFFFFFFFFULL;
     v &= vmask;
+    if (v == 0 || v == vmask) return -1;
     static const int esizes[6] = {64, 32, 16, 8, 4, 2};
     for (int len = 0; len < 6; len++) {
         int esize = esizes[len];
@@ -467,10 +468,14 @@ static int encode_limm(uint64_t v, int is64,
             if ((w & (w + 1)) != 0) continue;
             int k = 0;
             while (k < esize && ((w >> k) & 1)) k++;
+            if (k == 0 || k == esize) continue;
             int s = k - 1;
-            *out_n = is64 ? 1u : 0u;
+            unsigned prefix = (esize == 64)
+                ? 0u
+                : ((~((unsigned)(esize * 2) - 1u)) & 0x3Fu);
+            *out_n = (esize == 64) ? 1u : 0u;
             *out_immr = (unsigned)((esize - r) % esize);
-            *out_imms = (unsigned)s;
+            *out_imms = prefix | (unsigned)s;
             return 0;
         }
     }

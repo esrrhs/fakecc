@@ -25415,9 +25415,11 @@ static int bcdce_errno_const_safe(const IRFunction *fn, const IRInst *in,
         if (!bcdce_const_arg(fn, in, 0, &x) || !bcdce_const_arg(fn, in, 1, &y))
             return 0;
         if (bcdce_is_nan(x) || bcdce_is_nan(y)) return 1;
-        /* Conservative: positive finite base, moderate exponent. */
+        /* Conservative: positive finite base, moderate exponent.
+         * Use exact binary powers of two (~8.75e99 / ~1.14e-100) so Stage 0
+         * and self-hosted strtod parse bit-identical IEEE-754 doubles. */
         if (!(x > 0.0)) return 0;
-        if (x > 1.0e100 || x < 1.0e-100) return 0;
+        if (x > 0x1p332 || x < 0x1p-332) return 0;
         if (!(y >= -100.0 && y <= 100.0)) return 0;
         return 1;
     case BCDCE_ER_EXP:

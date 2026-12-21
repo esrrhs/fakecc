@@ -2023,7 +2023,7 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
             for (int b = a + 1; b < ngp; b++)
                 ig_add_edge(g, gp[a], gp[b]);
     } else if (ra_o1_mode && target_current()->arch == TARGET_ARCH_X86_64) {
-        int max_reg_params = float_class ? 8 : (target_current()->os == TOS_WINDOWS ? 4 : 6);
+        int max_reg_params = (target_current()->os == TOS_WINDOWS) ? 4 : (float_class ? 8 : 6);
         int ps[8], np = 0;
         for (size_t i = 0; i < fn->insts.len && np < max_reg_params
                        && fn->insts.data[i].op == IR_PARAM; i++) {

@@ -4065,10 +4065,11 @@ static void test_opt_o1_omit_frame_pointer_arm64(void) {
     T_ASSERT(off.n_stp_fp_lr >= 1);
     T_ASSERT(off.n_mov_fp_sp >= 1);
 
-    /* Non-leaf with shrink-wrap: omits x29, still saves LR and early-returns */
+    /* Non-leaf with shrink-wrap on arm64-macos: Apple ABI retains x29/x30
+     * frame record for non-leaf functions while still shrink-wrapping early returns */
     inspect_arm64_fn_stats(src, "nonleaf_sw", 1, -1, -1, 1, &on);
-    T_ASSERT_EQ_INT(on.n_stp_fp_lr, 0);
-    T_ASSERT_EQ_INT(on.n_mov_fp_sp, 0);
+    T_ASSERT(on.n_stp_fp_lr >= 1);
+    T_ASSERT(on.n_mov_fp_sp >= 1);
     T_ASSERT(on.n_ret >= 2);
 
     /* VLA / dynamic alloca: MUST retain x29 frame pointer */
@@ -4799,6 +4800,8 @@ static void test_opt_o1_ira_hoist_pressure(void) {
 static int inspect_save_slots_for_fn(const char *src, const char *fn_name,
                                      int opt_level, int save_mode,
                                      int float_class, int *out_spilled_vals) {
+    const TargetDesc *saved_target = target_current();
+    target_set_current(target_x86_64_linux());
     TokenArray tokens;
     token_array_init(&tokens);
     T_ASSERT_EQ_INT(lex(src, "<save_share>", &tokens), FAKECC_OK);
@@ -4839,6 +4842,7 @@ static int inspect_save_slots_for_fn(const char *src, const char *fn_name,
     ir_module_free(&ir);
     tu_free(&tu);
     token_array_free(&tokens);
+    target_set_current(saved_target);
     return slots;
 }
 
