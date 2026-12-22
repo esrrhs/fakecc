@@ -2037,6 +2037,28 @@ struct MachoDwarfSec {
     Buffer *buf;
     uint64_t off;
 };typedef struct MachoDwarfSec MachoDwarfSec;
+static FILE *macho_pin_fp = ((void*)0);
+static char *macho_pin_path = ((void*)0);
+static void macho_unpin_output(void) {
+    if (macho_pin_fp) runtime.fclose(macho_pin_fp);
+    macho_pin_fp = ((void*)0);
+    runtime.free(macho_pin_path);
+    macho_pin_path = ((void*)0);
+}
+static void macho_pin_output(const char *path) {
+    macho_unpin_output();
+    FILE *f = runtime.fopen(path, "rb");
+    if (!f) return;
+    size_t n = runtime.strlen(path);
+    macho_pin_path = xmalloc(n + 1);
+    runtime.memcpy(macho_pin_path, path, n + 1);
+    macho_pin_fp = f;
+}
+static void macho_pin_output_unless_held(const char *path) {
+    if (macho_pin_fp && macho_pin_path && runtime.strcmp(macho_pin_path, path) == 0)
+        return;
+    macho_pin_output(path);
+}
 int macho_write_exec(const EmitModule *em, uint64_t entry_off,
                      const char *path, int skip_libsystem,
                      const MachoDebug *dbg) {
@@ -2456,6 +2478,7 @@ Buffer trieblob;
     data_img = ((void*)0);
     if (built_dbg) macho_debug_free(&built);
     size_t total_size = out.len;
+    macho_pin_output(path);
     size_t plen = runtime.strlen(path);
     char *tmp_path = xmalloc(plen + 16);
     runtime.snprintf(tmp_path, plen + 16, "%s.wx.tmp", path);
@@ -4512,6 +4535,7 @@ static const char *cs_ident_of(const char *path) {
     return slash ? slash + 1 : path;
 }
 int macho_codesign(const char *path) {
+    macho_pin_output_unless_held(path);
     FILE *f = runtime.fopen(path, "rb");
     if (!f) {
         runtime.fprintf(runtime.stderr, "fakecc: cannot reopen '%s' to sign it\n", path);
@@ -4550,7 +4574,7 @@ int macho_codesign(const char *path) {
         off += cmdsize;
     }
     if (!have_le) { runtime.free(buf); return -1; }
-    if (have_sig) { runtime.free(buf); return 0; }
+    if (have_sig) { runtime.free(buf); macho_unpin_output(); return 0; }
     size_t cmd_end = 32 + (size_t)sizeofcmds;
     if (cmd_end + 16 > fsize) {
         runtime.fprintf(runtime.stderr, "fakecc: no room for LC_CODE_SIGNATURE in '%s'\n", path);
@@ -4673,5 +4697,6 @@ int macho_codesign(const char *path) {
         }
     }
     runtime.free(tmp_path);
+    macho_unpin_output();
     return 0;
 }
