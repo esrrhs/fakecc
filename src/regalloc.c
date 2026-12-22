@@ -2472,7 +2472,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
     alu_aff.nodes = NULL;
     alu_aff.n = 0;
     int *pref_color = NULL;
-    if (ra_o1_mode && fn) {
+    if (fn) { /* pref colors at -O0 too */
         ig_init(&copy_aff, n);
         ig_init(&alu_aff, n);
         pref_color = xmalloc((size_t)(n ? n : 1) * sizeof(int));

@@ -1292,6 +1292,8 @@ struct DomTree {
     int **df;
     size_t *df_len;
     size_t n;
+    int *tin;
+    int *tout;
 };typedef struct DomTree DomTree;
 void domtree_build(DomTree *dt, const CFG *cfg);
 void domtree_build_idom(DomTree *dt, const CFG *cfg);
@@ -1658,12 +1660,12 @@ static  void rcp_clobber_gp(int r) {
     g_rcp.gp_age[r] = ++g_rcp.tick;
 }
 static  void rcp_mark_zext32(const Buffer *b, int r) {
-    if (!g_codegen_o1_mode || r < 0 || r >= 16 || r == REG_RSP) return;
+    if (r < 0 || r >= 16 || r == REG_RSP) return;
     rcp_activate(b);
     g_rcp.gp_zext32 |= (uint16_t)(1u << r);
 }
 static  void rcp_note_copy64(const Buffer *b, int dst, int src) {
-    if (!g_codegen_o1_mode || dst == src) return;
+    if (dst == src) return;
     if (dst < 0 || dst >= 16 || src < 0 || src >= 16) return;
     if (dst == REG_RSP || src == REG_RSP) return;
     rcp_activate(b);
@@ -1687,7 +1689,6 @@ static  void rcp_note_copy64(const Buffer *b, int dst, int src) {
     g_rcp.gp_age[dst] = ++g_rcp.tick;
 }
 static  void rcp_note_copy32(const Buffer *b, int dst, int src, uint16_t saved_eq32) {
-    if (!g_codegen_o1_mode) return;
     if (dst < 0 || dst >= 16 || src < 0 || src >= 16) return;
     if (dst == REG_RSP || src == REG_RSP) return;
     rcp_activate(b);
@@ -1717,25 +1718,25 @@ static  void rcp_note_copy32(const Buffer *b, int dst, int src, uint16_t saved_e
     g_rcp.gp_age[dst] = ++g_rcp.tick;
 }
 static int rcp_is_eq64(const Buffer *b, int a, int c) {
-    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return 0;
+    if (!g_rcp.active || g_rcp.buf != b) return 0;
     if (a < 0 || a >= 16 || c < 0 || c >= 16) return 0;
     if (a == REG_RSP || c == REG_RSP) return 0;
     return (g_rcp.gp_eq64[a] & (uint16_t)(1u << c)) != 0;
 }
 static int rcp_is_eq32(const Buffer *b, int a, int c) {
-    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return 0;
+    if (!g_rcp.active || g_rcp.buf != b) return 0;
     if (a < 0 || a >= 16 || c < 0 || c >= 16) return 0;
     if (a == REG_RSP || c == REG_RSP) return 0;
     return (g_rcp.gp_eq32[a] & (uint16_t)(1u << c)) != 0;
 }
 static int rcp_is_zext32(const Buffer *b, int r) {
-    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return 0;
+    if (!g_rcp.active || g_rcp.buf != b) return 0;
     if (r < 0 || r >= 16 || r == REG_RSP) return 0;
     return (g_rcp.gp_zext32 & (uint16_t)(1u << r)) != 0;
 }
 static  int rcp_oldest_gp(const Buffer *b, int r, int width,
                          int is_mem_base, int is_mem_index) {
-    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return r;
+    if (!g_rcp.active || g_rcp.buf != b) return r;
     if (r < 0 || r >= 16 || r == REG_RSP) return r;
     uint16_t mask = (width > 0 && width <= 4) ? g_rcp.gp_eq32[r] : g_rcp.gp_eq64[r];
     mask &= (uint16_t)(~(1u << REG_RSP));
@@ -1778,7 +1779,7 @@ static  void rcp_clobber_xmm(int r) {
     g_rcp.xmm_age[r] = ++g_rcp.tick;
 }
 static  void rcp_note_xmm_copy(const Buffer *b, int dst, int src) {
-    if (!g_codegen_o1_mode || dst == src) return;
+    if (dst == src) return;
     if (dst < 0 || dst >= 16 || src < 0 || src >= 16) return;
     rcp_activate(b);
     rcp_clobber_xmm(dst);
@@ -1791,12 +1792,12 @@ static  void rcp_note_xmm_copy(const Buffer *b, int dst, int src) {
     g_rcp.xmm_age[dst] = ++g_rcp.tick;
 }
 static int rcp_is_xmm_eq(const Buffer *b, int a, int c) {
-    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return 0;
+    if (!g_rcp.active || g_rcp.buf != b) return 0;
     if (a < 0 || a >= 16 || c < 0 || c >= 16) return 0;
     return (g_rcp.xmm_eq[a] & (uint16_t)(1u << c)) != 0;
 }
 static  int rcp_oldest_xmm(const Buffer *b, int r) {
-    if (!g_codegen_o1_mode || !g_rcp.active || g_rcp.buf != b) return r;
+    if (!g_rcp.active || g_rcp.buf != b) return r;
     if (r < 0 || r >= 16) return r;
     uint16_t mask = g_rcp.xmm_eq[r];
     if (mask == (uint16_t)(1u << r)) return r;
@@ -2184,11 +2185,11 @@ static void emit_rex_w(Buffer *b) { emit_byte(b, 0x48); }
 static void emit_mov_rr(Buffer *b, int dst, int src) {
     if (dst == src) return;
     rcp_ensure_buf(b);
-    if (g_codegen_o1_mode && rcp_is_eq64(b, dst, src)) {
+    if (rcp_is_eq64(b, dst, src)) {
         last_mov_dst = -1;
         return;
     }
-    if (g_codegen_o1_mode)
+    if (1)
         src = rcp_oldest_gp(b, src, 8, 0, 0);
     if (dst == src) {
         last_mov_dst = -1;
@@ -2213,7 +2214,7 @@ static void emit_mov_rr(Buffer *b, int dst, int src) {
         if (spill_fwd[i].reg == src)
             spill_fwd[i].reg = dst;
     }
-    if (g_codegen_o1_mode)
+    if (1)
         rcp_note_copy64(b, dst, src);
     last_mov_hold = 0;
     last_mov_dst = dst;
@@ -2329,18 +2330,18 @@ static int alu_w64(int width) { return width >= 8 ? 1 : 0; }
 static void emit_movl_rr(Buffer *b, int dst, int src) {
     if (dst == src) return;
     rcp_ensure_buf(b);
-    if (g_codegen_o1_mode && rcp_is_zext32(b, dst) && rcp_is_eq32(b, dst, src)) {
+    if (rcp_is_zext32(b, dst) && rcp_is_eq32(b, dst, src)) {
         last_mov_dst = -1;
         return;
     }
-    if (g_codegen_o1_mode)
+    if (1)
         src = rcp_oldest_gp(b, src, 4, 0, 0);
     int sf = spill_fwd_begin_dst(dst);
     emit_rex_if(b, 0, src, 0, dst);
     emit_byte(b, 0x89);
     emit_modrm(b, 3, src, dst);
     spill_fwd_end_dst(sf, dst);
-    if (g_codegen_o1_mode)
+    if (1)
         rcp_note_copy32(b, dst, src, 0);
 }
 static void emit_rol_rcx(Buffer *b, int dst, int width) {
@@ -2859,8 +2860,8 @@ static void emit_xor8_rr(Buffer *b, int dst, int src) {
 static void emit_sse_mov_rr(Buffer *b, int dst, int src) {
     if (dst == src) return;
     rcp_ensure_buf(b);
-    if (g_codegen_o1_mode && rcp_is_xmm_eq(b, dst, src)) return;
-    if (g_codegen_o1_mode)
+    if (rcp_is_xmm_eq(b, dst, src)) return;
+    if (1)
         src = rcp_oldest_xmm(b, src);
     if (dst == src) return;
     int sfk = spill_fwd_begin_keep();
@@ -2869,7 +2870,7 @@ static void emit_sse_mov_rr(Buffer *b, int dst, int src) {
     emit_byte(b, 0x28);
     emit_modrm(b, 3, dst & 7, src & 7);
     spill_fwd_end_keep(sfk);
-    if (g_codegen_o1_mode)
+    if (1)
         rcp_note_xmm_copy(b, dst, src);
 }
 static void emit_vex_0f(Buffer *b, int xmm, int base, int L) {
@@ -5200,11 +5201,11 @@ static void emit_movsx_rr(Buffer *b, int dst, int src, int src_w) {
 static void emit_movzx_rr(Buffer *b, int dst, int src, int src_w) {
     if (src_w == 4) {
         rcp_ensure_buf(b);
-        if (g_codegen_o1_mode && rcp_is_zext32(b, dst) && rcp_is_eq32(b, dst, src)) {
+        if (rcp_is_zext32(b, dst) && rcp_is_eq32(b, dst, src)) {
             last_mov_dst = -1;
             return;
         }
-        if (g_codegen_o1_mode)
+        if (1)
             src = rcp_oldest_gp(b, src, 4, 0, 0);
         uint16_t saved_eq32 = (g_rcp.active && dst >= 0 && dst < 16)
                                   ? g_rcp.gp_eq32[dst]
@@ -5214,7 +5215,7 @@ static void emit_movzx_rr(Buffer *b, int dst, int src, int src_w) {
         emit_byte(b, 0x89);
         emit_modrm(b, 3, src, dst);
         spill_fwd_end_dst(sf, dst);
-        if (g_codegen_o1_mode)
+        if (1)
             rcp_note_copy32(b, dst, src, saved_eq32);
     } else if (src_w == 2 || src_w == 1) {
         src = rcp_oldest_gp(b, src, src_w, 0, 0);
@@ -19749,6 +19750,14 @@ int add_r;
                                            inst->dst);
                     break;
                 }
+                if (value_is_float_class(fn, inst->dst) || (inst->a >= 0 && value_is_float_class(fn, inst->a))) {
+                    int dr_xmm = (ra_xmm && inst->dst >= 0 && inst->dst < ra_xmm->num_values)
+                                 ? ra_xmm->reg[inst->dst] : -1;
+                    int target_xmm = (dr_xmm >= 0 && dr_xmm < 16) ? dr_xmm : 14;
+                    ensure_reg_xmm(&out->text, inst->a, target_xmm, ra_xmm, gp_spill_area);
+                    spill_if_needed_xmm(&out->text, inst->dst, target_xmm, ra_xmm, gp_spill_area);
+                    break;
+                }
                 if (inst->a >= 0 && inst->a < fn->next_value_id
                     && alloca_off[inst->a] != 0) {
                     int off = alloca_off[inst->a];
@@ -19758,17 +19767,6 @@ int add_r;
                                    inst->is_unsigned);
                     if (dr < 0)
                         spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
-                    break;
-                }
-                if (value_is_float_class(fn, inst->dst) || (inst->a >= 0 && value_is_float_class(fn, inst->a))) {
-                    int dr_xmm = (ra_xmm && inst->dst >= 0 && inst->dst < ra_xmm->num_values)
-                                 ? ra_xmm->reg[inst->dst] : -1;
-                    ensure_reg_xmm(&out->text, inst->a, 14, ra_xmm, gp_spill_area);
-                    if (dr_xmm >= 0 && dr_xmm != 14) {
-                        emit_xmm_copy(&out->text, dr_xmm, 14,
-                                      value_vec_bytes(fn, inst->dst));
-                    }
-                    spill_if_needed_xmm(&out->text, inst->dst, dr_xmm >= 0 ? dr_xmm : 14, ra_xmm, gp_spill_area);
                     break;
                 }
                 ensure_reg(&out->text, inst->a, REG_RAX, ra);

@@ -1014,14 +1014,73 @@ struct DomTree {
     int **df;
     size_t *df_len;
     size_t n;
+    int *tin;
+    int *tout;
 };typedef struct DomTree DomTree;
 void domtree_build(DomTree *dt, const CFG *cfg);
 void domtree_build_idom(DomTree *dt, const CFG *cfg);
 int domtree_dominates(const DomTree *dt, int a, int b);
 void domtree_free(DomTree *dt);
+static void domtree_build_intervals(DomTree *dt) {
+    size_t n = dt->n;
+    runtime.free(dt->tin);
+    runtime.free(dt->tout);
+    dt->tin = ((void*)0);
+    dt->tout = ((void*)0);
+    if (n == 0 || !dt->idom) return;
+    dt->tin = xmalloc(n * sizeof(int));
+    dt->tout = xmalloc(n * sizeof(int));
+    int *head = xmalloc(n * sizeof(int));
+    int *next = xmalloc(n * sizeof(int));
+    int *stack = xmalloc(n * sizeof(int));
+    int *iter = xmalloc(n * sizeof(int));
+    for (size_t i = 0; i < n; i++) {
+        head[i] = -1;
+        next[i] = -1;
+        dt->tin[i] = 0;
+        dt->tout[i] = 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        int p = dt->idom[i];
+        if (p < 0 || (size_t)p >= n || p == (int)i) continue;
+        next[i] = head[p];
+        head[p] = (int)i;
+    }
+    int timer = 0;
+    for (size_t r = 0; r < n; r++) {
+        int p = dt->idom[r];
+        int is_root = (p < 0 || (size_t)p >= n || p == (int)r);
+        if (!is_root) continue;
+        int sp = 0;
+        stack[sp] = (int)r;
+        iter[sp] = head[r];
+        dt->tin[r] = ++timer;
+        sp++;
+        while (sp > 0) {
+            int u = stack[sp - 1];
+            int c = iter[sp - 1];
+            if (c < 0) {
+                dt->tout[u] = ++timer;
+                sp--;
+                continue;
+            }
+            iter[sp - 1] = next[c];
+            stack[sp] = c;
+            iter[sp] = head[c];
+            dt->tin[c] = ++timer;
+            sp++;
+        }
+    }
+    runtime.free(head);
+    runtime.free(next);
+    runtime.free(stack);
+    runtime.free(iter);
+}
 void domtree_build_idom(DomTree *dt, const CFG *cfg) {
     size_t n = cfg->num;
     dt->n = n;
+    dt->tin = ((void*)0);
+    dt->tout = ((void*)0);
     dt->idom = xmalloc((n ? n : 1) * sizeof(int));
     dt->df = ((void*)0);
     dt->df_len = ((void*)0);
@@ -1077,6 +1136,7 @@ void domtree_build_idom(DomTree *dt, const CFG *cfg) {
     runtime.free(order);
     runtime.free(rpo);
     dt->idom[cfg->entry] = -1;
+    domtree_build_intervals(dt);
 }
 void domtree_build(DomTree *dt, const CFG *cfg) {
     domtree_build_idom(dt, cfg);
@@ -1113,6 +1173,10 @@ void domtree_build(DomTree *dt, const CFG *cfg) {
     runtime.free(df_cap);
 }
 int domtree_dominates(const DomTree *dt, int a, int b) {
+    if (dt->tin && dt->tout && a >= 0 && b >= 0
+        && (size_t)a < dt->n && (size_t)b < dt->n) {
+        return dt->tin[a] <= dt->tin[b] && dt->tout[b] <= dt->tout[a];
+    }
     int runner = b;
     while (runner != -1) {
         if (runner == a) return 1;
@@ -1122,6 +1186,10 @@ int domtree_dominates(const DomTree *dt, int a, int b) {
     return 0;
 }
 void domtree_free(DomTree *dt) {
+    runtime.free(dt->tin);
+    runtime.free(dt->tout);
+    dt->tin = ((void*)0);
+    dt->tout = ((void*)0);
     if (dt->df) {
         for (size_t i = 0; i < dt->n; i++) runtime.free(dt->df[i]);
         runtime.free(dt->df);

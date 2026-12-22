@@ -13,6 +13,8 @@ typedef struct {
     int **df;         /* df[b] = dominance-frontier set (array of block ids) */
     size_t *df_len;   /* length of each df set */
     size_t n;          /* number of blocks */
+    int *tin;         /* dominator-tree preorder entry time, or NULL */
+    int *tout;        /* dominator-tree preorder exit time, or NULL */
 } DomTree;
 
 /* Build dominator tree + dominance frontiers from a CFG.
@@ -24,7 +26,7 @@ void domtree_build(DomTree *dt, const CFG *cfg);
  * Much faster for passes that only query dominance (GVN, LICM, regalloc). */
 void domtree_build_idom(DomTree *dt, const CFG *cfg);
 
-/* Does block 'a' dominate block 'b'? O(depth) walk up the idom chain. */
+/* Does block 'a' dominate block 'b'? O(1) via dominator-tree entry/exit times. */
 int domtree_dominates(const DomTree *dt, int a, int b);
 
 /* Free all memory owned by the dominator tree. */

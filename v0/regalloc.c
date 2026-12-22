@@ -1264,6 +1264,8 @@ struct DomTree {
     int **df;
     size_t *df_len;
     size_t n;
+    int *tin;
+    int *tout;
 };typedef struct DomTree DomTree;
 void domtree_build(DomTree *dt, const CFG *cfg);
 void domtree_build_idom(DomTree *dt, const CFG *cfg);
@@ -3307,7 +3309,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
     alu_aff.nodes = ((void*)0);
     alu_aff.n = 0;
     int *pref_color = ((void*)0);
-    if (ra_o1_mode && fn) {
+    if (fn) {
         ig_init(&copy_aff, n);
         ig_init(&alu_aff, n);
         pref_color = xmalloc((size_t)(n ? n : 1) * sizeof(int));
