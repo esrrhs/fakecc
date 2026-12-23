@@ -2203,13 +2203,14 @@ static size_t fn_real_insts(const IRFunction *fn) {
     return n;
 }
 
-static void opt_inline_module(IRModule *ir) {
+static int opt_inline_module(IRModule *ir) {
     size_t nf = ir->functions.len;
-    if (nf < 2) return;
+    if (nf < 2) return 0;
 
     int *call_counts = xmalloc(nf * sizeof(int));
     int *cand_size = xmalloc(nf * sizeof(int));
     char *is_cand = xmalloc(nf);
+    int total_inlined = 0;
     int max_rounds = g_opt_o2_mode ? 5 : 3;
     /* always_inline expansion must reach nested always_inline callees even
      * when ordinary inlining is off (-O0 / -fno-inline); bound the depth so
@@ -2217,10 +2218,13 @@ static void opt_inline_module(IRModule *ir) {
     if (!opt_inline_enabled() && max_rounds < 8) max_rounds = 8;
     for (int round = 0; round < max_rounds; round++) {
         memset(call_counts, 0, nf * sizeof(int));
+        int any_cand = 0;
         for (size_t fi = 0; fi < nf; fi++) {
             is_cand[fi] = (char)fn_is_inline_candidate(&ir->functions.data[fi],
                                                        &cand_size[fi]);
+            if (is_cand[fi]) any_cand = 1;
         }
+        if (!any_cand) break;
         /* Count direct call sites per static candidate across the module. */
         for (size_t fi = 0; fi < nf; fi++) {
             const IRFunction *caller = &ir->functions.data[fi];
@@ -2341,11 +2345,13 @@ static void opt_inline_module(IRModule *ir) {
             }
         }
         if (!any_inlined) break;
+        total_inlined = 1;
     }
 
     free(call_counts);
     free(cand_size);
     free(is_cand);
+    return total_inlined;
 }
 
 /* ================================================================== */
@@ -7111,12 +7117,22 @@ static int opt_bypass_agg_copy(const IRModule *ir, IRFunction *fn, int want_debu
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
     if (want_debug) return 0;
+    int has_small_alloca = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv
+            && in->alloca_bytes > 0 && in->alloca_bytes <= 64) {
+            has_small_alloca = 1;
+            break;
+        }
+    }
+    if (!has_small_alloca) return 0;
     if (fn_has_setjmp_or_asm(fn)) return 0;
 
     CFG cfg;
     cfg_build(&cfg, &fn->insts);
     DomTree dt;
-    domtree_build(&dt, &cfg);
+    domtree_build_idom(&dt, &cfg);
 
     int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
     for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
@@ -38967,9 +38983,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
      * classifies cold/hot functions first so the inliner can keep cold
      * callees out of hot call sites. */
     ipa_profile_module(ir);
-    opt_inline_module(ir);
-    /* Re-run after inlining: cloned call sites change the call graph. */
-    ipa_profile_module(ir);
+    if (opt_inline_module(ir)) {
+        /* Re-run after inlining: cloned call sites change the call graph. */
+        ipa_profile_module(ir);
+    }
 
     /* Recompute -fipa-modref on post-mem2reg / post-SROA / post-inline SSA
      * so pointer parameters (IR_PARAM), constant field offsets, and

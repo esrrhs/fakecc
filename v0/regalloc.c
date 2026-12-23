@@ -1259,6 +1259,7 @@ void cfg_free(CFG *g);
 int cfg_find_label(const CFG *g, int label);
 void cfg_link(CFG *g, int from, int to);
 int *cfg_rpo(const CFG *g);
+void cfg_rpo_into(const CFG *g, int *rpo);
 struct DomTree {
     int *idom;
     int **df;

@@ -527,13 +527,29 @@ typedef struct ScevCtx {
 /* Is target reachable from from staying inside in_loop without entering
  * header? Used to tell whether ldef_blk executes before at_blk in
  * the same iteration. */
+static char  *g_scev_dfs_vis;
+static int   *g_scev_dfs_stk;
+static size_t g_scev_dfs_cap;
+
+static void scev_dfs_ensure(size_t nb) {
+    size_t need = nb ? nb : 1;
+    if (need > g_scev_dfs_cap) {
+        size_t nc = g_scev_dfs_cap ? g_scev_dfs_cap * 2 : 128;
+        while (nc < need) nc *= 2;
+        g_scev_dfs_vis = xrealloc(g_scev_dfs_vis, nc);
+        g_scev_dfs_stk = xrealloc(g_scev_dfs_stk, nc * sizeof(int));
+        g_scev_dfs_cap = nc;
+    }
+}
+
 static int scev_can_reach_in_loop_no_header(const ScevCtx *ctx,
                                             int from, int target) {
     if (from == target) return 1;
     size_t nb = ctx->cfg->num;
-    char *vis = xmalloc(nb ? nb : 1);
+    scev_dfs_ensure(nb);
+    char *vis = g_scev_dfs_vis;
     memset(vis, 0, nb ? nb : 1);
-    int *stk = xmalloc((nb ? nb : 1) * sizeof(int));
+    int *stk = g_scev_dfs_stk;
     size_t sp = 0;
     vis[from] = 1;
     stk[sp++] = from;
@@ -553,8 +569,6 @@ static int scev_can_reach_in_loop_no_header(const ScevCtx *ctx,
         }
         if (found) break;
     }
-    free(stk);
-    free(vis);
     return found;
 }
 
@@ -1643,9 +1657,10 @@ static IRValue eb_emit_expr(ScevEmitBuf *eb, const ScevExpr *e,
 
 static int scev_val_live_out(const ScevCtx *ctx, IRValue v, int start_blk) {
     size_t nb = ctx->cfg->num;
-    char *vis = xmalloc(nb ? nb : 1);
+    scev_dfs_ensure(nb);
+    char *vis = g_scev_dfs_vis;
     memset(vis, 0, nb ? nb : 1);
-    int *stk = xmalloc((nb ? nb : 1) * sizeof(int));
+    int *stk = g_scev_dfs_stk;
     size_t sp = 0;
     vis[start_blk] = 1;
     stk[sp++] = start_blk;
@@ -1667,17 +1682,16 @@ static int scev_val_live_out(const ScevCtx *ctx, IRValue v, int start_blk) {
             stk[sp++] = nx;
         }
     }
-    free(stk);
-    free(vis);
     return live;
 }
 
 static int scev_val_used_outside_dom(const ScevCtx *ctx, IRValue v,
                                      int start_blk) {
     size_t nb = ctx->cfg->num;
-    char *vis = xmalloc(nb ? nb : 1);
+    scev_dfs_ensure(nb);
+    char *vis = g_scev_dfs_vis;
     memset(vis, 0, nb ? nb : 1);
-    int *stk = xmalloc((nb ? nb : 1) * sizeof(int));
+    int *stk = g_scev_dfs_stk;
     size_t sp = 0;
     vis[start_blk] = 1;
     stk[sp++] = start_blk;
@@ -1702,8 +1716,6 @@ static int scev_val_used_outside_dom(const ScevCtx *ctx, IRValue v,
             stk[sp++] = nx;
         }
     }
-    free(stk);
-    free(vis);
     return found;
 }
 
@@ -1760,16 +1772,64 @@ int scev_cprop(IRFunction *fn) {
     DomTree dt;
     domtree_build_idom(&dt, &cfg);
 
-    int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
-    for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
+    static int     *g_sc_inst_blk;
+    static size_t   g_sc_ni_cap;
+    static int     *g_sc_def_cnt;
+    static int     *g_sc_udef;
+    static char    *g_sc_is_const;
+    static int64_t *g_sc_cval;
+    static int     *g_sc_loop_def_cnt;
+    static int     *g_sc_loop_udef;
+    static int     *g_sc_out_def_cnt;
+    static int     *g_sc_out_udef;
+    static char    *g_sc_visiting;
+    static int      g_sc_nv_cap;
+    static int     *g_sc_latch_cnt;
+    static int     *g_sc_latch_of;
+    static int     *g_sc_stk;
+    static char    *g_sc_in_inner;
+    static size_t   g_sc_nb_cap;
+
+    if (fn->insts.len > g_sc_ni_cap) {
+        size_t nc = g_sc_ni_cap ? g_sc_ni_cap * 2 : 512;
+        while (nc < fn->insts.len) nc *= 2;
+        g_sc_inst_blk = xrealloc(g_sc_inst_blk, nc * sizeof(int));
+        g_sc_ni_cap = nc;
+    }
+    if (nv > g_sc_nv_cap) {
+        int nc = g_sc_nv_cap ? g_sc_nv_cap * 2 : 256;
+        while (nc < nv) nc *= 2;
+        g_sc_def_cnt      = xrealloc(g_sc_def_cnt, (size_t)nc * sizeof(int));
+        g_sc_udef         = xrealloc(g_sc_udef, (size_t)nc * sizeof(int));
+        g_sc_is_const     = xrealloc(g_sc_is_const, (size_t)nc);
+        g_sc_cval         = xrealloc(g_sc_cval, (size_t)nc * sizeof(int64_t));
+        g_sc_loop_def_cnt = xrealloc(g_sc_loop_def_cnt, (size_t)nc * sizeof(int));
+        g_sc_loop_udef    = xrealloc(g_sc_loop_udef, (size_t)nc * sizeof(int));
+        g_sc_out_def_cnt  = xrealloc(g_sc_out_def_cnt, (size_t)nc * sizeof(int));
+        g_sc_out_udef     = xrealloc(g_sc_out_udef, (size_t)nc * sizeof(int));
+        g_sc_visiting     = xrealloc(g_sc_visiting, (size_t)nc);
+        g_sc_nv_cap = nc;
+    }
+    if (cfg.num > g_sc_nb_cap) {
+        size_t nc = g_sc_nb_cap ? g_sc_nb_cap * 2 : 128;
+        while (nc < cfg.num) nc *= 2;
+        g_sc_latch_cnt = xrealloc(g_sc_latch_cnt, nc * sizeof(int));
+        g_sc_latch_of  = xrealloc(g_sc_latch_of, nc * sizeof(int));
+        g_sc_stk       = xrealloc(g_sc_stk, nc * sizeof(int));
+        g_sc_in_inner  = xrealloc(g_sc_in_inner, nc);
+        g_sc_nb_cap = nc;
+    }
+
+    int *inst_blk = g_sc_inst_blk;
+    memset(inst_blk, -1, fn->insts.len * sizeof(int));
     for (size_t b = 0; b < cfg.num; b++)
         for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++)
             inst_blk[i] = (int)b;
 
-    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
-    int *udef = xmalloc((size_t)nv * sizeof(int));
-    char *is_const = xmalloc((size_t)nv);
-    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    int *def_cnt = g_sc_def_cnt;
+    int *udef = g_sc_udef;
+    char *is_const = g_sc_is_const;
+    int64_t *cval = g_sc_cval;
     memset(def_cnt, 0, (size_t)nv * sizeof(int));
     for (int v = 0; v < nv; v++) { udef[v] = -1; is_const[v] = 0; cval[v] = 0; }
     for (size_t i = 0; i < fn->insts.len; i++) {
@@ -1811,10 +1871,10 @@ int scev_cprop(IRFunction *fn) {
         }
     }
 
-    int *latch_cnt = xmalloc(cfg.num * sizeof(int));
-    int *latch_of = xmalloc(cfg.num * sizeof(int));
+    int *latch_cnt = g_sc_latch_cnt;
+    int *latch_of = g_sc_latch_of;
     memset(latch_cnt, 0, cfg.num * sizeof(int));
-    for (size_t b = 0; b < cfg.num; b++) latch_of[b] = -1;
+    memset(latch_of, -1, cfg.num * sizeof(int));
 
     for (size_t b = 0; b < cfg.num; b++) {
         const CFGBlock *cb = &cfg.blocks[b];
@@ -1830,7 +1890,7 @@ int scev_cprop(IRFunction *fn) {
 
     ScevLoop *loops = NULL;
     int nloops = 0, lcap = 0;
-    int *stk = xmalloc(cfg.num * sizeof(int));
+    int *stk = g_sc_stk;
     for (size_t h = 0; h < cfg.num; h++) {
         if (latch_cnt[h] != 1) continue;
         int latch = latch_of[h];
@@ -1872,9 +1932,7 @@ int scev_cprop(IRFunction *fn) {
         loops[nloops].in_loop = inl;
         nloops++;
     }
-    free(stk);
-    free(latch_cnt);
-    free(latch_of);
+    /* stk, latch_cnt, latch_of are reusable scratch */
 
     /* Sort loops innermost-first (ascending nblocks). */
     for (int i = 1; i < nloops; i++) {
@@ -1887,12 +1945,12 @@ int scev_cprop(IRFunction *fn) {
         loops[j + 1] = key;
     }
 
-    int *loop_def_cnt = xmalloc((size_t)nv * sizeof(int));
-    int *loop_udef = xmalloc((size_t)nv * sizeof(int));
-    int *out_def_cnt = xmalloc((size_t)nv * sizeof(int));
-    int *out_udef = xmalloc((size_t)nv * sizeof(int));
-    char *in_inner = xmalloc(cfg.num);
-    char *visiting = xmalloc((size_t)nv);
+    int *loop_def_cnt = g_sc_loop_def_cnt;
+    int *loop_udef = g_sc_loop_udef;
+    int *out_def_cnt = g_sc_out_def_cnt;
+    int *out_udef = g_sc_out_udef;
+    char *in_inner = g_sc_in_inner;
+    char *visiting = g_sc_visiting;
 
     int changed = 0;
     for (int li = 0; li < nloops && !changed; li++) {
@@ -2169,17 +2227,7 @@ int scev_cprop(IRFunction *fn) {
 
     for (int i = 0; i < nloops; i++) free(loops[i].in_loop);
     free(loops);
-    free(loop_def_cnt);
-    free(loop_udef);
-    free(out_def_cnt);
-    free(out_udef);
-    free(in_inner);
-    free(visiting);
-    free(inst_blk);
-    free(def_cnt);
-    free(udef);
-    free(is_const);
-    free(cval);
+    /* scratch arrays are reused across calls */
     domtree_free(&dt);
     cfg_free(&cfg);
     return changed;

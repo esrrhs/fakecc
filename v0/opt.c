@@ -1344,6 +1344,7 @@ int emit_module_add_symbol(EmitModule *m, const char *name,
                             uint8_t binding, uint8_t type,
                             uint16_t shndx, size_t value, size_t size);
 int emit_module_find_symbol(EmitModule *m, const char *name);
+int emit_module_find_defined_symbol(EmitModule *m, const char *name);
 int emit_module_add_undefined(EmitModule *m, const char *name);
 int emit_module_add_undefined_type(EmitModule *m, const char *name,
                                    uint8_t st_type);
@@ -1419,6 +1420,7 @@ void cfg_free(CFG *g);
 int cfg_find_label(const CFG *g, int label);
 void cfg_link(CFG *g, int from, int to);
 int *cfg_rpo(const CFG *g);
+void cfg_rpo_into(const CFG *g, int *rpo);
 struct DomTree {
     int *idom;
     int **df;
@@ -3580,20 +3582,24 @@ static size_t fn_real_insts(const IRFunction *fn) {
         if (fn->insts.data[i].op != IR_DBG_VALUE) n++;
     return n;
 }
-static void opt_inline_module(IRModule *ir) {
+static int opt_inline_module(IRModule *ir) {
     size_t nf = ir->functions.len;
-    if (nf < 2) return;
+    if (nf < 2) return 0;
     int *call_counts = xmalloc(nf * sizeof(int));
     int *cand_size = xmalloc(nf * sizeof(int));
     char *is_cand = xmalloc(nf);
+    int total_inlined = 0;
     int max_rounds = g_opt_o2_mode ? 5 : 3;
     if (!opt_inline_enabled() && max_rounds < 8) max_rounds = 8;
     for (int round = 0; round < max_rounds; round++) {
         runtime.memset(call_counts, 0, nf * sizeof(int));
+        int any_cand = 0;
         for (size_t fi = 0; fi < nf; fi++) {
             is_cand[fi] = (char)fn_is_inline_candidate(&ir->functions.data[fi],
                                                        &cand_size[fi]);
+            if (is_cand[fi]) any_cand = 1;
         }
+        if (!any_cand) break;
         for (size_t fi = 0; fi < nf; fi++) {
             const IRFunction *caller = &ir->functions.data[fi];
             for (size_t ii = 0; ii < caller->insts.len; ii++) {
@@ -3694,10 +3700,12 @@ static void opt_inline_module(IRModule *ir) {
             }
         }
         if (!any_inlined) break;
+        total_inlined = 1;
     }
     runtime.free(call_counts);
     runtime.free(cand_size);
     runtime.free(is_cand);
+    return total_inlined;
 }
 static void opt_build_def_counts(const IRFunction *fn, int *def_cnt,
                                  int *unique_def_idx, char *is_const,
@@ -7922,11 +7930,21 @@ static int opt_bypass_agg_copy(const IRModule *ir, IRFunction *fn, int want_debu
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0) return 0;
     if (want_debug) return 0;
+    int has_small_alloca = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv
+            && in->alloca_bytes > 0 && in->alloca_bytes <= 64) {
+            has_small_alloca = 1;
+            break;
+        }
+    }
+    if (!has_small_alloca) return 0;
     if (fn_has_setjmp_or_asm(fn)) return 0;
     CFG cfg;
     cfg_build(&cfg, &fn->insts);
     DomTree dt;
-    domtree_build(&dt, &cfg);
+    domtree_build_idom(&dt, &cfg);
     int *inst_blk = xmalloc(fn->insts.len * sizeof(int));
     for (size_t i = 0; i < fn->insts.len; i++) inst_blk[i] = -1;
     for (size_t b = 0; b < cfg.num; b++) {
@@ -36210,8 +36228,9 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
     }
     ipa_profile_module(ir);
-    opt_inline_module(ir);
-    ipa_profile_module(ir);
+    if (opt_inline_module(ir)) {
+        ipa_profile_module(ir);
+    }
     ipa_free_modref();
     ipa_compute_modref(ir);
     if (opt_dse_unloaded_static(ir)) {

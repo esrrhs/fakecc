@@ -283,6 +283,7 @@ int emit_module_add_symbol(EmitModule *m, const char *name,
                             uint8_t binding, uint8_t type,
                             uint16_t shndx, size_t value, size_t size);
 int emit_module_find_symbol(EmitModule *m, const char *name);
+int emit_module_find_defined_symbol(EmitModule *m, const char *name);
 int emit_module_add_undefined(EmitModule *m, const char *name);
 int emit_module_add_undefined_type(EmitModule *m, const char *name,
                                    uint8_t st_type);
@@ -1287,6 +1288,7 @@ void cfg_free(CFG *g);
 int cfg_find_label(const CFG *g, int label);
 void cfg_link(CFG *g, int from, int to);
 int *cfg_rpo(const CFG *g);
+void cfg_rpo_into(const CFG *g, int *rpo);
 struct DomTree {
     int *idom;
     int **df;
@@ -24886,12 +24888,9 @@ int dreg;
     for (size_t pi = 0; pi < num_call_patches; pi++) {
         CallPatch *cp = &call_patches[pi];
         size_t target = (size_t)-1;
-        for (size_t si = 0; si < out->num_syms; si++) {
-            if (out->syms[si].name && runtime.strcmp(out->syms[si].name, cp->callee) == 0
-                && out->syms[si].shndx != 0) {
-                target = out->syms[si].value;
-                break;
-            }
+        {
+            int dsi = emit_module_find_defined_symbol(out, cp->callee);
+            if (dsi >= 0) target = out->syms[dsi].value;
         }
         if (target == (size_t)-1) {
             int esym = emit_module_find_symbol(out, cp->callee);
@@ -24914,12 +24913,9 @@ int dreg;
     for (size_t pi = 0; pi < num_fnaddr_patches; pi++) {
         FnAddrPatch *fp = &fnaddr_patches[pi];
         size_t target = (size_t)-1;
-        for (size_t si = 0; si < out->num_syms; si++) {
-            if (out->syms[si].name && runtime.strcmp(out->syms[si].name, fp->fn_name) == 0
-                && out->syms[si].shndx != 0) {
-                target = out->syms[si].value;
-                break;
-            }
+        {
+            int dsi = emit_module_find_defined_symbol(out, fp->fn_name);
+            if (dsi >= 0) target = out->syms[dsi].value;
         }
         if (target == (size_t)-1) {
             int esym = emit_module_find_symbol(out, fp->fn_name);

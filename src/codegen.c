@@ -27351,12 +27351,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
          * against an undefined symbol (forward declaration) must NOT resolve
          * here — it needs a relocation so the linker can bind it across TUs. */
         size_t target = (size_t)-1;
-        for (size_t si = 0; si < out->num_syms; si++) {
-            if (out->syms[si].name && strcmp(out->syms[si].name, cp->callee) == 0
-                && out->syms[si].shndx != SECT_UNDEF) {
-                target = out->syms[si].value;
-                break;
-            }
+        {
+            int dsi = emit_module_find_defined_symbol(out, cp->callee);
+            if (dsi >= 0) target = out->syms[dsi].value;
         }
         if (target == (size_t)-1) {
             /* Not a defined function — external (`extern`) call.  Record a
@@ -27385,12 +27382,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         FnAddrPatch *fp = &fnaddr_patches[pi];
         /* Look up the function in the symbol table. */
         size_t target = (size_t)-1;
-        for (size_t si = 0; si < out->num_syms; si++) {
-            if (out->syms[si].name && strcmp(out->syms[si].name, fp->fn_name) == 0
-                && out->syms[si].shndx != SECT_UNDEF) {
-                target = out->syms[si].value;
-                break;
-            }
+        {
+            int dsi = emit_module_find_defined_symbol(out, fp->fn_name);
+            if (dsi >= 0) target = out->syms[dsi].value;
         }
         if (target == (size_t)-1) {
             /* External function address — record a PC32 relocation targeting

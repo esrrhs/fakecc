@@ -1149,6 +1149,7 @@ void cfg_free(CFG *g);
 int cfg_find_label(const CFG *g, int label);
 void cfg_link(CFG *g, int from, int to);
 int *cfg_rpo(const CFG *g);
+void cfg_rpo_into(const CFG *g, int *rpo);
 struct DomTree {
     int *idom;
     int **df;
@@ -1168,15 +1169,27 @@ struct ConstCache {
     char *valid;
     int cap;
 };typedef struct ConstCache ConstCache;
+static int64_t *g_cc_imm;
+static char *g_cc_valid;
+static int *g_cc_defs;
+static int g_cc_cap;
 static void const_cache_build(ConstCache *c, const IRFunction *fn) {
     int cap = fn->next_value_id;
     if (cap <= 0) cap = 1;
-    c->imm = xmalloc(cap * sizeof(int64_t));
-    c->valid = xmalloc(cap * sizeof(char));
-    runtime.memset(c->valid, 0, cap * sizeof(char));
+    if (cap > g_cc_cap) {
+        int ncap = g_cc_cap ? g_cc_cap * 2 : 256;
+        while (ncap < cap) ncap *= 2;
+        g_cc_imm = xrealloc(g_cc_imm, (size_t)ncap * sizeof(int64_t));
+        g_cc_valid = xrealloc(g_cc_valid, (size_t)ncap * sizeof(char));
+        g_cc_defs = xrealloc(g_cc_defs, (size_t)ncap * sizeof(int));
+        g_cc_cap = ncap;
+    }
+    c->imm = g_cc_imm;
+    c->valid = g_cc_valid;
     c->cap = cap;
-    int *defs = xmalloc(cap * sizeof(int));
-    runtime.memset(defs, 0, cap * sizeof(int));
+    int *defs = g_cc_defs;
+    runtime.memset(c->valid, 0, (size_t)cap * sizeof(char));
+    runtime.memset(defs, 0, (size_t)cap * sizeof(int));
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *inst = &fn->insts.data[i];
         if (inst->op == IR_DBG_VALUE) continue;
@@ -1204,7 +1217,6 @@ static void const_cache_build(ConstCache *c, const IRFunction *fn) {
             c->valid[inst->dst] = 1;
         }
     }
-    runtime.free(defs);
 }
 static inline void const_cache_lookup(const ConstCache *c, IRValue v, int *found, int64_t *imm) {
     if (v >= 0 && v < c->cap && c->valid[v]) {
@@ -1216,9 +1228,25 @@ static inline void const_cache_lookup(const ConstCache *c, IRValue v, int *found
     }
 }
 static void const_cache_free(ConstCache *c) {
-    runtime.free(c->imm);
-    runtime.free(c->valid);
     c->imm = ((void*)0); c->valid = ((void*)0); c->cap = 0;
+}
+static int scalar_next_block(const IRInstArray *insts, size_t *pos,
+                             size_t *out_start, size_t *out_end) {
+    size_t i = *pos;
+    if (i >= insts->len) return 0;
+    size_t start = i;
+    while (i < insts->len) {
+        IROpcode op = insts->data[i].op;
+        if (op == IR_LABEL && i > start) break;
+        i++;
+        if (op == IR_BR || op == IR_CBR || op == IR_BR_TABLE
+            || op == IR_JMP_PTR || op == IR_RETURN)
+            break;
+    }
+    *out_start = start;
+    *out_end = i;
+    *pos = i;
+    return 1;
 }
 
 static int64_t const_value(const IRInstArray *insts, IRValue v, int *found) {
@@ -1482,10 +1510,18 @@ static void mark_int_const_use(IRFunction *fn, const int *defi, int nv, IRValue 
     int di = defi[v];
     if (di >= 0) fn->insts.data[di].alloca_bytes = 1;
 }
+static int *g_muic_defi;
+static int g_muic_cap;
 static void mark_used_int_consts(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0) return;
-    int *defi = xmalloc((size_t)nv * sizeof(int));
+    if (nv > g_muic_cap) {
+        int ncap = g_muic_cap ? g_muic_cap * 2 : 256;
+        while (ncap < nv) ncap *= 2;
+        g_muic_defi = xrealloc(g_muic_defi, (size_t)ncap * sizeof(int));
+        g_muic_cap = ncap;
+    }
+    int *defi = g_muic_defi;
     for (int i = 0; i < nv; i++) defi[i] = -1;
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *in = &fn->insts.data[i];
@@ -1511,7 +1547,6 @@ static void mark_used_int_consts(IRFunction *fn) {
                 mark_int_const_use(fn, defi, nv, in->call_args[k]);
         }
     }
-    runtime.free(defi);
 }
 static int scalar_dce_o1(IRFunction *fn) {
     int nv = fn->next_value_id;
@@ -1526,8 +1561,31 @@ static int scalar_dce_o1(IRFunction *fn) {
         }
     }
     if (nv > fn->next_value_id) fn->next_value_id = nv;
-    char *live_inst = xmalloc(ni);
-    char *live_val = xmalloc((size_t)nv);
+    static char *g_dce_live_inst;
+    static int *g_dce_wl;
+    static size_t g_dce_ni_cap;
+    static char *g_dce_live_val;
+    static int *g_dce_def_head;
+    static int g_dce_nv_cap;
+    static int *g_dce_def_next;
+    static int *g_dce_def_inst;
+    static size_t g_dce_edge_cap;
+    if (ni > g_dce_ni_cap) {
+        size_t ncap = g_dce_ni_cap ? g_dce_ni_cap * 2 : 512;
+        while (ncap < ni) ncap *= 2;
+        g_dce_live_inst = xrealloc(g_dce_live_inst, ncap);
+        g_dce_wl = xrealloc(g_dce_wl, ncap * sizeof(int));
+        g_dce_ni_cap = ncap;
+    }
+    if (nv > g_dce_nv_cap) {
+        int ncap = g_dce_nv_cap ? g_dce_nv_cap * 2 : 256;
+        while (ncap < nv) ncap *= 2;
+        g_dce_live_val = xrealloc(g_dce_live_val, (size_t)ncap);
+        g_dce_def_head = xrealloc(g_dce_def_head, (size_t)ncap * sizeof(int));
+        g_dce_nv_cap = ncap;
+    }
+    char *live_inst = g_dce_live_inst;
+    char *live_val = g_dce_live_val;
     runtime.memset(live_inst, 0, ni);
     runtime.memset(live_val, 0, (size_t)nv);
     size_t max_edges = 0;
@@ -1538,9 +1596,16 @@ static int scalar_dce_o1(IRFunction *fn) {
         else if (ir_op_with_overflow(in->op)) max_edges++;
     }
     if (max_edges == 0) max_edges = 1;
-    int *def_head = xmalloc((size_t)nv * sizeof(int));
-    int *def_next = xmalloc(max_edges * sizeof(int));
-    int *def_inst = xmalloc(max_edges * sizeof(int));
+    if (max_edges > g_dce_edge_cap) {
+        size_t ncap = g_dce_edge_cap ? g_dce_edge_cap * 2 : 512;
+        while (ncap < max_edges) ncap *= 2;
+        g_dce_def_next = xrealloc(g_dce_def_next, ncap * sizeof(int));
+        g_dce_def_inst = xrealloc(g_dce_def_inst, ncap * sizeof(int));
+        g_dce_edge_cap = ncap;
+    }
+    int *def_head = g_dce_def_head;
+    int *def_next = g_dce_def_next;
+    int *def_inst = g_dce_def_inst;
     for (int v = 0; v < nv; v++) def_head[v] = -1;
     int edge_cnt = 0;
     for (size_t i = 0; i < ni; i++) {
@@ -1568,7 +1633,7 @@ static int scalar_dce_o1(IRFunction *fn) {
             def_head[in->c] = edge_cnt++;
         }
     }
-    int *wl = xmalloc(ni * sizeof(int));
+    int *wl = g_dce_wl;
     size_t wl_len = 0;
     for (size_t i = 0; i < ni; i++) {
         const IRInst *in = &fn->insts.data[i];
@@ -1689,12 +1754,6 @@ static int scalar_dce_o1(IRFunction *fn) {
         w++;
     }
     fn->insts.len = w;
-    runtime.free(wl);
-    runtime.free(def_head);
-    runtime.free(def_next);
-    runtime.free(def_inst);
-    runtime.free(live_inst);
-    runtime.free(live_val);
     return changed;
 }
 int scalar_dce(IRFunction *fn) {
@@ -1759,10 +1818,19 @@ static int exact_log2_u64(uint64_t x) {
     while (x > 1) { x >>= 1; s++; }
     return s;
 }
+static int *g_udef_map;
+static int g_udef_cap;
 static int *build_unique_def_map(const IRFunction *fn) {
     int nv = fn->next_value_id;
-    int *m = xmalloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
-    for (int i = 0; i < (nv > 0 ? nv : 1); i++) m[i] = -1;
+    int need = nv > 0 ? nv : 1;
+    if (need > g_udef_cap) {
+        int nc = g_udef_cap ? g_udef_cap * 2 : 256;
+        while (nc < need) nc *= 2;
+        g_udef_map = xrealloc(g_udef_map, (size_t)nc * sizeof(int));
+        g_udef_cap = nc;
+    }
+    int *m = g_udef_map;
+    runtime.memset(m, -1, (size_t)need * sizeof(int));
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *in = &fn->insts.data[i];
         int is_vec_st = (in->op == IR_VADD || in->op == IR_VSUB || in->op == IR_VMUL
@@ -2334,7 +2402,6 @@ int64_t rv;
             changed = 1;
         }
     }
-    runtime.free(udef);
     const_cache_free(&cc);
     return changed;
 }
@@ -2411,7 +2478,6 @@ static int scalar_strength_reduce(IRFunction *fn) {
         }
     }
     if (!any) {
-        runtime.free(udef);
         const_cache_free(&cc);
         return 0;
     }
@@ -2548,7 +2614,6 @@ static int scalar_strength_reduce(IRFunction *fn) {
         }
         out.data[out.len++] = in;
     }
-    runtime.free(udef);
     const_cache_free(&cc);
     if (changed) {
         runtime.free(fn->insts.data);
@@ -2628,8 +2693,24 @@ int scalar_copyprop(IRFunction *fn) {
     }
     if (!has_copy) return 0;
     int changed = 0;
-    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
-    char *is_alloca = xmalloc((size_t)nv);
+    static int *g_cp_def_cnt;
+    static char *g_cp_is_alloca;
+    static IRValue *g_cp_rep;
+    static IRValue *g_cp_phi_src;
+    static char *g_cp_phi_bad;
+    static int g_cp_cap;
+    if (nv > g_cp_cap) {
+        int ncap = g_cp_cap ? g_cp_cap * 2 : 256;
+        while (ncap < nv) ncap *= 2;
+        g_cp_def_cnt = xrealloc(g_cp_def_cnt, (size_t)ncap * sizeof(int));
+        g_cp_is_alloca = xrealloc(g_cp_is_alloca, (size_t)ncap);
+        g_cp_rep = xrealloc(g_cp_rep, (size_t)ncap * sizeof(IRValue));
+        g_cp_phi_src = xrealloc(g_cp_phi_src, (size_t)ncap * sizeof(IRValue));
+        g_cp_phi_bad = xrealloc(g_cp_phi_bad, (size_t)ncap);
+        g_cp_cap = ncap;
+    }
+    int *def_cnt = g_cp_def_cnt;
+    char *is_alloca = g_cp_is_alloca;
     runtime.memset(def_cnt, 0, (size_t)nv * sizeof(int));
     runtime.memset(is_alloca, 0, (size_t)nv);
     for (size_t i = 0; i < fn->insts.len; i++) {
@@ -2660,9 +2741,9 @@ int scalar_copyprop(IRFunction *fn) {
         }
         fn->insts.len = w;
     }
-    IRValue *rep = xmalloc((size_t)nv * sizeof(IRValue));
-    IRValue *phi_src = xmalloc((size_t)nv * sizeof(IRValue));
-    char *phi_bad = xmalloc((size_t)nv);
+    IRValue *rep = g_cp_rep;
+    IRValue *phi_src = g_cp_phi_src;
+    char *phi_bad = g_cp_phi_bad;
     for (int v = 0; v < nv; v++) {
         rep[v] = -1;
         phi_src[v] = -1;
@@ -2694,8 +2775,6 @@ int scalar_copyprop(IRFunction *fn) {
             rep[v] = phi_src[v];
         }
     }
-    runtime.free(phi_src);
-    runtime.free(phi_bad);
     for (int v = 0; v < nv; v++) {
         if (rep[v] < 0) continue;
         IRValue cur = rep[v];
@@ -2761,12 +2840,9 @@ int scalar_copyprop(IRFunction *fn) {
         }
         fn->insts.len = w;
     }
-    runtime.free(rep);
-    CFG cfg;
-    cfg_build(&cfg, &fn->insts);
-    for (size_t bi = 0; bi < cfg.num; bi++) {
-        const CFGBlock *blk = &cfg.blocks[bi];
-        for (size_t i = blk->start; i < blk->end; i++) {
+    size_t bpos = 0, bstart = 0, bend = 0;
+    while (scalar_next_block(&fn->insts, &bpos, &bstart, &bend)) {
+        for (size_t i = bstart; i < bend; i++) {
             const IRInst *in = &fn->insts.data[i];
             if (in->op != IR_COPY) continue;
             IRValue d = in->dst;
@@ -2775,7 +2851,7 @@ int scalar_copyprop(IRFunction *fn) {
             if (def_cnt[d] != 1 || def_cnt[s] <= 1) continue;
             if (is_alloca[s] || d == fn->sret_value) continue;
             if (!cp_meta_compat(fn, d, s)) continue;
-            for (size_t j = i + 1; j < blk->end; j++) {
+            for (size_t j = i + 1; j < bend; j++) {
                 IRInst *u = &fn->insts.data[j];
                 if (cp_replace_inst_uses(u, d, s))
                     changed = 1;
@@ -2784,9 +2860,6 @@ int scalar_copyprop(IRFunction *fn) {
             }
         }
     }
-    cfg_free(&cfg);
-    runtime.free(def_cnt);
-    runtime.free(is_alloca);
     return changed;
 }
 int scalar_cfg_simplify(IRFunction *fn) {
@@ -2872,9 +2945,19 @@ int scalar_cfg_simplify(IRFunction *fn) {
         CFG cfg;
         cfg_build(&cfg, &fn->insts);
         if (cfg.num > 1) {
-            char *reach = xmalloc(cfg.num);
+            static char *g_cs_reach;
+            static int *g_cs_stk;
+            static size_t g_cs_blk_cap;
+            if (cfg.num > g_cs_blk_cap) {
+                size_t nc = g_cs_blk_cap ? g_cs_blk_cap * 2 : 128;
+                while (nc < cfg.num) nc *= 2;
+                g_cs_reach = xrealloc(g_cs_reach, nc);
+                g_cs_stk = xrealloc(g_cs_stk, nc * sizeof(int));
+                g_cs_blk_cap = nc;
+            }
+            char *reach = g_cs_reach;
             runtime.memset(reach, 0, cfg.num);
-            int *stk = xmalloc(cfg.num * sizeof(int));
+            int *stk = g_cs_stk;
             size_t sp = 0;
             reach[cfg.entry] = 1;
             stk[sp++] = cfg.entry;
@@ -2925,8 +3008,6 @@ int scalar_cfg_simplify(IRFunction *fn) {
                 fn->insts = out;
                 changed = 1;
             }
-            runtime.free(stk);
-            runtime.free(reach);
         }
         cfg_free(&cfg);
         int max_lbl = fn->next_label_id;
@@ -2945,8 +3026,24 @@ int scalar_cfg_simplify(IRFunction *fn) {
             }
         }
         if (max_lbl > 0) {
-            int *fwd = xmalloc((size_t)max_lbl * sizeof(int));
-            for (int l = 0; l < max_lbl; l++) fwd[l] = -1;
+            static int *g_cs_fwd;
+            static IRValue *g_cs_cbr_v;
+            static int *g_cs_cbr_t;
+            static int *g_cs_cbr_f;
+            static char *g_cs_lbl_used;
+            static int g_cs_lbl_cap;
+            if (max_lbl > g_cs_lbl_cap) {
+                int nc = g_cs_lbl_cap ? g_cs_lbl_cap * 2 : 128;
+                while (nc < max_lbl) nc *= 2;
+                g_cs_fwd = xrealloc(g_cs_fwd, (size_t)nc * sizeof(int));
+                g_cs_cbr_v = xrealloc(g_cs_cbr_v, (size_t)nc * sizeof(IRValue));
+                g_cs_cbr_t = xrealloc(g_cs_cbr_t, (size_t)nc * sizeof(int));
+                g_cs_cbr_f = xrealloc(g_cs_cbr_f, (size_t)nc * sizeof(int));
+                g_cs_lbl_used = xrealloc(g_cs_lbl_used, (size_t)nc);
+                g_cs_lbl_cap = nc;
+            }
+            int *fwd = g_cs_fwd;
+            runtime.memset(fwd, -1, (size_t)max_lbl * sizeof(int));
             for (size_t i = 0; i < fn->insts.len; i++) {
                 if (fn->insts.data[i].op != IR_LABEL) continue;
                 size_t j = i + 1;
@@ -3018,14 +3115,11 @@ int scalar_cfg_simplify(IRFunction *fn) {
                     }
                 }
             }
-            runtime.free(fwd);
             if (!has_cgoto) {
-                IRValue *cbr_v = xmalloc((size_t)max_lbl * sizeof(IRValue));
-                int *cbr_t = xmalloc((size_t)max_lbl * sizeof(int));
-                int *cbr_f = xmalloc((size_t)max_lbl * sizeof(int));
-                for (int l = 0; l < max_lbl; l++) {
-                    cbr_v[l] = -1; cbr_t[l] = -1; cbr_f[l] = -1;
-                }
+                IRValue *cbr_v = g_cs_cbr_v;
+                int *cbr_t = g_cs_cbr_t;
+                int *cbr_f = g_cs_cbr_f;
+                runtime.memset(cbr_v, -1, (size_t)max_lbl * sizeof(IRValue));
                 int any_cbr = 0;
                 for (size_t i = 0; i < fn->insts.len; i++) {
                     if (fn->insts.data[i].op != IR_LABEL) continue;
@@ -3082,11 +3176,8 @@ int scalar_cfg_simplify(IRFunction *fn) {
                     }
                     const_cache_free(&cc2);
                 }
-                runtime.free(cbr_v);
-                runtime.free(cbr_t);
-                runtime.free(cbr_f);
             }
-            char *lbl_used = xmalloc((size_t)max_lbl);
+            char *lbl_used = g_cs_lbl_used;
             runtime.memset(lbl_used, 0, (size_t)max_lbl);
             for (size_t i = 0; i < fn->insts.len; i++) {
                 const IRInst *in = &fn->insts.data[i];
@@ -3115,7 +3206,6 @@ int scalar_cfg_simplify(IRFunction *fn) {
                 w++;
             }
             fn->insts.len = w;
-            runtime.free(lbl_used);
         }
     }
     return changed;
@@ -3141,7 +3231,15 @@ void scalar_renumber(IRFunction *fn) {
         }
     }
     if (max_vid <= 0) return;
-    int *map = xmalloc((size_t)max_vid * sizeof(int));
+    static int *g_ren_map;
+    static int g_ren_cap;
+    if (max_vid > g_ren_cap) {
+        int ncap = g_ren_cap ? g_ren_cap * 2 : 256;
+        while (ncap < max_vid) ncap *= 2;
+        g_ren_map = xrealloc(g_ren_map, (size_t)ncap * sizeof(int));
+        g_ren_cap = ncap;
+    }
+    int *map = g_ren_map;
     for (int i = 0; i < max_vid; i++) map[i] = -1;
     int next = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
@@ -3172,6 +3270,14 @@ void scalar_renumber(IRFunction *fn) {
                     map[v] = next++;
             }
         }
+    }
+    if (next == fn->next_value_id && fn->num_dbg_vars == 0
+        && (fn->value_meta_cap == 0 || fn->next_value_id <= fn->value_meta_cap)) {
+        int is_id = 1;
+        for (int v = 0; v < next; v++) {
+            if (map[v] != v) { is_id = 0; break; }
+        }
+        if (is_id) return;
     }
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *inst = &fn->insts.data[i];
@@ -3246,7 +3352,6 @@ void scalar_renumber(IRFunction *fn) {
         runtime.free(old_float);
     }
     fn->next_value_id = next;
-    runtime.free(map);
 }
 void scalar_cleanup(IRFunction *fn) {
     peephole_o1_mode = 0;
@@ -3261,19 +3366,16 @@ void scalar_cleanup(IRFunction *fn) {
 }
 static int scalar_kill_shadowed_copies(IRFunction *fn) {
     if (!fn || fn->insts.len < 2) return 0;
-    CFG cfg;
-    cfg_build(&cfg, &fn->insts);
-    char *kill = xmalloc(fn->insts.len);
-    runtime.memset(kill, 0, fn->insts.len);
+    char *kill = ((void*)0);
     int changed = 0;
-    for (size_t bi = 0; bi < cfg.num; bi++) {
-        const CFGBlock *blk = &cfg.blocks[bi];
-        for (size_t i = blk->start; i < blk->end; i++) {
+    size_t bpos = 0, bstart = 0, bend = 0;
+    while (scalar_next_block(&fn->insts, &bpos, &bstart, &bend)) {
+        for (size_t i = bstart; i < bend; i++) {
             IRInst *in = &fn->insts.data[i];
             if (in->op != IR_COPY || in->dst < 0) continue;
             IRValue d = in->dst;
             int shadowed = 0, used = 0;
-            for (size_t j = i + 1; j < blk->end; j++) {
+            for (size_t j = i + 1; j < bend; j++) {
                 IRInst *u = &fn->insts.data[j];
                 if (u->op != IR_DBG_VALUE) {
                     if (u->op != IR_ADDR && u->a == d) used = 1;
@@ -3295,6 +3397,10 @@ static int scalar_kill_shadowed_copies(IRFunction *fn) {
                 }
             }
             if (shadowed && !used) {
+                if (!kill) {
+                    kill = xmalloc(fn->insts.len);
+                    runtime.memset(kill, 0, fn->insts.len);
+                }
                 kill[i] = 1;
                 changed = 1;
             }
@@ -3308,9 +3414,8 @@ static int scalar_kill_shadowed_copies(IRFunction *fn) {
             w++;
         }
         fn->insts.len = w;
+        runtime.free(kill);
     }
-    runtime.free(kill);
-    cfg_free(&cfg);
     return changed;
 }
 void scalar_opt_o1(IRFunction *fn) {

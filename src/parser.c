@@ -5769,24 +5769,29 @@ static FunctionDecl parse_function_decl(Parser *p) {
         g_parsed_dtor_prio = 65535;
     }
     if (p->tu) {
-        for (size_t i = 0; i < p->tu->functions.len; i++) {
-            if (strcmp(p->tu->functions.data[i].name, fn.name) == 0 && p->tu->functions.data[i].no_instrument) {
+        int want_ni = !fn.no_instrument;
+        int want_ctor = !fn.is_constructor;
+        int want_dtor = !fn.is_destructor;
+        for (size_t i = 0; i < p->tu->functions.len && (want_ni || want_ctor || want_dtor); i++) {
+            const FunctionDecl *prev = &p->tu->functions.data[i];
+            if (!((want_ni && prev->no_instrument)
+                  || (want_ctor && prev->is_constructor)
+                  || (want_dtor && prev->is_destructor)))
+                continue;
+            if (strcmp(prev->name, fn.name) != 0) continue;
+            if (want_ni && prev->no_instrument) {
                 fn.no_instrument = 1;
-                break;
+                want_ni = 0;
             }
-        }
-        for (size_t i = 0; i < p->tu->functions.len; i++) {
-            if (strcmp(p->tu->functions.data[i].name, fn.name) == 0 && p->tu->functions.data[i].is_constructor) {
+            if (want_ctor && prev->is_constructor) {
                 fn.is_constructor = 1;
-                fn.ctor_prio = p->tu->functions.data[i].ctor_prio;
-                break;
+                fn.ctor_prio = prev->ctor_prio;
+                want_ctor = 0;
             }
-        }
-        for (size_t i = 0; i < p->tu->functions.len; i++) {
-            if (strcmp(p->tu->functions.data[i].name, fn.name) == 0 && p->tu->functions.data[i].is_destructor) {
+            if (want_dtor && prev->is_destructor) {
                 fn.is_destructor = 1;
-                fn.dtor_prio = p->tu->functions.data[i].dtor_prio;
-                break;
+                fn.dtor_prio = prev->dtor_prio;
+                want_dtor = 0;
             }
         }
     }

@@ -316,6 +316,7 @@ int emit_module_add_symbol(EmitModule *m, const char *name,
                             uint8_t binding, uint8_t type,
                             uint16_t shndx, size_t value, size_t size);
 int emit_module_find_symbol(EmitModule *m, const char *name);
+int emit_module_find_defined_symbol(EmitModule *m, const char *name);
 int emit_module_add_undefined(EmitModule *m, const char *name);
 int emit_module_add_undefined_type(EmitModule *m, const char *name,
                                    uint8_t st_type);

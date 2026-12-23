@@ -370,6 +370,8 @@ int  emit_module_add_symbol(EmitModule *m, const char *name,
                             uint16_t shndx, size_t value, size_t size);
 /* Find a defined symbol by name; returns index or -1. */
 int  emit_module_find_symbol(EmitModule *m, const char *name);
+/* First defined (shndx != SECT_UNDEF) symbol with this name, or -1. */
+int  emit_module_find_defined_symbol(EmitModule *m, const char *name);
 /* Add (or reuse) an undefined symbol; returns its index. */
 int  emit_module_add_undefined(EmitModule *m, const char *name);
 /* Like emit_module_add_undefined, with an explicit ELF st_type

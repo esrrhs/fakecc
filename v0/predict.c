@@ -1009,6 +1009,7 @@ void cfg_free(CFG *g);
 int cfg_find_label(const CFG *g, int label);
 void cfg_link(CFG *g, int from, int to);
 int *cfg_rpo(const CFG *g);
+void cfg_rpo_into(const CFG *g, int *rpo);
 struct BranchProfile {
     size_t nblocks;
     int **succ_prob;
@@ -1523,8 +1524,19 @@ void branch_profile_compute(BranchProfile *bp, const CFG *cfg,
             assign_even(row, ns);
         }
     }
-    int *rpo = cfg_rpo(cfg);
-    int *order = xmalloc(n * sizeof(int));
+    static int *g_bp_rpo;
+    static int *g_bp_order;
+    static size_t g_bp_cap;
+    if (n > g_bp_cap) {
+        size_t nc = g_bp_cap ? g_bp_cap * 2 : 128;
+        while (nc < n) nc *= 2;
+        g_bp_rpo = xrealloc(g_bp_rpo, nc * sizeof(int));
+        g_bp_order = xrealloc(g_bp_order, nc * sizeof(int));
+        g_bp_cap = nc;
+    }
+    int *rpo = g_bp_rpo;
+    int *order = g_bp_order;
+    cfg_rpo_into(cfg, rpo);
     size_t nreach = 0;
     for (size_t i = 0; i < n; i++) order[i] = -1;
     if (rpo) {
@@ -1581,8 +1593,6 @@ void branch_profile_compute(BranchProfile *bp, const CFG *cfg,
             bp->block_freq[b] = 1;
     }
     bp->block_freq[cfg->entry] = 10000;
-    runtime.free(order);
-    runtime.free(rpo);
     domtree_free(&dt);
     runtime.free(udef);
     runtime.free(is_const);

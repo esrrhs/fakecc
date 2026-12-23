@@ -5,6 +5,47 @@
 #include <string.h>
 
 /* ------------------------------------------------------------------ */
+/* Reusable pool for packed (idom, tin, tout) arrays                  */
+/* ------------------------------------------------------------------ */
+
+#define DT_POOL_SLOTS 4
+
+typedef struct {
+    int   *buf;
+    size_t cap;
+    int    in_use;
+} DtBufSlot;
+
+static DtBufSlot g_dt_pool[DT_POOL_SLOTS];
+
+static int *dt_pool_alloc(size_t need) {
+    for (int i = 0; i < DT_POOL_SLOTS; i++) {
+        if (!g_dt_pool[i].in_use) {
+            g_dt_pool[i].in_use = 1;
+            if (g_dt_pool[i].cap < need) {
+                size_t nc = g_dt_pool[i].cap ? g_dt_pool[i].cap * 2 : 192;
+                while (nc < need) nc *= 2;
+                g_dt_pool[i].buf = xrealloc(g_dt_pool[i].buf, nc * sizeof(int));
+                g_dt_pool[i].cap = nc;
+            }
+            return g_dt_pool[i].buf;
+        }
+    }
+    return xmalloc(need * sizeof(int));
+}
+
+static void dt_pool_free(int *ptr) {
+    if (!ptr) return;
+    for (int i = 0; i < DT_POOL_SLOTS; i++) {
+        if (g_dt_pool[i].in_use && g_dt_pool[i].buf == ptr) {
+            g_dt_pool[i].in_use = 0;
+            return;
+        }
+    }
+    free(ptr);
+}
+
+/* ------------------------------------------------------------------ */
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -13,19 +54,13 @@
  * and tout[b] <= tout[a].  Built once per tree so queries are O(1)
  * instead of walking the idom chain.  Unreachable blocks are roots of
  * their own trees (idom == -1) and therefore dominate only themselves. */
-static void domtree_build_intervals(DomTree *dt) {
+static void domtree_build_intervals(DomTree *dt, int *scratch) {
     size_t n = dt->n;
-    free(dt->tin);
-    free(dt->tout);
-    dt->tin = NULL;
-    dt->tout = NULL;
-    if (n == 0 || !dt->idom) return;
-    dt->tin = xmalloc(n * sizeof(int));
-    dt->tout = xmalloc(n * sizeof(int));
-    int *head = xmalloc(n * sizeof(int));
-    int *next = xmalloc(n * sizeof(int));
-    int *stack = xmalloc(n * sizeof(int));
-    int *iter = xmalloc(n * sizeof(int));
+    if (n == 0 || !dt->idom || !dt->tin || !dt->tout) return;
+    int *head = scratch;
+    int *next = scratch + n;
+    int *stack = scratch + 2 * n;
+    int *iter = scratch + 3 * n;
     for (size_t i = 0; i < n; i++) {
         head[i] = -1;
         next[i] = -1;
@@ -64,40 +99,47 @@ static void domtree_build_intervals(DomTree *dt) {
             sp++;
         }
     }
-    free(head);
-    free(next);
-    free(stack);
-    free(iter);
 }
 
 void domtree_build_idom(DomTree *dt, const CFG *cfg) {
     size_t n = cfg->num;
     dt->n = n;
-    dt->tin = NULL;
-    dt->tout = NULL;
-    dt->idom = xmalloc((n ? n : 1) * sizeof(int));
     dt->df = NULL;
     dt->df_len = NULL;
+    if (n == 0) {
+        dt->idom = xmalloc(sizeof(int));
+        dt->tin = NULL;
+        dt->tout = NULL;
+        return;
+    }
+
+    /* Pack idom, tin, tout into a single pooled allocation (freed via dt->idom). */
+    int *packed = dt_pool_alloc(3 * n);
+    dt->idom = packed;
+    dt->tin = packed + n;
+    dt->tout = packed + 2 * n;
     for (size_t i = 0; i < n; i++) dt->idom[i] = -1;
-    if (n == 0) return;
 
     /* Entry dominates itself — mark with a sentinel distinct from -1,
      * so it is recognised as "processed" during the dataflow iteration. */
     dt->idom[cfg->entry] = (int)cfg->entry;
 
-    /* --- RPO numbering for the intersect step ---
-     * The Cooper-Harvey-Kennedy intersect walks up idom chains
-     * comparing RPO numbers: while (rpo[f1] > rpo[f2]) f1 = idom[f1].
-     * This is correct as long as rpo[entry] == 0 and idom nodes always
-     * have strictly smaller RPO numbers than their children. */
-    int *rpo = cfg_rpo(cfg);
-    if (!rpo) {
-        rpo = xmalloc(n * sizeof(int));
-        for (size_t i = 0; i < n; i++) rpo[i] = (int)i;
+    static int *g_dt_scratch;
+    static size_t g_dt_scratch_cap;
+    size_t need = 4 * n;
+    if (need > g_dt_scratch_cap) {
+        size_t cap = g_dt_scratch_cap ? g_dt_scratch_cap * 2 : 512;
+        while (cap < need) cap *= 2;
+        g_dt_scratch = xrealloc(g_dt_scratch, cap * sizeof(int));
+        g_dt_scratch_cap = cap;
     }
+    int *scratch = g_dt_scratch;
+    int *rpo = scratch;
+    int *order = scratch + n;
+
+    cfg_rpo_into(cfg, rpo);
 
     /* Order blocks by RPO so iterative dataflow converges in ~2 passes. */
-    int *order = xmalloc(n * sizeof(int));
     size_t num_reach = 0;
     for (size_t i = 0; i < n; i++) {
         if (rpo[i] >= 0 && (size_t)rpo[i] < n) {
@@ -145,12 +187,9 @@ void domtree_build_idom(DomTree *dt, const CFG *cfg) {
         }
     }
 
-    free(order);
-    free(rpo);
-
     /* Entry's idom is conventionally -1 (no parent). */
     dt->idom[cfg->entry] = -1;
-    domtree_build_intervals(dt);
+    domtree_build_intervals(dt, scratch);
 }
 
 void domtree_build(DomTree *dt, const CFG *cfg) {
@@ -209,8 +248,7 @@ int domtree_dominates(const DomTree *dt, int a, int b) {
 }
 
 void domtree_free(DomTree *dt) {
-    free(dt->tin);
-    free(dt->tout);
+    /* tin and tout point into dt->idom's packed allocation. */
     dt->tin = NULL;
     dt->tout = NULL;
     if (dt->df) {
@@ -218,7 +256,7 @@ void domtree_free(DomTree *dt) {
         free(dt->df);
     }
     free(dt->df_len);
-    free(dt->idom);
+    dt_pool_free(dt->idom);
     dt->idom = NULL;
     dt->df = NULL;
     dt->df_len = NULL;

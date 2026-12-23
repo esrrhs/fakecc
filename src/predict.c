@@ -476,8 +476,19 @@ void branch_profile_compute(BranchProfile *bp, const CFG *cfg,
     }
 
     /* ---- Block frequencies: integer iterative dataflow (RPO) ---- */
-    int *rpo = cfg_rpo(cfg);
-    int *order = xmalloc(n * sizeof(int));
+    static int   *g_bp_rpo;
+    static int   *g_bp_order;
+    static size_t g_bp_cap;
+    if (n > g_bp_cap) {
+        size_t nc = g_bp_cap ? g_bp_cap * 2 : 128;
+        while (nc < n) nc *= 2;
+        g_bp_rpo   = xrealloc(g_bp_rpo, nc * sizeof(int));
+        g_bp_order = xrealloc(g_bp_order, nc * sizeof(int));
+        g_bp_cap   = nc;
+    }
+    int *rpo = g_bp_rpo;
+    int *order = g_bp_order;
+    cfg_rpo_into(cfg, rpo);
     size_t nreach = 0;
     for (size_t i = 0; i < n; i++) order[i] = -1;
     if (rpo) {
@@ -541,8 +552,6 @@ void branch_profile_compute(BranchProfile *bp, const CFG *cfg,
     }
     bp->block_freq[cfg->entry] = BR_PROB_BASE;
 
-    free(order);
-    free(rpo);
     domtree_free(&dt);
     free(udef);
     free(is_const);
