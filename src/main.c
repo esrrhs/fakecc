@@ -21,8 +21,14 @@
 #include <sys/stat.h>
 #if defined(_WIN32) && !defined(FAKECC_SELFHOST)
 #include <direct.h>
+#include <process.h>
 #define rt_mkdir_one(p) _mkdir(p)
+#define rt_getpid() ((unsigned long)_getpid())
 #else
+#if !defined(FAKECC_SELFHOST)
+#include <unistd.h>
+#define rt_getpid() ((unsigned long)getpid())
+#endif
 #define rt_mkdir_one(p) mkdir((p), 0755)
 #endif
 
@@ -556,6 +562,69 @@ static void rt_hash_file(SHA256Ctx *c, const char *path) {
     fclose(f);
 }
 
+/* Fingerprint the compiler binary in O(1) time instead of SHA-256 hashing
+ * tens of megabytes of debug/sanitizer sections on every link invocation.
+ * Host builds hash stat metadata (size, mtime with sub-second precision where
+ * available, inode on POSIX) plus 4 KB head/middle/tail samples (covering
+ * ELF/Mach-O/PE headers, UUID/TimeDateStamp, and tail metadata).  Self-hosted
+ * builds lack struct stat in fakeinc and are small/uninstrumented, so they
+ * fall back to hashing the whole file. */
+static void rt_hash_self(SHA256Ctx *c, const char *path) {
+#if !defined(FAKECC_SELFHOST)
+#if defined(_WIN32)
+    struct _stat64 st;
+    int have_st = (_stat64(path, &st) == 0);
+#else
+    struct stat st;
+    int have_st = (stat(path, &st) == 0);
+#endif
+    if (have_st) {
+        int64_t fsz = (int64_t)st.st_size;
+        int64_t mtime = (int64_t)st.st_mtime;
+        int64_t ctime = (int64_t)st.st_ctime;
+        sha256_update(c, &fsz, sizeof fsz);
+        sha256_update(c, &mtime, sizeof mtime);
+        sha256_update(c, &ctime, sizeof ctime);
+#if !defined(_WIN32)
+        uint64_t ino = (uint64_t)st.st_ino;
+        sha256_update(c, &ino, sizeof ino);
+#endif
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            char buf[4096];
+            size_t n = fread(buf, 1, sizeof buf, f);
+            if (n > 0) sha256_update(c, buf, n);
+            if (fsz > (int64_t)(sizeof buf * 2)) {
+                int64_t mid = fsz / 2 - (int64_t)(sizeof buf / 2);
+#if defined(_WIN32)
+                int ok = (_fseeki64(f, mid, SEEK_SET) == 0);
+#else
+                int ok = (fseek(f, (long)mid, SEEK_SET) == 0);
+#endif
+                if (ok) {
+                    n = fread(buf, 1, sizeof buf, f);
+                    if (n > 0) sha256_update(c, buf, n);
+                }
+            }
+            if (fsz > (int64_t)sizeof buf) {
+#if defined(_WIN32)
+                int ok = (_fseeki64(f, -(int64_t)sizeof buf, SEEK_END) == 0);
+#else
+                int ok = (fseek(f, -(long)sizeof buf, SEEK_END) == 0);
+#endif
+                if (ok) {
+                    n = fread(buf, 1, sizeof buf, f);
+                    if (n > 0) sha256_update(c, buf, n);
+                }
+            }
+            fclose(f);
+        }
+        return;
+    }
+#endif
+    rt_hash_file(c, path);
+}
+
 /* Hash a NUL-terminated string, used for both flags and file contents. */
 static void rt_hash_str(SHA256Ctx *c, const char *s) {
     sha256_update(c, s, strlen(s));
@@ -578,7 +647,7 @@ static int rt_cache_key(int argc, char **argv, const char *rt_dir,
     sha256_update(&c, &multi_tu, sizeof multi_tu);
     sha256_update(&c, &rt_alloc, sizeof rt_alloc);
     sha256_update(&c, &arm64_link_runtime, sizeof arm64_link_runtime);
-    rt_hash_file(&c, self);
+    rt_hash_self(&c, self);
     free(self);
 
     /* The switches below are globals read during codegen, so each one can
@@ -1604,9 +1673,8 @@ int main(int argc, char **argv) {
      * object-mode runtime module linked next to a whole-program package
      * module is a combination nothing else produces. */
     char *rt_cache_dir = NULL;
-    /* The runtime cache stores ELF/Mach-O relocatable objects.  The Windows
-     * link reads modules from memory, so that cache cannot be reused. */
-    if (nrt && !arm64_freestanding && target->objfmt != TARGET_OBJFMT_PE) {
+    /* The runtime cache stores relocatable objects (ELF, Mach-O, or COFF). */
+    if (nrt && !arm64_freestanding) {
         int npkg_files = 0;
         for (size_t p = 0; p < pkg.npkgs; p++)
             if (pkg.pkgs[p]->owns_files) npkg_files++;
@@ -1692,6 +1760,12 @@ int main(int argc, char **argv) {
                  * basename is used, which keeps the scratch file in the
                  * cache directory so the rename below cannot cross a
                  * filesystem. */
+#if !defined(FAKECC_SELFHOST)
+                char tname[64];
+                snprintf(tname, sizeof tname, ".tmp-%lu-%u.o",
+                         rt_getpid(), (unsigned)f);
+                const char *tbase = tname;
+#else
                 const char *tn = tmpnam(NULL);
                 const char *slash = NULL;
                 if (tn) {
@@ -1699,15 +1773,21 @@ int main(int argc, char **argv) {
                         if (*q == '/' || *q == '\\') slash = q;
                 }
                 const char *tbase = slash ? slash + 1 : (tn ? tn : "tmp");
+#endif
                 size_t tlen = strlen(rt_cache_dir) + strlen(tbase) + 2;
                 char *tmp = malloc(tlen);
                 if (tmp) {
                     snprintf(tmp, tlen, "%s/%s", rt_cache_dir, tbase);
                     emit_obj(&mods[mi], tmp);
 #if defined(_WIN32)
-                    remove(cached);
-#endif
+                    if (file_readable(cached)) {
+                        remove(tmp);
+                    } else if (rename(tmp, cached) != 0) {
+                        remove(tmp);
+                    }
+#else
                     if (rename(tmp, cached) != 0) remove(tmp);
+#endif
                     free(tmp);
                 }
                 free(cached);

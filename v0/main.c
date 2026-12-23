@@ -2107,6 +2107,9 @@ static void rt_hash_file(SHA256Ctx *c, const char *path) {
     while ((n = runtime.fread(buf, 1, sizeof buf, f)) > 0) sha256_update(c, buf, n);
     runtime.fclose(f);
 }
+static void rt_hash_self(SHA256Ctx *c, const char *path) {
+    rt_hash_file(c, path);
+}
 static void rt_hash_str(SHA256Ctx *c, const char *s) {
     sha256_update(c, s, runtime.strlen(s));
     sha256_update(c, "\x1f", 1);
@@ -2125,7 +2128,7 @@ static int rt_cache_key(int argc, char **argv, const char *rt_dir,
     sha256_update(&c, &multi_tu, sizeof multi_tu);
     sha256_update(&c, &rt_alloc, sizeof rt_alloc);
     sha256_update(&c, &arm64_link_runtime, sizeof arm64_link_runtime);
-    rt_hash_file(&c, self);
+    rt_hash_self(&c, self);
     runtime.free(self);
     sha256_update(&c, &g_instrument_functions, sizeof g_instrument_functions);
     sha256_update(&c, &g_no_builtin, sizeof g_no_builtin);
@@ -2989,7 +2992,7 @@ int main(int argc, char **argv) {
         && !nostdlib
         && !arm64_link_runtime;
     char *rt_cache_dir = ((void*)0);
-    if (nrt && !arm64_freestanding && target->objfmt != TARGET_OBJFMT_PE) {
+    if (nrt && !arm64_freestanding) {
         int npkg_files = 0;
         for (size_t p = 0; p < pkg.npkgs; p++)
             if (pkg.pkgs[p]->owns_files) npkg_files++;
