@@ -37,10 +37,10 @@ jobs:
           # arm64 macOS is the backend this branch is actually about, and ASan
           # plus the arm64 codegen is a different enough combination that
           # fuzzing Linux alone leaves it unchecked.
-          - os: macos-latest
+          - os: macos-15
             target: fuzz_compile
             suffix: " (macOS arm64)"
-          - os: macos-latest
+          - os: macos-15
             target: fuzz_differential
             suffix: " (macOS arm64)"
 
