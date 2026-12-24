@@ -1193,11 +1193,12 @@ jobs:
               ;;
           esac
 
-  # Performance regression gate: run the 37 microbenchmarks (bench/cases/*.c)
+  # Performance regression gate: run all 113 microbenchmarks (bench/cases/*.c)
   # plus the self-host -O0 compiler self-compile benchmark, comparing CPU time
-  # against gcc and failing on checksum/binary mismatch or red-line regression.
-  # Stock Ubuntu 24.04 gcc (13.x) is used rather than the toolchain-test PPA
-  # snapshot, which miscompiles Stage 0 -O0 rbp displacements in tan().
+  # against GCC 16 (installed like the other jobs, so the oracle matches local
+  # GCC 16.2.0) and failing on output/binary mismatch or red-line regression.
+  # Red lines: -O0 geomean <= 0.95x, every -O0 case <= 1.35x,
+  # -O1 geomean <= 1.20x, selfhost -O0 <= 1.15x.
   benchmark:
     name: benchmark (red-line gate)
     runs-on: ubuntu-latest
@@ -1214,6 +1215,9 @@ jobs:
           fi
           perf stat -e task-clock -- true 2>&1 || echo "perf unavailable; measure.py will use rusage CPU time"
 
+      - name: Install host GCC 16
+        run: bash tools/ci_install_host_gcc.sh
+
       - name: Build host fakecc (-O2)
         run: |
           gcc --version | head -1
@@ -1226,6 +1230,7 @@ jobs:
             --min-time 0.3 \
             --min-reps 3 \
             --max-reps 10 \
-            --max-o0-geomean 1.15 \
-            --max-o1-geomean 4.00 \
+            --max-o0-geomean 0.95 \
+            --max-o0-case 1.35 \
+            --max-o1-geomean 1.20 \
             --max-selfhost-o0 1.15
