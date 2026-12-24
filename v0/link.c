@@ -2168,7 +2168,7 @@ size_t mj;
     size_t hdr_size = 64 + 56 * phnum_max;
     size_t start_offset = hdr_size;
     size_t text_offset = start_offset + start_size;
-    size_t text_pad = pad_size_to(text_offset, 16) - text_offset;
+    size_t text_pad = pad_size_to(text_offset, 64) - text_offset;
     text_offset += text_pad;
     uint64_t base = is_shared ? 0 : g_image_base;
     uint64_t code_vaddr = base + text_offset;

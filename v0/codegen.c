@@ -13370,6 +13370,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         trunc_fwd_v = -1;
         trunc_fwd_reg = -1;
         curr_xmm_spill = host_has_avx512f() ? 64 : 32;
+        while (out->text.len & 15) {
+            uint8_t nop = 0x90;
+            buffer_append(&out->text, (const char *)&nop, 1);
+        }
         size_t start_offset = out->text.len;
         int dbg_func_idx = -1;
         size_t prologue_end_pc = start_offset;
@@ -15538,7 +15542,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 if (st_idx >= 0)
                     mark_reg(needed, ssa_uses_f, nvals_f, st_idx);
-            } else if (st->width != 8 && raw_uses[other] >= 1 && commutative) {
+            } else if (st->width != 8 && raw_uses[other] >= 1 && commutative
+                       && !(poff != 0 && !st_gname && st_idx < 0 && st->width >= 4)) {
                 if (st->width == 1) {
                     IRValue cur = other;
                     for (int depth = 0; depth < 6 && cur >= 0 && cur < nvals_f;

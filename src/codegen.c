@@ -13955,6 +13955,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         trunc_fwd_reg = -1;
         /* XMM spill stride follows -mavx512f (ZMM) vs default YMM. */
         curr_xmm_spill = host_has_avx512f() ? 64 : 32;
+        /* Align function entries to 16 bytes so small hot functions do not
+         * straddle 64-byte cache-line / DSB boundaries. */
+        while (out->text.len & 15) {
+            uint8_t nop = 0x90;
+            buffer_append(&out->text, (const char *)&nop, 1);
+        }
         size_t start_offset = out->text.len;
         int dbg_func_idx = -1;
         size_t prologue_end_pc = start_offset;
@@ -16506,7 +16512,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
                 if (st_idx >= 0)
                     mark_reg(needed, ssa_uses_f, nvals_f, st_idx);
-            } else if (st->width != 8 && raw_uses[other] >= 1 && commutative) {
+            } else if (st->width != 8 && raw_uses[other] >= 1 && commutative
+                       && !(poff != 0 && !st_gname && st_idx < 0 && st->width >= 4)) {
                 /* reg form: addl/xorl %reg, mem.  Keep SUB as load/op/store.
                  * Byte RMW only needs the low byte: peel sole-use
                  * COPY/ZEXT/TRUNC so the operand is the live IV / ALU home
