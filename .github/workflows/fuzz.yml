@@ -19,12 +19,22 @@ on:
 permissions:
   contents: read
 
+# Serialize CI and Fuzz across workflows: at most one run of either workflow
+# executes at a time, so together with the per-job needs chain and
+# max-parallel: 1 only one runner job is active.  queue: max keeps waiting
+# runs pending instead of cancelling them.
+concurrency:
+  group: fakecc-serial-ci
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   fuzz:
     name: libFuzzer · ${{ matrix.target }}${{ matrix.suffix }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -189,6 +199,8 @@ jobs:
   # The clang windows-gnu driver rejects -fsanitize=fuzzer, so build_fuzz.sh
   # falls back to sanitize-coverage + an explicit fuzzer archive link.
   fuzz-windows:
+    needs: fuzz
+    if: ${{ !cancelled() }}
     name: libFuzzer · ${{ matrix.target }} (windows)
     runs-on: windows-latest
     timeout-minutes: 90
@@ -196,6 +208,7 @@ jobs:
       run:
         shell: msys2 {0}
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         target: [fuzz_compile, fuzz_differential]

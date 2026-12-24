@@ -9,11 +9,21 @@ on:
 permissions:
   contents: read
 
+# Serialize CI and Fuzz across workflows: at most one run of either workflow
+# executes at a time, so together with the per-job needs chain and
+# max-parallel: 1 only one runner job is active.  queue: max keeps waiting
+# runs pending instead of cancelling them.
+concurrency:
+  group: fakecc-serial-ci
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   build-and-test:
     name: ${{ matrix.config.label }}
     runs-on: ${{ matrix.config.os }}
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         # An unoptimized build exercises almost none of the optimizer, and the
@@ -282,6 +292,8 @@ jobs:
   # clang -O2, and gcov.  ctest is the shared roster, including the
   # fork-isolated unit tests, difftest, and the DWARF gdb suite.
   build-and-test-windows:
+    needs: build-and-test
+    if: ${{ !cancelled() }}
     name: ${{ matrix.config.label }}
     runs-on: windows-latest
     timeout-minutes: 360
@@ -289,6 +301,7 @@ jobs:
       run:
         shell: msys2 {0}
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         config:
@@ -437,6 +450,8 @@ jobs:
   # Random programs, same seed count as Linux.  MinGW gcc is the oracle;
   # clang is installed so an order-sensitive seed is AMBIG rather than FAIL.
   fuzz-windows:
+    needs: build-and-test-windows
+    if: ${{ !cancelled() }}
     name: random program difftest (windows)
     runs-on: windows-latest
     timeout-minutes: 90
@@ -470,6 +485,8 @@ jobs:
   # Stage 0 is MinGW gcc -O0 (the PPA snapshot that miscompiles Stage 0 is a
   # Linux-only package).  The fixed point is the PE image.
   bootstrap-windows:
+    needs: fuzz-windows
+    if: ${{ !cancelled() }}
     name: bootstrap (fixed point, windows)
     runs-on: windows-latest
     timeout-minutes: 90
@@ -528,12 +545,14 @@ jobs:
   bootstrap-suite-windows:
     name: bootstrap (windows) · ${{ matrix.label }}
     needs: bootstrap-windows
+    if: ${{ !cancelled() && needs.bootstrap-windows.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 180
     defaults:
       run:
         shell: msys2 {0}
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -618,6 +637,8 @@ jobs:
   # ABI (arm64 has no 80-bit long double, and a different sret rule) is exactly
   # what this catches, so running it on Linux alone hides half of it.
   fuzz:
+    needs: bootstrap-suite-windows
+    if: ${{ !cancelled() }}
     name: random program difftest${{ matrix.suffix }}
     runs-on: ${{ matrix.os }}
     # Host GCC install falls back to a conda-forge download when Launchpad
@@ -625,6 +646,7 @@ jobs:
     # hour; the extra room is for that download, not a longer fuzz.
     timeout-minutes: 70
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -652,6 +674,8 @@ jobs:
   # misc ~3 min -- all well inside the 75 min budget.  This job itself is ~5
   # min: two full self-compiles of the compiler.
   bootstrap:
+    needs: fuzz
+    if: ${{ !cancelled() }}
     name: bootstrap (fixed point)
     runs-on: ubuntu-latest
     # The self-hosting pass (stage 2) runs the -O0 bootstrapped fakecc against
@@ -711,6 +735,8 @@ jobs:
   # and it is a genuinely different check, because arm64 has no 80-bit long
   # double and a different call ABI.
   bootstrap-macos:
+    needs: bootstrap-suite
+    if: ${{ !cancelled() }}
     name: bootstrap (fixed point, macOS arm64)
     runs-on: macos-latest
     # Two full self-compiles of the compiler.  The Linux leg allows 30 min;
@@ -772,9 +798,11 @@ jobs:
   bootstrap-suite:
     name: bootstrap · ${{ matrix.label }}
     needs: bootstrap
+    if: ${{ !cancelled() && needs.bootstrap.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 75
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -870,6 +898,7 @@ jobs:
   bootstrap-suite-macos:
     name: bootstrap (macOS) · ${{ matrix.label }}
     needs: bootstrap-macos
+    if: ${{ !cancelled() && needs.bootstrap-macos.result == 'success' }}
     runs-on: macos-latest
     # Linux needs 75 min for the slowest leg; the macOS runner is slower still,
     # so leave headroom rather than race the cancellation.
@@ -879,6 +908,7 @@ jobs:
     env:
       FAKECC_HOST_DEFAULT: arm64-macos
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -958,6 +988,8 @@ jobs:
   # Stock Ubuntu 24.04 gcc (13.x) is used rather than the toolchain-test PPA
   # snapshot, which miscompiles Stage 0 -O0 rbp displacements in tan().
   benchmark:
+    needs: bootstrap-suite-macos
+    if: ${{ !cancelled() }}
     name: benchmark (red-line gate)
     runs-on: ubuntu-latest
     timeout-minutes: 30
