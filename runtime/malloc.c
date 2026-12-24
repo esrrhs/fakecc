@@ -156,7 +156,7 @@ static struct chunk *__fakecc_alloc_take_fit(size_t n) {
     return bins[__builtin_ctz(higher)];
 }
 
-void *malloc(size_t n) {
+__attribute__((noinline)) static void *__fakecc_malloc_slow(size_t n) {
     size_t req = n ? n : 1;
     struct chunk *c;
     void *ret;
@@ -203,11 +203,27 @@ void *malloc(size_t n) {
     return ret;
 }
 
-void free(void *p) {
+void *malloc(size_t n) {
+    if (n != 0 && n <= 256 && __fakecc_asan_active == 0) {
+        size_t idx = (n - 1) >> 4;
+        struct chunk *c = fastbins[idx];
+        if (c) {
+            void *ret = (char *)c + sizeof(struct chunk);
+            fastbins[idx] = c->next_free;
+            fastbin_count[idx] = fastbin_count[idx] - 1;
+            c->state = 0;
+            c->user_size = n;
+            __fakecc_alloc_zero_small(ret, (idx + 1) << 4);
+            return ret;
+        }
+    }
+    return __fakecc_malloc_slow(n);
+}
+
+__attribute__((noinline)) static void __fakecc_free_slow(void *p) {
     struct chunk *c;
     struct chunk *n;
     struct chunk *left;
-    if (p == 0) return;
     c = (struct chunk *)((char *)p - sizeof(struct chunk));
     if (c->state != 0) return;
     if (__fakecc_asan_active) __asan_poison_memory_region(p, c->size);
@@ -237,6 +253,26 @@ void free(void *p) {
     }
     c->user_size = 0;
     __fakecc_alloc_bin_push(c);
+}
+
+void free(void *p) {
+    if (p == 0) return;
+    if (__fakecc_asan_active == 0) {
+        struct chunk *c = (struct chunk *)((char *)p - sizeof(struct chunk));
+        size_t sz = c->size;
+        if (c->state == 0 && sz <= 256) {
+            size_t idx = (sz >> 4) - 1;
+            size_t cnt = fastbin_count[idx];
+            if (cnt < 64) {
+                c->state = 2;
+                c->next_free = fastbins[idx];
+                fastbins[idx] = c;
+                fastbin_count[idx] = cnt + 1;
+                return;
+            }
+        }
+    }
+    __fakecc_free_slow(p);
 }
 
 void *calloc(size_t n, size_t m) {

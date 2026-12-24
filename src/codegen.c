@@ -16253,6 +16253,56 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int ai = ssa_def[alu_v];
             if (skip_body[ai] || fused_skip[ai]) continue;
             const IRInst *ad = &fn->insts.data[ai];
+            /* Dead non-volatile self-store: x = x (e.g. after x|0 / x^0 / x+0
+             * folded to COPY).  Skip the redundant load + copy + store when
+             * there is no intervening memory write, call, or control flow. */
+            if (!st_gname && st_idx < 0 && poff != 0 && !ad->is_volatile
+                && (ad->op == IR_LOAD || ad->op == IR_LOAD_PTR)
+                && ad->width == st->width) {
+                int all_copy = 1;
+                for (int k = 0; k < ntrunc; k++) {
+                    if (fn->insts.data[trunc_skip[k]].op != IR_COPY) {
+                        all_copy = 0;
+                        break;
+                    }
+                }
+                int loff = 0;
+                if (all_copy && ai < (int)uj) {
+                    if (ad->op == IR_LOAD && ad->a >= 0 && ad->a < nvals_f
+                        && alloca_off[ad->a] != 0)
+                        loff = alloca_off[ad->a];
+                    else if (ad->op == IR_LOAD_PTR)
+                        fold_ptr_off(fn, ssa_def, alloca_off, ad->a, &loff, 0);
+                }
+                if (all_copy && loff == poff && ai < (int)uj) {
+                    int clob = 0;
+                    for (int k = ai + 1; k < (int)uj; k++) {
+                        if (skip_body[k] || fused_skip[k]) continue;
+                        int kop = fn->insts.data[k].op;
+                        if (kop != IR_COPY && kop != IR_CONST
+                            && kop != IR_ADDR && kop != IR_LOAD
+                            && kop != IR_LOAD_PTR && kop != IR_DBG_VALUE) {
+                            clob = 1;
+                            break;
+                        }
+                    }
+                    if (!clob) {
+                        fused_skip[uj] = 1;
+                        fused_skip[ai] = 1;
+                        for (int k = 0; k < ntrunc; k++)
+                            fused_skip[trunc_skip[k]] = 1;
+                        if (st->op == IR_STORE_PTR && st->a >= 0
+                            && st->a < nvals_f && ssa_def[st->a] >= 0
+                            && raw_uses[st->a] <= 1)
+                            fused_skip[ssa_def[st->a]] = 1;
+                        if (ad->op == IR_LOAD_PTR && ad->a >= 0
+                            && ad->a < nvals_f && ssa_def[ad->a] >= 0
+                            && raw_uses[ad->a] <= 1)
+                            fused_skip[ssa_def[ad->a]] = 1;
+                        continue;
+                    }
+                }
+            }
             int ext = -1, rop = -1;
             int commutative = 1;
             if (ad->op == IR_ADD) { ext = 0; rop = 0x01; }
@@ -16464,8 +16514,21 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     immv = (int64_t)(int16_t)immv;
                 else if (!imm_fits_i32(immv) && imm_fits_bitwise_u32(immv))
                     immv = (int64_t)(int32_t)(uint32_t)immv;
-                mem_rmw[uj] = (char)(1 + ext); /* 1..7 = imm form */
-                mem_rmw_imm[uj] = (int32_t)immv;
+                int is_noop_rmw =
+                    ((ad->op == IR_ADD || ad->op == IR_SUB
+                      || ad->op == IR_BOR || ad->op == IR_BXOR)
+                     && immv == 0)
+                    || (ad->op == IR_BAND
+                        && ((st->width == 1 && (immv & 0xff) == 0xff)
+                            || (st->width == 2 && (immv & 0xffff) == 0xffff)
+                            || (st->width == 4 && (uint32_t)immv == 0xffffffffu)
+                            || (st->width == 8 && immv == -1)));
+                if (is_noop_rmw) {
+                    fused_skip[uj] = 1;
+                } else {
+                    mem_rmw[uj] = (char)(1 + ext); /* 1..7 = imm form */
+                    mem_rmw_imm[uj] = (int32_t)immv;
+                }
                 mem_rmw_gname[uj] = st_gname;
                 mem_rmw_idx[uj] = st_idx;
                 mem_rmw_sc[uj] = st_sc;
@@ -25377,8 +25440,11 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         if (target_is_xmm[k]) node_src[n] = -1;
                         n++;
                     }
+                    int callee_reg = (has_callee && !inst->call_is_variadic
+                                      && target_current()->os != TOS_WINDOWS)
+                                     ? REG_RAX : REG_R11;
                     if (has_callee) {
-                        node_tgt[n] = REG_R11;
+                        node_tgt[n] = callee_reg;
                         node_xmm[n] = 0;
                         node_val[n] = inst->call_callee;
                         node_home[n] = gp_home(ra, inst->call_callee);
@@ -25593,10 +25659,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         debug_call_site_release(&cs);
                     }
                 } else {
-                    /* Indirect call: the callee is already in R11.  Emit
-                     * `call *%r11` (FF /2). */
+                    /* Indirect call: the callee is in RAX (non-variadic SysV)
+                     * or R11.  Emit `call *%reg` (FF /2). */
+                    int ic_reg = (!inst->call_is_variadic
+                                  && target_current()->os != TOS_WINDOWS)
+                                 ? REG_RAX : REG_R11;
                     size_t call_pc = out->text.len;
-                    emit_indirect_call(&out->text, REG_R11);
+                    emit_indirect_call(&out->text, ic_reg);
                     size_t aft = out->text.len;
                     if (want_debug && dbg_func_idx >= 0) {
                         int entry_dwarf[64];
