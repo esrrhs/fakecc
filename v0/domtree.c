@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -42,15 +53,6 @@ int fakecc_had_error(void);
 int fakecc_error_code(void);
 const char *fakecc_error_message(void);
 SourceLoc fakecc_error_loc(void);
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long int64_t;
-typedef int bool;
 typedef int IRValue;
 enum IROpcode {
     IR_CONST,
@@ -152,6 +154,8 @@ struct IRInst {
     int *call_arg_nbytes;
     int alloca_bytes;
     int is_volatile;
+    int is_restrict;
+    int br_prob_pct;
     char **asm_constraints;
     char *asm_clobbers;
 };typedef struct IRInst IRInst;
@@ -222,6 +226,10 @@ struct IRFunction {
     int ret_is_complex_ld;
     int ret_x87_bytes;
     int is_variadic;
+    int va_opt_done;
+    int va_gpr_needed;
+    int va_fpr_needed;
+    int va_needs_save_area;
     int is_static;
     int is_weak;
     int is_hidden;
@@ -231,6 +239,15 @@ struct IRFunction {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn;
+    int ipa_cold;
+    int ipa_hot;
+    int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -291,6 +308,21 @@ struct IRModule {
     char **weak_refs;
     size_t n_weak_refs;
     size_t cap_weak_refs;
+    char **pure_attr_names;
+    size_t n_pure_attr_names;
+    size_t cap_pure_attr_names;
+    char **const_attr_names;
+    size_t n_const_attr_names;
+    size_t cap_const_attr_names;
+    char **cold_attr_names;
+    size_t n_cold_attr_names;
+    size_t cap_cold_attr_names;
+    char **hot_attr_names;
+    size_t n_hot_attr_names;
+    size_t cap_hot_attr_names;
+    char **noreturn_attr_names;
+    size_t n_noreturn_attr_names;
+    size_t cap_noreturn_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -805,6 +837,14 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_pure_attr;
+    int is_const_attr;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -969,31 +1009,125 @@ void cfg_free(CFG *g);
 int cfg_find_label(const CFG *g, int label);
 void cfg_link(CFG *g, int from, int to);
 int *cfg_rpo(const CFG *g);
+void cfg_rpo_into(const CFG *g, int *rpo);
 struct DomTree {
     int *idom;
     int **df;
     size_t *df_len;
     size_t n;
+    int *tin;
+    int *tout;
 };typedef struct DomTree DomTree;
 void domtree_build(DomTree *dt, const CFG *cfg);
 void domtree_build_idom(DomTree *dt, const CFG *cfg);
 int domtree_dominates(const DomTree *dt, int a, int b);
 void domtree_free(DomTree *dt);
+struct DtBufSlot {
+    int *buf;
+    size_t cap;
+    int in_use;
+};typedef struct DtBufSlot DtBufSlot;
+static DtBufSlot g_dt_pool[4];
+static int *dt_pool_alloc(size_t need) {
+    for (int i = 0; i < 4; i++) {
+        if (!g_dt_pool[i].in_use) {
+            g_dt_pool[i].in_use = 1;
+            if (g_dt_pool[i].cap < need) {
+                size_t nc = g_dt_pool[i].cap ? g_dt_pool[i].cap * 2 : 192;
+                while (nc < need) nc *= 2;
+                g_dt_pool[i].buf = xrealloc(g_dt_pool[i].buf, nc * sizeof(int));
+                g_dt_pool[i].cap = nc;
+            }
+            return g_dt_pool[i].buf;
+        }
+    }
+    return xmalloc(need * sizeof(int));
+}
+static void dt_pool_free(int *ptr) {
+    if (!ptr) return;
+    for (int i = 0; i < 4; i++) {
+        if (g_dt_pool[i].in_use && g_dt_pool[i].buf == ptr) {
+            g_dt_pool[i].in_use = 0;
+            return;
+        }
+    }
+    runtime.free(ptr);
+}
+static void domtree_build_intervals(DomTree *dt, int *scratch) {
+    size_t n = dt->n;
+    if (n == 0 || !dt->idom || !dt->tin || !dt->tout) return;
+    int *head = scratch;
+    int *next = scratch + n;
+    int *stack = scratch + 2 * n;
+    int *iter = scratch + 3 * n;
+    for (size_t i = 0; i < n; i++) {
+        head[i] = -1;
+        next[i] = -1;
+        dt->tin[i] = 0;
+        dt->tout[i] = 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        int p = dt->idom[i];
+        if (p < 0 || (size_t)p >= n || p == (int)i) continue;
+        next[i] = head[p];
+        head[p] = (int)i;
+    }
+    int timer = 0;
+    for (size_t r = 0; r < n; r++) {
+        int p = dt->idom[r];
+        int is_root = (p < 0 || (size_t)p >= n || p == (int)r);
+        if (!is_root) continue;
+        int sp = 0;
+        stack[sp] = (int)r;
+        iter[sp] = head[r];
+        dt->tin[r] = ++timer;
+        sp++;
+        while (sp > 0) {
+            int u = stack[sp - 1];
+            int c = iter[sp - 1];
+            if (c < 0) {
+                dt->tout[u] = ++timer;
+                sp--;
+                continue;
+            }
+            iter[sp - 1] = next[c];
+            stack[sp] = c;
+            iter[sp] = head[c];
+            dt->tin[c] = ++timer;
+            sp++;
+        }
+    }
+}
 void domtree_build_idom(DomTree *dt, const CFG *cfg) {
     size_t n = cfg->num;
     dt->n = n;
-    dt->idom = xmalloc((n ? n : 1) * sizeof(int));
     dt->df = ((void*)0);
     dt->df_len = ((void*)0);
-    for (size_t i = 0; i < n; i++) dt->idom[i] = -1;
-    if (n == 0) return;
-    dt->idom[cfg->entry] = (int)cfg->entry;
-    int *rpo = cfg_rpo(cfg);
-    if (!rpo) {
-        rpo = xmalloc(n * sizeof(int));
-        for (size_t i = 0; i < n; i++) rpo[i] = (int)i;
+    if (n == 0) {
+        dt->idom = xmalloc(sizeof(int));
+        dt->tin = ((void*)0);
+        dt->tout = ((void*)0);
+        return;
     }
-    int *order = xmalloc(n * sizeof(int));
+    int *packed = dt_pool_alloc(3 * n);
+    dt->idom = packed;
+    dt->tin = packed + n;
+    dt->tout = packed + 2 * n;
+    for (size_t i = 0; i < n; i++) dt->idom[i] = -1;
+    dt->idom[cfg->entry] = (int)cfg->entry;
+    static int *g_dt_scratch;
+    static size_t g_dt_scratch_cap;
+    size_t need = 4 * n;
+    if (need > g_dt_scratch_cap) {
+        size_t cap = g_dt_scratch_cap ? g_dt_scratch_cap * 2 : 512;
+        while (cap < need) cap *= 2;
+        g_dt_scratch = xrealloc(g_dt_scratch, cap * sizeof(int));
+        g_dt_scratch_cap = cap;
+    }
+    int *scratch = g_dt_scratch;
+    int *rpo = scratch;
+    int *order = scratch + n;
+    cfg_rpo_into(cfg, rpo);
     size_t num_reach = 0;
     for (size_t i = 0; i < n; i++) {
         if (rpo[i] >= 0 && (size_t)rpo[i] < n) {
@@ -1034,9 +1168,8 @@ void domtree_build_idom(DomTree *dt, const CFG *cfg) {
             }
         }
     }
-    runtime.free(order);
-    runtime.free(rpo);
     dt->idom[cfg->entry] = -1;
+    domtree_build_intervals(dt, scratch);
 }
 void domtree_build(DomTree *dt, const CFG *cfg) {
     domtree_build_idom(dt, cfg);
@@ -1073,6 +1206,10 @@ void domtree_build(DomTree *dt, const CFG *cfg) {
     runtime.free(df_cap);
 }
 int domtree_dominates(const DomTree *dt, int a, int b) {
+    if (dt->tin && dt->tout && a >= 0 && b >= 0
+        && (size_t)a < dt->n && (size_t)b < dt->n) {
+        return dt->tin[a] <= dt->tin[b] && dt->tout[b] <= dt->tout[a];
+    }
     int runner = b;
     while (runner != -1) {
         if (runner == a) return 1;
@@ -1082,12 +1219,14 @@ int domtree_dominates(const DomTree *dt, int a, int b) {
     return 0;
 }
 void domtree_free(DomTree *dt) {
+    dt->tin = ((void*)0);
+    dt->tout = ((void*)0);
     if (dt->df) {
         for (size_t i = 0; i < dt->n; i++) runtime.free(dt->df[i]);
         runtime.free(dt->df);
     }
     runtime.free(dt->df_len);
-    runtime.free(dt->idom);
+    dt_pool_free(dt->idom);
     dt->idom = ((void*)0);
     dt->df = ((void*)0);
     dt->df_len = ((void*)0);

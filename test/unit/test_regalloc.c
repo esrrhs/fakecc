@@ -558,9 +558,15 @@ static void test_ra_o1_uses_r14_r15(void) {
     memset(&fn, 0, sizeof(fn));
     fn.next_value_id = 19;
 
-    /* 10 simultaneously live values summed at the end. */
-    for (int i = 0; i < 10; i++) {
+    /* 10 simultaneously live values summed at the end: 6 GP params
+     * plus 4 ADD temps defined up front.  (Stack params 7+ are remat
+     * from the incoming stack at -O1 and need no register, so params
+     * alone no longer exercise the full GP set.) */
+    for (int i = 0; i < 6; i++) {
         push_inst(&fn.insts, IR_PARAM, i, -1, -1, i);
+    }
+    for (int i = 6; i < 10; i++) {
+        push_inst(&fn.insts, IR_ADD, i, i - 6, i - 5, 0);
     }
     IRValue acc = 0;
     int nxt = 10;

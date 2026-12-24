@@ -51,5 +51,7 @@ void cfg_link(CFG *g, int from, int to);
  * Returns a malloc'd array: rpo[block_id] = rpo_index.
  * Entry block always gets RPO 0. Caller must free. */
 int *cfg_rpo(const CFG *g);
+/* Same as cfg_rpo, writing into caller-provided buffer rpo[0..g->num-1]. */
+void cfg_rpo_into(const CFG *g, int *rpo);
 
 #endif /* FAKECC_CFG_H */

@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -42,15 +53,6 @@ int fakecc_had_error(void);
 int fakecc_error_code(void);
 const char *fakecc_error_message(void);
 SourceLoc fakecc_error_loc(void);
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long int64_t;
-typedef int bool;
 typedef int IRValue;
 enum IROpcode {
     IR_CONST,
@@ -152,6 +154,8 @@ struct IRInst {
     int *call_arg_nbytes;
     int alloca_bytes;
     int is_volatile;
+    int is_restrict;
+    int br_prob_pct;
     char **asm_constraints;
     char *asm_clobbers;
 };typedef struct IRInst IRInst;
@@ -222,6 +226,10 @@ struct IRFunction {
     int ret_is_complex_ld;
     int ret_x87_bytes;
     int is_variadic;
+    int va_opt_done;
+    int va_gpr_needed;
+    int va_fpr_needed;
+    int va_needs_save_area;
     int is_static;
     int is_weak;
     int is_hidden;
@@ -231,6 +239,15 @@ struct IRFunction {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn;
+    int ipa_cold;
+    int ipa_hot;
+    int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -291,6 +308,21 @@ struct IRModule {
     char **weak_refs;
     size_t n_weak_refs;
     size_t cap_weak_refs;
+    char **pure_attr_names;
+    size_t n_pure_attr_names;
+    size_t cap_pure_attr_names;
+    char **const_attr_names;
+    size_t n_const_attr_names;
+    size_t cap_const_attr_names;
+    char **cold_attr_names;
+    size_t n_cold_attr_names;
+    size_t cap_cold_attr_names;
+    char **hot_attr_names;
+    size_t n_hot_attr_names;
+    size_t cap_hot_attr_names;
+    char **noreturn_attr_names;
+    size_t n_noreturn_attr_names;
+    size_t cap_noreturn_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -805,6 +837,14 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_pure_attr;
+    int is_const_attr;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -969,6 +1009,71 @@ void cfg_free(CFG *g);
 int cfg_find_label(const CFG *g, int label);
 void cfg_link(CFG *g, int from, int to);
 int *cfg_rpo(const CFG *g);
+void cfg_rpo_into(const CFG *g, int *rpo);
+struct CfgBlocksSlot {
+    CFGBlock *blocks;
+    size_t cap;
+    int in_use;
+};typedef struct CfgBlocksSlot CfgBlocksSlot;
+struct CfgLmapSlot {
+    int *map;
+    size_t cap;
+    int in_use;
+};typedef struct CfgLmapSlot CfgLmapSlot;
+static CfgBlocksSlot g_cfg_blocks_pool[4];
+static CfgLmapSlot g_cfg_lmap_pool[4];
+static CFGBlock *cfg_pool_alloc_blocks(size_t need, size_t *out_cap) {
+    for (int i = 0; i < 4; i++) {
+        if (!g_cfg_blocks_pool[i].in_use) {
+            g_cfg_blocks_pool[i].in_use = 1;
+            if (g_cfg_blocks_pool[i].cap < need) {
+                size_t nc = g_cfg_blocks_pool[i].cap ? g_cfg_blocks_pool[i].cap * 2 : 64;
+                while (nc < need) nc *= 2;
+                g_cfg_blocks_pool[i].blocks = xrealloc(g_cfg_blocks_pool[i].blocks, nc * sizeof(CFGBlock));
+                g_cfg_blocks_pool[i].cap = nc;
+            }
+            *out_cap = g_cfg_blocks_pool[i].cap;
+            return g_cfg_blocks_pool[i].blocks;
+        }
+    }
+    *out_cap = need;
+    return xmalloc(need * sizeof(CFGBlock));
+}
+static void cfg_pool_free_blocks(CFGBlock *ptr) {
+    if (!ptr) return;
+    for (int i = 0; i < 4; i++) {
+        if (g_cfg_blocks_pool[i].in_use && g_cfg_blocks_pool[i].blocks == ptr) {
+            g_cfg_blocks_pool[i].in_use = 0;
+            return;
+        }
+    }
+    runtime.free(ptr);
+}
+static int *cfg_pool_alloc_lmap(size_t need) {
+    for (int i = 0; i < 4; i++) {
+        if (!g_cfg_lmap_pool[i].in_use) {
+            g_cfg_lmap_pool[i].in_use = 1;
+            if (g_cfg_lmap_pool[i].cap < need) {
+                size_t nc = g_cfg_lmap_pool[i].cap ? g_cfg_lmap_pool[i].cap * 2 : 64;
+                while (nc < need) nc *= 2;
+                g_cfg_lmap_pool[i].map = xrealloc(g_cfg_lmap_pool[i].map, nc * sizeof(int));
+                g_cfg_lmap_pool[i].cap = nc;
+            }
+            return g_cfg_lmap_pool[i].map;
+        }
+    }
+    return xmalloc(need * sizeof(int));
+}
+static void cfg_pool_free_lmap(int *ptr) {
+    if (!ptr) return;
+    for (int i = 0; i < 4; i++) {
+        if (g_cfg_lmap_pool[i].in_use && g_cfg_lmap_pool[i].map == ptr) {
+            g_cfg_lmap_pool[i].in_use = 0;
+            return;
+        }
+    }
+    runtime.free(ptr);
+}
 static void cfg_init(CFG *g) {
     g->blocks = ((void*)0);
     g->num = 0;
@@ -983,6 +1088,13 @@ static CFGBlock *cfg_new_block(CFG *g, size_t start) {
         g->cap = g->cap ? g->cap * 2 : 16;
         CFGBlock *old_blocks = g->blocks;
         g->blocks = xrealloc(g->blocks, g->cap * sizeof(CFGBlock));
+        for (int pi = 0; pi < 4; pi++) {
+            if (g_cfg_blocks_pool[pi].in_use && g_cfg_blocks_pool[pi].blocks == old_blocks) {
+                g_cfg_blocks_pool[pi].blocks = g->blocks;
+                g_cfg_blocks_pool[pi].cap = g->cap;
+                break;
+            }
+        }
         if (g->blocks != old_blocks && old_cap > 0) {
             for (size_t i = 0; i < g->num; i++) {
                 if (g->blocks[i].cap_preds == 2 && g->blocks[i].preds != ((void*)0))
@@ -1049,8 +1161,8 @@ void cfg_free(CFG *g) {
         if (g->blocks[i].succs != g->blocks[i].succs_buf)
             runtime.free(g->blocks[i].succs);
     }
-    runtime.free(g->blocks);
-    runtime.free(g->label_map);
+    cfg_pool_free_blocks(g->blocks);
+    cfg_pool_free_lmap(g->label_map);
     g->blocks = ((void*)0);
     g->num = 0;
     g->cap = 0;
@@ -1081,8 +1193,7 @@ void cfg_build(CFG *g, const IRInstArray *insts) {
             || op == IR_BR_TABLE || op == IR_JMP_PTR || op == IR_RETURN)
             est++;
     }
-    g->cap = est;
-    g->blocks = xmalloc(g->cap * sizeof(CFGBlock));
+    g->blocks = cfg_pool_alloc_blocks(est, &g->cap);
     CFGBlock *cur = cfg_new_block(g, 0);
     for (size_t i = 0; i < insts->len; i++) {
         IRInst *inst = &insts->data[i];
@@ -1108,8 +1219,8 @@ void cfg_build(CFG *g, const IRInstArray *insts) {
     }
     if (max_lbl >= 0 && max_lbl < 1000000) {
         g->label_map_cap = max_lbl + 1;
-        g->label_map = xmalloc((size_t)g->label_map_cap * sizeof(int));
-        for (int l = 0; l < g->label_map_cap; l++) g->label_map[l] = -1;
+        g->label_map = cfg_pool_alloc_lmap((size_t)g->label_map_cap);
+        runtime.memset(g->label_map, -1, (size_t)g->label_map_cap * sizeof(int));
         for (size_t bi = 0; bi < g->num; bi++) {
             int l = g->blocks[bi].label;
             if (l >= 0 && l < g->label_map_cap && g->label_map[l] < 0)
@@ -1163,19 +1274,29 @@ void cfg_build(CFG *g, const IRInstArray *insts) {
         }
     }
 }
-int *cfg_rpo(const CFG *g) {
+static char *g_rpo_scratch;
+static size_t g_rpo_scratch_cap;
+void cfg_rpo_into(const CFG *g, int *rpo) {
     size_t n = g->num;
-    if (n == 0) return ((void*)0);
-    char *visited = runtime.calloc(n, 1);
-    if (!visited) return ((void*)0);
-    int *postorder = xmalloc(n * sizeof(int));
+    if (n == 0) return;
+    size_t sz_sn = n * sizeof(size_t);
+    size_t sz_int = n * sizeof(int);
+    size_t need = sz_sn + 2 * sz_int + n;
+    if (need > g_rpo_scratch_cap) {
+        size_t cap = g_rpo_scratch_cap ? g_rpo_scratch_cap * 2 : 4096;
+        while (cap < need) cap *= 2;
+        g_rpo_scratch = xrealloc(g_rpo_scratch, cap);
+        g_rpo_scratch_cap = cap;
+    }
+    size_t *stack_next = (size_t *)g_rpo_scratch;
+    int *postorder = (int *)(g_rpo_scratch + sz_sn);
+    int *stack_blocks = postorder + n;
+    char *visited = (char *)(stack_blocks + n);
+    runtime.memset(visited, 0, n);
     size_t po_len = 0;
-    int *stack_blocks = xmalloc(n * sizeof(int));
-    size_t *stack_next = xmalloc(n * sizeof(size_t));
-    size_t stack_len = 0;
     stack_blocks[0] = g->entry;
     stack_next[0] = 0;
-    stack_len = 1;
+    size_t stack_len = 1;
     visited[g->entry] = 1;
     while (stack_len > 0) {
         int b = stack_blocks[stack_len - 1];
@@ -1200,13 +1321,14 @@ int *cfg_rpo(const CFG *g) {
             stack_len--;
         }
     }
-    runtime.free(visited);
-    runtime.free(stack_blocks);
-    runtime.free(stack_next);
-    int *rpo = xmalloc(n * sizeof(int));
     for (size_t i = 0; i < n; i++) rpo[i] = 0x7fffffff;
     for (size_t i = 0; i < po_len; i++)
         rpo[postorder[po_len - 1 - i]] = (int)i;
-    runtime.free(postorder);
+}
+int *cfg_rpo(const CFG *g) {
+    size_t n = g->num;
+    if (n == 0) return ((void*)0);
+    int *rpo = xmalloc(n * sizeof(int));
+    cfg_rpo_into(g, rpo);
     return rpo;
 }

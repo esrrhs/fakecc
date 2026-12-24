@@ -70,7 +70,10 @@ static void free_debug_var(DebugVar *v) {
     debug_var_release(v);
 }
 
+static void sym_index_drop(const EmitModule *m);
+
 void emit_module_free(EmitModule *m) {
+    sym_index_drop(m);
     for (size_t i = 0; i < m->num_syms; i++) free(m->syms[i].name);
     free(m->syms);
     free(m->relocs);
@@ -100,6 +103,7 @@ void emit_module_free(EmitModule *m) {
         for (size_t j = 0; j < m->dbg_funcs[i].num_call_sites; j++)
             debug_call_site_release(&m->dbg_funcs[i].call_sites[j]);
         free(m->dbg_funcs[i].call_sites);
+        free(m->dbg_funcs[i].cfa_events);
     }
     free(m->dbg_funcs);
     for (size_t i = 0; i < m->num_dbg_globals; i++)
@@ -200,13 +204,180 @@ void emit_module_add_xdata_reloc(EmitModule *m, size_t offset, uint32_t type,
 /* Symbol table                                                        */
 /* ------------------------------------------------------------------ */
 
+
+/* ------------------------------------------------------------------ */
+/* Symbol name index                                                   */
+/* ------------------------------------------------------------------ */
+/* Name -> symbol lookup used to scan syms[] linearly, and symbols were
+ * appended through a linear scan too, so building and resolving a module
+ * with S symbols cost O(S^2) string comparisons.  A translation unit with
+ * thousands of functions/statics (each with its own local static object)
+ * pays that quadratic cost in codegen.
+ *
+ * Keep a chained hash index per module: bucket -> first symbol, and a
+ * parallel next[] array linking symbols that share a bucket, in ascending
+ * index order.  Walking a chain therefore visits candidates in the same
+ * order as the old linear scan, so "first match" semantics (including the
+ * "first UNDEF with this name" rule) are unchanged.  The index only mirrors
+ * names, which never change after insertion; shndx/type changes are read
+ * from syms[] as before.  It is rebuilt lazily if the table shrinks or is
+ * replaced behind our back. */
+typedef struct SymNameIndex {
+    const EmitModule *owner;
+    const EmitSymbol *syms;
+    size_t indexed;     /* number of leading symbols present in the index */
+    int *bucket;        /* bucket -> first symbol index, -1 = empty */
+    size_t nbucket;     /* power of two */
+    int *next;          /* symbol -> next symbol in the same bucket, -1 end */
+    size_t next_cap;
+    struct SymNameIndex *list_next;
+} SymNameIndex;
+
+static SymNameIndex *g_sym_index_list;
+
+static uint32_t sym_name_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void sym_index_release(SymNameIndex *ix) {
+    free(ix->bucket);
+    free(ix->next);
+    ix->bucket = NULL;
+    ix->next = NULL;
+    ix->nbucket = 0;
+    ix->next_cap = 0;
+    ix->indexed = 0;
+}
+
+static SymNameIndex *sym_index_for(const EmitModule *m) {
+    for (SymNameIndex *ix = g_sym_index_list; ix; ix = ix->list_next)
+        if (ix->owner == m) return ix;
+    SymNameIndex *ix = xmalloc(sizeof *ix);
+    memset(ix, 0, sizeof *ix);
+    ix->owner = m;
+    ix->list_next = g_sym_index_list;
+    g_sym_index_list = ix;
+    return ix;
+}
+
+static void sym_index_drop(const EmitModule *m) {
+    SymNameIndex **pp = &g_sym_index_list;
+    while (*pp) {
+        SymNameIndex *ix = *pp;
+        if (ix->owner == m) {
+            *pp = ix->list_next;
+            sym_index_release(ix);
+            free(ix);
+            return;
+        }
+        pp = &ix->list_next;
+    }
+}
+
+static void sym_index_grow_buckets(SymNameIndex *ix, size_t want) {
+    size_t nb = 16;
+    while (nb < want * 2) nb *= 2;
+    if (nb <= ix->nbucket) return;
+    int *b = xmalloc(nb * sizeof(int));
+    for (size_t i = 0; i < nb; i++) b[i] = -1;
+    free(ix->bucket);
+    ix->bucket = b;
+    ix->nbucket = nb;
+    /* Re-insert [0, indexed) in ascending order, appending at chain tails so
+     * chains stay sorted by index. */
+    int *tail = xmalloc(nb * sizeof(int));
+    for (size_t i = 0; i < nb; i++) tail[i] = -1;
+    for (size_t i = 0; i < ix->indexed; i++) {
+        const char *nm = ix->syms[i].name;
+        ix->next[i] = -1;
+        if (!nm) continue;
+        size_t h = sym_name_hash(nm) & (nb - 1);
+        if (b[h] < 0) b[h] = (int)i;
+        else ix->next[tail[h]] = (int)i;
+        tail[h] = (int)i;
+    }
+    free(tail);
+}
+
+static void sym_index_sync(const EmitModule *m, SymNameIndex *ix) {
+    if (ix->syms != m->syms || ix->indexed > m->num_syms) {
+        free(ix->bucket);
+        ix->bucket = NULL;
+        ix->nbucket = 0;
+        ix->indexed = 0;
+        ix->syms = m->syms;
+    }
+    if (m->num_syms > ix->next_cap) {
+        size_t nc = ix->next_cap ? ix->next_cap : 16;
+        while (nc < m->num_syms) nc *= 2;
+        ix->next = xrealloc(ix->next, nc * sizeof(int));
+        ix->next_cap = nc;
+    }
+    if (ix->nbucket < m->num_syms * 2 || !ix->bucket)
+        sym_index_grow_buckets(ix, m->num_syms > 8 ? m->num_syms : 8);
+    /* Append symbols not yet indexed, at the tail of their bucket. */
+    for (size_t i = ix->indexed; i < m->num_syms; i++) {
+        const char *nm = m->syms[i].name;
+        ix->next[i] = -1;
+        if (!nm) continue;
+        size_t h = sym_name_hash(nm) & (ix->nbucket - 1);
+        if (ix->bucket[h] < 0) {
+            ix->bucket[h] = (int)i;
+        } else {
+            int t = ix->bucket[h];
+            while (ix->next[t] >= 0) t = ix->next[t];
+            ix->next[t] = (int)i;
+        }
+    }
+    ix->indexed = m->num_syms;
+}
+
+/* First symbol (lowest index) named `name` that satisfies the predicate:
+ *   mode 0: any symbol
+ *   mode 1: undefined symbol (shndx == SECT_UNDEF)
+ * Returns its index or -1. */
+static int sym_index_find(const EmitModule *m, const char *name, int mode) {
+    if (!m || !name) return -1;
+    if (m->num_syms == 0) return -1;
+    SymNameIndex *ix = sym_index_for(m);
+    sym_index_sync(m, ix);
+    size_t h = sym_name_hash(name) & (ix->nbucket - 1);
+    for (int i = ix->bucket[h]; i >= 0; i = ix->next[i]) {
+        const EmitSymbol *s = &m->syms[i];
+        if (s->name && strcmp(s->name, name) == 0) {
+            if (mode == 1 && s->shndx != SECT_UNDEF) continue;
+            return i;
+        }
+    }
+    return -1;
+}
+
+int emit_module_find_defined_symbol(EmitModule *m, const char *name) {
+    if (!m || !name || m->num_syms == 0) return -1;
+    SymNameIndex *ix = sym_index_for(m);
+    sym_index_sync(m, ix);
+    size_t h = sym_name_hash(name) & (ix->nbucket - 1);
+    for (int i = ix->bucket[h]; i >= 0; i = ix->next[i]) {
+        const EmitSymbol *s = &m->syms[i];
+        if (s->name && strcmp(s->name, name) == 0 && s->shndx != SECT_UNDEF)
+            return i;
+    }
+    return -1;
+}
+
 int emit_module_add_symbol(EmitModule *m, const char *name, uint8_t binding,
                            uint8_t type, uint16_t shndx, size_t value,
                            size_t size) {
     if (name) {
-        for (size_t i = 0; i < m->num_syms; i++) {
-            if (m->syms[i].name && strcmp(m->syms[i].name, name) == 0 &&
-                m->syms[i].shndx == SECT_UNDEF) {
+        int ui = sym_index_find(m, name, 1);
+        if (ui >= 0) {
+            size_t i = (size_t)ui;
+            {
                 m->syms[i].binding = binding;
                 m->syms[i].type = type;
                 m->syms[i].shndx = shndx;
@@ -235,12 +406,7 @@ int emit_module_add_symbol(EmitModule *m, const char *name, uint8_t binding,
 }
 
 int emit_module_find_symbol(EmitModule *m, const char *name) {
-    if (!name) return -1;
-    for (size_t i = 0; i < m->num_syms; i++) {
-        if (m->syms[i].name && strcmp(m->syms[i].name, name) == 0)
-            return (int)i;
-    }
-    return -1;
+    return sym_index_find(m, name, 0);
 }
 
 int emit_module_add_undefined_type(EmitModule *m, const char *name,
@@ -255,12 +421,12 @@ int emit_module_add_undefined_type(EmitModule *m, const char *name,
     /* Reuse an existing undefined symbol of the same name if present.
      * Upgrade STT_NOTYPE when a later reference knows the real type
      * (`extern __thread` → STT_TLS). */
-    for (size_t i = 0; i < m->num_syms; i++) {
-        if (m->syms[i].name && strcmp(m->syms[i].name, name) == 0 &&
-            m->syms[i].shndx == SECT_UNDEF) {
-            if (st_type != 0 && m->syms[i].type == 0)
-                m->syms[i].type = st_type;
-            return (int)i;
+    {
+        int ui = sym_index_find(m, name, 1);
+        if (ui >= 0) {
+            if (st_type != 0 && m->syms[ui].type == 0)
+                m->syms[ui].type = st_type;
+            return ui;
         }
     }
     return emit_module_add_symbol(m, name, 1 /* STB_GLOBAL */, st_type,
@@ -675,6 +841,8 @@ void emit_obj(const EmitModule *m, const char *path) {
     buf_bytes(&shstrtab, ".rela.text", sizeof(".rela.text"));
     uint32_t shname_rela_data = (uint32_t)shstrtab.len;
     buf_bytes(&shstrtab, ".rela.data", sizeof(".rela.data"));
+    uint32_t shname_rela_rodata = (uint32_t)shstrtab.len;
+    buf_bytes(&shstrtab, ".rela.rodata", sizeof(".rela.rodata"));
     uint32_t shname_rela_tdata = (uint32_t)shstrtab.len;
     buf_bytes(&shstrtab, ".rela.tdata", sizeof(".rela.tdata"));
     uint32_t shname_fakecc_dbg = (uint32_t)shstrtab.len;
@@ -785,8 +953,9 @@ void emit_obj(const EmitModule *m, const char *path) {
         buf_u64(&rela_text, ((uint64_t)new_sym << 32) | r->type);
         buf_u64(&rela_text, (uint64_t)(int64_t)r->addend);     /* r_addend */
     }
-    Buffer rela_data, rela_tdata, rela_init, rela_fini;
+    Buffer rela_data, rela_rodata, rela_tdata, rela_init, rela_fini;
     buffer_init(&rela_data);
+    buffer_init(&rela_rodata);
     buffer_init(&rela_tdata);
     buffer_init(&rela_init);
     buffer_init(&rela_fini);
@@ -797,6 +966,7 @@ void emit_obj(const EmitModule *m, const char *path) {
                       ? sym_remap[old_sym] : old_sym;
         if (new_sym < 0) new_sym = old_sym;
         Buffer *dst = (r->shndx == SECT_TDATA) ? &rela_tdata
+                    : (r->shndx == SECT_RODATA) ? &rela_rodata
                     : (r->shndx == SECT_INIT_ARRAY) ? &rela_init
                     : (r->shndx == SECT_FINI_ARRAY) ? &rela_fini
                     : &rela_data;
@@ -831,6 +1001,8 @@ void emit_obj(const EmitModule *m, const char *path) {
     buf_bytes(&body, rela_text.data, rela_text.len);
     size_t off_rela_data = body.len;
     buf_bytes(&body, rela_data.data, rela_data.len);
+    size_t off_rela_rodata = body.len;
+    buf_bytes(&body, rela_rodata.data, rela_rodata.len);
     size_t off_rela_tdata = body.len;
     buf_bytes(&body, rela_tdata.data, rela_tdata.len);
     int have_init = m->init_array.len > 0;
@@ -859,8 +1031,8 @@ void emit_obj(const EmitModule *m, const char *path) {
 
     size_t shoff = hdr_size + body.len;
     /* null + 6 data/tls + symtab + strtab + shstrtab + rela.text + rela.data
-     * + rela.tdata + .note.GNU-stack + [.fakecc_dbg] */
-    unsigned shnum = have_dbg ? 15 : 14;
+     * + rela.rodata + rela.tdata + .note.GNU-stack + [.fakecc_dbg] */
+    unsigned shnum = have_dbg ? 16 : 15;
     if (have_init) shnum += 2;
     if (have_fini) shnum += 2;
     unsigned shstrndx = 9; /* index of .shstrtab */
@@ -909,7 +1081,7 @@ void emit_obj(const EmitModule *m, const char *path) {
                m->tbss_align ? m->tbss_align : 8, 0);
     /* Section indices (0-based): 0=NULL, 1=.text, 2=.rodata, 3=.data, 4=.bss,
      * 5=.tdata, 6=.tbss, 7=.symtab, 8=.strtab, 9=.shstrtab, 10=.rela.text,
-     * 11=.rela.data, 12=.rela.tdata. */
+     * 11=.rela.data, 12=.rela.rodata, 13=.rela.tdata. */
     unsigned symtab_idx = 7;
     unsigned strtab_idx = 8;
     /* Symbol table: sh_info = first_global (computed during symtab emission) */
@@ -930,6 +1102,10 @@ void emit_obj(const EmitModule *m, const char *path) {
     write_shdr(&elf, shname_rela_data, SHT_RELA, 0,
                0, hdr_size + off_rela_data, rela_data.len, symtab_idx,
                3 /* .data */, 8, ELF64_RELA_SIZE);
+    /* .rela.rodata (jump tables / PC32 label diffs) */
+    write_shdr(&elf, shname_rela_rodata, SHT_RELA, 0,
+               0, hdr_size + off_rela_rodata, rela_rodata.len, symtab_idx,
+               2 /* .rodata */, 8, ELF64_RELA_SIZE);
     /* .rela.tdata (sh_link = symtab index, sh_info = tdata index) */
     write_shdr(&elf, shname_rela_tdata, SHT_RELA, 0,
                0, hdr_size + off_rela_tdata, rela_tdata.len, symtab_idx,
@@ -942,7 +1118,7 @@ void emit_obj(const EmitModule *m, const char *path) {
                    0, hdr_size + off_fakecc_dbg, fakecc_dbg.len, 0, 0, 1, 0);
     }
     if (have_init) {
-        unsigned ia_idx = have_dbg ? 15 : 14;
+        unsigned ia_idx = have_dbg ? 16 : 15;
         write_shdr(&elf, shname_init_array, SHT_INIT_ARRAY, SHF_ALLOC | SHF_WRITE,
                    0, hdr_size + off_init_array, m->init_array.len, 0, 0, 8, 8);
         write_shdr(&elf, shname_rela_init, SHT_RELA, 0,
@@ -950,7 +1126,7 @@ void emit_obj(const EmitModule *m, const char *path) {
                    ia_idx, 8, ELF64_RELA_SIZE);
     }
     if (have_fini) {
-        unsigned fa_idx = (have_dbg ? 15 : 14) + (have_init ? 2 : 0);
+        unsigned fa_idx = (have_dbg ? 16 : 15) + (have_init ? 2 : 0);
         write_shdr(&elf, shname_fini_array, SHT_FINI_ARRAY, SHF_ALLOC | SHF_WRITE,
                    0, hdr_size + off_fini_array, m->fini_array.len, 0, 0, 8, 8);
         write_shdr(&elf, shname_rela_fini, SHT_RELA, 0,
@@ -972,6 +1148,7 @@ void emit_obj(const EmitModule *m, const char *path) {
     buffer_free(&symtab);
     buffer_free(&rela_text);
     buffer_free(&rela_data);
+    buffer_free(&rela_rodata);
     buffer_free(&rela_tdata);
     buffer_free(&rela_init);
     buffer_free(&rela_fini);

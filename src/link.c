@@ -648,6 +648,11 @@ static void finalize_sections(
                     cs.return_pc += mod_text_off[i];
                     emit_module_add_dbg_call_site(&dbg, fi, &cs);
                 }
+                for (size_t k = 0; k < f->num_cfa_events; k++) {
+                    emit_module_dbg_func_add_cfa(&dbg, fi,
+                        mod_text_off[i] + f->cfa_events[k].pc,
+                        f->cfa_events[k].cfa_off);
+                }
             }
             for (size_t j = 0; j < m->num_dbg_globals; j++)
                 emit_module_add_dbg_global(&dbg, &m->dbg_globals[j]);
@@ -2042,16 +2047,22 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
     size_t hdr_size = ELF64_EHDR_SIZE + ELF64_PHDR_SIZE * phnum_max;
     size_t start_offset = hdr_size;
     size_t text_offset = start_offset + start_size;
+    /* gcc -O1 -falign-functions/-falign-loops need .text's VMA 16-aligned.
+     * hdr + _start is often 0x16e; pad between _start and .text so
+     * code_vaddr (and therefore every label_off / fn entry) sits on a
+     * 16-byte boundary.  Shared objects with odd phnum hit the same
+     * case when hdr_size is not 16-aligned. */
+    size_t text_pad = pad_size_to(text_offset, 16) - text_offset;
+    text_offset += text_pad;
     uint64_t base = is_shared ? 0 : g_image_base;
     uint64_t code_vaddr = base + text_offset;
     /* Combined .rodata follows .text; pad .text so rodata's vaddr matches
-     * max_ro_align even when text_offset is not 16-aligned
-     * (hdr + _start = 0x16e).  This MUST happen before the layout sizes
-     * below: the pad grows the physical rx content, so computing file
-     * offsets first and padding afterwards desynchronizes the physical
-     * image from the declared layout (the GOT would then be written a
-     * few bytes after its resolved slots, which crashes lazy glibc loaders
-     * while eager musl/gcompat loaders paper over it). */
+     * max_ro_align.  This MUST happen before the layout sizes below: the
+     * pad grows the physical rx content, so computing file offsets first
+     * and padding afterwards desynchronizes the physical image from the
+     * declared layout (the GOT would then be written a few bytes after
+     * its resolved slots, which crashes lazy glibc loaders while eager
+     * musl/gcompat loaders paper over it). */
     {
         size_t ro_va = (size_t)(code_vaddr + text.len);
         size_t extra = pad_size_to(ro_va, max_ro_align) - ro_va;
@@ -2081,7 +2092,7 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
     /* Shared objects keep .dynamic in the RW segment so the dynamic linker can
      * write DT_DEBUG; executables keep the historical RX placement. */
     size_t dyn_in_rx = is_shared ? 0 : dynamic_size;
-    size_t rx_content_len = start_size + text.len + rodata.len + dyn_sections_len + dyn_in_rx;
+    size_t rx_content_len = start_size + text_pad + text.len + rodata.len + dyn_sections_len + dyn_in_rx;
     size_t rx_filesz = hdr_size + rx_content_len;
     size_t data_file_offset = rx_filesz;
     if (data_file_offset & (PAGE_SIZE - 1))
@@ -2777,7 +2788,7 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
                 }
                 uint64_t dyn_vaddr = is_shared
                     ? (data_vaddr + dynamic_data_off)
-                    : (base + hdr_size + start_size + text.len + rodata.len + interp_len
+                    : (base + hdr_size + start_size + text_pad + text.len + rodata.len + interp_len
                        + dynstr.len + dynsym.len + hash.len + rela_plt.len + rela_dyn.len);
                 if (rel_fill < num_relative) {
                     rel_roff[rel_fill] = got_vaddr;
@@ -2823,7 +2834,7 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
         }
         /* .dynamic */
         size_t rx_base_vaddr = base + hdr_size;
-        size_t dynstr_off = start_size + text.len + rodata.len + interp_len;
+        size_t dynstr_off = start_size + text_pad + text.len + rodata.len + interp_len;
         size_t dynsym_off = dynstr_off + dynstr.len;
         size_t hash_off = dynsym_off + dynsym.len;
         size_t rela_plt_off = hash_off + hash.len;
@@ -2906,6 +2917,8 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
             sti.tdata_len = tdata.len;
             gen_start(&rx, &sti);
         }
+        for (size_t _tp = 0; _tp < text_pad; _tp++)
+            buf_u8(&rx, 0x90);
         buf_bytes(&rx, text.data, text.len);
         buf_bytes(&rx, rodata.data, rodata.len);
         size_t interp_off = rx.len;
@@ -3070,6 +3083,8 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
             ? (got_vaddr + (uint64_t)(3 + num_data_ext + num_tls_ie) * 8) : 0;
         sti.irel_count = run_irel ? (uint64_t)num_ifunc : 0;
         gen_start(&rx, &sti);
+        for (size_t _tp = 0; _tp < text_pad; _tp++)
+            buf_u8(&rx, 0x90);
         buf_bytes(&rx, text.data, text.len);
         buf_bytes(&rx, rodata.data, rodata.len);
 

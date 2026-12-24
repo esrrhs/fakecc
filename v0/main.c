@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -42,15 +53,6 @@ int fakecc_had_error(void);
 int fakecc_error_code(void);
 const char *fakecc_error_message(void);
 SourceLoc fakecc_error_loc(void);
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long int64_t;
-typedef int bool;
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;
@@ -119,7 +121,9 @@ enum DebugLocKind {
     DBG_LOC_ENTRY_VALUE = 4,
     DBG_LOC_FBREG_VALUE = 5,
     DBG_LOC_CONST = 6,
-    DBG_LOC_IMPLICIT = 7
+    DBG_LOC_IMPLICIT = 7,
+    DBG_LOC_REG_DIV = 8,
+    DBG_LOC_FBREG_DIV = 9
 };typedef enum DebugLocKind DebugLocKind;
 struct DebugLocRange {
     size_t pc_start;
@@ -201,6 +205,9 @@ struct DebugFunc {
     DebugCallSite *call_sites;
     size_t num_call_sites;
     size_t cap_call_sites;
+    struct { size_t pc; uint32_t cfa_off; } *cfa_events;
+    size_t num_cfa_events;
+    size_t cap_cfa_events;
 };typedef struct DebugFunc DebugFunc;
 struct EmitModule {
     int is_user_tu;
@@ -276,6 +283,7 @@ int emit_module_add_symbol(EmitModule *m, const char *name,
                             uint8_t binding, uint8_t type,
                             uint16_t shndx, size_t value, size_t size);
 int emit_module_find_symbol(EmitModule *m, const char *name);
+int emit_module_find_defined_symbol(EmitModule *m, const char *name);
 int emit_module_add_undefined(EmitModule *m, const char *name);
 int emit_module_add_undefined_type(EmitModule *m, const char *name,
                                    uint8_t st_type);
@@ -425,6 +433,8 @@ struct IRInst {
     int *call_arg_nbytes;
     int alloca_bytes;
     int is_volatile;
+    int is_restrict;
+    int br_prob_pct;
     char **asm_constraints;
     char *asm_clobbers;
 };typedef struct IRInst IRInst;
@@ -495,6 +505,10 @@ struct IRFunction {
     int ret_is_complex_ld;
     int ret_x87_bytes;
     int is_variadic;
+    int va_opt_done;
+    int va_gpr_needed;
+    int va_fpr_needed;
+    int va_needs_save_area;
     int is_static;
     int is_weak;
     int is_hidden;
@@ -504,6 +518,15 @@ struct IRFunction {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn;
+    int ipa_cold;
+    int ipa_hot;
+    int is_inline_only;
     int has_dyn_alloca;
     int needs_apply_args;
     int needs_apply;
@@ -564,6 +587,21 @@ struct IRModule {
     char **weak_refs;
     size_t n_weak_refs;
     size_t cap_weak_refs;
+    char **pure_attr_names;
+    size_t n_pure_attr_names;
+    size_t cap_pure_attr_names;
+    char **const_attr_names;
+    size_t n_const_attr_names;
+    size_t cap_const_attr_names;
+    char **cold_attr_names;
+    size_t n_cold_attr_names;
+    size_t cap_cold_attr_names;
+    char **hot_attr_names;
+    size_t n_hot_attr_names;
+    size_t cap_hot_attr_names;
+    char **noreturn_attr_names;
+    size_t n_noreturn_attr_names;
+    size_t cap_noreturn_attr_names;
 };typedef struct IRModule IRModule;
 void ir_module_init(IRModule *m);
 void ir_module_free(IRModule *m);
@@ -1078,6 +1116,14 @@ struct FunctionDecl {
     int ctor_prio;
     int dtor_prio;
     int is_naked;
+    int is_noinline;
+    int is_inline;
+    int is_always_inline;
+    int is_pure_attr;
+    int is_const_attr;
+    int is_cold_attr;
+    int is_hot_attr;
+    int is_noreturn_attr;
 };typedef struct FunctionDecl FunctionDecl;
 struct PackageDecl {
     char *name;
@@ -1215,10 +1261,56 @@ static inline int ir_call_ret_ptr_live_after(const IRInst *inst) {
 static inline int ir_op_with_overflow(IROpcode op) {
     return op == IR_ADDO || op == IR_SUBO || op == IR_MULO;
 }
+struct CFGBlock {
+    int id;
+    int label;
+    size_t start;
+    size_t end;
+    int *preds;
+    size_t num_preds;
+    size_t cap_preds;
+    int *succs;
+    size_t num_succs;
+    size_t cap_succs;
+    int preds_buf[2];
+    int succs_buf[2];
+};typedef struct CFGBlock CFGBlock;
+struct CFG {
+    CFGBlock *blocks;
+    size_t num;
+    size_t cap;
+    int entry;
+    int *label_map;
+    int label_map_cap;
+};typedef struct CFG CFG;
+void cfg_build(CFG *g, const IRInstArray *insts);
+void cfg_free(CFG *g);
+int cfg_find_label(const CFG *g, int label);
+void cfg_link(CFG *g, int from, int to);
+int *cfg_rpo(const CFG *g);
+void cfg_rpo_into(const CFG *g, int *rpo);
+struct DomTree {
+    int *idom;
+    int **df;
+    size_t *df_len;
+    size_t n;
+    int *tin;
+    int *tout;
+};typedef struct DomTree DomTree;
+void domtree_build(DomTree *dt, const CFG *cfg);
+void domtree_build_idom(DomTree *dt, const CFG *cfg);
+int domtree_dominates(const DomTree *dt, int a, int b);
+void domtree_free(DomTree *dt);
 void codegen(const IRModule *ir, EmitModule *out, int want_debug);
 void codegen_set_code_model(int kernel);
 int codegen_code_model_is_kernel(void);
 void codegen_set_o1_mode(int on);
+int codegen_is_o1_mode(void);
+void codegen_set_auto_inc_dec(int mode);
+int codegen_auto_inc_dec_enabled(void);
+int shrink_wrap_solve(const CFG *cfg, const DomTree *dt,
+                      const char *need, const char *has_ret,
+                      int *out_prolog_block, char *in_wrap);
 struct IAsmOperand {
     int kind;
     int reg;
@@ -1302,6 +1394,137 @@ void macho_section_offsets(const struct EmitModule *em, size_t text_len,
 size_t macho_tlv_block_tbss_base(size_t tdata_len, size_t max_align);
 int macho_codesign(const char *path);
 void opt(IRModule *ir, int opt_level, int want_debug);
+void opt_set_printf_return_value(int mode);
+int opt_printf_return_value_enabled(void);
+void opt_set_stdarg_opt(int mode);
+int opt_stdarg_opt_enabled(void);
+void opt_set_branch_count_reg(int mode);
+int opt_branch_count_reg_enabled(void);
+void opt_set_bit_tests(int mode);
+int opt_bit_tests_enabled(void);
+void opt_set_ira_share_spill_slots(int mode);
+int opt_ira_share_spill_slots_enabled(void);
+void opt_set_ira_share_save_slots(int mode);
+int opt_ira_share_save_slots_enabled(void);
+void opt_set_ira_hoist_pressure(int mode);
+int opt_ira_hoist_pressure_enabled(void);
+void opt_set_inline(int mode);
+int opt_inline_enabled(void);
+void opt_set_tree_builtin_call_dce(int mode);
+int opt_tree_builtin_call_dce_enabled(void);
+void opt_set_ipa_modref(int mode);
+int opt_ipa_modref_enabled(void);
+void opt_set_ipa_pure_const(int mode);
+int opt_ipa_pure_const_enabled(void);
+void opt_set_ipa_reference(int mode);
+int opt_ipa_reference_enabled(void);
+void opt_set_ipa_reference_addressable(int mode);
+int opt_ipa_reference_addressable_enabled(void);
+void opt_set_ipa_profile(int mode);
+int opt_ipa_profile_enabled(void);
+void opt_set_shrink_wrap(int mode);
+int opt_shrink_wrap_enabled(void);
+void opt_set_shrink_wrap_separate(int mode);
+int opt_shrink_wrap_separate_enabled(void);
+void opt_set_compare_elim(int mode);
+int opt_compare_elim_enabled(void);
+void opt_set_cprop_registers(int mode);
+int opt_cprop_registers_enabled(void);
+void opt_set_omit_frame_pointer(int mode);
+int opt_omit_frame_pointer_enabled(void);
+void opt_set_combine_stack_adjustments(int mode);
+int opt_combine_stack_adjustments_enabled(void);
+void opt_set_dse(int mode);
+int opt_dse_enabled(void);
+void opt_set_if_conversion2(int mode);
+int opt_if_conversion2_enabled(void);
+void opt_set_fold_mem_offsets(int mode);
+int opt_fold_mem_offsets_enabled(void);
+void opt_set_wrapv(int on);
+int opt_wrapv_enabled(void);
+void opt_set_aggressive_loop_optimizations(int mode);
+int opt_aggressive_loop_optimizations_enabled(void);
+void opt_set_ivopts(int mode);
+int opt_ivopts_enabled(void);
+void opt_set_split_wide_types(int mode);
+int opt_split_wide_types_enabled(void);
+int ipa_profile_is_cold(const char *name);
+int ipa_profile_is_hot(const char *name);
+void opt_set_math_errno(int on);
+int opt_math_errno(void);
+void opt_set_malloc_dce(int mode);
+int opt_malloc_dce_level(void);
+void opt_set_allocation_dce(int mode);
+int opt_allocation_dce_enabled(void);
+void opt_set_lifetime_dse(int mode);
+int opt_lifetime_dse_level(void);
+void opt_set_strict_aliasing(int mode);
+int opt_strict_aliasing_enabled(void);
+void opt_set_ipa_strict_aliasing(int mode);
+int opt_ipa_strict_aliasing_enabled(void);
+void opt_set_ipa_stack_alignment(int mode);
+int opt_ipa_stack_alignment_enabled(void);
+int ipa_fn_required_stack_align(const char *name);
+void opt_set_inline_atomics(int mode);
+int opt_inline_atomics_enabled(void);
+void opt_set_function_cse(int mode);
+int opt_function_cse_enabled(void);
+void opt_set_gcse_lm(int mode);
+int opt_gcse_lm_enabled(void);
+void opt_set_reorder_blocks(int mode);
+int opt_reorder_blocks_enabled(void);
+void opt_set_toplevel_reorder(int mode);
+int opt_toplevel_reorder_enabled(void);
+void opt_set_defer_pop(int mode);
+int opt_defer_pop_enabled(void);
+void opt_set_split_ivs_in_unroller(int mode);
+int opt_split_ivs_in_unroller_enabled(void);
+void opt_set_schedule_fusion(int mode);
+int opt_schedule_fusion_enabled(void);
+enum OptPassFlag {
+    OPT_PF_TREE_CCP = 0,
+    OPT_PF_TREE_BIT_CCP,
+    OPT_PF_TREE_COPY_PROP,
+    OPT_PF_TREE_DCE,
+    OPT_PF_TREE_DSE,
+    OPT_PF_TREE_DOMINATOR_OPTS,
+    OPT_PF_TREE_FORWPROP,
+    OPT_PF_TREE_FRE,
+    OPT_PF_TREE_LOOP_IM,
+    OPT_PF_TREE_LOOP_IVCANON,
+    OPT_PF_TREE_LOOP_OPTIMIZE,
+    OPT_PF_TREE_CH,
+    OPT_PF_TREE_PTA,
+    OPT_PF_TREE_REASSOC,
+    OPT_PF_TREE_SCEV_CPROP,
+    OPT_PF_TREE_SINK,
+    OPT_PF_TREE_SLSR,
+    OPT_PF_TREE_SRA,
+    OPT_PF_TREE_PHIPROP,
+    OPT_PF_TREE_COALESCE_VARS,
+    OPT_PF_TREE_TER,
+    OPT_PF_SSA_PHIOPT,
+    OPT_PF_SSA_BACKPROP,
+    OPT_PF_THREAD_JUMPS,
+    OPT_PF_MOVE_LOOP_INVARIANTS,
+    OPT_PF_MOVE_LOOP_STORES,
+    OPT_PF_FORWARD_PROPAGATE,
+    OPT_PF_PEEPHOLE,
+    OPT_PF_JUMP_TABLES,
+    OPT_PF_EARLY_INLINING,
+    OPT_PF_INLINE_FUNCTIONS_CALLED_ONCE,
+    OPT_PF_GUESS_BRANCH_PROBABILITY,
+    OPT_PF_DCE,
+    OPT_PF_IF_CONVERSION,
+    OPT_PF_COUNT
+};typedef enum OptPassFlag OptPassFlag;
+void opt_set_level(int opt_level);
+int opt_get_level(void);
+void opt_set_pass_flag(OptPassFlag flag, int mode);
+int opt_pass_flag_enabled(OptPassFlag flag);
+int opt_parse_pass_flag(const char *arg);
+const char *opt_pass_flag_name(OptPassFlag flag);
+void opt_set_freestanding(int on);
 struct PkgContext;
 int parse(const TokenArray *tokens, TranslationUnit *tu);
 int parse_in_pkg(const TokenArray *tokens, TranslationUnit *tu,
@@ -1886,6 +2109,9 @@ static void rt_hash_file(SHA256Ctx *c, const char *path) {
     while ((n = runtime.fread(buf, 1, sizeof buf, f)) > 0) sha256_update(c, buf, n);
     runtime.fclose(f);
 }
+static void rt_hash_self(SHA256Ctx *c, const char *path) {
+    rt_hash_file(c, path);
+}
 static void rt_hash_str(SHA256Ctx *c, const char *s) {
     sha256_update(c, s, runtime.strlen(s));
     sha256_update(c, "\x1f", 1);
@@ -1904,7 +2130,7 @@ static int rt_cache_key(int argc, char **argv, const char *rt_dir,
     sha256_update(&c, &multi_tu, sizeof multi_tu);
     sha256_update(&c, &rt_alloc, sizeof rt_alloc);
     sha256_update(&c, &arm64_link_runtime, sizeof arm64_link_runtime);
-    rt_hash_file(&c, self);
+    rt_hash_self(&c, self);
     runtime.free(self);
     sha256_update(&c, &g_instrument_functions, sizeof g_instrument_functions);
     sha256_update(&c, &g_no_builtin, sizeof g_no_builtin);
@@ -2167,6 +2393,193 @@ int main(int argc, char **argv) {
             nodefaultlibs = 1;
         } else if (runtime.strcmp(argv[i], "-finstrument-functions") == 0) {
             g_instrument_functions = 1;
+        } else if (runtime.strcmp(argv[i], "-fauto-inc-dec") == 0) {
+            codegen_set_auto_inc_dec(1);
+        } else if (runtime.strcmp(argv[i], "-fno-auto-inc-dec") == 0) {
+            codegen_set_auto_inc_dec(0);
+        } else if (runtime.strcmp(argv[i], "-fprintf-return-value") == 0) {
+            opt_set_printf_return_value(1);
+        } else if (runtime.strcmp(argv[i], "-fno-fprintf-return-value") == 0) {
+            opt_set_printf_return_value(0);
+        } else if (runtime.strcmp(argv[i], "-fstdarg-opt") == 0) {
+            opt_set_stdarg_opt(1);
+        } else if (runtime.strcmp(argv[i], "-fno-stdarg-opt") == 0) {
+            opt_set_stdarg_opt(0);
+        } else if (runtime.strcmp(argv[i], "-fbranch-count-reg") == 0) {
+            opt_set_branch_count_reg(1);
+        } else if (runtime.strcmp(argv[i], "-fno-branch-count-reg") == 0) {
+            opt_set_branch_count_reg(0);
+        } else if (runtime.strcmp(argv[i], "-fbit-tests") == 0) {
+            opt_set_bit_tests(1);
+        } else if (runtime.strcmp(argv[i], "-fno-bit-tests") == 0) {
+            opt_set_bit_tests(0);
+        } else if (runtime.strcmp(argv[i], "-fira-share-spill-slots") == 0) {
+            opt_set_ira_share_spill_slots(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ira-share-spill-slots") == 0) {
+            opt_set_ira_share_spill_slots(0);
+        } else if (runtime.strcmp(argv[i], "-finline") == 0) {
+            opt_set_inline(1);
+        } else if (runtime.strcmp(argv[i], "-fno-inline") == 0) {
+            opt_set_inline(0);
+        } else if (runtime.strcmp(argv[i], "-ftree-builtin-call-dce") == 0) {
+            opt_set_tree_builtin_call_dce(1);
+        } else if (runtime.strcmp(argv[i], "-fno-tree-builtin-call-dce") == 0) {
+            opt_set_tree_builtin_call_dce(0);
+        } else if (runtime.strcmp(argv[i], "-fipa-modref") == 0) {
+            opt_set_ipa_modref(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ipa-modref") == 0) {
+            opt_set_ipa_modref(0);
+        } else if (runtime.strcmp(argv[i], "-fipa-pure-const") == 0) {
+            opt_set_ipa_pure_const(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ipa-pure-const") == 0) {
+            opt_set_ipa_pure_const(0);
+        } else if (runtime.strcmp(argv[i], "-fipa-reference") == 0) {
+            opt_set_ipa_reference(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ipa-reference") == 0) {
+            opt_set_ipa_reference(0);
+        } else if (runtime.strcmp(argv[i], "-fipa-reference-addressable") == 0) {
+            opt_set_ipa_reference_addressable(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ipa-reference-addressable") == 0) {
+            opt_set_ipa_reference_addressable(0);
+        } else if (runtime.strcmp(argv[i], "-fipa-profile") == 0) {
+            opt_set_ipa_profile(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ipa-profile") == 0) {
+            opt_set_ipa_profile(0);
+        } else if (runtime.strcmp(argv[i], "-fshrink-wrap") == 0) {
+            opt_set_shrink_wrap(1);
+        } else if (runtime.strcmp(argv[i], "-fno-shrink-wrap") == 0) {
+            opt_set_shrink_wrap(0);
+        } else if (runtime.strcmp(argv[i], "-fshrink-wrap-separate") == 0) {
+            opt_set_shrink_wrap_separate(1);
+        } else if (runtime.strcmp(argv[i], "-fno-shrink-wrap-separate") == 0) {
+            opt_set_shrink_wrap_separate(0);
+        } else if (runtime.strcmp(argv[i], "-fira-hoist-pressure") == 0) {
+            opt_set_ira_hoist_pressure(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ira-hoist-pressure") == 0) {
+            opt_set_ira_hoist_pressure(0);
+        } else if (runtime.strcmp(argv[i], "-fira-share-save-slots") == 0) {
+            opt_set_ira_share_save_slots(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ira-share-save-slots") == 0) {
+            opt_set_ira_share_save_slots(0);
+        } else if (runtime.strcmp(argv[i], "-fcompare-elim") == 0) {
+            opt_set_compare_elim(1);
+        } else if (runtime.strcmp(argv[i], "-fno-compare-elim") == 0) {
+            opt_set_compare_elim(0);
+        } else if (runtime.strcmp(argv[i], "-fcprop-registers") == 0) {
+            opt_set_cprop_registers(1);
+        } else if (runtime.strcmp(argv[i], "-fno-cprop-registers") == 0) {
+            opt_set_cprop_registers(0);
+        } else if (runtime.strcmp(argv[i], "-fomit-frame-pointer") == 0) {
+            opt_set_omit_frame_pointer(1);
+        } else if (runtime.strcmp(argv[i], "-fno-omit-frame-pointer") == 0) {
+            opt_set_omit_frame_pointer(0);
+        } else if (runtime.strcmp(argv[i], "-fcombine-stack-adjustments") == 0) {
+            opt_set_combine_stack_adjustments(1);
+        } else if (runtime.strcmp(argv[i], "-fno-combine-stack-adjustments") == 0) {
+            opt_set_combine_stack_adjustments(0);
+        } else if (runtime.strcmp(argv[i], "-fdse") == 0) {
+            opt_set_dse(1);
+        } else if (runtime.strcmp(argv[i], "-fno-dse") == 0) {
+            opt_set_dse(0);
+        } else if (runtime.strcmp(argv[i], "-fif-conversion2") == 0) {
+            opt_set_if_conversion2(1);
+        } else if (runtime.strcmp(argv[i], "-fno-if-conversion2") == 0) {
+            opt_set_if_conversion2(0);
+        } else if (runtime.strcmp(argv[i], "-ffold-mem-offsets") == 0) {
+            opt_set_fold_mem_offsets(1);
+        } else if (runtime.strcmp(argv[i], "-fno-fold-mem-offsets") == 0) {
+            opt_set_fold_mem_offsets(0);
+        } else if (runtime.strcmp(argv[i], "-fwrapv") == 0) {
+            opt_set_wrapv(1);
+        } else if (runtime.strcmp(argv[i], "-fno-wrapv") == 0) {
+            opt_set_wrapv(0);
+        } else if (runtime.strcmp(argv[i], "-faggressive-loop-optimizations") == 0) {
+            opt_set_aggressive_loop_optimizations(1);
+        } else if (runtime.strcmp(argv[i], "-fno-aggressive-loop-optimizations") == 0) {
+            opt_set_aggressive_loop_optimizations(0);
+        } else if (runtime.strcmp(argv[i], "-fivopts") == 0) {
+            opt_set_ivopts(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ivopts") == 0) {
+            opt_set_ivopts(0);
+        } else if (runtime.strcmp(argv[i], "-fsplit-wide-types") == 0) {
+            opt_set_split_wide_types(1);
+        } else if (runtime.strcmp(argv[i], "-fno-split-wide-types") == 0) {
+            opt_set_split_wide_types(0);
+        } else if (runtime.strcmp(argv[i], "-fmalloc-dce") == 0 ||
+                   runtime.strcmp(argv[i], "-fmalloc-dce=2") == 0) {
+            opt_set_malloc_dce(2);
+        } else if (runtime.strcmp(argv[i], "-fmalloc-dce=1") == 0) {
+            opt_set_malloc_dce(1);
+        } else if (runtime.strcmp(argv[i], "-fmalloc-dce=0") == 0 ||
+                   runtime.strcmp(argv[i], "-fno-malloc-dce") == 0) {
+            opt_set_malloc_dce(0);
+        } else if (runtime.strcmp(argv[i], "-fallocation-dce") == 0) {
+            opt_set_allocation_dce(1);
+        } else if (runtime.strcmp(argv[i], "-fno-allocation-dce") == 0) {
+            opt_set_allocation_dce(0);
+        } else if (runtime.strcmp(argv[i], "-flifetime-dse") == 0 ||
+                   runtime.strcmp(argv[i], "-flifetime-dse=2") == 0) {
+            opt_set_lifetime_dse(2);
+        } else if (runtime.strcmp(argv[i], "-flifetime-dse=1") == 0) {
+            opt_set_lifetime_dse(1);
+        } else if (runtime.strcmp(argv[i], "-flifetime-dse=0") == 0 ||
+                   runtime.strcmp(argv[i], "-fno-lifetime-dse") == 0) {
+            opt_set_lifetime_dse(0);
+        } else if (runtime.strcmp(argv[i], "-fstrict-aliasing") == 0) {
+            opt_set_strict_aliasing(1);
+        } else if (runtime.strcmp(argv[i], "-fno-strict-aliasing") == 0) {
+            opt_set_strict_aliasing(0);
+        } else if (runtime.strcmp(argv[i], "-fipa-strict-aliasing") == 0) {
+            opt_set_ipa_strict_aliasing(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ipa-strict-aliasing") == 0) {
+            opt_set_ipa_strict_aliasing(0);
+        } else if (runtime.strcmp(argv[i], "-fipa-stack-alignment") == 0) {
+            opt_set_ipa_stack_alignment(1);
+        } else if (runtime.strcmp(argv[i], "-fno-ipa-stack-alignment") == 0) {
+            opt_set_ipa_stack_alignment(0);
+        } else if (runtime.strcmp(argv[i], "-finline-atomics") == 0) {
+            opt_set_inline_atomics(1);
+        } else if (runtime.strcmp(argv[i], "-fno-inline-atomics") == 0) {
+            opt_set_inline_atomics(0);
+        } else if (runtime.strcmp(argv[i], "-ffunction-cse") == 0) {
+            opt_set_function_cse(1);
+        } else if (runtime.strcmp(argv[i], "-fno-function-cse") == 0) {
+            opt_set_function_cse(0);
+        } else if (runtime.strcmp(argv[i], "-fgcse-lm") == 0) {
+            opt_set_gcse_lm(1);
+        } else if (runtime.strcmp(argv[i], "-fno-gcse-lm") == 0) {
+            opt_set_gcse_lm(0);
+        } else if (runtime.strcmp(argv[i], "-freorder-blocks") == 0) {
+            opt_set_reorder_blocks(1);
+        } else if (runtime.strcmp(argv[i], "-fno-reorder-blocks") == 0) {
+            opt_set_reorder_blocks(0);
+        } else if (runtime.strcmp(argv[i], "-ftoplevel-reorder") == 0) {
+            opt_set_toplevel_reorder(1);
+        } else if (runtime.strcmp(argv[i], "-fno-toplevel-reorder") == 0) {
+            opt_set_toplevel_reorder(0);
+        } else if (runtime.strcmp(argv[i], "-fdefer-pop") == 0) {
+            opt_set_defer_pop(1);
+        } else if (runtime.strcmp(argv[i], "-fno-defer-pop") == 0) {
+            opt_set_defer_pop(0);
+        } else if (runtime.strcmp(argv[i], "-fsplit-ivs-in-unroller") == 0) {
+            opt_set_split_ivs_in_unroller(1);
+        } else if (runtime.strcmp(argv[i], "-fno-split-ivs-in-unroller") == 0) {
+            opt_set_split_ivs_in_unroller(0);
+        } else if (runtime.strcmp(argv[i], "-fschedule-fusion") == 0) {
+            opt_set_schedule_fusion(1);
+        } else if (runtime.strcmp(argv[i], "-fno-schedule-fusion") == 0) {
+            opt_set_schedule_fusion(0);
+        } else if (opt_parse_pass_flag(argv[i])) {
+        } else if (runtime.strcmp(argv[i], "-fmath-errno") == 0) {
+            opt_set_math_errno(1);
+        } else if (runtime.strcmp(argv[i], "-fno-math-errno") == 0) {
+            opt_set_math_errno(0);
+        } else if (runtime.strcmp(argv[i], "-ffreestanding") == 0) {
+            opt_set_freestanding(1);
+        } else if (runtime.strcmp(argv[i], "-fhosted") == 0) {
+            opt_set_freestanding(0);
+        } else if (runtime.strcmp(argv[i], "-fbuiltin") == 0) {
+            g_no_builtin = 0;
         } else if (runtime.strcmp(argv[i], "-fno-builtin") == 0) {
             g_no_builtin = 1;
         } else if (runtime.strncmp(argv[i], "-fno-builtin-", 13) == 0) {
@@ -2581,7 +2994,7 @@ int main(int argc, char **argv) {
         && !nostdlib
         && !arm64_link_runtime;
     char *rt_cache_dir = ((void*)0);
-    if (nrt && !arm64_freestanding && target->objfmt != TARGET_OBJFMT_PE) {
+    if (nrt && !arm64_freestanding) {
         int npkg_files = 0;
         for (size_t p = 0; p < pkg.npkgs; p++)
             if (pkg.pkgs[p]->owns_files) npkg_files++;

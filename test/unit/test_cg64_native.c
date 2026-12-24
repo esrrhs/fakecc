@@ -1059,7 +1059,7 @@ static void test_macho_obj(void) {
     const char *path = "/tmp/fakecc_arm64_obj.o";
     int rc = fakecc_compile_string_to_obj(
         "package main;\n"
-        "static int hidden(int x) { return x + 1; }\n"
+        "static int __attribute__((noinline)) hidden(int x) { return x + 1; }\n"
         "int add(int a, int b) { return a + b + hidden(a); }\n",
         path, NULL);
     T_ASSERT_EQ_INT(rc, 0);
@@ -1503,6 +1503,9 @@ static void test_addend(void) {
         "struct B wide;\n"
         "void set_fields(void) { g.b = 9; wide.x = 7; }\n",
         def, NULL), 0);
+    FakeccOptions addend_opts;
+    memset(&addend_opts, 0, sizeof(addend_opts));
+    addend_opts.opt_level = 0;
     T_ASSERT_EQ_INT(fakecc_compile_string_to_obj(
         "package main;\n"
         "struct S { int a; int b; };\n"
@@ -1515,7 +1518,7 @@ static void test_addend(void) {
         "  if (g.b != 9) return 1;\n"
         "  return wide.x;\n"
         "}\n",
-        call, NULL), 0);
+        call, &addend_opts), 0);
     EmitModule mc;
     T_ASSERT_EQ_INT(emit_obj_read(call, &mc), 0);
     T_ASSERT(reloc_addend_is(&mc, 4));

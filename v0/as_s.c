@@ -13,6 +13,15 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+typedef char int8_t;
+typedef short int16_t;
+typedef int int32_t;
+typedef long int64_t;
+typedef int bool;
 enum {
     FAKECC_OK = 0,
     FAKECC_ERR = 1
@@ -30,6 +39,8 @@ struct Buffer {
 void buffer_init(Buffer *b);
 void buffer_free(Buffer *b);
 void buffer_append(Buffer *b, const char *s, size_t n);
+void buffer_putc(Buffer *b, unsigned char c);
+void buffer_put_u32(Buffer *b, uint32_t v);
 void buffer_appendf(Buffer *b, const char *fmt, ...);
 char *xstrdup(const char *s);
 void *xmalloc(size_t n);
@@ -42,15 +53,6 @@ int fakecc_had_error(void);
 int fakecc_error_code(void);
 const char *fakecc_error_message(void);
 SourceLoc fakecc_error_loc(void);
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef char int8_t;
-typedef short int16_t;
-typedef int int32_t;
-typedef long int64_t;
-typedef int bool;
 struct EmitRebase {
     uint64_t slot;
     uint64_t target;
@@ -119,7 +121,9 @@ enum DebugLocKind {
     DBG_LOC_ENTRY_VALUE = 4,
     DBG_LOC_FBREG_VALUE = 5,
     DBG_LOC_CONST = 6,
-    DBG_LOC_IMPLICIT = 7
+    DBG_LOC_IMPLICIT = 7,
+    DBG_LOC_REG_DIV = 8,
+    DBG_LOC_FBREG_DIV = 9
 };typedef enum DebugLocKind DebugLocKind;
 struct DebugLocRange {
     size_t pc_start;
@@ -201,6 +205,9 @@ struct DebugFunc {
     DebugCallSite *call_sites;
     size_t num_call_sites;
     size_t cap_call_sites;
+    struct { size_t pc; uint32_t cfa_off; } *cfa_events;
+    size_t num_cfa_events;
+    size_t cap_cfa_events;
 };typedef struct DebugFunc DebugFunc;
 struct EmitModule {
     int is_user_tu;
@@ -276,6 +283,7 @@ int emit_module_add_symbol(EmitModule *m, const char *name,
                             uint8_t binding, uint8_t type,
                             uint16_t shndx, size_t value, size_t size);
 int emit_module_find_symbol(EmitModule *m, const char *name);
+int emit_module_find_defined_symbol(EmitModule *m, const char *name);
 int emit_module_add_undefined(EmitModule *m, const char *name);
 int emit_module_add_undefined_type(EmitModule *m, const char *name,
                                    uint8_t st_type);

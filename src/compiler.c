@@ -114,6 +114,7 @@ static int lower_one_tu(TranslationUnit *tu, const char *filename,
 
     IRModule ir;
     ir_module_init(&ir);
+    opt_set_level(opt_level);
     if (ir_generate(tu, &ir, opt_level == 0) != FAKECC_OK) {
         ir_module_free(&ir);
         return FAKECC_ERR;

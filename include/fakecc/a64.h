@@ -54,6 +54,13 @@ typedef struct {
     size_t        nlabels, cap_labels;
     A64Fixup     *fixups;
     size_t        nfixups, cap_fixups;
+    /* Bound label ids in nondecreasing `pos` order, maintained by
+     * a64_bind / a64_init / a64_free.  Binds happen at the current end of
+     * the stream and compaction only deletes words (a monotone remap), so
+     * per-function label scans can binary-search their range instead of
+     * walking every label of the module. */
+    int          *lab_order;
+    size_t        n_lab_order, cap_lab_order;
     /* Emit every conditional branch in its wide form (see a64_bcond).  Set
      * once per function, before that function's first word is emitted. */
     int           wide_cond;
@@ -103,10 +110,13 @@ void a64_sub_reg(A64Asm *a, int rd, int rn, int rm,
 void a64_neg(A64Asm *a, int rd, int rm, int is64);
 /* Bitmask-immediate logical ops; return -1 if v is not encodable. */
 int  a64_and_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
+int  a64_ands_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
 int  a64_or_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
 int  a64_eor_imm(A64Asm *a, int rd, int rn, uint64_t v, int is64);
 /* Logical register. */
 void a64_and_reg(A64Asm *a, int rd, int rn, int rm, int is64);
+void a64_ands_reg(A64Asm *a, int rd, int rn, int rm, int is64);
+void a64_tst_reg(A64Asm *a, int rn, int rm, int is64);
 void a64_or_reg(A64Asm *a, int rd, int rn, int rm, int is64);
 void a64_eor_reg(A64Asm *a, int rd, int rn, int rm, int is64);
 /* Shift by immediate (UBFM/SBFM aliases). */
@@ -160,6 +170,23 @@ void a64_ldr8(A64Asm *a, int rt, int rn, int off);
 void a64_ldrsw(A64Asm *a, int rt, int rn, int off);   /* 32-bit -> 64-bit */
 void a64_ldrsb64(A64Asm *a, int rt, int rn, int off); /* signed byte -> X */
 void a64_ldrsh64(A64Asm *a, int rt, int rn, int off); /* signed half -> X */
+/* Pre/post-indexed loads & stores: off in -256..255 (simm9). */
+typedef enum {
+    A64_IDX_POST = 1,     /* [rn], #off      — writeback AFTER transfer  */
+    A64_IDX_PRE  = 3,     /* [rn, #off]!     — writeback BEFORE transfer */
+} A64IndexMode;
+void a64_str64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str32_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr32_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str16_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr16_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str8_idx (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr8_idx (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsw_idx  (A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsb64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldrsh64_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+
 /* Register-offset variants (offset register shifted LSL by access size). */
 void a64_ldr64_reg(A64Asm *a, int rt, int rn, int rm);
 void a64_str64_reg(A64Asm *a, int rt, int rn, int rm);
@@ -215,5 +242,92 @@ void a64_str_d(A64Asm *a, int rt, int rn, int off);     /* D, off % 8 == 0 */
 void a64_ldr_d(A64Asm *a, int rt, int rn, int off);
 void a64_str_s(A64Asm *a, int rt, int rn, int off);     /* S, off % 4 == 0 */
 void a64_ldr_s(A64Asm *a, int rt, int rn, int off);
+void a64_str_d_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_d_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str_s_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_s_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_str_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+void a64_ldr_q_idx(A64Asm *a, int rt, int rn, int off, A64IndexMode mode);
+
+/* ── Auto-increment / auto-decrement addressing pass (-fauto-inc-dec) ── */
+/* Combine add/sub base updates with loads/stores in [fn_start, fn_end) into
+ * A64 pre-indexed ([Xn, #simm9]!) and post-indexed ([Xn], #simm9) forms
+ * (and pair LDP/STP pre/post-index).  Remaps local labels and fixups inside
+ * [fn_start, fn_end].  pinned_offs lists byte offsets that must not be
+ * modified or deleted (e.g. ADRP+ADD relocation pairs).  If out_remap is
+ * non-NULL, it must have (fn_end - fn_start)/4 + 1 slots receiving the new
+ * byte offset of each old word (and fn_end).  Returns the merge count. */
+int a64_auto_inc_dec(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                     const uint32_t *pinned_offs, size_t npinned,
+                     uint32_t *out_remap);
+
+/* Post-emission GCC -fcompare-elim pass on one function's A64 word range.
+ * Upgrades ALU ops (ADD/SUB/AND, 32/64-bit, imm/reg) to flag-setting forms
+ * (ADDS/SUBS/ANDS) when a following same-BB CMP reg, #0 or TST reg, reg has
+ * no intervening NZCV/reg clobbers and all flag consumers are semantically
+ * equivalent (rewriting LT->MI, GE->PL, HI->NE, LS->EQ where exact).
+ * Returns the number of eliminated compares and optionally fills out_remap. */
+int a64_compare_elim(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                     const uint32_t *pinned_offs, size_t npinned,
+                     uint32_t *out_remap);
+
+/* Post-emission GCC -fcprop-registers pass on one function's A64 word range.
+ * Performs basic-block register copy propagation for GP (x0..x30, 32/64-bit)
+ * and FP/SIMD (v0..v31, s/d/q), rewriting source operands to the oldest
+ * equivalent register and deleting redundant self/reverse copies while
+ * invalidating properly at defs, calls, barriers, and BB boundaries.
+ * Returns the number of rewrites + deletions and optionally fills out_remap. */
+int a64_cprop_registers(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                        const uint32_t *pinned_offs, size_t npinned,
+                        uint32_t *out_remap);
+
+/* Post-emission GCC -ffold-mem-offsets pass on one function's A64 word range.
+ * Folds constant ADD/SUB/ADDS/SUBS address offset chains into single-register
+ * unsigned-imm LDR/STR, unscaled signed-imm9 LDUR/STUR, and pair LDP/STP
+ * displacements within basic blocks and across dominating CFG paths, and
+ * eliminates dead offset-computation instructions when GP and NZCV liveness
+ * permit.  Returns the number of rewrites + deletions. */
+int a64_fold_mem_offsets(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                         const uint32_t *pinned_offs, size_t npinned,
+                         uint32_t *out_remap);
+
+/* Post-emission GCC -fcombine-stack-adjustments pass on one function's A64
+ * word range.  Combines adjacent/non-interfering ADD/SUB SP, SP, #imm inside
+ * a basic block, eliminates zero-net adjustments, and safely shifts unsigned
+ * [SP, #off] memory offsets when delaying an ADD SP deallocation. */
+int a64_combine_stack_adjustments(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                                  const uint32_t *pinned_offs, size_t npinned,
+                                  uint32_t *out_remap);
+
+/* Post-emission GCC -fschedule-fusion pass on one function's A64 word range.
+ * Pairs adjacent or safely reorderable same-base consecutive-offset 32-bit
+ * or 64-bit unsigned-immediate LDR/STR instructions into LDP/STP pairs while
+ * enforcing ARMv8-A register, aliasing, and pinned/volatile constraints. */
+int a64_schedule_fusion(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                        const uint32_t *pinned_offs, size_t npinned,
+                        uint32_t *out_remap);
+
+/* Non-escaping private stack slot descriptor for post-RA -fdse. */
+typedef struct {
+    int     base_reg; /* A64_FP (29) or A64_SP (31) */
+    int32_t off;      /* byte offset from base_reg */
+    int32_t size;     /* slot size in bytes */
+} A64PrivSlot;
+
+/* Post-emission GCC -fdse pass on one function's A64 word range.
+ * Eliminates intra-BB dead stores to non-escaping private stack slots
+ * (overwritten before read) and redundant load-then-store writebacks. */
+int a64_dse(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+            const uint32_t *pinned_offs, size_t npinned,
+            const A64PrivSlot *priv_slots, size_t npriv_slots,
+            uint32_t *out_remap);
+
+/* Post-emission GCC -fif-conversion2 pass on one function's A64 word range.
+ * Converts short post-RA conditional triangle/diamond branches with 1-2 simple
+ * side-effect-free register/immediate instructions into CSEL/CSINC/CSINV/CSNEG
+ * (or FCSEL). */
+int a64_if_conversion2(A64Asm *a, uint32_t fn_start, uint32_t fn_end,
+                       const uint32_t *pinned_offs, size_t npinned,
+                       uint32_t *out_remap);
 
 #endif /* FAKECC_A64_H */

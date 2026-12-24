@@ -8,6 +8,79 @@
 /* Internal helpers                                                    */
 /* ------------------------------------------------------------------ */
 
+#define CFG_POOL_SLOTS 4
+
+typedef struct {
+    CFGBlock *blocks;
+    size_t    cap;
+    int       in_use;
+} CfgBlocksSlot;
+
+typedef struct {
+    int   *map;
+    size_t cap;
+    int    in_use;
+} CfgLmapSlot;
+
+static CfgBlocksSlot g_cfg_blocks_pool[CFG_POOL_SLOTS];
+static CfgLmapSlot   g_cfg_lmap_pool[CFG_POOL_SLOTS];
+
+static CFGBlock *cfg_pool_alloc_blocks(size_t need, size_t *out_cap) {
+    for (int i = 0; i < CFG_POOL_SLOTS; i++) {
+        if (!g_cfg_blocks_pool[i].in_use) {
+            g_cfg_blocks_pool[i].in_use = 1;
+            if (g_cfg_blocks_pool[i].cap < need) {
+                size_t nc = g_cfg_blocks_pool[i].cap ? g_cfg_blocks_pool[i].cap * 2 : 64;
+                while (nc < need) nc *= 2;
+                g_cfg_blocks_pool[i].blocks = xrealloc(g_cfg_blocks_pool[i].blocks, nc * sizeof(CFGBlock));
+                g_cfg_blocks_pool[i].cap = nc;
+            }
+            *out_cap = g_cfg_blocks_pool[i].cap;
+            return g_cfg_blocks_pool[i].blocks;
+        }
+    }
+    *out_cap = need;
+    return xmalloc(need * sizeof(CFGBlock));
+}
+
+static void cfg_pool_free_blocks(CFGBlock *ptr) {
+    if (!ptr) return;
+    for (int i = 0; i < CFG_POOL_SLOTS; i++) {
+        if (g_cfg_blocks_pool[i].in_use && g_cfg_blocks_pool[i].blocks == ptr) {
+            g_cfg_blocks_pool[i].in_use = 0;
+            return;
+        }
+    }
+    free(ptr);
+}
+
+static int *cfg_pool_alloc_lmap(size_t need) {
+    for (int i = 0; i < CFG_POOL_SLOTS; i++) {
+        if (!g_cfg_lmap_pool[i].in_use) {
+            g_cfg_lmap_pool[i].in_use = 1;
+            if (g_cfg_lmap_pool[i].cap < need) {
+                size_t nc = g_cfg_lmap_pool[i].cap ? g_cfg_lmap_pool[i].cap * 2 : 64;
+                while (nc < need) nc *= 2;
+                g_cfg_lmap_pool[i].map = xrealloc(g_cfg_lmap_pool[i].map, nc * sizeof(int));
+                g_cfg_lmap_pool[i].cap = nc;
+            }
+            return g_cfg_lmap_pool[i].map;
+        }
+    }
+    return xmalloc(need * sizeof(int));
+}
+
+static void cfg_pool_free_lmap(int *ptr) {
+    if (!ptr) return;
+    for (int i = 0; i < CFG_POOL_SLOTS; i++) {
+        if (g_cfg_lmap_pool[i].in_use && g_cfg_lmap_pool[i].map == ptr) {
+            g_cfg_lmap_pool[i].in_use = 0;
+            return;
+        }
+    }
+    free(ptr);
+}
+
 static void cfg_init(CFG *g) {
     g->blocks = NULL;
     g->num = 0;
@@ -23,6 +96,13 @@ static CFGBlock *cfg_new_block(CFG *g, size_t start) {
         g->cap = g->cap ? g->cap * 2 : 16;
         CFGBlock *old_blocks = g->blocks;
         g->blocks = xrealloc(g->blocks, g->cap * sizeof(CFGBlock));
+        for (int pi = 0; pi < CFG_POOL_SLOTS; pi++) {
+            if (g_cfg_blocks_pool[pi].in_use && g_cfg_blocks_pool[pi].blocks == old_blocks) {
+                g_cfg_blocks_pool[pi].blocks = g->blocks;
+                g_cfg_blocks_pool[pi].cap = g->cap;
+                break;
+            }
+        }
         if (g->blocks != old_blocks && old_cap > 0) {
             for (size_t i = 0; i < g->num; i++) {
                 if (g->blocks[i].cap_preds == 2 && g->blocks[i].preds != NULL)
@@ -97,8 +177,8 @@ void cfg_free(CFG *g) {
         if (g->blocks[i].succs != g->blocks[i].succs_buf)
             free(g->blocks[i].succs);
     }
-    free(g->blocks);
-    free(g->label_map);
+    cfg_pool_free_blocks(g->blocks);
+    cfg_pool_free_lmap(g->label_map);
     g->blocks = NULL;
     g->num = 0;
     g->cap = 0;
@@ -133,8 +213,7 @@ void cfg_build(CFG *g, const IRInstArray *insts) {
             || op == IR_BR_TABLE || op == IR_JMP_PTR || op == IR_RETURN)
             est++;
     }
-    g->cap = est;
-    g->blocks = xmalloc(g->cap * sizeof(CFGBlock));
+    g->blocks = cfg_pool_alloc_blocks(est, &g->cap);
 
     /* Pass 1: identify leaders and create blocks. */
     CFGBlock *cur = cfg_new_block(g, 0);
@@ -167,8 +246,8 @@ void cfg_build(CFG *g, const IRInstArray *insts) {
     }
     if (max_lbl >= 0 && max_lbl < 1000000) {
         g->label_map_cap = max_lbl + 1;
-        g->label_map = xmalloc((size_t)g->label_map_cap * sizeof(int));
-        for (int l = 0; l < g->label_map_cap; l++) g->label_map[l] = -1;
+        g->label_map = cfg_pool_alloc_lmap((size_t)g->label_map_cap);
+        memset(g->label_map, -1, (size_t)g->label_map_cap * sizeof(int));
         for (size_t bi = 0; bi < g->num; bi++) {
             int l = g->blocks[bi].label;
             if (l >= 0 && l < g->label_map_cap && g->label_map[l] < 0)
@@ -232,25 +311,33 @@ void cfg_build(CFG *g, const IRInstArray *insts) {
     }
 }
 
-int *cfg_rpo(const CFG *g) {
+static char *g_rpo_scratch;
+static size_t g_rpo_scratch_cap;
+
+void cfg_rpo_into(const CFG *g, int *rpo) {
     size_t n = g->num;
-    if (n == 0) return NULL;
+    if (n == 0) return;
 
-    char *visited = calloc(n, 1);
-    if (!visited) return NULL;
-
-    int *postorder = xmalloc(n * sizeof(int));
+    size_t sz_sn = n * sizeof(size_t);
+    size_t sz_int = n * sizeof(int);
+    size_t need = sz_sn + 2 * sz_int + n;
+    if (need > g_rpo_scratch_cap) {
+        size_t cap = g_rpo_scratch_cap ? g_rpo_scratch_cap * 2 : 4096;
+        while (cap < need) cap *= 2;
+        g_rpo_scratch = xrealloc(g_rpo_scratch, cap);
+        g_rpo_scratch_cap = cap;
+    }
+    size_t *stack_next = (size_t *)g_rpo_scratch;
+    int *postorder = (int *)(g_rpo_scratch + sz_sn);
+    int *stack_blocks = postorder + n;
+    char *visited = (char *)(stack_blocks + n);
+    memset(visited, 0, n);
     size_t po_len = 0;
-
-    /* Iterative DFS stacks: one for block ids, one for next-succ indices */
-    int *stack_blocks = xmalloc(n * sizeof(int));
-    size_t *stack_next = xmalloc(n * sizeof(size_t));
-    size_t stack_len = 0;
 
     /* Push entry block */
     stack_blocks[0] = g->entry;
     stack_next[0] = 0;
-    stack_len = 1;
+    size_t stack_len = 1;
     visited[g->entry] = 1;
 
     while (stack_len > 0) {
@@ -258,7 +345,6 @@ int *cfg_rpo(const CFG *g) {
         size_t ci = stack_next[stack_len - 1];
         CFGBlock *blk = &g->blocks[b];
 
-        /* Find next unvisited successor */
         int found = 0;
         while (ci < blk->num_succs) {
             int s = blk->succs[ci];
@@ -274,25 +360,21 @@ int *cfg_rpo(const CFG *g) {
             ci++;
         }
         if (!found) {
-            /* All successors processed — add to postorder */
             postorder[po_len++] = b;
             stack_len--;
         }
     }
 
-    free(visited);
-    free(stack_blocks);
-    free(stack_next);
-
-    /* Build RPO: rpo[block_id] = position in reverse-postorder traversal.
-     * Entry block (last in postorder) gets RPO 0 — required by domtree
-     * intersect (idom must have a smaller RPO).
-     * Unreachable blocks get RPO = INT_MAX so any comparison sorts them last. */
-    int *rpo = xmalloc(n * sizeof(int));
     for (size_t i = 0; i < n; i++) rpo[i] = 0x7fffffff;
     for (size_t i = 0; i < po_len; i++)
         rpo[postorder[po_len - 1 - i]] = (int)i;
-    free(postorder);
 
+}
+
+int *cfg_rpo(const CFG *g) {
+    size_t n = g->num;
+    if (n == 0) return NULL;
+    int *rpo = xmalloc(n * sizeof(int));
+    cfg_rpo_into(g, rpo);
     return rpo;
 }

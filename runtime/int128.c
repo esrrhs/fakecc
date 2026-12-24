@@ -54,6 +54,30 @@ void __fakecc_udivmodti4(unsigned long long nlo, unsigned long long nhi,
     *rhi = r_hi;
 }
 
+static void u128_neg(unsigned long long *lo, unsigned long long *hi);
+
+/* Signed divmod wrapper used by IR lowering for __int128 / and %:
+ * magnitudes go through __fakecc_udivmodti4 (one call, like libgcc's
+ * __divti3 shape) instead of inline sign branches + negations. */
+void __fakecc_divmodti4(unsigned long long nlo, unsigned long long nhi,
+                        unsigned long long dlo, unsigned long long dhi,
+                        int is_unsigned,
+                        unsigned long long *qlo, unsigned long long *qhi,
+                        unsigned long long *rlo, unsigned long long *rhi) {
+    int nsign = 0, dsign = 0;
+    if (!is_unsigned) {
+        nsign = (int)(nhi >> 63);
+        dsign = (int)(dhi >> 63);
+        if (nsign) u128_neg(&nlo, &nhi);
+        if (dsign) u128_neg(&dlo, &dhi);
+    }
+    __fakecc_udivmodti4(nlo, nhi, dlo, dhi, qlo, qhi, rlo, rhi);
+    if (!is_unsigned) {
+        if (nsign != dsign) u128_neg(qlo, qhi);
+        if (nsign) u128_neg(rlo, rhi);
+    }
+}
+
 static int clz64(unsigned long long x) {
     int n = 0;
     if (x == 0) return 64;

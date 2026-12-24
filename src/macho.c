@@ -622,6 +622,62 @@ typedef struct {
     uint64_t    off;
 } MachoDwarfSec;
 
+/* Pin the inode that currently occupies an executable output path.
+ *
+ * An arm64 image is published in two steps: macho_write_exec replaces `path`
+ * with the unsigned image, then macho_codesign replaces it again with the
+ * signed one.  The first rename drops the last directory entry of the inode
+ * that was executed before, which frees it, and the temporary file created
+ * for the signature can then be given that very inode number (observed on
+ * ext4; APFS recycles recently freed ids the same way).  XNU's cached
+ * code-signature state is tied to that identity, so the next exec of the new
+ * image can be killed with SIGKILL (exit 137) before main.
+ *
+ * Writing through a sibling temporary and renaming avoids rewriting an inode
+ * in place, but it does not stop the freed inode number from coming back.
+ * Keeping one descriptor open on the old inode keeps it allocated until the
+ * final signed image has been renamed into place, so every published image
+ * is a genuinely new inode.  The pin lives across the write_exec/codesign
+ * pair; it is released once the signed image is published, or replaced when
+ * another executable output starts. */
+static FILE *macho_pin_fp = NULL;
+static char *macho_pin_path = NULL;
+
+static void macho_unpin_output(void) {
+    if (macho_pin_fp) fclose(macho_pin_fp);
+    macho_pin_fp = NULL;
+    free(macho_pin_path);
+    macho_pin_path = NULL;
+}
+
+/* Open `path` and hold it until macho_unpin_output.  A missing path has no
+ * inode to protect.  Windows does not cache signatures per vnode, and an
+ * open handle there would block the replacement, so nothing is pinned. */
+static void macho_pin_output(const char *path) {
+#if !defined(_WIN32)
+    macho_unpin_output();
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    size_t n = strlen(path);
+    macho_pin_path = xmalloc(n + 1);
+    memcpy(macho_pin_path, path, n + 1);
+    macho_pin_fp = f;
+#else
+    (void)path;
+#endif
+}
+
+/* Pin `path` unless an earlier step (macho_write_exec) already holds it. */
+static void macho_pin_output_unless_held(const char *path) {
+#if !defined(_WIN32)
+    if (macho_pin_fp && macho_pin_path && strcmp(macho_pin_path, path) == 0)
+        return;
+    macho_pin_output(path);
+#else
+    (void)path;
+#endif
+}
+
 int macho_write_exec(const EmitModule *em, uint64_t entry_off,
                      const char *path, int skip_libsystem,
                      const MachoDebug *dbg) {
@@ -1158,6 +1214,8 @@ int macho_write_exec(const EmitModule *em, uint64_t entry_off,
 #undef APPEND_ZERO
 
     size_t total_size = out.len;
+    /* Hold the inode now at `path` until the signed image replaces it. */
+    macho_pin_output(path);
     size_t plen = strlen(path);
     char *tmp_path = xmalloc(plen + 16);
     snprintf(tmp_path, plen + 16, "%s.wx.tmp", path);
@@ -1183,6 +1241,9 @@ int macho_write_exec(const EmitModule *em, uint64_t entry_off,
                 path, written, total_size);
         return -1;
     }
+    /* rename(2) replaces an existing destination; Windows refuses, so retry
+     * after removing it there.  Removing does not free the previously
+     * executed inode while it is pinned (see macho_pin_output). */
     if (rename(tmp_path, path) != 0) {
         remove(path);
         if (rename(tmp_path, path) != 0) {
@@ -3491,6 +3552,11 @@ int macho_link_objects(EmitModule **mods, size_t n, const char *path,
                         cs.return_pc += text_base[i];
                         emit_module_add_dbg_call_site(&dm, fi, &cs);
                     }
+                    for (size_t k = 0; k < f->num_cfa_events; k++) {
+                        emit_module_dbg_func_add_cfa(&dm, fi,
+                            text_base[i] + f->cfa_events[k].pc,
+                            f->cfa_events[k].cfa_off);
+                    }
                 }
                 /* A global's address was recorded as an offset inside its own
                  * module's section; the merged image puts that module's bytes
@@ -3633,6 +3699,9 @@ static const char *cs_ident_of(const char *path) {
 }
 
 int macho_codesign(const char *path) {
+    /* Signing on its own also replaces `path`; hold its current inode unless
+     * macho_write_exec already pinned the image that preceded this one. */
+    macho_pin_output_unless_held(path);
     FILE *f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "fakecc: cannot reopen '%s' to sign it\n", path);
@@ -3674,7 +3743,7 @@ int macho_codesign(const char *path) {
         off += cmdsize;
     }
     if (!have_le) { free(buf); return -1; }
-    if (have_sig) { free(buf); return 0; }   /* nothing to do */
+    if (have_sig) { free(buf); macho_unpin_output(); return 0; }   /* nothing to do */
 
     /* The new command goes into the padding just past the load commands --
      * the writer starts every section on a page boundary, so there is room.
@@ -3838,6 +3907,9 @@ int macho_codesign(const char *path) {
         fprintf(stderr, "fakecc: short write signing '%s'\n", path);
         return -1;
     }
+    /* rename(2) replaces an existing destination; Windows refuses, so retry
+     * after removing it there.  Removing does not free the previously
+     * executed inode while it is pinned (see macho_pin_output). */
     if (rename(tmp_path, path) != 0) {
         remove(path);
         if (rename(tmp_path, path) != 0) {
@@ -3847,5 +3919,7 @@ int macho_codesign(const char *path) {
         }
     }
     free(tmp_path);
+    /* The signed image is published under a new inode; the old one may go. */
+    macho_unpin_output();
     return 0;
 }

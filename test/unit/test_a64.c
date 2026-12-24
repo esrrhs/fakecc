@@ -387,6 +387,831 @@ static void test_umulh(void) {
     a64_free(&a);
 }
 
+static void test_indexed_encoders(void) {
+    A64Asm a;
+    a64_init(&a);
+    /* Verify canonical ARMv8-A encodings for pre/post-index single-reg loads/stores */
+    a64_str64_idx(&a, A64_X0, A64_SP, -16, A64_IDX_PRE);  /* str x0, [sp, #-16]! */
+    a64_ldr64_idx(&a, A64_X0, A64_SP,  16, A64_IDX_POST); /* ldr x0, [sp], #16   */
+    a64_ldr_d_idx(&a, A64_V1, A64_X3,   8, A64_IDX_POST); /* ldr d1, [x3], #8    */
+    a64_str_s_idx(&a, A64_V2, A64_X4,  -4, A64_IDX_PRE);  /* str s2, [x4, #-4]!  */
+    a64_ldrsw_idx(&a, A64_X2, A64_X4,  12, A64_IDX_POST); /* ldrsw x2, [x4], #12 */
+    a64_str_q_idx(&a, A64_V0, A64_X1,  16, A64_IDX_POST); /* str q0, [x1], #16   */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF81F0FE0u);
+    T_ASSERT_EQ_INT(word_at(&a, 1), 0xF84107E0u);
+    T_ASSERT_EQ_INT(word_at(&a, 2), 0xFC408461u);
+    T_ASSERT_EQ_INT(word_at(&a, 3), 0xBC1FCC82u);
+    T_ASSERT_EQ_INT(word_at(&a, 4), 0xB880C482u);
+    T_ASSERT_EQ_INT(word_at(&a, 5), 0x3C810420u);
+    a64_free(&a);
+}
+
+static void test_auto_inc_dec_modes(void) {
+    A64Asm a;
+
+    /* 1. PRE_INC: add x1, x1, #8 ; ldr x0, [x1, #0] -> ldr x0, [x1, #8]! */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_X1, A64_X1, 8, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_X1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF8408C20u); /* ldr x0, [x1, #8]! */
+    a64_free(&a);
+
+    /* 2. PRE_DEC: sub x1, x1, #8 ; str x0, [x1, #0] -> str x0, [x1, #-8]! */
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_X1, A64_X1, 8, 0, 1, 0);
+    a64_str64(&a, A64_X0, A64_X1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF81F8C20u); /* str x0, [x1, #-8]! */
+    a64_free(&a);
+
+    /* 3. POST_INC with intervening independent op: ldr x0, [x1] ; add x2, x2, x0 ; add x1, x1, #12 */
+    a64_init(&a);
+    a64_ldr64(&a, A64_X0, A64_X1, 0);
+    a64_add_reg(&a, A64_X2, A64_X2, A64_X0, A64_LSL, 0, 1, 0);
+    a64_add_imm12(&a, A64_X1, A64_X1, 12, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF840C420u); /* ldr x0, [x1], #12 */
+    a64_free(&a);
+
+    /* 4. POST_DEC: str w0, [x1] ; sub x1, x1, #4 -> str w0, [x1], #-4 */
+    a64_init(&a);
+    a64_str32(&a, A64_W0, A64_X1, 0);
+    a64_sub_imm12(&a, A64_X1, A64_X1, 4, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xB81FC420u); /* str w0, [x1], #-4 */
+    a64_free(&a);
+
+    /* 5. PRE_MODIFY via mem(disp==delta) before inc: ldr x0, [x1, #16] ; add x1, x1, #16 -> ldr x0, [x1, #16]! */
+    a64_init(&a);
+    a64_ldr64(&a, A64_X0, A64_X1, 16);
+    a64_add_imm12(&a, A64_X1, A64_X1, 16, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF8410C20u); /* ldr x0, [x1, #16]! */
+    a64_free(&a);
+
+    /* 6. POST_MODIFY via inc before mem(disp==-delta): add x1, x1, #8 ; ldur x0, [x1, #-8] -> ldr x0, [x1], #8 */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_X1, A64_X1, 8, 0, 1, 0);
+    a64_ldur64(&a, A64_X0, A64_X1, -8);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF8408420u); /* ldr x0, [x1], #8 */
+    a64_free(&a);
+
+    /* 7. simm9 boundaries: -256 and +255 MUST merge; +256 and -257 MUST NOT merge */
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_X1, A64_X1, 256, 0, 1, 0);
+    a64_ldr8(&a, A64_W0, A64_X1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0x38500C20u); /* ldrb w0, [x1, #-256]! */
+    a64_free(&a);
+
+    a64_init(&a);
+    a64_ldr8(&a, A64_W0, A64_X1, 0);
+    a64_add_imm12(&a, A64_X1, A64_X1, 255, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0x384FF420u); /* ldrb w0, [x1], #255 */
+    a64_free(&a);
+
+    a64_init(&a);
+    a64_ldr8(&a, A64_W0, A64_X1, 0);
+    a64_add_imm12(&a, A64_X1, A64_X1, 256, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_X1, A64_X1, 257, 0, 1, 0);
+    a64_ldr8(&a, A64_W0, A64_X1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 8. FP S / D / Q loads & stores */
+    a64_init(&a);
+    a64_ldr_d(&a, A64_V0, A64_X1, 0);
+    a64_add_imm12(&a, A64_X1, A64_X1, 8, 0, 1, 0);
+    a64_str_s(&a, A64_V1, A64_X2, 0);
+    a64_sub_imm12(&a, A64_X2, A64_X2, 4, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 2);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xFC408420u); /* ldr d0, [x1], #8 */
+    T_ASSERT_EQ_INT(word_at(&a, 1), 0xBC1FC441u); /* str s1, [x2], #-4 */
+    a64_free(&a);
+
+    /* 9. Pair LDP/STP merge */
+    a64_init(&a);
+    a64_ldp64(&a, A64_X2, A64_X3, A64_X1, 0, A64_PAIR_OFFSET);
+    a64_add_imm12(&a, A64_X1, A64_X1, 16, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xA8C10C22u); /* ldp x2, x3, [x1], #16 */
+    a64_free(&a);
+
+    /* 10. 3-op copy-back: add x5, x7, #8 ; ldr x2, [x5] ; mov x7, x5 (x5 dead) -> ldr x2, [x7, #8]! */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_X5, A64_X7, 8, 0, 1, 0);
+    a64_ldr64(&a, A64_X2, A64_X5, 0);
+    a64_mov_reg(&a, A64_X7, A64_X5, 1);
+    a64_mov_reg(&a, A64_X0, A64_X2, 1);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF8408CE2u); /* ldr x2, [x7, #8]! */
+    a64_free(&a);
+
+    /* 11. 3-op copy-back MUST NOT merge if x5 is still live after mov x7, x5 */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_X5, A64_X7, 8, 0, 1, 0);
+    a64_ldr64(&a, A64_X2, A64_X5, 0);
+    a64_mov_reg(&a, A64_X7, A64_X5, 1);
+    a64_add_reg(&a, A64_X0, A64_X2, A64_X5, A64_LSL, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+}
+
+static void test_auto_inc_dec_safety(void) {
+    A64Asm a;
+
+    /* 1. Rt == Xn writeback hazard (LDR and STR) MUST NOT merge */
+    a64_init(&a);
+    a64_ldr64(&a, A64_X1, A64_X1, 0);
+    a64_add_imm12(&a, A64_X1, A64_X1, 8, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_X1, A64_X1, 8, 0, 1, 0);
+    a64_str64(&a, A64_X1, A64_X1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* Pair Rt2 == Xn MUST NOT merge */
+    a64_init(&a);
+    a64_ldp64(&a, A64_X2, A64_X1, A64_X1, 0, A64_PAIR_OFFSET);
+    a64_add_imm12(&a, A64_X1, A64_X1, 16, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 2. Flag-setting ADDS / SUBS MUST NOT merge */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_X1, A64_X1, 8, 0, 1, 1); /* adds */
+    a64_ldr64(&a, A64_X0, A64_X1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    a64_init(&a);
+    a64_ldr64(&a, A64_X0, A64_X1, 0);
+    a64_sub_imm12(&a, A64_X1, A64_X1, 8, 0, 1, 1); /* subs */
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 3. 32-bit ADD W1, W1, #8 MUST NOT merge (zero-extends low 32 bits) */
+    a64_init(&a);
+    a64_ldr64(&a, A64_X0, A64_X1, 0);
+    a64_add_imm12(&a, A64_W1, A64_W1, 8, 0, 0, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 4. Intervening read of old Xn MUST NOT merge */
+    a64_init(&a);
+    a64_ldr64(&a, A64_X0, A64_X1, 0);
+    a64_mov_reg(&a, A64_X2, A64_X1, 1); /* reads old x1! */
+    a64_add_imm12(&a, A64_X1, A64_X1, 8, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 5. SP alignment & adjacency protection */
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 8, 0, 1, 0); /* 8 not multiple of 16 */
+    a64_str64(&a, A64_X0, A64_SP, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_mov_reg(&a, A64_X2, A64_X3, 1); /* non-adjacent SP! */
+    a64_str64(&a, A64_X0, A64_SP, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0); /* adjacent & 16-aligned -> OK */
+    a64_str64(&a, A64_X0, A64_SP, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF81F0FE0u); /* str x0, [sp, #-16]! */
+    a64_free(&a);
+
+    /* 6. Label boundary protection + branch fixup remapping after compaction */
+    a64_init(&a);
+    int Lmid = a64_new_label(&a);
+    int Lend = a64_new_label(&a);
+    a64_cbz(&a, A64_X0, Lend, 1);
+    a64_add_imm12(&a, A64_X1, A64_X1, 8, 0, 1, 0);
+    a64_bind(&a, Lmid); /* label splits inc and mem -> MUST NOT merge */
+    a64_ldr64(&a, A64_X2, A64_X1, 0);
+    a64_add_imm12(&a, A64_X1, A64_X1, 8, 0, 1, 0); /* same BB as ldr -> merges! */
+    a64_bind(&a, Lend);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    /* cbz at 0, add at 4, Lmid at 8 (ldr x2,[x1],#8), Lend at 12 (ret) -> cbz +12 bytes (+3 words) */
+    T_ASSERT_EQ_INT(a.code.len, 16);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xB4000060u); /* cbz x0, +12 */
+    T_ASSERT_EQ_INT(word_at(&a, 2), 0xF8408422u); /* ldr x2, [x1], #8 */
+    a64_free(&a);
+
+    /* 7. ADRP+ADD fixup pinning MUST NOT touch the +4 ADD */
+    a64_init(&a);
+    int Lsym = a64_new_label(&a);
+    a64_adrp_add_label(&a, A64_X1, Lsym);
+    a64_ldr64(&a, A64_X0, A64_X1, 0);
+    a64_bind(&a, Lsym);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_auto_inc_dec(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    a64_free(&a);
+}
+
+
+static void test_compare_elim(void) {
+    A64Asm a;
+
+    /* 1. 32-bit ADD imm + CMP #0 + B.LT -> ADDS + B.MI (exact even on signed ovf) */
+    a64_init(&a);
+    int L1 = a64_new_label(&a);
+    a64_add_imm12(&a, A64_W0, A64_W1, 5, 0, 0, 0);
+    a64_cmp_imm12(&a, A64_W0, 0, 0, 0);
+    a64_bcond(&a, A64_LT, L1);
+    a64_movz(&a, A64_W0, 1, 0, 0);
+    a64_bind(&a, L1);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    T_ASSERT_EQ_INT(a.code.len, 16);
+    /* word 0: adds w0, w1, #5 (bit 29 set) */
+    T_ASSERT_EQ_INT((word_at(&a, 0) & (1u << 29)) != 0, 1);
+    /* word 1: b.mi (cond == A64_MI == 4) */
+    T_ASSERT_EQ_INT(word_at(&a, 1) & 0xFu, (uint32_t)A64_MI);
+    a64_free(&a);
+
+    /* 2. 64-bit SUB reg + CMP #0 + B.GE -> SUBS + B.PL */
+    a64_init(&a);
+    int L2 = a64_new_label(&a);
+    a64_sub_reg(&a, A64_X0, A64_X1, A64_X2, A64_LSL, 0, 1, 0);
+    a64_cmp_imm12(&a, A64_X0, 0, 0, 1);
+    a64_bcond(&a, A64_GE, L2);
+    a64_movz(&a, A64_X0, 0, 0, 1);
+    a64_bind(&a, L2);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    T_ASSERT_EQ_INT(a.code.len, 16);
+    T_ASSERT_EQ_INT((word_at(&a, 0) & (1u << 29)) != 0, 1);
+    T_ASSERT_EQ_INT(word_at(&a, 1) & 0xFu, (uint32_t)A64_PL);
+    a64_free(&a);
+
+    /* 3. AND reg + TST r, r + B.LE -> ANDS + B.LE (ANDS guarantees V==0) */
+    a64_init(&a);
+    int L3 = a64_new_label(&a);
+    a64_and_reg(&a, A64_X0, A64_X1, A64_X2, 1);
+    a64_tst_reg(&a, A64_X0, A64_X0, 1);
+    a64_bcond(&a, A64_LE, L3);
+    a64_movz(&a, A64_X0, 7, 0, 1);
+    a64_bind(&a, L3);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    T_ASSERT_EQ_INT(a.code.len, 16);
+    T_ASSERT_EQ_INT((word_at(&a, 0) >> 29) & 3u, 3u); /* ANDS */
+    T_ASSERT_EQ_INT(word_at(&a, 1) & 0xFu, (uint32_t)A64_LE);
+    a64_free(&a);
+
+    /* 4. AND imm + CMP #0 + CSET NE -> ANDS imm + CSET NE */
+    a64_init(&a);
+    T_ASSERT_EQ_INT(a64_and_imm(&a, A64_W0, A64_W1, 0xFFu, 0), 0);
+    a64_cmp_imm12(&a, A64_W0, 0, 0, 0);
+    a64_cset(&a, A64_W0, A64_NE, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    T_ASSERT_EQ_INT((word_at(&a, 0) >> 29) & 3u, 3u); /* ANDS imm */
+    a64_free(&a);
+
+    /* 5. ADD + CMP #0 + CSET LT -> ADDS + CSET MI (CSINC cond GE -> PL) */
+    a64_init(&a);
+    a64_add_reg(&a, A64_W0, A64_W1, A64_W2, A64_LSL, 0, 0, 0);
+    a64_cmp_imm12(&a, A64_W0, 0, 0, 0);
+    a64_cset(&a, A64_W0, A64_LT, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    T_ASSERT_EQ_INT((word_at(&a, 1) >> 12) & 0xFu, (uint32_t)A64_PL);
+    a64_free(&a);
+
+    /* 6. SAFETY: ADD + CMP #0 + B.LE MUST NOT eliminate (V may be 1 on ovf) */
+    a64_init(&a);
+    int L6 = a64_new_label(&a);
+    a64_add_reg(&a, A64_W0, A64_W1, A64_W2, A64_LSL, 0, 0, 0);
+    a64_cmp_imm12(&a, A64_W0, 0, 0, 0);
+    a64_bcond(&a, A64_LE, L6);
+    a64_bind(&a, L6);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 7. SAFETY: SUB + CMP #0 + B.CS (unsigned >=) MUST NOT eliminate */
+    a64_init(&a);
+    int L7 = a64_new_label(&a);
+    a64_sub_reg(&a, A64_W0, A64_W1, A64_W2, A64_LSL, 0, 0, 0);
+    a64_cmp_imm12(&a, A64_W0, 0, 0, 0);
+    a64_bcond(&a, A64_CS, L7);
+    a64_bind(&a, L7);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 8. SAFETY: Width mismatch (32-bit ADD + 64-bit CMP) MUST NOT eliminate */
+    a64_init(&a);
+    int L8 = a64_new_label(&a);
+    a64_add_imm12(&a, A64_W0, A64_W1, 1, 0, 0, 0);
+    a64_cmp_imm12(&a, A64_X0, 0, 0, 1);
+    a64_bcond(&a, A64_EQ, L8);
+    a64_bind(&a, L8);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 9. SAFETY: Intervening NZCV clobber MUST NOT eliminate */
+    a64_init(&a);
+    int L9 = a64_new_label(&a);
+    a64_add_imm12(&a, A64_W0, A64_W1, 1, 0, 0, 0);
+    a64_cmp_imm12(&a, A64_W2, 3, 0, 0);
+    a64_cmp_imm12(&a, A64_W0, 0, 0, 0);
+    a64_bcond(&a, A64_EQ, L9);
+    a64_bind(&a, L9);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_compare_elim(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+}
+
+static void test_cprop_registers(void) {
+    A64Asm a;
+
+    /* 1. GP 64-bit copy chain + reverse copy deletion + operand rewrite */
+    a64_init(&a);
+    a64_mov_reg(&a, A64_X1, A64_X0, 1);
+    a64_mov_reg(&a, A64_X2, A64_X1, 1); /* rewritten to mov x2, x0 */
+    a64_mov_reg(&a, A64_X0, A64_X2, 1); /* redundant reverse copy -> deleted */
+    a64_add_reg(&a, A64_X3, A64_X2, A64_X1, A64_LSL, 0, 1, 0); /* -> add x3, x0, x0 */
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_cprop_registers(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 3);
+    T_ASSERT_EQ_INT(a.code.len, 16);
+    /* word 2: add x3, x0, x0 */
+    T_ASSERT_EQ_INT((word_at(&a, 2) >> 5) & 31u, (uint32_t)A64_X0);
+    T_ASSERT_EQ_INT((word_at(&a, 2) >> 16) & 31u, (uint32_t)A64_X0);
+    a64_free(&a);
+
+    /* 2. Redef of oldest member keeps remaining class members linked */
+    a64_init(&a);
+    a64_mov_reg(&a, A64_X1, A64_X0, 1);
+    a64_mov_reg(&a, A64_X2, A64_X1, 1);
+    a64_movz(&a, A64_X0, 42, 0, 1);     /* kills x0; x1 and x2 still equal! */
+    a64_add_reg(&a, A64_X3, A64_X2, A64_X0, A64_LSL, 0, 1, 0); /* x2 -> x1 */
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_cprop_registers(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 1);
+    T_ASSERT_EQ_INT((word_at(&a, 3) >> 5) & 31u, (uint32_t)A64_X1);
+    T_ASSERT_EQ_INT((word_at(&a, 3) >> 16) & 31u, (uint32_t)A64_X0);
+    a64_free(&a);
+
+    /* 3. BL invalidates caller-saved x0..x18 but preserves callee-saved x19..x28 */
+    a64_init(&a);
+    int Lfn = a64_new_label(&a);
+    a64_mov_reg(&a, A64_X1, A64_X0, 1);
+    a64_mov_reg(&a, A64_X20, A64_X19, 1);
+    a64_bl(&a, Lfn);
+    a64_add_reg(&a, A64_X2, A64_X1, A64_X20, A64_LSL, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    a64_bind(&a, Lfn);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_cprop_registers(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    /* rn stays x1 (caller-saved killed by bl), rm becomes x19 (callee-saved survived) */
+    T_ASSERT_EQ_INT((word_at(&a, 3) >> 5) & 31u, (uint32_t)A64_X1);
+    T_ASSERT_EQ_INT((word_at(&a, 3) >> 16) & 31u, (uint32_t)A64_X19);
+    a64_free(&a);
+
+    /* 4. FP copy propagation & redundant fmov deletion */
+    a64_init(&a);
+    a64_fmov_reg(&a, A64_V1, A64_V0, 1);
+    a64_fmov_reg(&a, A64_V1, A64_V0, 1); /* redundant -> deleted */
+    a64_fadd(&a, A64_V2, A64_V1, A64_V1, 1); /* -> fadd d2, d0, d0 */
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_cprop_registers(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 2);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    T_ASSERT_EQ_INT((word_at(&a, 1) >> 5) & 31u, (uint32_t)A64_V0);
+    T_ASSERT_EQ_INT((word_at(&a, 1) >> 16) & 31u, (uint32_t)A64_V0);
+    a64_free(&a);
+
+    /* 5. SAFETY: 32-bit mov w1, w0 MUST NOT be deleted if x1 not known zext32,
+     *    and MUST NOT rewrite 64-bit use of x1 to x0. */
+    a64_init(&a);
+    a64_mov_reg(&a, A64_W1, A64_W0, 0);
+    a64_add_reg(&a, A64_X2, A64_X1, A64_X1, A64_LSL, 0, 1, 0); /* 64-bit use */
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_cprop_registers(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    T_ASSERT_EQ_INT((word_at(&a, 1) >> 5) & 31u, (uint32_t)A64_X1);
+    a64_free(&a);
+}
+
+static void test_combine_stack_adjustments(void) {
+    A64Asm a;
+
+    /* 1. Adjacent sub sp, #16; sub sp, #32 -> sub sp, #48 */
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 32, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_combine_stack_adjustments(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* sub sp, sp, #48 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xD100C3FFu);
+    a64_free(&a);
+
+    /* 2. Cancelling add sp, #16; sub sp, #16 -> both eliminated (delta == 0) */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_combine_stack_adjustments(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 4);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xD65F03C0u);
+    a64_free(&a);
+
+    /* 3. Net non-zero add sp, #32; sub sp, #16 -> add sp, #16 */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_SP, A64_SP, 32, 0, 1, 0);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_combine_stack_adjustments(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0x910043FFu);
+    a64_free(&a);
+
+    /* 4. Delaying add sp, #16 across ldr x0, [sp, #0] shifts offset to #16 */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_SP, 0);
+    a64_add_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_combine_stack_adjustments(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    /* ldr x0, [sp, #16] (imm12 = 16/8 = 2) followed by add sp, sp, #32 */
+    T_ASSERT_EQ_INT((word_at(&a, 0) >> 10) & 0xFFFu, 2u);
+    T_ASSERT_EQ_INT(word_at(&a, 1), 0x910083FFu);
+    a64_free(&a);
+
+    /* 5. SAFETY: must NOT combine across BL (call) */
+    a64_init(&a);
+    int Lcal = a64_new_label(&a);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_bl(&a, Lcal);
+    a64_add_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    a64_bind(&a, Lcal);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_combine_stack_adjustments(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 6. SAFETY: must NOT move sub sp past ldr [sp, #0] */
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_SP, 0);
+    a64_add_imm12(&a, A64_SP, A64_SP, 16, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_combine_stack_adjustments(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+}
+
+static void test_dse(void) {
+    A64Asm a;
+    A64PrivSlot slots[1] = { { A64_FP, -16, 8 } };
+
+    /* 1. Overwritten-before-read dead store to private spill slot */
+    a64_init(&a);
+    a64_stur64(&a, A64_X0, A64_FP, -16);
+    a64_stur64(&a, A64_X1, A64_FP, -16);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_dse(&a, 0, (uint32_t)a.code.len, NULL, 0, slots, 1, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* Remaining store is x1 */
+    T_ASSERT_EQ_INT(word_at(&a, 0) & 31u, (uint32_t)A64_X1);
+    a64_free(&a);
+
+    /* 2. Redundant load-then-store writeback of unmodified reg */
+    a64_init(&a);
+    a64_ldur64(&a, A64_X0, A64_FP, -16);
+    a64_add_imm12(&a, A64_X2, A64_X0, 5, 0, 1, 0);
+    a64_stur64(&a, A64_X0, A64_FP, -16);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_dse(&a, 0, (uint32_t)a.code.len, NULL, 0, slots, 1, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    a64_free(&a);
+
+    /* 3. SAFETY: store read by intervening load must NOT be deleted */
+    a64_init(&a);
+    a64_stur64(&a, A64_X0, A64_FP, -16);
+    a64_ldur64(&a, A64_X2, A64_FP, -16);
+    a64_stur64(&a, A64_X1, A64_FP, -16);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_dse(&a, 0, (uint32_t)a.code.len, NULL, 0, slots, 1, NULL), 0);
+    a64_free(&a);
+
+    /* 4. SAFETY: store to non-private slot (e.g. address-taken / outgoing arg) must NOT be deleted */
+    a64_init(&a);
+    a64_stur64(&a, A64_X0, A64_FP, -32);
+    a64_stur64(&a, A64_X1, A64_FP, -32);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_dse(&a, 0, (uint32_t)a.code.len, NULL, 0, slots, 1, NULL), 0);
+    a64_free(&a);
+
+    /* 5. SAFETY: load-modify-store must NOT delete modified writeback */
+    a64_init(&a);
+    a64_ldur64(&a, A64_X0, A64_FP, -16);
+    a64_add_imm12(&a, A64_X0, A64_X0, 1, 0, 1, 0);
+    a64_stur64(&a, A64_X0, A64_FP, -16);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_dse(&a, 0, (uint32_t)a.code.len, NULL, 0, slots, 1, NULL), 0);
+    a64_free(&a);
+}
+
+static void test_if_conversion2(void) {
+    A64Asm a;
+
+    /* 1. Short triangle: b.eq L; mov w0, w1; L: -> csel w0, w1, w0, ne */
+    a64_init(&a);
+    int L1 = a64_new_label(&a);
+    a64_bcond(&a, A64_EQ, L1);
+    a64_mov_reg(&a, A64_W0, A64_W1, 0);
+    a64_bind(&a, L1);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_if_conversion2(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* CSEL w0, w1, w0, NE: 0x1A801020 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0x1A801020u);
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    a64_free(&a);
+
+    /* 2. Short triangle increment: b.ne L; add w0, w0, #1; L: -> csinc w0, w0, w0, ne */
+    a64_init(&a);
+    int L2 = a64_new_label(&a);
+    a64_bcond(&a, A64_NE, L2);
+    a64_add_imm12(&a, A64_W0, A64_W0, 1, 0, 0, 0);
+    a64_bind(&a, L2);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_if_conversion2(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* CSINC w0, w0, w0, NE: 0x1A801400 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0x1A801400u);
+    a64_free(&a);
+
+    /* 3. Short diamond: b.eq Le; mov x0, x1; b Lj; Le: mov x0, x2; Lj: -> csel x0, x1, x2, ne */
+    a64_init(&a);
+    int Le = a64_new_label(&a);
+    int Lj = a64_new_label(&a);
+    a64_bcond(&a, A64_EQ, Le);
+    a64_mov_reg(&a, A64_X0, A64_X1, 1);
+    a64_b(&a, Lj);
+    a64_bind(&a, Le);
+    a64_mov_reg(&a, A64_X0, A64_X2, 1);
+    a64_bind(&a, Lj);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_if_conversion2(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* CSEL x0, x1, x2, NE: 0x9A821020 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0x9A821020u);
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    a64_free(&a);
+
+    /* 4. SAFETY: reject memory load inside branch body */
+    a64_init(&a);
+    int L4 = a64_new_label(&a);
+    a64_bcond(&a, A64_EQ, L4);
+    a64_ldr64(&a, A64_X0, A64_X1, 0);
+    a64_bind(&a, L4);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_if_conversion2(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 5. SAFETY: reject division inside branch body */
+    a64_init(&a);
+    int L5 = a64_new_label(&a);
+    a64_bcond(&a, A64_EQ, L5);
+    a64_sdiv(&a, A64_W0, A64_W1, A64_W2, 0);
+    a64_bind(&a, L5);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_if_conversion2(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+
+    /* 6. SAFETY: reject diamond whose else-label has multiple incoming branches */
+    a64_init(&a);
+    int Le2 = a64_new_label(&a);
+    int Lj2 = a64_new_label(&a);
+    a64_bcond(&a, A64_LT, Le2);
+    a64_bcond(&a, A64_EQ, Le2);
+    a64_mov_reg(&a, A64_X0, A64_X1, 1);
+    a64_b(&a, Lj2);
+    a64_bind(&a, Le2);
+    a64_mov_reg(&a, A64_X0, A64_X2, 1);
+    a64_bind(&a, Lj2);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_if_conversion2(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    a64_free(&a);
+}
+
+
+static void test_fold_mem_offsets(void) {
+    A64Asm a;
+
+    /* 1. Basic ADD + LDR folding & dead ADD deletion (x9 caller-saved dead at ret) */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_X9, A64_X0, 16, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_X9, 8);
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 2);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* LDR X0, [X0, #24]: 0xF9400C00 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF9400C00u);
+    a64_free(&a);
+
+    /* 2. SUB + LDR -> signed 9-bit LDUR [-256..255] */
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_X9, A64_X0, 16, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_X9, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 2);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* LDUR X0, [X0, #-16]: 0xF85F0000 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF85F0000u);
+    a64_free(&a);
+
+    /* 3. 12-bit scaled boundary: 32760 (4095*8) folds; 32768 out-of-range does NOT fold */
+    a64_init(&a);
+    /* 32760 = (7 << 12) + 4088 -> two chained ADDs: 28672 + 4088 = 32760 */
+    a64_add_imm12(&a, A64_X9, A64_X0, 7, 1, 1, 0);
+    a64_add_imm12(&a, A64_X10, A64_X9, 4088, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_X10, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 3);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* LDR X0, [X0, #32760]: imm12 = 4095 (0xFFF) -> 0xF97FFC00 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF97FFC00u);
+    a64_free(&a);
+
+    /* Out of range: 8 << 12 = 32768 > 4095*8 -> must NOT fold or delete */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_X9, A64_X0, 8, 1, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_X9, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    a64_free(&a);
+
+    /* 4. 9-bit signed LDUR boundary: -256 fits, -264 does NOT fold */
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_X9, A64_X0, 256, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_X9, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 2);
+    T_ASSERT_EQ_INT(a.code.len, 8);
+    /* LDUR X0, [X0, #-256]: imm9=0x100 -> 0xF8500000 */
+    T_ASSERT_EQ_INT(word_at(&a, 0), 0xF8500000u);
+    a64_free(&a);
+
+    a64_init(&a);
+    a64_sub_imm12(&a, A64_X9, A64_X0, 264, 0, 1, 0);
+    a64_ldr64(&a, A64_X0, A64_X9, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    a64_free(&a);
+
+    /* 5. Cross-BB dominating path folding */
+    a64_init(&a);
+    int Lskip = a64_new_label(&a);
+    a64_add_imm12(&a, A64_X9, A64_X0, 16, 0, 1, 0);
+    a64_cbz(&a, A64_X1, Lskip, 1);
+    a64_ldr64(&a, A64_X0, A64_X9, 8);
+    a64_ret(&a, A64_LR);
+    a64_bind(&a, Lskip);
+    a64_ldr64(&a, A64_X0, A64_X9, 16);
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) >= 3);
+    T_ASSERT_EQ_INT(a.code.len, 20); /* ADD deleted, 5 insns left */
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    a64_free(&a);
+
+    /* 6. SAFETY: ADDS with live NZCV must NOT delete ADDS */
+    a64_init(&a);
+    int Lnz = a64_new_label(&a);
+    a64_add_imm12(&a, A64_X9, A64_X0, 8, 0, 1, 1); /* ADDS X9, X0, #8 */
+    a64_ldr64(&a, A64_X2, A64_X9, 0);
+    a64_bcond(&a, A64_EQ, Lnz);
+    a64_mov_reg(&a, A64_X0, A64_X2, 1);
+    a64_bind(&a, Lnz);
+    a64_ret(&a, A64_LR);
+    T_ASSERT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL) == 1);
+    T_ASSERT_EQ_INT(a.code.len, 20); /* ADDS kept! */
+    T_ASSERT_EQ_INT(a64_resolve(&a), 0);
+    a64_free(&a);
+
+    /* 7. SAFETY: base redefined before use (and live) must NOT fold */
+    a64_init(&a);
+    a64_add_imm12(&a, A64_X9, A64_X0, 8, 0, 1, 0);
+    a64_add_imm12(&a, A64_X0, A64_X0, 1, 0, 1, 0);
+    a64_ldr64(&a, A64_X2, A64_X9, 0);
+    a64_add_reg(&a, A64_X0, A64_X0, A64_X2, A64_LSL, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_fold_mem_offsets(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    T_ASSERT_EQ_INT(a.code.len, 20);
+    a64_free(&a);
+}
+
+static void test_schedule_fusion(void) {
+    A64Asm a;
+
+    /* 1. Adjacent 64-bit LDRs at consecutive offsets -> LDP */
+    a64_init(&a);
+    a64_ldr64(&a, A64_X0, A64_X2, 0);
+    a64_ldr64(&a, A64_X1, A64_X2, 8);
+    a64_add_reg(&a, A64_X0, A64_X0, A64_X1, A64_LSL, 0, 1, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_schedule_fusion(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    {
+        uint32_t w0 = (uint32_t)(uint8_t)a.code.data[0]
+                    | ((uint32_t)(uint8_t)a.code.data[1] << 8)
+                    | ((uint32_t)(uint8_t)a.code.data[2] << 16)
+                    | ((uint32_t)(uint8_t)a.code.data[3] << 24);
+        /* LDP X0, X1, [X2, #0] */
+        T_ASSERT((w0 & 0xFFC00000u) == 0xA9400000u);
+    }
+    a64_free(&a);
+
+    /* 2. Reorderable 32-bit STRs (reverse offset order, independent ALU between) -> STP */
+    a64_init(&a);
+    a64_str32(&a, A64_X0, A64_X2, 4);
+    a64_add_imm12(&a, A64_X3, A64_X4, 1, 0, 0, 0);
+    a64_str32(&a, A64_X1, A64_X2, 0);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_schedule_fusion(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 1);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    a64_free(&a);
+
+    /* 3. NEGATIVE: intervening store blocks LDR pairing */
+    a64_init(&a);
+    a64_ldr64(&a, A64_X0, A64_X2, 0);
+    a64_str64(&a, A64_X5, A64_X6, 0);
+    a64_ldr64(&a, A64_X1, A64_X2, 8);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_schedule_fusion(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    T_ASSERT_EQ_INT(a.code.len, 16);
+    a64_free(&a);
+
+    /* 4. NEGATIVE: LDP with Rt1 == Rt2 is UNPREDICTABLE in ARMv8-A -> refuse */
+    a64_init(&a);
+    a64_ldr64(&a, A64_X0, A64_X2, 0);
+    a64_ldr64(&a, A64_X0, A64_X2, 8);
+    a64_ret(&a, A64_LR);
+    T_ASSERT_EQ_INT(a64_schedule_fusion(&a, 0, (uint32_t)a.code.len, NULL, 0, NULL), 0);
+    T_ASSERT_EQ_INT(a.code.len, 12);
+    a64_free(&a);
+}
+
 int main(void) {
     test_golden_match();
     test_mov_imm64();
@@ -395,5 +1220,15 @@ int main(void) {
     test_b26_boundaries();
     test_b19_boundaries();
     test_adrp_boundaries();
+    test_indexed_encoders();
+    test_auto_inc_dec_modes();
+    test_auto_inc_dec_safety();
+    test_compare_elim();
+    test_cprop_registers();
+    test_combine_stack_adjustments();
+    test_dse();
+    test_if_conversion2();
+    test_fold_mem_offsets();
+    test_schedule_fusion();
     return t_finalize();
 }
