@@ -2376,7 +2376,7 @@ static void emit_arith_rr_w(Buffer *b, uint8_t op, int dst, int src, int width) 
 static void emit_arith_imm_w(Buffer *b, int ext, int dst, int32_t imm, int width) {
     int sf = spill_fwd_begin_dst(dst);
     if ((ext == 6 || ext == 1) && width >= 4
-        && (uint32_t)imm <= 0xffu) {
+        && (uint32_t)imm >= 0x80u && (uint32_t)imm <= 0xffu) {
         if (dst >= 8)
             emit_rex_if(b, 0, 0, 0, dst);
         else if (dst >= 4)
@@ -6121,12 +6121,12 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
             }
         }
         acc = pick_alu_acc(dr, bhome);
-        if (bitwise
+        if (bitwise && g_codegen_o1_mode
             && remat_sole_frame_load(b, fn, def, alloca_off, op_a, acc));
         else
             ensure_reg(b, op_a, acc, ra);
         int br = (bhome >= 0 && bhome != acc) ? bhome : REG_RCX;
-        if (bitwise
+        if (bitwise && g_codegen_o1_mode
             && remat_sole_frame_load(b, fn, def, alloca_off, op_b, br));
         else if (bhome < 0 || br != bhome)
             ensure_reg(b, op_b, br, ra);
@@ -16071,7 +16071,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 && raw_uses[ld->a] == 1 && ssa_def[ld->a] >= 0)
                 fused_skip[ssa_def[ld->a]] = 1;
         }
-        for (size_t uj = 0; uj < fn->insts.len; uj++) {
+        for (size_t uj = 0; uj < fn->insts.len && g_codegen_o1_mode; uj++) {
             const IRInst *al = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj]) continue;
             if ((al->op != IR_BXOR && al->op != IR_BAND && al->op != IR_BOR
@@ -16670,6 +16670,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (ssa_const_imm_chain(fn, ssa_def, other, &dummy_c)) continue;
                 if (al->op == IR_ADD && al->width == 8
                     && gep_last[al->dst] >= (int)aj + 1)
+                    continue;
+                int foff = 0;
+                if (fold_ptr_off(fn, ssa_def, alloca_off, ld->a, &foff, 0)
+                    && foff != 0)
                     continue;
             }
             const char *gn = peel_gaddr_name_unique(fn, ssa_def, ld->a);
