@@ -9,21 +9,11 @@ on:
 permissions:
   contents: read
 
-# Serialize CI and Fuzz across workflows: at most one run of either workflow
-# executes at a time, so together with the per-job needs chain and
-# max-parallel: 1 only one runner job is active.  queue: max keeps waiting
-# runs pending instead of cancelling them.
-concurrency:
-  group: fakecc-serial-ci
-  cancel-in-progress: false
-  queue: max
-
 jobs:
   build-and-test:
     name: ${{ matrix.config.label }}
     runs-on: ${{ matrix.config.os }}
     strategy:
-      max-parallel: 1
       fail-fast: false
       matrix:
         # An unoptimized build exercises almost none of the optimizer, and the
@@ -74,6 +64,193 @@ jobs:
             cov: true
             cov_flag: linux
             ctest_args: "-E difftest"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Both debugger suites (gdb here, lldb on macOS) skip themselves when
+      # their debugger is missing.  On Linux that turned `e2e_gdb` into a
+      # permanent no-op that still reported success -- the DWARF assertions
+      # had never actually run here.  Install gdb so the suite is real, and
+      # refuse to go quietly if the install does not take.
+      - name: Install gdb (Linux DWARF tests)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
+          sudo apt-get install -y gdb
+          if ! command -v gdb >/dev/null 2>&1; then
+            echo "::error::gdb install failed; the DWARF suite would silently pass"
+            exit 1
+          fi
+          gdb --version | head -1
+
+      # difftest hardcodes host `gcc` as the oracle.  Runner images ship GCC
+      # 13.2 (no uabs builtins; tree-optimization/123864).  Install GCC 16 so
+      # the oracle matches local GCC 16.2.0 (also used when matrix.cc is gcc).
+      # macOS gets a Homebrew gcc, which currently resolves to 16.2.0 -- the
+      # same version as the Linux oracle, and the same one the
+      # bootstrap-suite-macos difftest legs use.  An oracle that differed by
+      # major version would make the two platforms' verdicts incomparable.
+      - name: Install host GCC 16
+        run: bash tools/ci_install_host_gcc.sh
+
+      # The suites call `timeout` twice per case (compile, then run) and macOS
+      # ships no GNU coreutils, so compat.sh falls back to polling `kill -0`
+      # behind `sleep 0.1`: measured at 109 ms for a command that finishes in
+      # 5 ms.  Across a 2709-case e2e leg that is ~590 s of pure sleeping
+      # before the job count divides it -- a fixed cost paid on every macOS
+      # leg, and the reason a macOS leg ran 3x its Linux twin.
+      #
+      # Homebrew's coreutils installs the GNU tools under a `g` prefix in
+      # /opt/homebrew/bin; the unprefixed names live in libexec/gnubin, which
+      # is deliberately left off PATH so they cannot shadow BSD sed/date/stat
+      # for the rest of the suite.  compat.sh looks for gtimeout/gnproc.
+      - name: Install GNU coreutils (macOS timeout/nproc)
+        if: runner.os == 'macOS'
+        env:
+          # Without this, `brew install` first updates its own tap index,
+          # which costs more than the package does.
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          # One retry.  A cold or rate-limited tap makes `brew install` flaky,
+          # and losing GNU timeout costs minutes, not correctness.  The `if`
+          # matters: this step's shell is `bash -e`, so a bare `brew || brew`
+          # exits before the warning when both attempts fail.
+          if ! brew install coreutils && ! brew install coreutils; then
+            echo "::warning::coreutils install failed; suites fall back to the polling timeout"
+          fi
+          # Warn, do not fail: the suites have a working (slow) fallback, and a
+          # Homebrew outage should not turn into a red build.
+          if ! command -v gtimeout >/dev/null 2>&1; then
+            echo "::warning::gtimeout missing; every case pays 0.1s polling"
+          fi
+          if ! command -v gnproc >/dev/null 2>&1; then
+            echo "::warning::gnproc missing; nproc falls back to sysctl"
+          fi
+
+      # lcov is what the Linux leg turns .gcda into Codecov's lcov format.  The
+      # macOS leg does not use it: there is no gcov-format runtime for clang on
+      # macOS, and lcov itself wants a perl toolchain the runner does not have.
+      - name: Setup lcov
+        if: matrix.config.cov && runner.os == 'Linux'
+        run: |
+          wget https://github.com/linux-test-project/lcov/releases/download/v2.0/lcov-2.0.tar.gz
+          tar -xf lcov-2.0.tar.gz
+          cd lcov-2.0/
+          sudo make install
+          yes|sudo perl -MCPAN -e 'install Capture::Tiny'
+          sudo apt-get install libdatetime-perl -y
+          sudo rm /usr/bin/lcov -f
+          sudo ln -s /usr/local/bin/lcov /usr/bin/lcov
+          lcov --version
+          cd ..
+
+      - name: Configure
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ matrix.config.cov }}" = "true" ]; then
+            EXTRA_FLAGS="-DUSE_COV=ON"
+          fi
+          cmake -S . -B build -DCMAKE_C_FLAGS="${{ matrix.config.cflags }}" $EXTRA_FLAGS
+        env:
+          CC: ${{ matrix.config.cc }}
+          CXX: ${{ matrix.config.cxx }}
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        env:
+          # clang's instrumented processes all default to ./default.profraw, so
+          # the ~15k fakecc invocations in a full ctest would each clobber the
+          # last one's counters.  %m is the merge-pool pattern: every process
+          # folds its counters into one shared file as it exits.  300 compiles
+          # produced a single 277 KB pool instead of 300 files totalling 83 MB.
+          # (Inert on the Linux leg, which uses gcov's .gcda instead.)
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/build/prof/pool-%m.profraw
+        run: |
+          mkdir -p build/prof
+          # ctest_args is empty on the legs that run everything; -E is the one
+          # knob used, and each leg that sets it says why above.
+          CTEST_ARGS="${{ matrix.config.ctest_args }}"
+          ctest --test-dir build --output-on-failure $CTEST_ARGS
+
+      - name: Coverage report (lcov)
+        if: matrix.config.cov && runner.os == 'Linux'
+        run: |
+          set -x
+          cd build
+          lcov --directory ./ --capture --output-file coverage.info --ignore-errors source --ignore-errors mismatch
+          ls -l coverage.info
+          lcov --list coverage.info
+
+      # Same destination format as the Linux leg, different road.  The Command
+      # Line Tools ship llvm-profdata and llvm-cov at the same version as their
+      # clang, so the counters clang's own instrumentation collected come back
+      # out as lcov.  Refuse to go quietly if the tools are not there: a
+      # coverage leg that produced no report must not report success.
+      - name: Coverage report (llvm-cov)
+        if: matrix.config.cov && runner.os == 'macOS'
+        run: |
+          set -x
+          cd build
+          if ! xcrun --find llvm-profdata >/dev/null 2>&1 ||
+             ! xcrun --find llvm-cov >/dev/null 2>&1; then
+            echo "::error::llvm-profdata/llvm-cov missing; cannot build a coverage report"
+            exit 1
+          fi
+          find prof -name '*.profraw' > profraw.txt
+          wc -l < profraw.txt
+          # -input-files keeps the merge to a single invocation.  xargs would
+          # batch the list, and each batch overwrites the previous one's output.
+          xcrun llvm-profdata merge -sparse -input-files=profraw.txt \
+              -o coverage.profdata
+          xcrun llvm-cov export ./fakecc -instr-profile=coverage.profdata \
+              --format=lcov > coverage.info
+          ls -l coverage.info
+          # Full table, not a tail: the interesting rows here are the arm64
+          # ones (cg64/a64/macho are the reason this leg exists) and they sit
+          # in the middle, so `tail` used to cut them out of the log.
+          xcrun llvm-cov report ./fakecc -instr-profile=coverage.profdata
+          # Nothing downstream reads the raw counters, and the pool is a few MB.
+          rm -rf prof profraw.txt
+
+      # Both legs upload, so Codecov sees the ELF backend's coverage and the
+      # Mach-O one's under separate flags -- without that split, one leg's
+      # zeros would drag the other's real numbers down.
+      - name: Upload coverage reports to Codecov
+        if: matrix.config.cov
+        uses: codecov/codecov-action@v5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: build/coverage.info
+          flags: ${{ matrix.config.cov_flag }}
+          fail_ci_if_error: true
+
+  # macOS arm64 legs of build-and-test, split out so they can run one at a
+  # time (max-parallel: 1) and be chained with the other macOS jobs.  Same
+  # steps and same check names as the Linux legs above.
+  build-and-test-macos:
+    # Share one concurrency group with every other macOS job in CI and Fuzz,
+    # so at most one macOS runner job is active at a time.  queue: max keeps
+    # waiting macOS jobs pending instead of cancelling them.
+    concurrency:
+      group: fakecc-macos-serial
+      cancel-in-progress: false
+      queue: max
+    name: ${{ matrix.config.label }}
+    runs-on: macos-latest
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        # An unoptimized build exercises almost none of the optimizer, and the
+        # compiler's own sources turned out to be sensitive to it: a by-value
+        # struct parameter that clang -O1 mutated in place silently broke every
+        # array.  Build each compiler at -O2 as well so that class of bug fails
+        # here instead of in whatever release build hits it first.
+        config:
           - label: macos-latest · clang (arm64)
             os: macos-latest
             cc: clang
@@ -292,8 +469,6 @@ jobs:
   # clang -O2, and gcov.  ctest is the shared roster, including the
   # fork-isolated unit tests, difftest, and the DWARF gdb suite.
   build-and-test-windows:
-    needs: build-and-test
-    if: ${{ !cancelled() }}
     name: ${{ matrix.config.label }}
     runs-on: windows-latest
     timeout-minutes: 360
@@ -301,7 +476,6 @@ jobs:
       run:
         shell: msys2 {0}
     strategy:
-      max-parallel: 1
       fail-fast: false
       matrix:
         config:
@@ -450,8 +624,6 @@ jobs:
   # Random programs, same seed count as Linux.  MinGW gcc is the oracle;
   # clang is installed so an order-sensitive seed is AMBIG rather than FAIL.
   fuzz-windows:
-    needs: build-and-test-windows
-    if: ${{ !cancelled() }}
     name: random program difftest (windows)
     runs-on: windows-latest
     timeout-minutes: 90
@@ -485,8 +657,6 @@ jobs:
   # Stage 0 is MinGW gcc -O0 (the PPA snapshot that miscompiles Stage 0 is a
   # Linux-only package).  The fixed point is the PE image.
   bootstrap-windows:
-    needs: fuzz-windows
-    if: ${{ !cancelled() }}
     name: bootstrap (fixed point, windows)
     runs-on: windows-latest
     timeout-minutes: 90
@@ -545,14 +715,12 @@ jobs:
   bootstrap-suite-windows:
     name: bootstrap (windows) · ${{ matrix.label }}
     needs: bootstrap-windows
-    if: ${{ !cancelled() && needs.bootstrap-windows.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 180
     defaults:
       run:
         shell: msys2 {0}
     strategy:
-      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -637,8 +805,6 @@ jobs:
   # ABI (arm64 has no 80-bit long double, and a different sret rule) is exactly
   # what this catches, so running it on Linux alone hides half of it.
   fuzz:
-    needs: bootstrap-suite-windows
-    if: ${{ !cancelled() }}
     name: random program difftest${{ matrix.suffix }}
     runs-on: ${{ matrix.os }}
     # Host GCC install falls back to a conda-forge download when Launchpad
@@ -646,12 +812,47 @@ jobs:
     # hour; the extra room is for that download, not a longer fuzz.
     timeout-minutes: 70
     strategy:
-      max-parallel: 1
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             suffix: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host GCC 16
+        run: bash tools/ci_install_host_gcc.sh
+
+      - name: Build
+        run: |
+          cmake -S . -B build
+          cmake --build build --parallel --target fakecc
+
+      - name: Random program difftest
+        run: bash test/fuzz/run_fuzz.sh build/fakecc 300 1
+
+  # macOS arm64 leg of the random program difftest, split out and chained
+  # after the macOS build-and-test legs.
+  fuzz-macos:
+    needs: build-and-test-macos
+    if: ${{ !cancelled() }}
+    # Share one concurrency group with every other macOS job in CI and Fuzz,
+    # so at most one macOS runner job is active at a time.  queue: max keeps
+    # waiting macOS jobs pending instead of cancelling them.
+    concurrency:
+      group: fakecc-macos-serial
+      cancel-in-progress: false
+      queue: max
+    name: random program difftest${{ matrix.suffix }}
+    runs-on: macos-latest
+    # Host GCC install falls back to a conda-forge download when Launchpad
+    # is down.  The 300-program difftest itself has finished inside half an
+    # hour; the extra room is for that download, not a longer fuzz.
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - os: macos-latest
             suffix: " (macOS arm64)"
     steps:
@@ -674,8 +875,6 @@ jobs:
   # misc ~3 min -- all well inside the 75 min budget.  This job itself is ~5
   # min: two full self-compiles of the compiler.
   bootstrap:
-    needs: fuzz
-    if: ${{ !cancelled() }}
     name: bootstrap (fixed point)
     runs-on: ubuntu-latest
     # The self-hosting pass (stage 2) runs the -O0 bootstrapped fakecc against
@@ -735,8 +934,15 @@ jobs:
   # and it is a genuinely different check, because arm64 has no 80-bit long
   # double and a different call ABI.
   bootstrap-macos:
-    needs: bootstrap-suite
+    needs: fuzz-macos
     if: ${{ !cancelled() }}
+    # Share one concurrency group with every other macOS job in CI and Fuzz,
+    # so at most one macOS runner job is active at a time.  queue: max keeps
+    # waiting macOS jobs pending instead of cancelling them.
+    concurrency:
+      group: fakecc-macos-serial
+      cancel-in-progress: false
+      queue: max
     name: bootstrap (fixed point, macOS arm64)
     runs-on: macos-latest
     # Two full self-compiles of the compiler.  The Linux leg allows 30 min;
@@ -798,11 +1004,9 @@ jobs:
   bootstrap-suite:
     name: bootstrap · ${{ matrix.label }}
     needs: bootstrap
-    if: ${{ !cancelled() && needs.bootstrap.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 75
     strategy:
-      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -896,6 +1100,13 @@ jobs:
   # covered zero tests.  Dispatch on the `suite` field and fail on an unknown
   # one so that can't come back.
   bootstrap-suite-macos:
+    # Share one concurrency group with every other macOS job in CI and Fuzz,
+    # so at most one macOS runner job is active at a time.  queue: max keeps
+    # waiting macOS jobs pending instead of cancelling them.
+    concurrency:
+      group: fakecc-macos-serial
+      cancel-in-progress: false
+      queue: max
     name: bootstrap (macOS) · ${{ matrix.label }}
     needs: bootstrap-macos
     if: ${{ !cancelled() && needs.bootstrap-macos.result == 'success' }}
@@ -988,8 +1199,6 @@ jobs:
   # Stock Ubuntu 24.04 gcc (13.x) is used rather than the toolchain-test PPA
   # snapshot, which miscompiles Stage 0 -O0 rbp displacements in tan().
   benchmark:
-    needs: bootstrap-suite-macos
-    if: ${{ !cancelled() }}
     name: benchmark (red-line gate)
     runs-on: ubuntu-latest
     timeout-minutes: 30

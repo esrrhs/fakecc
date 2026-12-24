@@ -19,22 +19,12 @@ on:
 permissions:
   contents: read
 
-# Serialize CI and Fuzz across workflows: at most one run of either workflow
-# executes at a time, so together with the per-job needs chain and
-# max-parallel: 1 only one runner job is active.  queue: max keeps waiting
-# runs pending instead of cancelling them.
-concurrency:
-  group: fakecc-serial-ci
-  cancel-in-progress: false
-  queue: max
-
 jobs:
   fuzz:
     name: libFuzzer · ${{ matrix.target }}${{ matrix.suffix }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
-      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -44,6 +34,166 @@ jobs:
           - os: ubuntu-24.04
             target: fuzz_differential
             suffix: ""
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        if: runner.os == 'Linux'
+        run: |
+          # ubuntu-24.04 runners ship clang; only fall back to apt when it is
+          # missing, because the apt mirrors stall often enough to matter here.
+          if command -v clang >/dev/null 2>&1; then
+            echo "clang already installed: $(clang --version | head -1)"
+          else
+            sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
+            sudo apt-get install -y -o Dpkg::Options::="--force-confdef" \
+                 -o Dpkg::Options::="--force-confold" clang
+          fi
+
+      # Apple's clang ships no libFuzzer runtime: libclang_rt.fuzzer_osx.a is
+      # absent from both the Command Line Tools and the Xcode toolchain, so
+      # `-fsanitize=fuzzer` dies at link time.  Probe for one that works first
+      # (a future image may ship it), then fall back to Homebrew's llvm, which
+      # does.  The failure path is a hard error on purpose -- a fuzz leg that
+      # never linked the fuzzer must not report green.
+      - name: Select a libFuzzer-capable clang (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -x
+          printf 'int main(void){return 0;}' > /tmp/fz_probe.c
+          probe() { "$1" -fsanitize=fuzzer /tmp/fz_probe.c -o /tmp/fz_probe 2>/dev/null; }
+          if probe clang; then
+            echo "CLANG=clang" >> "$GITHUB_ENV"
+            echo "system clang links libFuzzer"
+            exit 0
+          fi
+          echo "system clang has no libFuzzer runtime; installing Homebrew llvm"
+          brew install llvm
+          llvm_prefix=$(brew --prefix llvm)
+          probe "$llvm_prefix/bin/clang" || {
+            echo "::error::no libFuzzer-capable clang available on this macOS image"
+            exit 1
+          }
+          echo "CLANG=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
+
+      # CLANG is set by the macOS selection step above; on Linux it is unset and
+      # build_fuzz.sh falls back to the system clang.
+      - name: Build fuzz target
+        run: CLANG="${CLANG:-clang}" bash fuzz/build_fuzz.sh
+
+      - name: Run fuzz (${{ matrix.target }})
+        timeout-minutes: 70
+        run: |
+          set -x
+          cd build_fuzz
+
+          # PR & push to master: 10 min; weekly: 60 min
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            DURATION=${{ github.event.inputs.duration }}
+          elif [ "${{ github.event_name }}" = "schedule" ]; then
+            DURATION=3600
+          else
+            DURATION=600
+          fi
+          echo "Fuzzing ${{ matrix.target }} for ${DURATION}s..."
+
+          case "${{ matrix.target }}" in
+            fuzz_compile)      CORPUS=corpus/compile; MAXLEN=4096 ;;
+            fuzz_differential) CORPUS=corpus/differential; MAXLEN=2048 ;;
+          esac
+
+          # RSS policy (see master Fuzz 47569464868 after #131):
+          # libFuzzer's default 2 GB -rss_limit_mb trips on ASan quarantine long
+          # before a real fakecc bug.  Leaving it at 0 let Linux
+          # fuzz_differential climb to ~12–13 GB RSS and hard-kill the GHA
+          # runner ("lost communication") with no crash artifact.  The same
+          # tree was green on the PR runner (peak ~1.8 GB); the prior master
+          # push after #129 finished 600s at peak_rss_mb 11703.  So this is
+          # ASan growth / runner OOM, not a new compiler leak from #131.
+          # Cap at 8 GB so libFuzzer exits cleanly (OOMExitCode 71) before the
+          # VM dies; treat that exit as non-fatal.  quarantine_size_mb=512
+          # keeps UAF detection while bounding freed-memory retention.
+          # GHA shell is bash -eo pipefail: without set +e, a non-zero
+          # fuzzer exit (e.g. fakecc calling exit()) aborts before FUZZ_EXIT
+          # / grep handling can treat "fuzz target exited" as non-fatal.
+          #
+          # Runtime diagnostics (RSS / MemAvailable / cgroup / elapsed-vs-budget)
+          # are best-effort only via fuzz/run_with_runtime_diag.sh.
+          set +e
+          bash ../fuzz/run_with_runtime_diag.sh \
+            --budget-seconds "${DURATION}" \
+            --sample-interval 30 \
+            --diag-log "fuzz_${{ matrix.target }}.runtime_diag.log" \
+            --tee-log "fuzz_${{ matrix.target }}.log" \
+            --label "${{ matrix.target }}" \
+            -- \
+            env \
+              ASAN_OPTIONS="detect_leaks=0:allocator_may_return_null=1:quarantine_size_mb=512" \
+              UBSAN_OPTIONS=print_stacktrace=1 \
+              ./bin/${{ matrix.target }} \
+                "$CORPUS" \
+                -dict=../fuzz/c_keywords.dict \
+                -max_len=${MAXLEN} \
+                -max_total_time=${DURATION} \
+                -error_exitcode=1 \
+                -timeout_exitcode=70 \
+                -rss_limit_mb=8192 \
+                -print_final_stats=1
+          FUZZ_EXIT=$?
+          set -e
+
+          # 0 = budget exhausted, 1 = bug found, 70 = slow unit (non-fatal),
+          # 71 = libFuzzer default OOMExitCode (rss_limit).
+          if grep -q "ERROR: libFuzzer: fuzz target exited" "fuzz_${{ matrix.target }}.log"; then
+            # fakecc reports allocation failure by calling exit(1), which kills
+            # any process embedding it.  That is not something a fuzzer run can
+            # act on, so record it and carry on.
+            echo "::warning::${{ matrix.target }}: fakecc called exit() on an out-of-memory input (non-fatal)"
+          elif [ ${FUZZ_EXIT} -eq 70 ]; then
+            echo "::warning::${{ matrix.target }} hit a per-input timeout, treating as non-fatal"
+          elif [ ${FUZZ_EXIT} -eq 71 ] \
+            || grep -q "ERROR: libFuzzer: out-of-memory" "fuzz_${{ matrix.target }}.log"; then
+            echo "::warning::${{ matrix.target }} hit libFuzzer RSS limit (ASan quarantine growth; non-fatal)"
+          elif [ ${FUZZ_EXIT} -ne 0 ]; then
+            echo "::error::${{ matrix.target }} found a bug (exit ${FUZZ_EXIT})!"
+            exit 1
+          fi
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          # runner.os keeps the Linux and macOS legs from overwriting each
+          # other's artifact -- both now fuzz the same two targets per run.
+          name: crash-${{ matrix.target }}-${{ runner.os }}-${{ github.run_id }}
+          path: |
+            build_fuzz/crash-*
+            build_fuzz/oom-*
+            build_fuzz/timeout-*
+            build_fuzz/fuzz_${{ matrix.target }}.log
+            build_fuzz/fuzz_${{ matrix.target }}.runtime_diag.log
+          if-no-files-found: ignore
+
+  # macOS arm64 libFuzzer targets, split out so they run one at a time and
+  # share the macOS concurrency group with the CI macOS jobs.
+  fuzz-macos:
+    if: ${{ !cancelled() }}
+    # Share one concurrency group with every other macOS job in CI and Fuzz,
+    # so at most one macOS runner job is active at a time.  queue: max keeps
+    # waiting macOS jobs pending instead of cancelling them.
+    concurrency:
+      group: fakecc-macos-serial
+      cancel-in-progress: false
+      queue: max
+    name: libFuzzer · ${{ matrix.target }}${{ matrix.suffix }}
+    runs-on: macos-latest
+    timeout-minutes: 90
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
           # arm64 macOS is the backend this branch is actually about, and ASan
           # plus the arm64 codegen is a different enough combination that
           # fuzzing Linux alone leaves it unchecked.
@@ -199,8 +349,6 @@ jobs:
   # The clang windows-gnu driver rejects -fsanitize=fuzzer, so build_fuzz.sh
   # falls back to sanitize-coverage + an explicit fuzzer archive link.
   fuzz-windows:
-    needs: fuzz
-    if: ${{ !cancelled() }}
     name: libFuzzer · ${{ matrix.target }} (windows)
     runs-on: windows-latest
     timeout-minutes: 90
@@ -208,7 +356,6 @@ jobs:
       run:
         shell: msys2 {0}
     strategy:
-      max-parallel: 1
       fail-fast: false
       matrix:
         target: [fuzz_compile, fuzz_differential]
