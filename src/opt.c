@@ -29734,6 +29734,8 @@ static int iv_match_index(const IRFunction *fn, IRValue v, const IvLoopInfo *biv
     int nv = fn->next_value_id;
     if (depth > 8 || v < 0 || v >= nv) return 0;
     v = o1_peel_copy(fn, v, udef, def_cnt, nv, 4);
+    /* Peeling a COPY can yield an out-of-range source (e.g. -1). */
+    if (v < 0 || v >= nv) return 0;
     if (v == biv->iv) {
         *out_coef = 1; *out_vcoef = -1; *out_vcoef_w = 0; *out_vcoef_uns = 0;
         *out_disp = 0; *out_has_mul = 0;
@@ -29878,6 +29880,9 @@ static int iv_match_affine_addr(const IRFunction *fn, IRValue addr, const IvLoop
     out->var_stride = -1;
     if (depth > 8 || addr < 0 || addr >= nv) return 0;
     addr = o1_peel_copy(fn, addr, udef, def_cnt, nv, 4);
+    /* Peeling a COPY can yield an out-of-range source (e.g. -1); re-check
+     * before indexing the per-value arrays. */
+    if (addr < 0 || addr >= nv) return 0;
     if (def_cnt[addr] != 1 || udef[addr] < 0) return 0;
     if (!in_loop[inst_blk[udef[addr]]]) return 0;
 
