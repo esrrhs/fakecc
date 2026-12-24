@@ -13978,12 +13978,6 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         trunc_fwd_reg = -1;
         /* XMM spill stride follows -mavx512f (ZMM) vs default YMM. */
         curr_xmm_spill = host_has_avx512f() ? 64 : 32;
-        /* Align function entries to 16 bytes so small hot functions do not
-         * straddle 64-byte cache-line / DSB boundaries. */
-        while (out->text.len & 15) {
-            uint8_t nop = 0x90;
-            buffer_append(&out->text, (const char *)&nop, 1);
-        }
         size_t start_offset = out->text.len;
         int dbg_func_idx = -1;
         size_t prologue_end_pc = start_offset;
