@@ -8368,6 +8368,8 @@ static void x64_post_fold_mem_offsets(
 static void collect_callee_saved(const RAResult *ra, const IRFunction *fn,
                                  int used[7],
                                  const char *skip_body, const char *fused_skip,
+                                 const int *carry_hi_at, const int *mul_hi_at,
+                                 const int *divmod_at,
                                  const int *param_home_off, int nparams) {
     for (int i = 0; i < 7; i++) used[i] = 0;
     if (!ra) return;
@@ -8406,16 +8408,25 @@ static void collect_callee_saved(const RAResult *ra, const IRFunction *fn,
             for (size_t j = 0; j < fn->insts.len; j++) {
                 const IRInst *in = &fn->insts.data[j];
                 if ((skip_body && skip_body[j])
-                    || (fused_skip && fused_skip[j]
-                        && in->op != IR_DIV && in->op != IR_MOD
-                        && in->op != IR_UMULH && in->op != IR_ADD
-                        && in->op != IR_SUB))
+                    || (fused_skip && fused_skip[j]))
                     continue;
                 if (in->dst >= 0 && in->dst < ra->num_values)
                     emitted[in->dst] = 1;
                 if (ir_op_with_overflow(in->op) && in->c >= 0
                     && in->c < ra->num_values)
                     emitted[in->c] = 1;
+                if (carry_hi_at && carry_hi_at[j] >= 0) {
+                    int dv = fn->insts.data[carry_hi_at[j]].dst;
+                    if (dv >= 0 && dv < ra->num_values) emitted[dv] = 1;
+                }
+                if (mul_hi_at && mul_hi_at[j] >= 0) {
+                    int dv = fn->insts.data[mul_hi_at[j]].dst;
+                    if (dv >= 0 && dv < ra->num_values) emitted[dv] = 1;
+                }
+                if (divmod_at && divmod_at[j] >= 0) {
+                    int dv = fn->insts.data[divmod_at[j]].dst;
+                    if (dv >= 0 && dv < ra->num_values) emitted[dv] = 1;
+                }
             }
             for (int v = 0; v < ra->num_values; v++) {
                 if (!emitted[v]) skip[v] = 1;
@@ -12848,20 +12859,32 @@ static void fused_skip_sib_index_tree(char *fused_skip, const IRModule *ir,
 }
 
 
-/* SEXT of a sole-use frame LOAD_PTR → one movsx/movsxd from [rbp+off]. */
+/* SEXT/ZEXT of a sole-use frame LOAD/LOAD_PTR → one movsx/movzx/movl from [rbp+off]. */
 static int sext_folds_frame_load(const IRFunction *fn, const int *def,
                                  const int *alloca_off, const int *raw_uses,
                                  const IRInst *sext, int *off_out, int *width_out) {
-    if (!sext || sext->op != IR_SEXT) return 0;
+    if (!sext || (sext->op != IR_SEXT && sext->op != IR_ZEXT)) return 0;
     int src_w = (int)sext->imm;
     if (src_w != 1 && src_w != 2 && src_w != 4) return 0;
     IRValue a = sext->a;
     if (a < 0 || a >= fn->next_value_id || def[a] < 0) return 0;
     if (raw_uses && raw_uses[a] > 1) return 0;
     const IRInst *ld = &fn->insts.data[def[a]];
-    if (ld->op != IR_LOAD_PTR || ld->width != src_w) return 0;
+    if ((ld->op != IR_LOAD_PTR && ld->op != IR_LOAD)
+        || ld->is_volatile || ld->width != src_w) return 0;
+    if (sext->op == IR_ZEXT) {
+        size_t ldi = (size_t)def[a];
+        if (ldi + 1 >= fn->insts.len || &fn->insts.data[ldi + 1] != sext)
+            return 0;
+    }
     int off = 0;
-    if (!fold_ptr_off(fn, def, alloca_off, ld->a, &off, 0)) return 0;
+    if (ld->op == IR_LOAD) {
+        if (ld->a < 0 || ld->a >= fn->next_value_id || alloca_off[ld->a] == 0)
+            return 0;
+        off = alloca_off[ld->a];
+    } else {
+        if (!fold_ptr_off(fn, def, alloca_off, ld->a, &off, 0)) return 0;
+    }
     if (off_out) *off_out = off;
     if (width_out) *width_out = src_w;
     return 1;
@@ -14001,7 +14024,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     param_home_hint[p] = 1;
         }
         int cs_used[7];
-        collect_callee_saved(ra, fn, cs_used, NULL, NULL, param_home_hint, nparams);
+        collect_callee_saved(ra, fn, cs_used, NULL, NULL, NULL, NULL, NULL, param_home_hint, nparams);
         free(param_home_hint);
         int cs_count = cs_used[0] + cs_used[1] + cs_used[2] + cs_used[3]
                      + cs_used[4] + cs_used[5] + cs_used[6];
@@ -18189,15 +18212,47 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
          * with no spills of that pad). */
         {
             int layout_cs = cs_count;
-            if (!naked && (skip_body || fused_skip)) {
+            if (!naked && (skip_body || fused_skip || needed)) {
+                char *eff_skip = xmalloc(fn->insts.len ? fn->insts.len : 1);
+                for (size_t sj = 0; sj < fn->insts.len; sj++) {
+                    if (skip_body && skip_body[sj]) { eff_skip[sj] = 1; continue; }
+                    eff_skip[sj] = 0;
+                    const IRInst *si = &fn->insts.data[sj];
+                    if (needed && si->dst >= 0 && si->dst < nvals_f && !needed[si->dst]) {
+                        int foff = 0;
+                        IRValue db = -1, di = -1;
+                        if (is_foldable_addr_copy(fn, ssa_def, si))
+                            eff_skip[sj] = 1;
+                        else if (si->op == IR_CONST && !si->is_float
+                                 && !value_is_ld(fn, si->dst))
+                            eff_skip[sj] = 1;
+                        else if (si->op == IR_GADDR && si->call_name
+                                 && gaddr_is_local_abs(ir, si->call_name))
+                            eff_skip[sj] = 1;
+                        else if (si->op == IR_MUL || si->op == IR_SEXT
+                                 || si->op == IR_ZEXT || si->op == IR_LOAD_PTR
+                                 || si->op == IR_LOAD)
+                            eff_skip[sj] = 1;
+                        else if (si->op == IR_ADD
+                                 && (fold_ptr_off(fn, ssa_def, alloca_off,
+                                                  si->dst, &foff, 0)
+                                     || classify_ptr_addr(fn, ssa_def, alloca_off,
+                                                          si->dst, &db, &di,
+                                                          &foff, &foff) != AF_NONE))
+                            eff_skip[sj] = 1;
+                    }
+                }
                 int refined[7];
-                collect_callee_saved(ra, fn, refined, skip_body, fused_skip,
+                collect_callee_saved(ra, fn, refined, eff_skip, fused_skip,
+                                     carry_hi_at, mul_hi_at, divmod_at,
                                      param_home_off, nparams);
+                free(eff_skip);
                 int refined_n = refined[0] + refined[1] + refined[2]
                               + refined[3] + refined[4] + refined[5]
                               + refined[6];
                 if (refined_n <= layout_cs) {
                     for (int ci = 0; ci < 7; ci++) cs_used[ci] = refined[ci];
+                    cs_count = refined_n;
                     if (omit_fp) {
                         /* Dropped CS pushes must not shrink the frame:
                          * grow the sub by their bytes so slot addresses
@@ -19737,7 +19792,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if ((inst->op == IR_LOAD_PTR || inst->op == IR_LOAD)
                     && j + 1 < fn->insts.len) {
                     const IRInst *nx = &fn->insts.data[j + 1];
-                    if (nx->op == IR_SEXT && nx->a == inst->dst
+                    if ((nx->op == IR_SEXT || nx->op == IR_ZEXT) && nx->a == inst->dst
                         && sext_folds_frame_load(fn, ssa_def, alloca_off,
                                                  raw_uses, nx, NULL, NULL))
                         continue;
@@ -21378,14 +21433,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 int src_w = (int)inst->imm;
                 int target = dr >= 0 ? dr : REG_RAX;
                 int fold_off = 0, fold_w = 0;
-                if (inst->op == IR_SEXT
+                if ((inst->op == IR_SEXT || inst->op == IR_ZEXT)
                     && sext_folds_frame_load(fn, ssa_def, alloca_off, raw_uses,
                                              inst, &fold_off, &fold_w)) {
-                    if (fold_w == 4)
+                    if (inst->op == IR_SEXT && fold_w == 4)
                         emit_movsxd_disp(&out->text, target, REG_RBP, fold_off);
                     else
                         emit_load_disp(&out->text, target, REG_RBP, fold_off,
-                                       fold_w, 0);
+                                       fold_w, inst->op == IR_ZEXT ? 1 : 0);
                     spill_if_needed(&out->text, inst->dst, target, ra);
                     break;
                 }
@@ -24809,75 +24864,114 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             && !(L >= 1 && bn[L-1] == 'l'))
                             w64 = 0; /* 32-bit int variants */
                     }
-                    ensure_reg(&out->text, inst->call_args[0], REG_RCX, ra);
-                    if (!w64 && !strstr(bn, "bswap16")) {
-                        /* 32-bit operand: zero-extend so high bits cannot affect lzcnt/tzcnt. */
-                        emit_rex_wrb(&out->text, 0, REG_RCX, REG_RCX);
-                        emit_byte(&out->text, 0x89);
-                        emit_modrm(&out->text, 3, REG_RCX & 7, REG_RCX & 7);
-                    }
-                    if (strstr(bn, "bswap")) {
-                        if (strstr(bn, "16")) {
-                            emit_mov_rr(&out->text, REG_RAX, REG_RCX);
-                            emit_and_imm32(&out->text, REG_RAX, 0xFFFF);
-                            /* rorw $8, %ax */
-                            emit_byte(&out->text, 0x66);
-                            emit_byte(&out->text, 0xC1);
-                            emit_modrm(&out->text, 3, 1, REG_RAX);
-                            emit_byte(&out->text, 8);
-                        } else {
-                            emit_mov_rr(&out->text, REG_RAX, REG_RCX);
-                            if (w64) emit_rex_wrb(&out->text, 1, 0, REG_RAX);
-                            emit_byte(&out->text, 0x0F);
-                            emit_byte(&out->text, (uint8_t)(0xC8 + (REG_RAX & 7)));
+                    int arg = inst->call_args[0];
+                    int sr = -1;
+                    if (ra && arg >= 0 && arg < ra->num_values) {
+                        if (arg == g_rax_holder) sr = REG_RAX;
+                        else if (arg == trunc_fwd_v && trunc_fwd_reg >= 0) sr = trunc_fwd_reg;
+                        else {
+                            int arr = param_arrival_reg(arg);
+                            if (arr >= 0) sr = arr;
+                            else if (ra->reg[arg] >= 0 && ra->reg[arg] < 16) sr = ra->reg[arg];
                         }
-                    } else if (strstr(bn, "clrsb")) {
+                    }
+                    int out_reg = (dr >= 0) ? dr : REG_RAX;
+                    if (strstr(bn, "clrsb")) {
+                        ensure_reg(&out->text, arg, REG_RCX, ra);
+                        if (!w64) {
+                            emit_byte(&out->text, 0x89);
+                            emit_modrm(&out->text, 3, REG_RCX & 7, REG_RCX & 7);
+                        }
                         emit_mov_rr(&out->text, REG_R11, REG_RCX);
                         emit_mov_imm(&out->text, REG_RCX, w64 ? 63 : 31);
                         emit_mov_rr(&out->text, REG_RAX, REG_R11);
-                        emit_rex_wrb(&out->text, w64, 0, REG_RAX);
+                        emit_rex_if(&out->text, w64, 0, 0, REG_RAX);
                         emit_byte(&out->text, 0xD3);
                         emit_modrm(&out->text, 3, 7, REG_RAX & 7);
                         emit_bitxor_rr(&out->text, REG_RAX, REG_R11);
                         emit_byte(&out->text, 0xF3);
-                        emit_rex_wrb(&out->text, w64, REG_RAX, REG_RAX);
+                        emit_rex_if(&out->text, w64, REG_RAX, 0, REG_RAX);
                         emit_byte(&out->text, 0x0F);
                         emit_byte(&out->text, 0xBD);
                         emit_modrm(&out->text, 3, REG_RAX & 7, REG_RAX & 7);
                         emit_add_imm32(&out->text, REG_RAX, -1);
+                        if (inst->dst >= 0) {
+                            if (dr >= 0) {
+                                if (dr != REG_RAX) emit_mov_rr(&out->text, dr, REG_RAX);
+                            } else {
+                                spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
+                            }
+                        }
+                        break;
+                    }
+                    if (sr < 0) {
+                        ensure_reg(&out->text, arg, REG_RCX, ra);
+                        sr = REG_RCX;
+                    }
+                    if (strstr(bn, "bswap")) {
+                        if (strstr(bn, "16")) {
+                            /* movzwl sr, out_reg; rorw $8, out_reg16 */
+                            emit_rex_if(&out->text, 0, out_reg, 0, sr);
+                            emit_byte(&out->text, 0x0F);
+                            emit_byte(&out->text, 0xB7);
+                            emit_modrm(&out->text, 3, out_reg & 7, sr & 7);
+                            emit_byte(&out->text, 0x66);
+                            emit_rex_if(&out->text, 0, 0, 0, out_reg);
+                            emit_byte(&out->text, 0xC1);
+                            emit_modrm(&out->text, 3, 1, out_reg & 7);
+                            emit_byte(&out->text, 8);
+                        } else {
+                            if (out_reg != sr) {
+                                emit_rex_if(&out->text, w64, sr, 0, out_reg);
+                                emit_byte(&out->text, 0x89);
+                                emit_modrm(&out->text, 3, sr & 7, out_reg & 7);
+                            }
+                            emit_rex_if(&out->text, w64, 0, 0, out_reg);
+                            emit_byte(&out->text, 0x0F);
+                            emit_byte(&out->text, (uint8_t)(0xC8 + (out_reg & 7)));
+                        }
                     } else if (strstr(bn, "ffs")) {
-                        emit_xor_rr(&out->text, REG_RAX);
-                        emit_byte(&out->text, 0xF3);
-                        emit_rex_wrb(&out->text, w64, REG_RDX, REG_RCX);
+                        int tmp = REG_RDX;
+                        if (tmp == out_reg || tmp == sr) tmp = REG_RAX;
+                        if (tmp == out_reg || tmp == sr) tmp = REG_RCX;
+                        /* mov $-1, tmp32 */
+                        emit_rex_if(&out->text, 0, 0, 0, tmp);
+                        emit_byte(&out->text, (uint8_t)(0xB8 + (tmp & 7)));
+                        emit_byte(&out->text, 0xFF); emit_byte(&out->text, 0xFF);
+                        emit_byte(&out->text, 0xFF); emit_byte(&out->text, 0xFF);
+                        /* bsf sr, out_reg (sets ZF=1 iff sr==0) */
+                        emit_rex_if(&out->text, w64, out_reg, 0, sr);
                         emit_byte(&out->text, 0x0F);
                         emit_byte(&out->text, 0xBC);
-                        emit_modrm(&out->text, 3, REG_RDX & 7, REG_RCX & 7);
-                        emit_add_imm32(&out->text, REG_RDX, 1);
-                        emit_test_rr(&out->text, REG_RCX);
-                        emit_rex_wrb(&out->text, 1, REG_RAX, REG_RDX);
+                        emit_modrm(&out->text, 3, out_reg & 7, sr & 7);
+                        /* cmovel tmp32, out_reg32 */
+                        emit_rex_if(&out->text, 0, out_reg, 0, tmp);
                         emit_byte(&out->text, 0x0F);
-                        emit_byte(&out->text, 0x45); /* cmovnz rax, rdx */
-                        emit_modrm(&out->text, 3, REG_RAX & 7, REG_RDX & 7);
+                        emit_byte(&out->text, 0x44);
+                        emit_modrm(&out->text, 3, out_reg & 7, tmp & 7);
+                        /* addl $1, out_reg32 */
+                        emit_rex_if(&out->text, 0, 0, 0, out_reg);
+                        emit_byte(&out->text, 0x83);
+                        emit_modrm(&out->text, 3, 0, out_reg & 7);
+                        emit_byte(&out->text, 1);
                     } else {
                         uint8_t opc = 0xBD; /* lzcnt */
                         if (strstr(bn, "ctz")) opc = 0xBC;
                         else if (strstr(bn, "popcount") || strstr(bn, "parity")) opc = 0xB8;
                         emit_byte(&out->text, 0xF3);
-                        emit_rex_wrb(&out->text, w64, REG_RAX, REG_RCX);
+                        emit_rex_if(&out->text, w64, out_reg, 0, sr);
                         emit_byte(&out->text, 0x0F);
                         emit_byte(&out->text, opc);
-                        emit_modrm(&out->text, 3, REG_RAX & 7, REG_RCX & 7);
-                        if (strstr(bn, "parity"))
-                            emit_and_imm32(&out->text, REG_RAX, 1);
-                    }
-                    if (inst->dst >= 0) {
-                        if (dr >= 0) {
-                            if (dr != REG_RAX)
-                                emit_mov_rr(&out->text, dr, REG_RAX);
-                        } else {
-                            spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
+                        emit_modrm(&out->text, 3, out_reg & 7, sr & 7);
+                        if (strstr(bn, "parity")) {
+                            emit_rex_if(&out->text, 0, 0, 0, out_reg);
+                            emit_byte(&out->text, 0x83);
+                            emit_modrm(&out->text, 3, 4, out_reg & 7);
+                            emit_byte(&out->text, 1);
                         }
                     }
+                    if (inst->dst >= 0 && dr < 0)
+                        spill_if_needed(&out->text, inst->dst, out_reg, ra);
                     break;
                 }
                 /* __builtin_ctzll(x) — count trailing zeros of a nonzero uint64.

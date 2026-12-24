@@ -5,9 +5,9 @@
  * Chunks carry a footer and a doubly-linked size-class bin, so free finds
  * the physical neighbours and unlinks them in constant time. Small blocks
  * (<= 256 bytes) additionally use bounded per-size singly-linked fastbins
- * to avoid split/coalesce traffic on hot malloc/free pairs. malloc still
- * returns zeroed memory: a self-hosted compiler must not observe leftover
- * bytes from a recycled block. */
+ * to avoid split/coalesce traffic on hot malloc/free pairs. malloc follows
+ * standard C semantics (uninitialized memory); calloc zeroes the returned
+ * region. */
 package runtime;
 
 struct chunk {
@@ -172,7 +172,6 @@ __attribute__((noinline)) static void *__fakecc_malloc_slow(size_t n) {
             c->user_size = req;
             ret = (char *)c + sizeof(struct chunk);
             if (__fakecc_asan_active) __asan_unpoison_memory_region(ret, n);
-            __fakecc_alloc_zero_small(ret, n);
             return ret;
         }
     }
@@ -198,8 +197,6 @@ __attribute__((noinline)) static void *__fakecc_malloc_slow(size_t n) {
     c->user_size = req;
     ret = (char *)c + sizeof(struct chunk);
     if (__fakecc_asan_active) __asan_unpoison_memory_region(ret, n);
-    if (n <= 64) __fakecc_alloc_zero_small(ret, n);
-    else memset(ret, 0, n);
     return ret;
 }
 
@@ -208,13 +205,11 @@ void *malloc(size_t n) {
         size_t idx = (n - 1) >> 4;
         struct chunk *c = fastbins[idx];
         if (c) {
-            void *ret = (char *)c + sizeof(struct chunk);
             fastbins[idx] = c->next_free;
             fastbin_count[idx] = fastbin_count[idx] - 1;
             c->state = 0;
             c->user_size = n;
-            __fakecc_alloc_zero_small(ret, (idx + 1) << 4);
-            return ret;
+            return (char *)c + sizeof(struct chunk);
         }
     }
     return __fakecc_malloc_slow(n);
@@ -277,10 +272,15 @@ void free(void *p) {
 
 void *calloc(size_t n, size_t m) {
     size_t total;
+    void *p;
     if (m != 0 && n > ((size_t)-1) / m) return 0;
     total = n * m;
-    /* malloc() already zeroes the returned region. */
-    return malloc(total);
+    p = malloc(total);
+    if (p && total != 0) {
+        if (total <= 256) __fakecc_alloc_zero_small(p, __fakecc_alloc_align16(total));
+        else memset(p, 0, total);
+    }
+    return p;
 }
 
 void *realloc(void *p, size_t n) {
