@@ -5698,13 +5698,11 @@ static void isel_shift(Buffer *b, const IRInst *inst, const IRFunction *fn,
         int ahome = gp_home(ra, inst->a);
         acc = pick_alu_acc(dr, REG_RCX);
         if (ahome == REG_RCX) {
-            if (!remat_sole_frame_load(b, fn, def, alloca_off, inst->a, acc))
-                ensure_reg(b, inst->a, acc, ra);
+            ensure_reg(b, inst->a, acc, ra);
             ensure_reg(b, inst->b, REG_RCX, ra);
         } else {
             ensure_reg(b, inst->b, REG_RCX, ra);
-            if (!remat_sole_frame_load(b, fn, def, alloca_off, inst->a, acc))
-                ensure_reg(b, inst->a, acc, ra);
+            ensure_reg(b, inst->a, acc, ra);
         }
         if (ext == 0)
             emit_rol_rcx(b, acc, width);
@@ -17504,23 +17502,22 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 needed[r->a] = 0;
                 continue;
             }
-            /* The relaxed post-def/adjacency marking below parks values
-             * in RAX on the strength of O1 register homes; at -O0 homes
-             * are stack slots that leave_in_rax never writes, so the
-             * parked value is lost.  Keep the pre-existing br_table and
-             * CONST paths at -O0, gate the rest to -O1. */
-            if (!g_codegen_o1_mode && !has_br_table) continue;
+            /* At -O0, homes may be stack slots that leave_in_rax never
+             * writes, so only strictly-adjacent sole-use defs right before
+             * IR_RETURN (with no intervening instructions and no chain walk)
+             * are safe to target RAX directly. */
             int adj = 1;
             for (int k = def_i + 1; k < (int)uj; k++) {
                 if (skip_body[k] || fused_skip[k]) continue;
                 if (fn->insts.data[k].op == IR_DBG_VALUE) continue;
-                if (fn->insts.data[k].op == IR_COPY
+                if (g_codegen_o1_mode && fn->insts.data[k].op == IR_COPY
                     && fn->insts.data[k].dst == r->a)
                     continue;
                 adj = 0;
                 break;
             }
-            {
+            if (!g_codegen_o1_mode && !has_br_table && !adj) continue;
+            if (g_codegen_o1_mode || has_br_table) {
                 int di = def_i, peel = 0;
                 while (peel++ < 4 && di >= 0
                        && fn->insts.data[di].op == IR_COPY
@@ -17544,17 +17541,20 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     && dop != IR_ADD && dop != IR_SUB)
                     continue;
             }
-            int alu_ok = (dop == IR_EQ || dop == IR_NE || dop == IR_LT
-                          || dop == IR_LE || dop == IR_GT || dop == IR_GE
-                          || dop == IR_BAND || dop == IR_BOR || dop == IR_BXOR
-                          || dop == IR_ADD || dop == IR_SUB || dop == IR_MUL
-                          || dop == IR_SHL || dop == IR_SHR || dop == IR_NEG
-                          || dop == IR_BNOT || dop == IR_CALL);
+            int alu_ok = (!fn->insts.data[def_i].is_float
+                          && fn->insts.data[def_i].width <= 8
+                          && (dop == IR_EQ || dop == IR_NE || dop == IR_LT
+                              || dop == IR_LE || dop == IR_GT || dop == IR_GE
+                              || dop == IR_BAND || dop == IR_BOR || dop == IR_BXOR
+                              || dop == IR_ADD || dop == IR_SUB || dop == IR_MUL
+                              || dop == IR_DIV || dop == IR_SHL || dop == IR_SHR
+                              || dop == IR_NEG || dop == IR_BNOT
+                              || dop == IR_CALL));
             if (!has_br_table && !alu_ok) continue;
             /* Mark the return value and walk the leaf ALU accumulator chain
              * so leave_in_rax keeps the running xor/add in RAX (gcc work). */
             ret_only[r->a] = 1;
-            if (!has_br_table) {
+            if (!has_br_table && g_codegen_o1_mode) {
                 IRValue chain[16];
                 int nc = 0;
                 chain[nc++] = r->a;
@@ -19007,6 +19007,168 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
         }
 
+        /* Sole-use LOAD/LOAD_PTR that can materialize directly into RAX:
+         * (1) adjacent non-variadic SysV indirect call_callee, or
+         * (2) LHS frame-slot LOAD/LOAD_PTR of a ret_only ALU/DIV op whose
+         *     intervening instructions don't touch RAX (handles both SSA
+         *     and 2-addr reused dst==a). */
+        char *callee_rax = xmalloc(nvals_f ? nvals_f : 1);
+        char *ret_load_rax = xmalloc(nvals_f ? nvals_f : 1);
+        char *ret_load_rax_inst = xmalloc(ninst_f ? ninst_f : 1);
+        memset(callee_rax, 0, nvals_f ? nvals_f : 1);
+        memset(ret_load_rax, 0, nvals_f ? nvals_f : 1);
+        memset(ret_load_rax_inst, 0, ninst_f ? ninst_f : 1);
+        if (nvals_f > 0) {
+            for (size_t rj = 0; rj < fn->insts.len; rj++) {
+                if (skip_body[rj] || fused_skip[rj]) continue;
+                const IRInst *ai = &fn->insts.data[rj];
+                if (ai->dst < 0 || ai->dst >= nvals_f || !ret_only[ai->dst])
+                    continue;
+                if (ssa_def[ai->dst] != (int)rj || ai->is_float || ai->width > 8)
+                    continue;
+                if (ai->op != IR_SUB && ai->op != IR_BAND && ai->op != IR_BOR
+                    && ai->op != IR_BXOR && ai->op != IR_MUL
+                    && !(ai->op == IR_DIV && divmod_at[rj] < 0))
+                    continue;
+                IRValue lv = ai->a;
+                if (lv < 0 || lv >= nvals_f) continue;
+                int li = -1;
+                if (lv == ai->dst) {
+                    /* 2-addr coalesced: find the preceding def of lv in this block. */
+                    for (int k = (int)rj - 1; k >= 0; k--) {
+                        if (skip_body[k] || fused_skip[k]) continue;
+                        const IRInst *pk = &fn->insts.data[k];
+                        if (pk->op == IR_LABEL || pk->op == IR_BR
+                            || pk->op == IR_CBR || pk->op == IR_CALL
+                            || pk->op == IR_ASM || pk->op == IR_RETURN)
+                            break;
+                        if (pk->dst == lv) { li = k; break; }
+                    }
+                    if (li < 0) continue;
+                    /* Ensure lv has no other uses between li and rj (post-rj
+                     * uses were already checked to be only IR_RETURN). */
+                } else {
+                    if (raw_uses[lv] != 1 || !value_unique_def(fn, lv)
+                        || ssa_def[lv] < 0)
+                        continue;
+                    li = ssa_def[lv];
+                }
+                if (li < 0 || li >= (int)rj || skip_body[li] || fused_skip[li])
+                    continue;
+                const IRInst *ld = &fn->insts.data[li];
+                int loff = 0;
+                int ld_ok = ((ld->op == IR_LOAD && ld->a >= 0 && ld->a < nvals_f
+                              && alloca_off[ld->a] != 0)
+                             || (ld->op == IR_LOAD_PTR
+                                 && fold_ptr_off(fn, ssa_def, alloca_off,
+                                                 ld->a, &loff, 0)
+                                 && loff != 0));
+                if (!ld_ok || ld->is_float
+                    || value_is_float_class(fn, lv) || value_is_ld(fn, lv))
+                    continue;
+                int safe = 1;
+                for (int k = li + 1; k < (int)rj; k++) {
+                    if (skip_body[k] || fused_skip[k]) continue;
+                    const IRInst *u = &fn->insts.data[k];
+                    if (u->op == IR_DBG_VALUE) continue;
+                    if (u->a == lv || u->b == lv || u->dst == lv) {
+                        safe = 0; break;
+                    }
+                    int udr = (u->dst >= 0) ? gp_home_raw(ra, u->dst) : -1;
+                    if (u->op == IR_ADDR && u->a >= 0 && u->a < nvals_f
+                        && alloca_off[u->a] != 0
+                        && (udr < 0 || udr != REG_RAX))
+                        continue;
+                    if (u->op == IR_LOAD && !u->is_float
+                        && u->a >= 0 && u->a < nvals_f && alloca_off[u->a] != 0
+                        && !value_is_float_class(fn, u->dst)
+                        && !value_is_ld(fn, u->dst)
+                        && udr >= 0 && udr != REG_RAX)
+                        continue;
+                    if (u->op == IR_LOAD_PTR && !u->is_float
+                        && !value_is_float_class(fn, u->dst)
+                        && !value_is_ld(fn, u->dst)
+                        && udr >= 0 && udr != REG_RAX) {
+                        int uoff = 0;
+                        if (fold_ptr_off(fn, ssa_def, alloca_off, u->a, &uoff, 0)
+                            && uoff != 0)
+                            continue;
+                    }
+                    if (u->op == IR_CONST && !u->is_float
+                        && !value_is_float_class(fn, u->dst)
+                        && !value_is_ld(fn, u->dst)
+                        && ((udr >= 0 && udr != REG_RAX)
+                            || (ra && ra->remat && u->dst >= 0
+                                && u->dst < ra->num_values
+                                && ra->remat[u->dst])))
+                        continue;
+                    if ((u->op == IR_BOR || u->op == IR_BAND || u->op == IR_BXOR)
+                        && !u->is_float && u->width <= 8
+                        && udr >= 0 && udr != REG_RAX) {
+                        int64_t immv = 0;
+                        if (ssa_const_imm_chain(fn, ssa_def, u->b, &immv)
+                            && (imm_fits_i32(immv) || imm_fits_bitwise_u32(immv)))
+                            continue;
+                    }
+                    safe = 0;
+                    break;
+                }
+                if (safe) {
+                    ret_load_rax[lv] = 1;
+                    ret_load_rax_inst[li] = 1;
+                }
+            }
+        }
+        if (target_current()->os != TOS_WINDOWS && nvals_f > 0) {
+            for (size_t cj = 0; cj < fn->insts.len; cj++) {
+                if (skip_body[cj] || fused_skip[cj]) continue;
+                const IRInst *ci = &fn->insts.data[cj];
+                if (ci->op != IR_CALL || ci->call_name || ci->call_is_variadic
+                    || ci->a >= 0)
+                    continue;
+                IRValue cv = ci->call_callee;
+                if (cv < 0 || cv >= nvals_f || raw_uses[cv] != 1) continue;
+                if (!value_unique_def(fn, cv) || ssa_def[cv] < 0) continue;
+                int di = ssa_def[cv];
+                if (di >= (int)cj || skip_body[di] || fused_skip[di]) continue;
+                const IRInst *ld = &fn->insts.data[di];
+                if ((ld->op != IR_LOAD && ld->op != IR_LOAD_PTR)
+                    || ld->is_float || ld->width != 8
+                    || value_is_float_class(fn, cv) || value_is_ld(fn, cv))
+                    continue;
+                int adj_c = 1;
+                for (int k = di + 1; k < (int)cj; k++) {
+                    if (skip_body[k] || fused_skip[k]) continue;
+                    if (fn->insts.data[k].op == IR_DBG_VALUE) continue;
+                    adj_c = 0;
+                    break;
+                }
+                if (!adj_c) continue;
+                /* Require all args to fit in SysV registers (stack args use
+                 * RAX as a push temp) and callee not also passed as an arg. */
+                int ng = 0, nx = 0, ok_args = 1;
+                for (int ak = 0; ak < ci->call_nargs; ak++) {
+                    IRValue av = ci->call_args[ak];
+                    if (av == cv) { ok_args = 0; break; }
+                    unsigned char fl = (ci->call_arg_on_stack
+                                        && ci->call_arg_on_stack[ak])
+                                       ? ci->call_arg_on_stack[ak] : 0;
+                    if (fl & (CALL_ARG_STACK | CALL_ARG_BLOB)) {
+                        ok_args = 0; break;
+                    }
+                    if (av >= 0 && av < nvals_f && value_is_ld(fn, av)) {
+                        ok_args = 0; break;
+                    }
+                    if (av >= 0 && av < nvals_f && value_is_float_class(fn, av)) {
+                        if (++nx > 8) { ok_args = 0; break; }
+                    } else {
+                        if (++ng > 6) { ok_args = 0; break; }
+                    }
+                }
+                if (ok_args) callee_rax[cv] = 1;
+            }
+        }
+
         /* SSA value left in RAX for a ret_only def (no home shuttle). */
         int rax_holder = -1;
         CcState cc_st;
@@ -19831,6 +19993,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     || inst->op == IR_NEG || inst->op == IR_BNOT
                     || inst->op == IR_SHL || inst->op == IR_SHR
                     || inst->op == IR_ROL
+                    || (inst->op == IR_DIV && !inst->is_float
+                        && inst->width <= 8 && divmod_at[j] < 0)
                     || inst->op == IR_EQ || inst->op == IR_NE
                     || inst->op == IR_LT || inst->op == IR_LE
                     || inst->op == IR_GT || inst->op == IR_GE)) {
@@ -19840,10 +20004,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                          && (inst->op == IR_ADD || inst->op == IR_SUB))
                     leave_in_rax = 1;
             }
-            /* LOAD of cmpxchg expected: materialize directly into RAX. */
+            /* LOAD of cmpxchg expected or indirect call callee: materialize
+             * directly into RAX. */
             if (!leave_in_rax && inst->dst >= 0 && inst->dst < nvals_f
-                && cas_exp_rax[inst->dst]
-                && ssa_def[inst->dst] == (int)j
+                && (((cas_exp_rax[inst->dst] || callee_rax[inst->dst])
+                     && ssa_def[inst->dst] == (int)j)
+                    || ret_load_rax_inst[j])
                 && (inst->op == IR_LOAD_PTR || inst->op == IR_LOAD))
                 leave_in_rax = 1;
             /* Do not park expected out of RAX just before the CAS that
@@ -19859,6 +20025,22 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     || strcmp(cn, "__fakecc_cas_old") == 0)
                     cas_keeps_exp = 1;
             }
+            int callee_keeps_rax = 0;
+            if (inst->op == IR_CALL && !inst->call_name
+                && !inst->call_is_variadic
+                && target_current()->os != TOS_WINDOWS
+                && rax_holder >= 0 && inst->call_callee == rax_holder
+                && rax_holder < nvals_f && callee_rax[rax_holder])
+                callee_keeps_rax = 1;
+            if (leave_in_rax && rax_holder >= 0
+                && rax_holder != inst->a && rax_holder != inst->b) {
+                int h = gp_home_raw(ra, rax_holder);
+                if (h >= 0 && h != REG_RAX)
+                    emit_mov_rr(&out->text, h, REG_RAX);
+                else if (h < 0)
+                    spill_if_needed(&out->text, rax_holder, REG_RAX, ra);
+                rax_holder = -1;
+            }
             g_rax_holder = rax_holder;
             if (leave_in_rax)
                 dr = REG_RAX; /* finish_gp_dst is a no-op into RAX */
@@ -19870,7 +20052,25 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      && !((inst->op == IR_BAND || inst->op == IR_BOR
                            || inst->op == IR_BXOR)
                           && (rax_holder == inst->a || rax_holder == inst->b))
-                     && !cas_keeps_exp) {
+                     && !cas_keeps_exp && !callee_keeps_rax
+                     && !(rax_holder >= 0 && rax_holder < nvals_f
+                          && ret_load_rax[rax_holder]
+                          && !inst->is_float
+                          && (((inst->op == IR_LOAD || inst->op == IR_LOAD_PTR)
+                               && dr >= 0 && dr != REG_RAX
+                               && !value_is_float_class(fn, inst->dst)
+                               && !value_is_ld(fn, inst->dst))
+                              || (inst->op == IR_ADDR && inst->a >= 0
+                                  && inst->a < nvals_f
+                                  && alloca_off[inst->a] != 0
+                                  && (dr < 0 || dr != REG_RAX))
+                              || (inst->op == IR_CONST
+                                  && !value_is_float_class(fn, inst->dst)
+                                  && !value_is_ld(fn, inst->dst))
+                              || ((inst->op == IR_BOR || inst->op == IR_BAND
+                                   || inst->op == IR_BXOR)
+                                  && dr >= 0 && dr != REG_RAX
+                                  && inst->width <= 8)))) {
                 /* About to clobber RAX: park call-kept value into its home. */
                 if (rax_holder >= 0) {
                     int h = gp_home_raw(ra, rax_holder);
@@ -20138,6 +20338,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if ((inst->op == IR_ADD || inst->op == IR_SUB)
                     && rax_holder >= 0
                     && (rax_holder == inst->a || rax_holder == inst->b)
+                    && !(leave_in_rax && rax_holder == inst->a
+                         && gp_home(ra, inst->b) >= 0)
                     && !(j < ninst_f && carry_hi_at[j] >= 0)) {
                     /* Call result still in RAX.  Prefer in-place
                      * `add %eax, %dst` when the other operand already lives
@@ -20621,9 +20823,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                     r_dr >= 0 ? r_dr : REG_RDX, ra);
                 } else if (inst->op == IR_DIV) {
                     mask_after_alu(&out->text, REG_RAX, width, inst->is_unsigned);
-                    if (inst->dst >= 0 && inst->dst < nvals_f
-                        && div_lea_rax[inst->dst]) {
-                        /* Leave quotient in %rax for the following scale-2 lea. */
+                    if (leave_in_rax || (inst->dst >= 0 && inst->dst < nvals_f
+                        && div_lea_rax[inst->dst])) {
+                        /* Leave quotient in %rax for the following scale-2 lea or ret. */
                         ;
                     } else {
                         if (dr >= 0 && dr != REG_RAX)
@@ -25754,6 +25956,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                  ? REG_RAX : REG_R11;
                     size_t call_pc = out->text.len;
                     emit_indirect_call(&out->text, ic_reg);
+                    if (callee_keeps_rax) {
+                        rax_holder = -1;
+                        g_rax_holder = -1;
+                    }
                     size_t aft = out->text.len;
                     if (want_debug && dbg_func_idx >= 0) {
                         int entry_dwarf[64];
@@ -27436,6 +27642,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         free(ret_only);
         free(cas_exp_rax);
         free(cas_old_rax);
+        free(callee_rax);
+        free(ret_load_rax);
+        free(ret_load_rax_inst);
         free(ovf_keep_flags);
         free(ovf_wrap_off);
         free(ovf_wrap_w);
