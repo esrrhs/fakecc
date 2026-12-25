@@ -2999,7 +2999,15 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
                 }
             }
             if (n_out_preds != 1 || pre < 0) continue;
-            if (cfg.blocks[pre].num_succs != 1) continue;
+            int pre_is_guard = 0;
+            if (cfg.blocks[pre].num_succs != 1) {
+                if (cfg.blocks[pre].num_succs == 2
+                    && cfg.blocks[pre].end > cfg.blocks[pre].start
+                    && fn->insts.data[cfg.blocks[pre].end - 1].op == IR_CBR)
+                    pre_is_guard = 1;
+                else
+                    continue;
+            }
             if (!domtree_dominates(&dt, pre, h)) continue;
 
             /* Collect all values defined anywhere inside this loop. */
@@ -3463,7 +3471,7 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
              * never stores over that slot.  A va_list walk reloads the
              * reg_save pointer every step even though only gp_offset is
              * written; that pointer is invariant. */
-            if (!pass_changed) {
+            if (!pass_changed && !pre_is_guard) {
                 int loop_bad = 0;
                 int loop_has_call = 0;
                 int loop_has_return = 0;
@@ -30967,7 +30975,16 @@ static int opt_iv_widen_64(IRFunction *fn) {
                 if (!iv_analyze_biv(fn, &cfg, &dt, header, (int)latch, pre, in_loop,
                                     def_cnt, udef, is_const, cval, inst_blk, lci, &biv))
                     continue;
-                if (biv.w != 4 || !biv.no_wrap || !biv.has_exit_cmp) continue;
+                if (biv.w != 4) continue;
+                /* Signed 32-bit BIVs without an IV exit compare (e.g. sentinel
+                 * scans like while (s[i] != 0) i++) cannot wrap under C
+                 * signed-overflow semantics; unsigned BIVs still require
+                 * proven no_wrap + exit compare. */
+                if (biv.has_exit_cmp) {
+                    if (!biv.no_wrap) continue;
+                } else {
+                    if (biv.uns) continue;
+                }
 
                 IROpcode want_ext = biv.uns ? IR_ZEXT : IR_SEXT;
                 int n_ext = 0;
@@ -30991,8 +31008,10 @@ static int opt_iv_widen_64(IRFunction *fn) {
 
                 /* Verify every use of biv.iv and biv.next across the whole function. */
                 int need_preloop_subst = 0;
+                int need_postloop_trunc = 0;
                 for (size_t i = 0; i < fn->insts.len && ok; i++) {
-                    if (i == biv.step_i || i == biv.latch_copy_i || i == biv.cmp_i)
+                    if (i == biv.step_i || i == biv.latch_copy_i
+                        || (biv.has_exit_cmp && i == biv.cmp_i))
                         continue;
                     const IRInst *in = &fn->insts.data[i];
                     if (in->op == IR_DBG_VALUE) continue;
@@ -31012,6 +31031,14 @@ static int opt_iv_widen_64(IRFunction *fn) {
                         && (biv.init_v >= 0 || biv.init_is_const)
                         && in->op != IR_CALL && in->op != IR_ASM) {
                         need_preloop_subst = 1;
+                        continue;
+                    }
+                    /* Post-loop 32-bit uses of biv.iv (e.g. returning final
+                     * length of a sentinel scan): truncate outside the loop. */
+                    if (uses_iv && !uses_nxt && !in_loop[inst_blk[i]]
+                        && !domtree_dominates(&dt, inst_blk[i], pre)
+                        && in->op != IR_CALL && in->op != IR_ASM) {
+                        need_postloop_trunc = 1;
                         continue;
                     }
                     ok = 0;
@@ -31056,7 +31083,7 @@ static int opt_iv_widen_64(IRFunction *fn) {
                         }
                         continue;
                     }
-                    if (j == pre_ins) {
+                    if (biv.has_exit_cmp && j == pre_ins) {
                         if (biv.bound_is_const) {
                             int64_t bv = biv.uns ? (int64_t)(uint64_t)(uint32_t)biv.bound_imm
                                                  : (int64_t)(int32_t)biv.bound_imm;
@@ -31090,7 +31117,7 @@ static int opt_iv_widen_64(IRFunction *fn) {
                         opt_push_inst(&out, nc);
                         continue;
                     }
-                    if (j == biv.cmp_i) {
+                    if (biv.has_exit_cmp && j == biv.cmp_i) {
                         IRInst ncmp = fn->insts.data[j];
                         IRValue ca = o1_peel_copy(fn, ncmp.a, udef, def_cnt, nv, 4);
                         if (ca == biv.iv || ca == biv.next) {
@@ -31120,6 +31147,20 @@ static int opt_iv_widen_64(IRFunction *fn) {
                             && cpj.b == biv.iv) cpj.b = init32_subst;
                         if ((cpj.op == IR_SELECT || cpj.op == IR_RETURN)
                             && cpj.c == biv.iv) cpj.c = init32_subst;
+                    } else if (need_postloop_trunc && !in_loop[inst_blk[j]]
+                               && !domtree_dominates(&dt, inst_blk[j], pre)
+                               && cpj.op != IR_DBG_VALUE
+                               && iv_ptr_uses(&cpj, biv.iv)) {
+                        IRValue t32 = fn->next_value_id++;
+                        opt_set_value_meta(fn, t32, 4, biv.uns, 0);
+                        opt_push_inst(&out, opt_make_inst(IR_TRUNC, t32, biv.iv, -1,
+                                                          8, 4, biv.uns, 0, cpj.loc));
+                        if (cpj.op != IR_ADDR && cpj.a == biv.iv) cpj.a = t32;
+                        if (cpj.op != IR_CBR && cpj.op != IR_CALL && cpj.op != IR_ASM
+                            && cpj.b == biv.iv) cpj.b = t32;
+                        if ((cpj.op == IR_SELECT || cpj.op == IR_RETURN)
+                            && cpj.c == biv.iv) cpj.c = t32;
+                        if (cpj.op == IR_RETURN && cpj.d == biv.iv) cpj.d = t32;
                     }
                     opt_push_inst(&out, cpj);
                 }

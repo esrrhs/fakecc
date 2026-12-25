@@ -5601,16 +5601,25 @@ static void isel_ovf(Buffer *b, const IRInst *inst, const IRFunction *fn,
             emit_movzbl_rr(b, ov, ov, 1);
         }
     } else {
+        IRValue va = inst->a, vb = inst->b;
+        int comm = (inst->op == IR_ADDO || (inst->op == IR_MULO && !tu));
+        if (!fb && comm && dr >= 0 && bhome == dr) {
+            int ahome = gp_home(ra, va);
+            if (ahome != dr) {
+                IRValue tmp = va; va = vb; vb = tmp;
+                bhome = ahome;
+            }
+        }
         if (!fb) {
             br = bhome >= 0 ? bhome : REG_RCX;
-            if (!remat_sole_frame_load(b, fn, def, alloca_off, inst->b, br))
-                ensure_reg(b, inst->b, br, ra);
+            if (!remat_sole_frame_load(b, fn, def, alloca_off, vb, br))
+                ensure_reg(b, vb, br, ra);
         }
         acc = pick_alu_acc(dr, br >= 0 ? br : -1);
         if (acc == br)
             acc = (br != REG_RAX) ? REG_RAX : REG_RCX;
-        if (!remat_sole_frame_load(b, fn, def, alloca_off, inst->a, acc))
-            ensure_reg(b, inst->a, acc, ra);
+        if (!remat_sole_frame_load(b, fn, def, alloca_off, va, acc))
+            ensure_reg(b, va, acc, ra);
 
         if (!keep_flags) {
             ov = (ov_dr >= 0 && ov_dr != acc && ov_dr != br && ov_dr != REG_RAX)
@@ -6034,7 +6043,8 @@ static size_t rel_compute_remap(size_t fn_start, size_t fn_end,
     for (size_t i = 0; i < nbrs; i++) {
         sp[ns].old_at = brs[i].insn_off;
         sp[ns].old_len = brs[i].old_len;
-        sp[ns].new_len = brs[i].make_short ? 2 : brs[i].old_len;
+        sp[ns].new_len = (brs[i].make_short == 2) ? 0
+                         : (brs[i].make_short ? 2 : brs[i].old_len);
         sp[ns].kind = 0;
         sp[ns].idx = i;
         ns++;
@@ -6207,11 +6217,18 @@ static void relax_fn_branches(
         rel_compute_remap(fn_start, fn_end, brs, nbrs, pads, npads, remap);
         int changed = 0;
         for (size_t i = 0; i < nbrs; i++) {
-            if (brs[i].make_short) continue;
+            if (brs[i].make_short == 2) continue;
             size_t ni = rel_map(remap, fn_start, fn_end, brs[i].insn_off);
+            size_t cur_len = brs[i].make_short ? 2 : brs[i].old_len;
+            size_t nt = rel_map(remap, fn_start, fn_end, brs[i].target);
+            if (!brs[i].is_jcc && nt == ni + cur_len) {
+                brs[i].make_short = 2;
+                changed = 1;
+                continue;
+            }
+            if (brs[i].make_short) continue;
             size_t save = brs[i].old_len - 2;
             size_t na = ni + 2;
-            size_t nt = rel_map(remap, fn_start, fn_end, brs[i].target);
             if (brs[i].target >= brs[i].insn_off + brs[i].old_len)
                 nt -= save;
             int64_t disp = (int64_t)nt - (int64_t)na;
@@ -6229,8 +6246,15 @@ static void relax_fn_branches(
         for (size_t i = 0; i < nbrs; i++) {
             if (!brs[i].make_short) continue;
             size_t ni = rel_map(remap, fn_start, fn_end, brs[i].insn_off);
-            size_t na = ni + 2;
             size_t nt = rel_map(remap, fn_start, fn_end, brs[i].target);
+            if (brs[i].make_short == 2) {
+                if (nt != ni) {
+                    brs[i].make_short = 1;
+                    bad = 1;
+                }
+                continue;
+            }
+            size_t na = ni + 2;
             int64_t disp = (int64_t)nt - (int64_t)na;
             if (disp < -128 || disp > 127) {
                 brs[i].make_short = 0;
@@ -6258,7 +6282,8 @@ static void relax_fn_branches(
     for (size_t i = 0; i < nbrs; i++) {
         sp[ns].old_at = brs[i].insn_off;
         sp[ns].old_len = brs[i].old_len;
-        sp[ns].new_len = brs[i].make_short ? 2 : brs[i].old_len;
+        sp[ns].new_len = (brs[i].make_short == 2) ? 0
+                         : (brs[i].make_short ? 2 : brs[i].old_len);
         sp[ns].kind = 0;
         sp[ns].idx = i;
         ns++;
@@ -6291,7 +6316,9 @@ static void relax_fn_branches(
             } else {
                 RelBr *br = &brs[sp[si].idx];
                 size_t ni = fn_start + out_at;
-                if (br->make_short) {
+                if (br->make_short == 2) {
+                    /* Zero-distance unconditional jmp: omit completely. */
+                } else if (br->make_short) {
                     size_t na = ni + 2;
                     size_t nt = rel_map(remap, fn_start, fn_end, br->target);
                     int64_t disp = (int64_t)nt - (int64_t)na;
@@ -17443,8 +17470,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
         /* Immediately-preceding single-use frame LOAD (including volatile,
          * since zero instructions intervene) folded into a memory-operand ALU
-         * instruction (add/sub/and/or/xor disp(%rsp), %reg). */
-        for (size_t uj = 1; uj < fn->insts.len && g_codegen_o1_mode; uj++) {
+         * instruction (add/sub/and/or/xor disp(%rbp/%rsp), %reg). */
+        for (size_t uj = 1; uj < fn->insts.len; uj++) {
             const IRInst *al = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj] || alu_mem_side[uj] != 0) continue;
             if (al->dst < 0 || al->dst >= nvals_f
@@ -24993,14 +25020,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             false_fall = 1;
                         }
                     }
-                } else {
+                }
+                if (!true_fall)
                     tlab_c = chase_identity_br_label(fn, ra, fused_skip,
                                                      label_alias, nlabels,
                                                      tlab_c, 0);
+                if (!false_fall)
                     flab_c = chase_identity_br_label(fn, ra, fused_skip,
                                                      label_alias, nlabels,
                                                      flab_c, 0);
-                }
                 int true_back = (tlab_c >= 0 && tlab_c < nlabels
                                  && label_off[tlab_c] != (size_t)-1);
                 int false_back = (flab_c >= 0 && flab_c < nlabels
