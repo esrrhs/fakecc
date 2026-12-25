@@ -5482,8 +5482,8 @@ static void isel_arith(Buffer *b, const IRInst *inst, const IRFunction *fn,
         }
     } else {
         IRValue op_a = inst->a, op_b = inst->b;
-        int ahome = gp_home(ra, op_a);
-        int bhome = gp_home(ra, op_b);
+        int ahome = store_val_reg(ra, op_a);
+        int bhome = store_val_reg(ra, op_b);
         /* Prefer the still-live incoming ABI register for a GP param whose
          * prologue home-copy was skipped (sink9: xor %edx/%ecx directly). */
         if (bitwise && g_codegen_o1_mode) {
@@ -5587,12 +5587,6 @@ static void isel_ovf(Buffer *b, const IRInst *inst, const IRFunction *fn,
             ensure_reg(b, inst->b, REG_RCX, ra);
             br = REG_RCX;
         }
-        if (!keep_flags) {
-            ov = (ov_dr >= 0 && ov_dr != REG_RAX && ov_dr != REG_RDX && ov_dr != br)
-                 ? ov_dr
-                 : ((br != REG_RCX) ? REG_RCX : REG_R11);
-            emit_xor_rr(b, ov);
-        }
         emit_rex_if(b, alu_w64(width), 0, 0, br);
         emit_byte(b, 0xF7);
         emit_modrm(b, 3, 4, br & 7);
@@ -5600,8 +5594,11 @@ static void isel_ovf(Buffer *b, const IRInst *inst, const IRFunction *fn,
             emit_store_disp(b, REG_RBP, REG_RAX, wrap_off, wrap_w > 0 ? wrap_w : width);
         else
             finish_gp_dst(b, REG_RAX, dr, inst->dst, ra, width, 1);
-        if (!keep_flags)
+        if (!keep_flags) {
+            ov = (ov_dr >= 0 && ov_dr != REG_RAX) ? ov_dr : REG_RDX;
             emit_setcc_r(b, 0x92 /* setc */, ov);
+            emit_movzbl_rr(b, ov, ov, 1);
+        }
     } else {
         if (!fb) {
             br = bhome >= 0 ? bhome : REG_RCX;
@@ -5617,8 +5614,6 @@ static void isel_ovf(Buffer *b, const IRInst *inst, const IRFunction *fn,
         if (!keep_flags) {
             ov = (ov_dr >= 0 && ov_dr != acc && ov_dr != br && ov_dr != REG_RAX)
                  ? ov_dr : REG_RDX;
-            if (ov == acc || ov == br)
-                ov = (acc != REG_RCX && br != REG_RCX) ? REG_RCX : REG_R11;
             emit_xor_rr(b, ov);
         }
 
@@ -5996,6 +5991,37 @@ static int rel_span_cmp(const void *a, const void *b) {
     return 0;
 }
 
+/* Standard Intel/AMD multi-byte NOP encodings (1..9 bytes). */
+static void emit_x64_nop_bytes(unsigned char *dst, size_t n) {
+    static const unsigned char nops[9][9] = {
+        { 0x90 },
+        { 0x66, 0x90 },
+        { 0x0F, 0x1F, 0x00 },
+        { 0x0F, 0x1F, 0x40, 0x00 },
+        { 0x0F, 0x1F, 0x44, 0x00, 0x00 },
+        { 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00 },
+        { 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00 },
+        { 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 },
+        { 0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 },
+    };
+    while (n > 0) {
+        size_t chunk = n > 9 ? 9 : n;
+        memcpy(dst, nops[chunk - 1], chunk);
+        dst += chunk;
+        n -= chunk;
+    }
+}
+
+static void emit_x64_nops(Buffer *b, size_t n) {
+    unsigned char tmp[16];
+    while (n > 0) {
+        size_t chunk = n > sizeof(tmp) ? sizeof(tmp) : n;
+        emit_x64_nop_bytes(tmp, chunk);
+        buffer_append(b, (const char *)tmp, chunk);
+        n -= chunk;
+    }
+}
+
 static size_t rel_compute_remap(size_t fn_start, size_t fn_end,
                                 const RelBr *brs, size_t nbrs,
                                 const RelPad *pads, size_t npads,
@@ -6028,7 +6054,8 @@ static size_t rel_compute_remap(size_t fn_start, size_t fn_end,
     size_t si = 0;
     while (old_at < fn_end) {
         if (si < ns && sp[si].old_at == old_at) {
-            size_t ol = sp[si].old_len, nl = sp[si].new_len;
+            size_t ol = sp[si].old_len;
+            size_t nl = (sp[si].kind == 1) ? ((16 - (new_at & 15)) & 15) : sp[si].new_len;
             for (size_t k = 0; k < ol; k++) {
                 size_t slot = (nl == 0) ? new_at
                             : (k < nl ? new_at + k : new_at + nl);
@@ -6253,8 +6280,13 @@ static void relax_fn_branches(
     while (old_at < fn_end) {
         if (si < ns && sp[si].old_at == old_at) {
             if (sp[si].kind == 1) {
-                for (size_t k = 0; k < sp[si].new_len; k++)
-                    nb[out_at++] = 0x90;
+                size_t nl = (16 - ((fn_start + out_at) & 15)) & 15;
+                emit_x64_nop_bytes(nb + out_at, nl);
+                out_at += nl;
+                if (align_pad_len) {
+                    int L = pads[sp[si].idx].label;
+                    align_pad_len[L] = (int)nl;
+                }
             } else {
                 RelBr *br = &brs[sp[si].idx];
                 size_t ni = fn_start + out_at;
@@ -17733,17 +17765,76 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 IRValue ab = -1, ai = -1; int asc = 0, adisp = 0;
                 int k = classify_ptr_addr(fn, ssa_def, alloca_off, st->a,
                                           &ab, &ai, &asc, &adisp);
-                int ok_skip = (cg_real_delta(fn, ssa_def[st->a], uj) == 0
+                int same_bb_live = 0;
+                if (g_codegen_o1_mode && (k == AF_SIB || k == AF_RBP_IDX)
+                    && ssa_def[st->a] < (int)uj
+                    && (int)uj - ssa_def[st->a] <= 16) {
+                    IRValue inner_i = ai; int psc_i = 0;
+                    int has_peel = (ai >= 0 && ai < nvals_f && ssa_def[ai] >= 0
+                                    && peel_sib_scale(fn, ssa_def, ai, &inner_i, &psc_i));
+                    IRValue idx_v = has_peel ? inner_i : ai;
+                    int ab_r = (k == AF_SIB && ab >= 0) ? gp_home(ra, ab) : -1;
+                    int idx_r = (idx_v >= 0) ? gp_home(ra, idx_v) : -1;
+                    int regs_ok = 1;
+                    if (k == AF_SIB && ab >= 0
+                        && (ab_r < 0 || ab_r == REG_RAX || ab_r == REG_RCX || ab_r == REG_RDX))
+                        regs_ok = 0;
+                    if (idx_v >= 0
+                        && (idx_r < 0 || idx_r == REG_RAX || idx_r == REG_RCX || idx_r == REG_RDX))
+                        regs_ok = 0;
+                    int start_gi = ssa_def[st->a] + 1;
+                    if (has_peel && ssa_def[ai] >= 0 && ssa_def[ai] < ssa_def[st->a])
+                        start_gi = ssa_def[ai] + 1;
+                    if (regs_ok) {
+                        same_bb_live = 1;
+                        for (int gi = start_gi; gi < (int)uj; gi++) {
+                            if (gi == ssa_def[st->a]) continue;
+                            const IRInst *g = &fn->insts.data[gi];
+                            if (g->op == IR_LABEL || g->op == IR_BR || g->op == IR_CBR
+                                || g->op == IR_BR_TABLE || g->op == IR_CALL || g->op == IR_ASM
+                                || g->op == IR_RETURN) {
+                                same_bb_live = 0; break;
+                            }
+                            if (g->dst >= 0) {
+                                if (g->dst == ab || g->dst == ai || g->dst == idx_v) {
+                                    same_bb_live = 0; break;
+                                }
+                                int gr = gp_home(ra, g->dst);
+                                if (gr >= 0 && (gr == ab_r || gr == idx_r)) {
+                                    same_bb_live = 0; break;
+                                }
+                            }
+                        }
+                    }
+                }
+                int ok_skip = ((cg_real_delta(fn, ssa_def[st->a], uj) == 0 || same_bb_live)
                                && (k == AF_SIB || k == AF_RBP_IDX))
                               || (k == AF_SIB
                                   && af_disp_only_ok(fn, ssa_def, st->a, ab, ai));
                 if (ok_skip) {
                     fused_skip[ssa_def[st->a]] = 1;
-                    if (ai >= 0 && ai < nvals_f && ssa_def[ai] >= 0
-                        && raw_uses[ai] == 1) {
+                    if (ai >= 0 && ai < nvals_f && ssa_def[ai] >= 0) {
                         IRValue inner = ai; int psc = 0;
-                        if (peel_sib_scale(fn, ssa_def, ai, &inner, &psc))
-                            fused_skip[ssa_def[ai]] = 1;
+                        if (peel_sib_scale(fn, ssa_def, ai, &inner, &psc)) {
+                            int all_skipped = (raw_uses[ai] == 1);
+                            if (!all_skipped && raw_uses[ai] <= 4) {
+                                all_skipped = 1;
+                                for (size_t ku = 0; ku < fn->insts.len && all_skipped; ku++) {
+                                    if (fused_skip[ku] || skip_body[ku]) continue;
+                                    const IRInst *ku_in = &fn->insts.data[ku];
+                                    if (ku_in->op == IR_DBG_VALUE) continue;
+                                    if (ku_in->a == ai || ku_in->b == ai || ku_in->c == ai || ku_in->d == ai)
+                                        all_skipped = 0;
+                                    if (ku_in->op == IR_CALL || ku_in->op == IR_ASM) {
+                                        if (ku_in->call_callee == ai) all_skipped = 0;
+                                        for (int ka = 0; ka < ku_in->call_nargs; ka++)
+                                            if (ku_in->call_args[ka] == ai) all_skipped = 0;
+                                    }
+                                }
+                            }
+                            if (all_skipped)
+                                fused_skip[ssa_def[ai]] = 1;
+                        }
                     }
                 }
             }
@@ -18816,7 +18907,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         } while (0)
 
         /* IR_BR_TABLE remnants: .rodata slots filled after label_off is known. */
-        typedef struct { size_t ro_off; int n; int *labs; } JtCgPend;
+        typedef struct { size_t ro_off; int n; int *labs; int is_abs64; } JtCgPend;
         JtCgPend *jt_cg_pend = NULL;
         size_t n_jt_cg_pend = 0, cap_jt_cg_pend = 0;
         static unsigned jt_cg_seq = 0;
@@ -22236,37 +22327,58 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         emit_movzx_rr(&out->text, REG_RAX, REG_RAX, 4);
                     idx = REG_RAX;
                 }
-                while (out->rodata.len & 3) {
+                int use_abs64 = (g_tls_local_exec
+                                 && target_current()->objfmt == TARGET_OBJFMT_ELF
+                                 && !g_code_model_kernel
+                                 && (idx & 7) != 4);
+                size_t jt_align = use_abs64 ? 8 : 4;
+                while (out->rodata.len & (jt_align - 1)) {
                     char z = 0;
                     buffer_append(&out->rodata, &z, 1);
                 }
-                if (out->rodata_align < 4) out->rodata_align = 4;
+                if (out->rodata_align < jt_align) out->rodata_align = jt_align;
                 size_t ro_off = out->rodata.len;
                 char jtname[72];
                 snprintf(jtname, sizeof(jtname), ".LJTI.cg.%u", jt_cg_seq++);
                 int jt_sym = emit_module_add_symbol(out, jtname,
                     0 /* STB_LOCAL */, 1 /* STT_OBJECT */,
-                    SECT_RODATA, ro_off, (size_t)n * 4);
-                for (int k = 0; k < n; k++) {
-                    int32_t z = 0;
-                    buffer_append(&out->rodata, (const char *)&z, 4);
+                    SECT_RODATA, ro_off, (size_t)n * (use_abs64 ? 8 : 4));
+                if (use_abs64) {
+                    for (int k = 0; k < n; k++) {
+                        int64_t z = 0;
+                        buffer_append(&out->rodata, (const char *)&z, 8);
+                    }
+                    /* jmp *table(,%idx,8) */
+                    emit_rex_if(&out->text, 0, 0, idx, 0);
+                    emit_byte(&out->text, 0xFF);
+                    emit_modrm(&out->text, 0, 4, 4);
+                    emit_byte(&out->text, (uint8_t)((3 << 6) | ((idx & 7) << 3) | 5));
+                    size_t jt_patch = out->text.len;
+                    emit_int32(&out->text, 0);
+                    emit_module_add_reloc(out, jt_patch, R_X86_64_32S, jt_sym, 0);
+                } else {
+                    for (int k = 0; k < n; k++) {
+                        int32_t z = 0;
+                        buffer_append(&out->rodata, (const char *)&z, 4);
+                    }
+                    size_t lea_patch = emit_lea_rip(&out->text, REG_RDX);
+                    emit_module_add_reloc(out, lea_patch, R_X86_64_PC32, jt_sym, -4);
+                    /* movsxd rax, dword ptr [rdx+idx*4] */
+                    emit_rex_if(&out->text, 1, REG_RAX, idx, REG_RDX);
+                    emit_byte(&out->text, 0x63); /* movsxd */
+                    emit_modrm_sib_disp(&out->text, REG_RAX, REG_RDX, idx, 2, 0);
+                    emit_add_rr(&out->text, REG_RAX, REG_RDX);
+                    /* jmp *rax */
+                    emit_byte(&out->text, 0xFF);
+                    emit_modrm(&out->text, 3, 4, REG_RAX);
                 }
-                size_t lea_patch = emit_lea_rip(&out->text, REG_RDX);
-                emit_module_add_reloc(out, lea_patch, R_X86_64_PC32, jt_sym, -4);
-                /* movsxd rax, dword ptr [rdx+idx*4] */
-                emit_rex_if(&out->text, 1, REG_RAX, idx, REG_RDX);
-                emit_byte(&out->text, 0x63); /* movsxd */
-                emit_modrm_sib_disp(&out->text, REG_RAX, REG_RDX, idx, 2, 0);
-                emit_add_rr(&out->text, REG_RAX, REG_RDX);
-                /* jmp *rax */
-                emit_byte(&out->text, 0xFF);
-                emit_modrm(&out->text, 3, 4, REG_RAX);
                 if (n_jt_cg_pend >= cap_jt_cg_pend) {
                     cap_jt_cg_pend = cap_jt_cg_pend ? cap_jt_cg_pend * 2 : 4;
                     jt_cg_pend = xrealloc(jt_cg_pend,
                                           cap_jt_cg_pend * sizeof(*jt_cg_pend));
                 }
                 jt_cg_pend[n_jt_cg_pend].ro_off = ro_off;
+                jt_cg_pend[n_jt_cg_pend].is_abs64 = use_abs64;
                 jt_cg_pend[n_jt_cg_pend].n = n;
                 jt_cg_pend[n_jt_cg_pend].labs = xmalloc((size_t)n * sizeof(int));
                 for (int k = 0; k < n; k++)
@@ -22670,7 +22782,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (!af_adj && ptr_rmw_op[j] != 0 && inst->a >= 0
                     && inst->a < fn->next_value_id && raw_uses[inst->a] == 2
                     && ssa_def[inst->a] >= 0 && j >= 3
-                    && cg_real_delta(fn, ssa_def[inst->a], j) == 2) {
+                    && (cg_real_delta(fn, ssa_def[inst->a], j) == 2
+                        || fused_skip[ssa_def[inst->a]])) {
                     af_adj = 1;
                 }
                 {
@@ -23761,13 +23874,39 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * patched jumps land after the padding. */
                     if (g_codegen_o1_mode && x87_loop_hdr
                         && x87_loop_hdr[inst->imm]) {
-                        size_t pad_at = out->text.len;
-                        while (out->text.len & 15)
-                            emit_byte(&out->text, 0x90);
-                        if (align_pad_at) {
-                            align_pad_at[inst->imm] = pad_at;
-                            align_pad_len[inst->imm] =
-                                (int)(out->text.len - pad_at);
+                        /* Never pad on a hot fallthrough edge from a block
+                         * that is itself inside a loop (backedge target). */
+                        int hot_ft = 0;
+                        if (j > 0) {
+                            int pi = (int)j - 1;
+                            while (pi >= 0 && fn->insts.data[pi].op == IR_DBG_VALUE)
+                                pi--;
+                            if (pi >= 0) {
+                                IROpcode pop = fn->insts.data[pi].op;
+                                int is_term = (pop == IR_BR || pop == IR_CBR
+                                               || pop == IR_RETURN
+                                               || pop == IR_BR_TABLE
+                                               || pop == IR_LABEL);
+                                if (!is_term) {
+                                    while (pi >= 0 && fn->insts.data[pi].op != IR_LABEL)
+                                        pi--;
+                                    if (pi >= 0) {
+                                        int plab = (int)fn->insts.data[pi].imm;
+                                        if (plab >= 0 && plab < nlabels && x87_loop_hdr[plab])
+                                            hot_ft = 1;
+                                    }
+                                }
+                            }
+                        }
+                        if (!hot_ft) {
+                            size_t pad_at = out->text.len;
+                            size_t pad_n = (16 - (pad_at & 15)) & 15;
+                            if (pad_n > 0)
+                                emit_x64_nops(&out->text, pad_n);
+                            if (align_pad_at) {
+                                align_pad_at[inst->imm] = pad_at;
+                                align_pad_len[inst->imm] = (int)pad_n;
+                            }
                         }
                     }
                     label_off[inst->imm] = out->text.len;
@@ -27552,9 +27691,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             0 /* STB_LOCAL */, 0 /* STT_NOTYPE */,
                             SECT_TEXT, label_off[lab], 0);
                     }
-                    emit_module_add_data_reloc(out,
-                        jp->ro_off + (size_t)k * 4,
-                        R_X86_64_PC32, lab_sym[lab], (int32_t)(k * 4));
+                    if (jp->is_abs64) {
+                        emit_module_add_data_reloc(out,
+                            jp->ro_off + (size_t)k * 8,
+                            R_X86_64_64, lab_sym[lab], 0);
+                    } else {
+                        emit_module_add_data_reloc(out,
+                            jp->ro_off + (size_t)k * 4,
+                            R_X86_64_PC32, lab_sym[lab], (int32_t)(k * 4));
+                    }
                     out->data_relocs[out->num_data_relocs - 1].shndx =
                         SECT_RODATA;
                 }

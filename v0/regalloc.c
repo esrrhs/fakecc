@@ -3331,7 +3331,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
                     is_zext_aff = 1;
             }
             int is_same_w_trunc = (in->op == IR_TRUNC && in->width > 0
-                                   && (int)in->imm == in->width);
+                                   && in->width <= (int)in->imm);
             if ((in->op == IR_COPY || is_narrow_ext || is_zext_aff || is_same_w_trunc)
                 && in->dst >= 0 && in->dst < n
                 && in->a >= 0 && in->a < n && in->dst != in->a

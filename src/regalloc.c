@@ -2496,9 +2496,9 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 if (aop == IR_BAND || aop == IR_BOR || aop == IR_BXOR)
                     is_zext_aff = 1;
             }
-            /* Same-width TRUNC is a pure signedness retag — treat like COPY. */
+            /* Same-width or narrowing TRUNC is a copy/low-part move — coalesce. */
             int is_same_w_trunc = (in->op == IR_TRUNC && in->width > 0
-                                   && (int)in->imm == in->width);
+                                   && in->width <= (int)in->imm);
             if ((in->op == IR_COPY || is_narrow_ext || is_zext_aff || is_same_w_trunc)
                 && in->dst >= 0 && in->dst < n
                 && in->a >= 0 && in->a < n && in->dst != in->a
