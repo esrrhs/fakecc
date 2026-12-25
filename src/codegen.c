@@ -8593,6 +8593,57 @@ static void emit_vec16_move_disp(Buffer *b, int xmm, int base, int off,
         emit_movups_load_disp(b, xmm, base, off);
 }
 
+/* movd xmm, DWORD PTR [base + off] (66 0F 6E) */
+static void emit_movd_xmm_disp(Buffer *b, int dst, int base, int off) {
+    emit_byte(b, 0x66);
+    emit_rex_wrb(b, 0, dst, base);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0x6E);
+    emit_modrm_disp(b, dst, base, off);
+}
+
+/* movq xmm, QWORD PTR [base + off] (F3 0F 7E) */
+static void emit_movq_xmm_disp(Buffer *b, int dst, int base, int off) {
+    emit_byte(b, 0xF3);
+    emit_rex_wrb(b, 0, dst, base);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0x7E);
+    emit_modrm_disp(b, dst, base, off);
+}
+
+/* pslldq xmm, imm8 (66 0F 73 /7 ib) */
+static void emit_sse_pslldq(Buffer *b, int dst, uint8_t imm) {
+    emit_byte(b, 0x66);
+    emit_rex_wrb(b, 0, 0, dst);
+    emit_byte(b, 0x0F);
+    emit_byte(b, 0x73);
+    emit_modrm(b, 3, 7, dst & 7);
+    emit_byte(b, imm);
+}
+
+/* Assemble a 16-byte vector from [base + off] using narrow lane loads
+ * matching narrow_w (4 or 8 bytes) to avoid narrow-store -> 16-byte-load
+ * store-to-load forwarding (STLF) stalls on x86-64.  Uses only dst and tmp. */
+static void emit_vec16_load_narrow_disp(Buffer *b, int dst, int tmp,
+                                        int base, int off, int narrow_w) {
+    if (narrow_w == 8) {
+        emit_movq_xmm_disp(b, dst, base, off);
+        emit_movq_xmm_disp(b, tmp, base, off + 8);
+        emit_sse_int_rr(b, 0x6C, dst, tmp); /* punpcklqdq */
+        return;
+    }
+    emit_movd_xmm_disp(b, dst, base, off + 12);
+    emit_sse_pslldq(b, dst, 4);
+    emit_movd_xmm_disp(b, tmp, base, off + 8);
+    emit_sse_int_rr(b, 0xEB, dst, tmp); /* por */
+    emit_sse_pslldq(b, dst, 4);
+    emit_movd_xmm_disp(b, tmp, base, off + 4);
+    emit_sse_int_rr(b, 0xEB, dst, tmp); /* por */
+    emit_sse_pslldq(b, dst, 4);
+    emit_movd_xmm_disp(b, tmp, base, off);
+    emit_sse_int_rr(b, 0xEB, dst, tmp); /* por */
+}
+
 /* Packed 16-byte op: dst_xmm = dst_xmm OP src, src is either src_xmm
  * (src_is_mem=0) or [base+off] (src_is_mem=1).  Memory form does not
  * require 16-byte alignment (unlike movaps). */
@@ -19858,6 +19909,100 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 break;
             }
         }
+        /* Identify 16-byte stack allocas that receive narrow (4- or 8-byte)
+         * stores inside loops.  Loading such a slot with a 16-byte movdqa
+         * triggers a ~15-cycle store-to-load forwarding (STLF) stall on x86-64;
+         * assembling it from matching narrow loads avoids the stall. */
+        unsigned char *vec16_narrow_store = NULL;
+        int vec16_free_xmm = -1;
+        if (g_codegen_o1_mode && fn->next_value_id > 0 && nlabels > 0) {
+            int has_vec16 = 0;
+            int has_asm = 0;
+            for (size_t vi = 0; vi < fn->insts.len; vi++) {
+                int op = fn->insts.data[vi].op;
+                if (op == IR_ASM) has_asm = 1;
+                if (fn->insts.data[vi].width == 16
+                    && (op == IR_VADD || op == IR_VSUB || op == IR_VMUL
+                        || op == IR_VBAND || op == IR_VBOR || op == IR_VBXOR))
+                    has_vec16 = 1;
+            }
+            if (has_vec16) {
+                int *vlab_at = xmalloc((size_t)nlabels * sizeof(int));
+                for (int L = 0; L < nlabels; L++) vlab_at[L] = -1;
+                for (size_t ji = 0; ji < fn->insts.len; ji++) {
+                    const IRInst *in = &fn->insts.data[ji];
+                    if (in->op == IR_LABEL && in->imm >= 0 && in->imm < nlabels)
+                        vlab_at[in->imm] = (int)ji;
+                }
+                int *ldiff = xmalloc((fn->insts.len + 1) * sizeof(int));
+                memset(ldiff, 0, (fn->insts.len + 1) * sizeof(int));
+                for (size_t ji = 0; ji < fn->insts.len; ji++) {
+                    const IRInst *in = &fn->insts.data[ji];
+                    if (in->op == IR_BR) {
+                        int lab = (int)in->imm;
+                        if (lab >= 0 && lab < nlabels && vlab_at[lab] >= 0
+                            && (int)ji > vlab_at[lab]) {
+                            ldiff[vlab_at[lab]]++;
+                            ldiff[ji + 1]--;
+                        }
+                    } else if (in->op == IR_CBR) {
+                        int t = (int)in->imm, f = (int)in->b;
+                        if (t >= 0 && t < nlabels && vlab_at[t] >= 0
+                            && (int)ji > vlab_at[t]) {
+                            ldiff[vlab_at[t]]++;
+                            ldiff[ji + 1]--;
+                        }
+                        if (f >= 0 && f < nlabels && vlab_at[f] >= 0
+                            && (int)ji > vlab_at[f]) {
+                            ldiff[vlab_at[f]]++;
+                            ldiff[ji + 1]--;
+                        }
+                    }
+                }
+                vec16_narrow_store = xmalloc((size_t)fn->next_value_id);
+                memset(vec16_narrow_store, 0, (size_t)fn->next_value_id);
+                int ldepth = 0;
+                for (size_t ji = 0; ji < fn->insts.len; ji++) {
+                    ldepth += ldiff[ji];
+                    if (ldepth <= 0) continue;
+                    const IRInst *in = &fn->insts.data[ji];
+                    if ((in->op == IR_STORE_PTR || in->op == IR_STORE)
+                        && !in->is_volatile && in->width > 0 && in->width < 16) {
+                        IRValue slot = (in->op == IR_STORE)
+                            ? in->a
+                            : ptr_base_alloca(fn, ssa_def, in->a, 0);
+                        if (slot >= 0 && slot < fn->next_value_id
+                            && alloca_off[slot] != 0
+                            && !alloca_dyn_align(fn, ssa_def, slot)
+                            && ssa_def[slot] >= 0
+                            && fn->insts.data[ssa_def[slot]].op == IR_ALLOCA
+                            && (int)fn->insts.data[ssa_def[slot]].imm == 16) {
+                            if (in->width == 4) vec16_narrow_store[slot] |= 1;
+                            else if (in->width == 8) vec16_narrow_store[slot] |= 2;
+                            else vec16_narrow_store[slot] |= 4;
+                        }
+                    }
+                }
+                free(ldiff);
+                free(vlab_at);
+                if (!has_asm) {
+                    unsigned used_xmm = 0;
+                    if (ra_xmm) {
+                        for (int vi = 0; vi < ra_xmm->num_values; vi++) {
+                            int r = ra_xmm->reg[vi];
+                            if (r >= 0 && r < 16) used_xmm |= (1u << r);
+                        }
+                    }
+                    /* xmm0..xmm5 are caller-saved on both SysV AMD64 and Win64. */
+                    for (int xr = 0; xr < 6; xr++) {
+                        if (!(used_xmm & (1u << xr))) {
+                            vec16_free_xmm = xr;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         /* ---- Instruction loop ---- */
         int vec16_live_off = 0;
         IRValue vec16_live_slot = -1;
@@ -23810,13 +23955,56 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                 }
                             }
                         }
-                        if (vec16_live_off == 0 || vec16_live_off != off_a) {
-                            emit_vec16_move_disp(&out->text, XMM_SCRATCH0, REG_RBP,
-                                                 off_a, 0, a_al, is_float);
+                        int a_narrow = 0, b_narrow = 0;
+                        if (vec16_narrow_store) {
+                            IRValue sa = ptr_base_alloca(fn, ssa_def, inst->a, 0);
+                            if (sa >= 0 && sa < fn->next_value_id
+                                && alloca_off[sa] == off_a) {
+                                unsigned char m = vec16_narrow_store[sa];
+                                if (m == 1) a_narrow = 4;
+                                else if (m == 2) a_narrow = 8;
+                            }
+                            IRValue sb = ptr_base_alloca(fn, ssa_def, inst->b, 0);
+                            if (sb >= 0 && sb < fn->next_value_id
+                                && alloca_off[sb] == off_b) {
+                                unsigned char m = vec16_narrow_store[sb];
+                                if (m == 1) b_narrow = 4;
+                                else if (m == 2) b_narrow = 8;
+                            }
                         }
-                        if (vec16_live_b_off != 0 && vec16_live_b_off == off_b) {
+                        int need_load_a = (vec16_live_off == 0 || vec16_live_off != off_a);
+                        int b_live = (vec16_live_b_off != 0 && vec16_live_b_off == off_b);
+                        if (b_narrow && !b_live && need_load_a) {
+                            /* XMM_SCRATCH0 is dead: use it as tmp to assemble b
+                             * into XMM_SCRATCH1 without needing a 3rd XMM reg. */
+                            emit_vec16_load_narrow_disp(&out->text, XMM_SCRATCH1,
+                                                        XMM_SCRATCH0, REG_RBP,
+                                                        off_b, b_narrow);
+                            vec16_live_b_off = off_b;
+                            b_live = 1;
+                        }
+                        if (need_load_a) {
+                            if (a_narrow && (!b_live || vec16_free_xmm >= 0)) {
+                                int atmp = !b_live ? XMM_SCRATCH1 : vec16_free_xmm;
+                                emit_vec16_load_narrow_disp(&out->text, XMM_SCRATCH0,
+                                                            atmp, REG_RBP,
+                                                            off_a, a_narrow);
+                                if (atmp == XMM_SCRATCH1) vec16_live_b_off = 0;
+                            } else {
+                                emit_vec16_move_disp(&out->text, XMM_SCRATCH0, REG_RBP,
+                                                     off_a, 0, a_al, is_float);
+                            }
+                        }
+                        if (b_live) {
                             emit_vec16_packed_op(&out->text, inst, XMM_SCRATCH0,
                                                  0, XMM_SCRATCH1, 0);
+                        } else if (b_narrow && vec16_free_xmm >= 0) {
+                            emit_vec16_load_narrow_disp(&out->text, XMM_SCRATCH1,
+                                                        vec16_free_xmm, REG_RBP,
+                                                        off_b, b_narrow);
+                            emit_vec16_packed_op(&out->text, inst, XMM_SCRATCH0,
+                                                 0, XMM_SCRATCH1, 0);
+                            vec16_live_b_off = off_b;
                         } else if (next_reuses_b || !b_al) {
                             emit_vec16_move_disp(&out->text, XMM_SCRATCH1, REG_RBP,
                                                  off_b, 0, b_al, is_float);
@@ -27868,6 +28056,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
         free(patches);
         free(x87_stubs);
+        free(vec16_narrow_store);
         free(x87_loop_hdr);
         free(x87_hdr_live);
         free(align_pad_at);
