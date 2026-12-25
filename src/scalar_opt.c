@@ -2297,13 +2297,25 @@ int scalar_cfg_simplify(IRFunction *fn) {
                 const IRInst *last1 = &fn->insts.data[mcfg.blocks[b1].end - 1];
                 if (last1->op != IR_BR || mcfg.blocks[b1].num_succs != 1) continue;
                 int b2 = mcfg.blocks[b1].succs[0];
-                if (b2 < 0 || (size_t)b2 >= mcfg.num || b2 == (int)b1
+                /* Require b2 > b1 so splicing b2 onto b1 never moves b2's
+                 * definitions after blocks that dominate-use them in linear
+                 * IR order. */
+                if (b2 <= (int)b1 || (size_t)b2 >= mcfg.num
                     || b2 == mcfg.entry)
                     continue;
                 if (mcfg.blocks[b2].num_preds != 1
                     || mcfg.blocks[b2].preds[0] != (int)b1)
                     continue;
                 if (mcfg.blocks[b2].label != (int)last1->imm) continue;
+                int addr_taken = 0;
+                for (size_t li = 0; li < fn->insts.len; li++) {
+                    if (fn->insts.data[li].op == IR_LADDR
+                        && fn->insts.data[li].imm == mcfg.blocks[b2].label) {
+                        addr_taken = 1;
+                        break;
+                    }
+                }
+                if (addr_taken) continue;
                 if (mcfg.blocks[b2].end <= mcfg.blocks[b2].start) continue;
                 IROpcode op2 = fn->insts.data[mcfg.blocks[b2].end - 1].op;
                 if (op2 != IR_BR && op2 != IR_CBR && op2 != IR_RETURN

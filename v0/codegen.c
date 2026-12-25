@@ -16320,6 +16320,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         for (size_t uj = 0; uj < fn->insts.len && g_codegen_o1_mode; uj++) {
             const IRInst *al = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj]) continue;
+            if (al->dst < 0 || al->dst >= nvals_f
+                || (needed && !needed[al->dst]))
+                continue;
             if ((al->op != IR_BXOR && al->op != IR_BAND && al->op != IR_BOR
                  && al->op != IR_ADD && al->op != IR_SUB)
                 || al->is_float)
@@ -16379,6 +16382,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         for (size_t uj = 1; uj < fn->insts.len && g_codegen_o1_mode; uj++) {
             const IRInst *al = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj] || alu_mem_side[uj] != 0) continue;
+            if (al->dst < 0 || al->dst >= nvals_f
+                || (needed && !needed[al->dst]))
+                continue;
             if ((al->op != IR_ADD && al->op != IR_SUB
                  && al->op != IR_BXOR && al->op != IR_BAND && al->op != IR_BOR)
                 || al->is_float)
@@ -16430,6 +16436,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         for (size_t uj = 0; uj < fn->insts.len && g_codegen_o1_mode; uj++) {
             const IRInst *al = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj] || alu_mem_side[uj] != 0) continue;
+            if (al->dst < 0 || al->dst >= nvals_f
+                || (needed && !needed[al->dst]))
+                continue;
             if (al->op != IR_BXOR && al->op != IR_BAND && al->op != IR_BOR)
                 continue;
             if (al->is_float) continue;
@@ -16743,14 +16752,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
         }
         for (size_t uj = 0; uj + 2 < fn->insts.len; uj++) {
-            if (skip_body[uj] || fused_skip[uj]) continue;
+            if (skip_body[uj] || fused_skip[uj] || alu_mem_side[uj] != 0) continue;
             int is_sub = 0, zero_hi = 0;
             int hi = match_i128_carry(fn, ssa_def, raw_uses, uj, &is_sub, &zero_hi);
             if (hi < 0) continue;
             int span = hi - (int)uj;
             int blocked = 0;
             for (int k = 1; k <= span; k++) {
-                if (skip_body[uj + (size_t)k] || fused_skip[uj + (size_t)k])
+                if (skip_body[uj + (size_t)k] || fused_skip[uj + (size_t)k]
+                    || alu_mem_side[uj + (size_t)k] != 0)
                     blocked = 1;
             }
             if (blocked) continue;
@@ -16900,7 +16910,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                && (k == AF_SIB || k == AF_RBP_IDX))
                               || (k == AF_SIB
                                   && af_disp_only_ok(fn, ssa_def, st->a, ab, ai));
-                if (ok_skip) {
+                if (ok_skip && alu_mem_side[ssa_def[st->a]] == 0) {
                     fused_skip[ssa_def[st->a]] = 1;
                     IRValue scale_v = ai;
                     {
