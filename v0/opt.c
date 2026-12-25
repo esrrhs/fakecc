@@ -28289,6 +28289,8 @@ static int iv_analyze_biv(const IRFunction *fn, const CFG *cfg, const DomTree *d
         } else {
             continue;
         }
+        if (bound < 0 || bound >= nv)
+            continue;
         if (!is_const[bound]
             && !iv_val_dominates_pre(bound, nv, udef, def_cnt, inst_blk, in_loop, dt, pre))
             continue;

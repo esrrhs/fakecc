@@ -29899,6 +29899,11 @@ static int iv_analyze_biv(const IRFunction *fn, const CFG *cfg, const DomTree *d
             continue;
         }
 
+        /* The other compare operand may be absent or otherwise not a value id
+         * (o1_peel_copy leaves an out-of-range source unchanged, e.g. -1).
+         * Reject it before indexing the per-value arrays. */
+        if (bound < 0 || bound >= nv)
+            continue;
         if (!is_const[bound]
             && !iv_val_dominates_pre(bound, nv, udef, def_cnt, inst_blk, in_loop, dt, pre))
             continue;
