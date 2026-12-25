@@ -21065,11 +21065,12 @@ static int opt_ter_expr(IRFunction *fn) {
         /* def = base OP imm */
         IRValue base = -1;
         int64_t imm = 0;
-        if (def->b >= 0 && def->b < nv && is_const[def->b] && !is_const[def->a]) {
+        if (def->a >= 0 && def->a < nv && def->b >= 0 && def->b < nv
+            && is_const[def->b] && !is_const[def->a]) {
             base = def->a; imm = cval[def->b];
         } else if (def->op != IR_SUB && def->op != IR_SHL && def->op != IR_SHR
-                   && def->a >= 0 && def->a < nv && is_const[def->a]
-                   && !is_const[def->b]) {
+                   && def->a >= 0 && def->a < nv && def->b >= 0 && def->b < nv
+                   && is_const[def->a] && !is_const[def->b]) {
             base = def->b; imm = cval[def->a];
         } else
             continue;
