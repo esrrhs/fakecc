@@ -17192,9 +17192,11 @@ static int opt_loop_full_unroll(IRFunction *fn) {
             if (cmp->is_float || cmp->is_unsigned) continue;
             if (cmp->width != 4 && cmp->width != 8) continue;
             IRValue iv = -1, limit_v = -1;
-            if (cmp->a >= 0 && cmp->a < nv && is_const[cmp->b]) {
+            if (cmp->a < 0 || cmp->a >= nv || cmp->b < 0 || cmp->b >= nv)
+                continue;
+            if (is_const[cmp->b]) {
                 iv = cmp->a; limit_v = cmp->b;
-            } else if (cmp->b >= 0 && cmp->b < nv && is_const[cmp->a]) {
+            } else if (is_const[cmp->a]) {
                 iv = cmp->b; limit_v = cmp->a;
             } else continue;
             if (def_cnt[iv] != 2) continue;

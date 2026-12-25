@@ -59,9 +59,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     FakeccOptions opts;
     fakecc_options_init(&opts);
-    /* let the fuzzer steer the flags: both -O levels and -g (debug.c) */
-    opts.opt_level = data[0] & 1;
-    opts.want_debug = (data[0] >> 1) & 1;
+    /* let the fuzzer steer the flags: all four -O levels and -g (debug.c) */
+    opts.opt_level = data[0] & 3;
+    opts.want_debug = (data[0] >> 2) & 1;
     fakecc_compile_string_to_obj(src, obj_path(), &opts);
 
     free(src);
