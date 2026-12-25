@@ -16954,6 +16954,149 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
             }
         }
+        for (size_t si = 2; si < fn->insts.len && g_codegen_o1_mode; si++) {
+            if (skip_body[si] || fused_skip[si] || ptr_rmw_op[si] != 0 || mem_rmw[si] != 0)
+                continue;
+            const IRInst *st = &fn->insts.data[si];
+            if (st->op != IR_STORE_PTR || st->is_volatile) continue;
+            if (st->width != 4 && st->width != 8) continue;
+            if (value_is_float_class(fn, st->b) || value_is_ld(fn, st->b)) continue;
+            if (st->b < 0 || st->b >= nvals_f || raw_uses[st->b] != 1) continue;
+            if (!value_unique_def(fn, st->b)) continue;
+            int ai = ssa_def[st->b];
+            if (ai < 1 || ai >= (int)si || skip_body[ai] || fused_skip[ai]) continue;
+            if (carry_hi_at[ai] >= 0 || alu_mem_side[ai] != 0) continue;
+            const IRInst *al = &fn->insts.data[ai];
+            if (al->is_float || al->width != st->width) continue;
+            uint8_t op = 0;
+            if (al->op == IR_ADD) op = 0x01;
+            else if (al->op == IR_SUB) op = 0x29;
+            else if (al->op == IR_BAND) op = 0x21;
+            else if (al->op == IR_BOR) op = 0x09;
+            else if (al->op == IR_BXOR) op = 0x31;
+            else continue;
+            int li = -1;
+            IRValue other = -1;
+            for (int side = 0; side < 2; side++) {
+                if (al->op == IR_SUB && side == 1) continue;
+                IRValue lv = side ? al->b : al->a;
+                IRValue ov = side ? al->a : al->b;
+                if (lv < 0 || lv >= nvals_f || raw_uses[lv] != 1) continue;
+                if (!value_unique_def(fn, lv)) continue;
+                int cand_li = ssa_def[lv];
+                if (cand_li < 0 || cand_li >= ai || skip_body[cand_li] || fused_skip[cand_li])
+                    continue;
+                const IRInst *cand_ld = &fn->insts.data[cand_li];
+                if (cand_ld->op != IR_LOAD_PTR || cand_ld->is_volatile) continue;
+                if (cand_ld->width != st->width) continue;
+                if (value_is_float_class(fn, cand_ld->dst) || value_is_ld(fn, cand_ld->dst))
+                    continue;
+                if (ov < 0 || ov >= nvals_f || ov == lv) continue;
+                li = cand_li;
+                other = ov;
+                break;
+            }
+            if (li < 0 || other < 0) continue;
+            {
+                int64_t dummy_c = 0;
+                if (ssa_const_imm_chain(fn, ssa_def, other, &dummy_c)) continue;
+            }
+            int ohome = gp_home(ra, other);
+            if (ohome < 0 || ohome == REG_RSP) continue;
+            const IRInst *ld = &fn->insts.data[li];
+            IRValue base1 = ld->a, base2 = st->a;
+            int64_t disp1 = 0, disp2 = 0;
+            if (base1 >= 0 && base1 < nvals_f && ssa_def[base1] >= 0
+                && value_unique_def(fn, base1)) {
+                const IRInst *ad = &fn->insts.data[ssa_def[base1]];
+                int64_t c = 0;
+                if (ad->op == IR_ADD && !ad->is_float) {
+                    if (ssa_const_imm(fn, ssa_def, ad->b, &c)) { base1 = ad->a; disp1 = c; }
+                    else if (ssa_const_imm(fn, ssa_def, ad->a, &c)) { base1 = ad->b; disp1 = c; }
+                }
+            }
+            if (base2 >= 0 && base2 < nvals_f && ssa_def[base2] >= 0
+                && value_unique_def(fn, base2)) {
+                const IRInst *ad = &fn->insts.data[ssa_def[base2]];
+                int64_t c = 0;
+                if (ad->op == IR_ADD && !ad->is_float) {
+                    if (ssa_const_imm(fn, ssa_def, ad->b, &c)) { base2 = ad->a; disp2 = c; }
+                    else if (ssa_const_imm(fn, ssa_def, ad->a, &c)) { base2 = ad->b; disp2 = c; }
+                }
+            }
+            if (base1 < 0 || base1 != base2 || disp1 != disp2) continue;
+            int dummy_off = 0;
+            if (fold_ptr_off(fn, ssa_def, alloca_off, st->a, &dummy_off, 0)) continue;
+            const char *gn = peel_gaddr_name_unique(fn, ssa_def, st->a);
+            if (gn && gaddr_is_local_abs(ir, gn)) continue;
+            {
+                const char *tgn = peel_gaddr_tls_name_unique(fn, ssa_def, st->a);
+                int tls_s = -1;
+                if (tgn && tls_le_ok(out, tgn, &tls_s)) continue;
+            }
+            {
+                IRValue tb = -1, ti = -1; int tsc = 0, tdisp = 0;
+                if (local_abs_af(ir, fn, ssa_def, alloca_off, st->a, (int)si, &tb, &ti, &tsc, &tdisp))
+                    continue;
+            }
+            int ok = 1;
+            for (int k = li + 1; k < (int)si && ok; k++) {
+                if (skip_body[k] || fused_skip[k]) continue;
+                const IRInst *mid = &fn->insts.data[k];
+                if (mid->op == IR_DBG_VALUE) continue;
+                switch (mid->op) {
+                case IR_CONST: case IR_COPY:
+                case IR_ADD: case IR_SUB: case IR_MUL:
+                case IR_BAND: case IR_BOR: case IR_BXOR:
+                case IR_SHL: case IR_SHR:
+                case IR_ZEXT: case IR_SEXT: case IR_TRUNC:
+                case IR_LOAD: case IR_LOAD_PTR:
+                    break;
+                case IR_STORE_PTR: {
+                    if (mid->is_volatile) { ok = 0; break; }
+                    IRValue sb = mid->a;
+                    int64_t sd = 0;
+                    if (sb >= 0 && sb < nvals_f && ssa_def[sb] >= 0
+                        && value_unique_def(fn, sb)) {
+                        const IRInst *ad = &fn->insts.data[ssa_def[sb]];
+                        int64_t c = 0;
+                        if (ad->op == IR_ADD && !ad->is_float) {
+                            if (ssa_const_imm(fn, ssa_def, ad->b, &c)) { sb = ad->a; sd = c; }
+                            else if (ssa_const_imm(fn, ssa_def, ad->a, &c)) { sb = ad->b; sd = c; }
+                        }
+                    }
+                    if (sb != base1
+                        || !(sd + (int64_t)mid->width <= disp1
+                             || disp1 + (int64_t)st->width <= sd))
+                        ok = 0;
+                    break;
+                }
+                default:
+                    ok = 0;
+                    break;
+                }
+                if (!ok) break;
+                if (mid->dst >= 0 && mid->dst == base1) { ok = 0; break; }
+                if (k > ai) {
+                    if (mid->dst >= 0) {
+                        if (mid->dst == other || gp_home(ra, mid->dst) == ohome) {
+                            ok = 0; break;
+                        }
+                    }
+                    if ((mid->op == IR_SHL || mid->op == IR_SHR) && ohome == REG_RCX) {
+                        ok = 0; break;
+                    }
+                }
+            }
+            if (!ok) continue;
+            ptr_rmw_op[si] = op;
+            ptr_rmw_val[si] = other;
+            fused_skip[li] = 1;
+            fused_skip[ai] = 1;
+            if (ld->a != st->a && ld->a >= 0 && ld->a < nvals_f
+                && raw_uses[ld->a] == 1 && ssa_def[ld->a] >= 0)
+                fused_skip[ssa_def[ld->a]] = 1;
+        }
         for (size_t uj = 0; uj + 1 < fn->insts.len; uj++) {
             if (skip_body[uj] || fused_skip[uj]) continue;
             const IRInst *ld = &fn->insts.data[uj];
@@ -19164,8 +19307,11 @@ int add_r;
                     else if (inst->op == IR_BAND) rr_op = 0x21;
                     else if (inst->op == IR_BOR) rr_op = 0x09;
                     else if (inst->op == IR_BXOR) rr_op = 0x31;
-                    if (!remat_sole_frame_load(&out->text, fn, ssa_def,
-                                               alloca_off, other, acc))
+                    int other_def = (other >= 0 && other < nvals_f)
+                                    ? ssa_def[other] : -1;
+                    if (!(other_def >= 0 && fused_skip[other_def]
+                          && remat_sole_frame_load(&out->text, fn, ssa_def,
+                                                   alloca_off, other, acc)))
                         ensure_reg(&out->text, other, acc, ra);
                     emit_arith_rm_disp(&out->text, rr_op, acc, REG_RBP, moff,
                                       width);

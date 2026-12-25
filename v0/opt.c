@@ -17787,6 +17787,102 @@ static int opt_fold_ro_load(const IRModule *ir, IRFunction *fn) {
     runtime.free(cval);
     return changed;
 }
+static int opt_select_factor_binop(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_IF_CONVERSION)) return 0;
+    if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0) return 0;
+    int nv = fn->next_value_id;
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    int changed = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *sel = &fn->insts.data[i];
+        if (sel->op != IR_SELECT || sel->is_float) continue;
+        if (sel->width != 4 && sel->width != 8) continue;
+        if (sel->a < 0 || sel->b < 0 || sel->c < 0) continue;
+        if (sel->a >= nv || sel->b >= nv || sel->c >= nv) continue;
+        if (sel->a == sel->b) continue;
+        if (def_cnt[sel->a] != 1 || def_cnt[sel->b] != 1) continue;
+        int ia = udef[sel->a], ib = udef[sel->b];
+        if (ia < 0 || ib < 0 || ia >= (int)i || ib >= (int)i) continue;
+        const IRInst *da = &fn->insts.data[ia];
+        const IRInst *db = &fn->insts.data[ib];
+        if (da->op != db->op || da->is_float || db->is_float) continue;
+        if (da->width != sel->width || db->width != sel->width) continue;
+        IROpcode bop = da->op;
+        int comm = (bop == IR_ADD || bop == IR_BAND || bop == IR_BOR || bop == IR_BXOR);
+        if (!comm && bop != IR_SUB) continue;
+        if (da->a < 0 || da->b < 0 || db->a < 0 || db->b < 0) continue;
+        if (da->a >= nv || da->b >= nv || db->a >= nv || db->b >= nv) continue;
+        IRValue common = -1, oa = -1, ob = -1;
+        int common_lhs = 1;
+        if (da->a == db->a) {
+            common = da->a; oa = da->b; ob = db->b; common_lhs = 1;
+        } else if (da->b == db->b) {
+            common = da->b; oa = da->a; ob = db->a; common_lhs = comm ? 1 : 0;
+        } else if (comm && da->a == db->b) {
+            common = da->a; oa = da->b; ob = db->a; common_lhs = 1;
+        } else if (comm && da->b == db->a) {
+            common = da->b; oa = da->a; ob = db->b; common_lhs = 1;
+        } else {
+            continue;
+        }
+        if (oa == ob) continue;
+        int lo = ia < ib ? ia : ib;
+        int safe = 1;
+        for (int k = lo + 1; k < (int)i; k++) {
+            const IRInst *mid = &fn->insts.data[k];
+            if (mid->op == IR_LABEL || mid->op == IR_BR || mid->op == IR_CBR
+                || mid->op == IR_BR_TABLE || mid->op == IR_JMP_PTR
+                || mid->op == IR_RETURN) {
+                safe = 0; break;
+            }
+            if (mid->dst >= 0) {
+                if (mid->dst == common) { safe = 0; break; }
+                if (k > ia && mid->dst == oa) { safe = 0; break; }
+                if (k > ib && mid->dst == ob) { safe = 0; break; }
+            }
+        }
+        if (!safe) continue;
+        IRValue sel_dst = sel->dst;
+        IRValue cond = sel->c;
+        SourceLoc loc = sel->loc;
+        int w = sel->width;
+        int uns = sel->is_unsigned;
+        IRValue picked = fn->next_value_id++;
+        opt_set_value_meta(fn, picked, w, uns, 0);
+        IRInstArray out;
+        out.cap = fn->insts.len + 4;
+        out.len = 0;
+        out.data = xmalloc(out.cap * sizeof(IRInst));
+        for (size_t j = 0; j < fn->insts.len; j++) {
+            if (j == i) {
+                IRInst ns = opt_make_inst(IR_SELECT, picked, oa, ob, 0,
+                                          w, uns, 0, loc);
+                ns.c = cond;
+                opt_push_inst(&out, ns);
+                IRInst nb = opt_make_inst(bop, sel_dst,
+                                          common_lhs ? common : picked,
+                                          common_lhs ? picked : common,
+                                          0, w, uns, 0, loc);
+                opt_push_inst(&out, nb);
+            } else {
+                opt_push_inst(&out, fn->insts.data[j]);
+            }
+        }
+        runtime.free(fn->insts.data);
+        fn->insts = out;
+        changed = 1;
+        break;
+    }
+    runtime.free(def_cnt);
+    runtime.free(udef);
+    runtime.free(is_const);
+    runtime.free(cval);
+    return changed;
+}
 struct PrvResult {
     int valid;
     int exact;
@@ -28577,7 +28673,11 @@ static int iv_match_affine_addr(const IRFunction *fn, IRValue addr, const IvLoop
     for (int side = 0; side < 2; side++) {
         IRValue base = (side == 0) ? ad->a : ad->b;
         IRValue idx = (side == 0) ? ad->b : ad->a;
-        if (!iv_val_dominates_pre(base, nv, udef, def_cnt, inst_blk, in_loop, dt, pre))
+        int base_is_loop_gaddr = (base >= 0 && base < nv && def_cnt[base] == 1
+                                  && udef[base] >= 0
+                                  && fn->insts.data[udef[base]].op == IR_GADDR);
+        if (!iv_val_dominates_pre(base, nv, udef, def_cnt, inst_blk, in_loop, dt, pre)
+            && !base_is_loop_gaddr)
             continue;
         int64_t coef = 0, disp = 0;
         IRValue vcoef = -1; int vcw = 0, vcu = 0, hm = 0;
@@ -28933,7 +29033,20 @@ static int opt_affine_ivopts(IRFunction *fn) {
                                 opt_push_inst(&out, opt_make_inst(IR_CONST, p_step_v[gi], -1, -1,
                                                                   step_b, 8, 0, 0, loc));
                             }
-                            IRValue p0 = g->base;
+                            IRValue base_v = g->base;
+                            if (!iv_val_dominates_pre(base_v, nv, udef, def_cnt,
+                                                      inst_blk, in_loop, &dt, pre)
+                                && base_v >= 0 && base_v < nv && udef[base_v] >= 0
+                                && fn->insts.data[udef[base_v]].op == IR_GADDR) {
+                                const IRInst *ga = &fn->insts.data[udef[base_v]];
+                                base_v = fn->next_value_id++;
+                                opt_set_value_meta(fn, base_v, 8, 1, 0);
+                                IRInst gi_inst = opt_make_inst(IR_GADDR, base_v, -1, -1,
+                                                               0, 8, 1, 0, loc);
+                                gi_inst.call_name = ga->call_name ? xstrdup(ga->call_name) : ((void*)0);
+                                opt_push_inst(&out, gi_inst);
+                            }
+                            IRValue p0 = base_v;
                             if (need_init_mul) {
                                 IRValue off0 = -1;
                                 if (g->var_stride >= 0) {
@@ -28984,7 +29097,7 @@ static int opt_affine_ivopts(IRFunction *fn) {
                                 IRValue boff = iv_emit_scale64(fn, &out, b64, g->const_stride, loc);
                                 IRValue pe = fn->next_value_id++;
                                 opt_set_value_meta(fn, pe, 8, 1, 0);
-                                opt_push_inst(&out, opt_make_inst(IR_ADD, pe, g->base, boff,
+                                opt_push_inst(&out, opt_make_inst(IR_ADD, pe, base_v, boff,
                                                                   0, 8, 1, 0, loc));
                                 if (g->base_disp != 0) {
                                     IRValue cd = fn->next_value_id++;
@@ -36849,6 +36962,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_select_xor1(fn))
             scalar_opt_o1(fn);
+        for (int sf = 0; sf < 4 && opt_select_factor_binop(fn); sf++)
+            scalar_opt_o1(fn);
         if (ncbr >= 2 && opt_jump_thread(fn))
             scalar_opt_o1(fn);
         if (ncbr >= 1 && opt_if_convert(fn, 1))
@@ -36856,6 +36971,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_select_abs(fn))
             scalar_opt_o1(fn);
         if (opt_select_xor1(fn))
+            scalar_opt_o1(fn);
+        for (int sf = 0; sf < 4 && opt_select_factor_binop(fn); sf++)
             scalar_opt_o1(fn);
         if (opt_bit_disjoint_add(fn))
             scalar_opt_o1(fn);
@@ -36880,6 +36997,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (fn_count_cbr(fn) >= 1 && opt_if_convert(fn, 1))
             scalar_opt_o1(fn);
         if (opt_select_xor1(fn))
+            scalar_opt_o1(fn);
+        for (int sf = 0; sf < 4 && opt_select_factor_binop(fn); sf++)
             scalar_opt_o1(fn);
         if (opt_bit_disjoint_add(fn))
             scalar_opt_o1(fn);
@@ -37052,12 +37171,16 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         for (int sx = 0; sx < 4 && opt_select_xor1(fn); sx++)
             scalar_opt_o1(fn);
+        for (int sf = 0; sf < 4 && opt_select_factor_binop(fn); sf++)
+            scalar_opt_o1(fn);
         for (int ca = 0; ca < 4 && opt_coalesce_inplace_phi_add(fn); ca++)
             scalar_opt_o1(fn);
         for (int rt = 0; rt < 4 && opt_retarget_dying_operand_def(fn); rt++);
         for (int cx = 0; cx < 4 && opt_coalesce_inplace_phi_bxor(fn); cx++)
             scalar_opt_o1(fn);
         for (int sx = 0; sx < 4 && opt_select_xor1(fn); sx++)
+            scalar_opt_o1(fn);
+        for (int sf = 0; sf < 4 && opt_select_factor_binop(fn); sf++)
             scalar_opt_o1(fn);
         for (int rt = 0; rt < 4 && opt_retarget_dying_operand_def(fn); rt++);
         for (int cx = 0; cx < 4 && opt_coalesce_inplace_phi_bxor(fn); cx++)
@@ -37073,6 +37196,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (opt_cbr_same_target(fn))
             scalar_opt_o1(fn);
         for (int sx = 0; sx < 4 && opt_select_xor1(fn); sx++)
+            scalar_opt_o1(fn);
+        for (int sf = 0; sf < 4 && opt_select_factor_binop(fn); sf++)
             scalar_opt_o1(fn);
         if (g_opt_o2_mode && opt_select_cond_add(fn))
             scalar_opt_o1(fn);
