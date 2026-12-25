@@ -2023,8 +2023,18 @@ static int ra_addr_base_align(const IRFunction *fn, const int *def,
     }
     return 0;
 }
+static int ra_same_bb(const IRFunction *fn, int def_idx, int use_idx) {
+    if (def_idx < 0 || use_idx < 0 || def_idx >= use_idx) return 0;
+    for (int k = def_idx + 1; k < use_idx; k++) {
+        IROpcode op = fn->insts.data[k].op;
+        if (op == IR_LABEL || op == IR_BR || op == IR_CBR
+            || op == IR_BR_TABLE || op == IR_JMP_PTR || op == IR_RETURN)
+            return 0;
+    }
+    return 1;
+}
 static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
-                            int width, IRValue *extra, int cap) {
+                            int width, int mem_idx, IRValue *extra, int cap) {
     int n = 0;
     if (width != 1 && width != 2 && width != 4 && width != 8) return 0;
     if (!def || ptr < 0 || ptr >= fn->next_value_id || def[ptr] < 0) return 0;
@@ -2090,10 +2100,14 @@ static int addr_fold_extras(const IRFunction *fn, const int *def, IRValue ptr,
         return ra_push_idx(fn, def, d->a, extra, n, cap);
     }
     if (ra_is_gaddr(fn, def, d->a) && !b_const && ra_ok_index(fn, def, d->b)) {
+        if (ra_o1_mode && mem_idx >= 0 && !ra_same_bb(fn, def[ptr], mem_idx))
+            return n;
         if (n < cap) extra[n++] = d->a;
         return ra_push_idx(fn, def, d->b, extra, n, cap);
     }
     if (ra_is_gaddr(fn, def, d->b) && !a_const && ra_ok_index(fn, def, d->a)) {
+        if (ra_o1_mode && mem_idx >= 0 && !ra_same_bb(fn, def[ptr], mem_idx))
+            return n;
         if (n < cap) extra[n++] = d->b;
         return ra_push_idx(fn, def, d->a, extra, n, cap);
     }
@@ -2214,7 +2228,7 @@ static LiveInfo *compute_liveness(const IRFunction *fn) {
             IRValue extra[12];
             int n = 0;
             if (inst->op == IR_LOAD_PTR || inst->op == IR_STORE_PTR)
-                n = addr_fold_extras(fn, def, inst->a, inst->width, extra, 12);
+                n = addr_fold_extras(fn, def, inst->a, inst->width, (int)(inst - fn->insts.data), extra, 12);
             else if (inst->op == IR_ADD)
                 n = add_gep_fold_extras(fn, def, inst, extra, 12);
             for (int k = 0; k < n; k++) {
@@ -2413,7 +2427,7 @@ static void compute_use_def(const IRFunction *fn, const CFG *cfg,
                 IRValue extra[12];
                 int w = inst->width;
                 if (w == 1 || w == 2 || w == 4 || w == 8) {
-                    int n = addr_fold_extras(fn, def, inst->a, inst->width, extra, 12);
+                    int n = addr_fold_extras(fn, def, inst->a, inst->width, (int)(inst - fn->insts.data), extra, 12);
                     for (int k = 0; k < n; k++) {
                         IRValue v = extra[k];
                         if (v >= 0 && v < use_b[bi].nv && !bs_test(&def_b[bi], v))
@@ -2733,7 +2747,7 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
             }
             if (inst->op == IR_LOAD_PTR || inst->op == IR_STORE_PTR) {
                 IRValue extra[12];
-                int n = addr_fold_extras(fn, ssa_def, inst->a, inst->width, extra, 12);
+                int n = addr_fold_extras(fn, ssa_def, inst->a, inst->width, (int)(inst - fn->insts.data), extra, 12);
                 for (int k = 0; k < n; k++) {
                     IRValue v = extra[k];
                     if (v >= 0 && v < nv && value_in_class(fn, v, float_class, cls->exclude_16byte_ld))
@@ -2917,7 +2931,7 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
             }
             if (inst->op == IR_LOAD_PTR || inst->op == IR_STORE_PTR) {
                 IRValue extra[12];
-                int n = addr_fold_extras(fn, ssa_def, inst->a, inst->width, extra, 12);
+                int n = addr_fold_extras(fn, ssa_def, inst->a, inst->width, (int)(inst - fn->insts.data), extra, 12);
                 for (int k = 0; k < n; k++) {
                     IRValue v = extra[k];
                     if (v >= 0 && v < nv && value_in_class(fn, v, float_class, cls->exclude_16byte_ld))

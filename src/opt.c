@@ -22079,6 +22079,7 @@ static int opt_sink_add_imm_after_base(IRFunction *fn) {
 
         int last_base = -1;
         int first_res = -1;
+        int base_redef = 0;
         for (size_t j = 0; j < fn->insts.len; j++) {
             if (j == i) continue;
             IRInst *u = &fn->insts.data[j];
@@ -22108,9 +22109,10 @@ static int opt_sink_add_imm_after_base(IRFunction *fn) {
                     if (u->call_args[k] == in->dst) hit_r = 1;
                 }
             }
-            if (hit_b && (int)j > last_base) last_base = (int)j;
+            if (hit_b && !base_redef && (int)j > last_base) last_base = (int)j;
             if (hit_r && (first_res < 0 || (int)j < first_res))
                 first_res = (int)j;
+            if (j > i && u->dst == base) base_redef = 1;
         }
         if (last_base < 0 || first_res < 0) continue;
         /* ADD must currently sit before last base use; result only after. */
@@ -26177,7 +26179,7 @@ static int opt_scev_exit_store(IRFunction *fn) {
             for (size_t i = cfg.blocks[latch].start; i < cfg.blocks[latch].end; i++) {
                 IRInst *in = &fn->insts.data[i];
                 if (in->op != IR_ADD || in->is_float) continue;
-                if (in->b < 0 || in->b >= nv || !is_const[in->b] || cval[in->b] != 1)
+                if (in->b < 0 || in->b >= nv || !is_const[in->b] || cval[in->b] <= 0)
                     continue;
                 if (in->a < 0 || def_cnt[in->a] < 2) continue;
                 int is_iv = 0;
@@ -28929,7 +28931,7 @@ static int opt_ivopts(IRFunction *fn) {
                         if (in->op == IR_COPY && in->a == siv) continue;
 
                         if (in->op == IR_ADD && !in->is_float
-                            && in->dst >= 0 && def_cnt[in->dst] == 1) {
+                            && in->dst >= 0 && in->dst != siv) {
                             int64_t c = 0;
                             int ok = 0;
                             if (in->a == siv && in->b >= 0 && in->b < nv
@@ -30151,7 +30153,8 @@ static int iv_match_index(const IRFunction *fn, IRValue v, const IvLoopInfo *biv
                         return 1;
                     }
                     *out_coef = c * sc; *out_vcoef = -1; *out_vcoef_w = 0; *out_vcoef_uns = 0;
-                    *out_disp = d * sc; *out_has_mul = 1;
+                    *out_disp = d * sc;
+                    *out_has_mul = hm || (sc != 1 && sc != 2 && sc != 4 && sc != 8);
                     return 1;
                 }
             } else if (iv_val_dominates_pre(oth, nv, udef, def_cnt, inst_blk, in_loop, dt, pre)) {
@@ -32774,7 +32777,7 @@ static int opt_iv_bias(IRFunction *fn) {
             for (size_t i = cfg.blocks[latch].start; i < cfg.blocks[latch].end; i++) {
                 IRInst *in = &fn->insts.data[i];
                 if (in->op != IR_ADD || in->is_float) continue;
-                if (in->b < 0 || in->b >= nv || !is_const[in->b] || cval[in->b] != 1)
+                if (in->b < 0 || in->b >= nv || !is_const[in->b] || cval[in->b] <= 0)
                     continue;
                 if (in->a < 0 || in->dst < 0) continue;
                 if (in->dst == in->a && def_cnt[in->a] >= 2) {
@@ -32859,6 +32862,9 @@ static int opt_iv_bias(IRFunction *fn) {
                 free(cmp_is); free(in_loop); continue;
             }
 
+            size_t *add_is = NULL;
+            int64_t *add_cs = NULL;
+            int nadd = 0, add_cap = 0;
             size_t bias_i = (size_t)-1;
             int64_t bias_c = 0;
             for (size_t b = 0; b < cfg.num; b++) {
@@ -32866,6 +32872,7 @@ static int opt_iv_bias(IRFunction *fn) {
                 for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++) {
                     IRInst *in = &fn->insts.data[i];
                     if (in->op != IR_ADD || in->is_float) continue;
+                    if (i == step_i) continue;
                     IRValue base = in->a;
                     int peel = 0;
                     while (base >= 0 && base < nv && base != iv && peel++ < 4
@@ -32878,16 +32885,25 @@ static int opt_iv_bias(IRFunction *fn) {
                     if (in->b < 0 || in->b >= nv || !is_const[in->b]) continue;
                     int64_t c = cval[in->b];
                     if (c == 0 || c == 1) continue;
-                    if (i == step_i) continue;
-                    if (in->dst < 0 || def_cnt[in->dst] != 1) continue;
-                    if (bias_i == (size_t)-1 || (c > 0 && c > bias_c)
-                        || (c < 0 && (-c) > (bias_c < 0 ? -bias_c : bias_c))) {
+                    if (in->dst < 0 || in->dst == iv) continue;
+                    if (nadd >= add_cap) {
+                        add_cap = add_cap ? add_cap * 2 : 4;
+                        add_is = xrealloc(add_is, (size_t)add_cap * sizeof(size_t));
+                        add_cs = xrealloc(add_cs, (size_t)add_cap * sizeof(int64_t));
+                    }
+                    add_is[nadd] = i;
+                    add_cs[nadd] = c;
+                    nadd++;
+                    if (def_cnt[in->dst] == 1
+                        && (bias_i == (size_t)-1 || (c > 0 && c > bias_c)
+                            || (c < 0 && (-c) > (bias_c < 0 ? -bias_c : bias_c)))) {
                         bias_i = i;
                         bias_c = c;
                     }
                 }
             }
             if (bias_i == (size_t)-1 || bias_c == 0) {
+                free(add_is); free(add_cs);
                 free(cmp_is); free(in_loop); continue;
             }
 
@@ -32909,28 +32925,51 @@ static int opt_iv_bias(IRFunction *fn) {
                         if (in->call_args[k] == iv) uses_iv = 1;
                 }
                 if (!uses_iv) continue;
-                if (i == bias_i || i == step_i) continue;
+                if (i == step_i) continue;
+                int is_add = 0;
+                for (int a = 0; a < nadd; a++)
+                    if (add_is[a] == i) { is_add = 1; break; }
+                if (is_add) continue;
                 int is_cmp = 0;
                 for (int c = 0; c < ncmp; c++)
                     if (cmp_is[c] == i) { is_cmp = 1; break; }
                 if (is_cmp) continue;
                 if (in->op == IR_COPY && in->a == iv && in->dst >= 0
                     && def_cnt[in->dst] == 1) {
-                    IRInst *bias = &fn->insts.data[bias_i];
-                    if (bias->op == IR_ADD && bias->a == in->dst)
-                        continue;
+                    int feeds_add = 0;
+                    for (int a = 0; a < nadd; a++) {
+                        IRInst *ad = &fn->insts.data[add_is[a]];
+                        if (ad->op == IR_ADD && ad->a == in->dst) {
+                            feeds_add = 1; break;
+                        }
+                    }
+                    if (feeds_add) continue;
                 }
                 safe = 0;
             }
-            if (!safe || !o1_step_dst_only_latch_copy(
-                             fn, fn->insts.data[step_i].dst, iv)) {
-                free(cmp_is); free(in_loop); continue;
-            }
-
-            int64_t new_init = init_val + bias_c;
-            int64_t new_bound = bound + bias_c;
             int w = opt_val_width(fn, iv);
             int u = opt_val_unsigned(fn, iv);
+            int64_t new_init = 0, new_bound = 0;
+            if (safe) {
+                if (__builtin_add_overflow(init_val, bias_c, &new_init)
+                    || __builtin_add_overflow(bound, bias_c, &new_bound)
+                    || new_bound <= new_init)
+                    safe = 0;
+                else if (w == 4 && u) {
+                    if (new_init < 0 || (uint64_t)new_init > 0xffffffffULL
+                        || (uint64_t)new_bound > 0xffffffffULL)
+                        safe = 0;
+                } else if (w == 4 && !u) {
+                    if (new_init < -0x80000000LL || new_init > 0x7fffffffLL
+                        || new_bound < -0x80000000LL || new_bound > 0x7fffffffLL)
+                        safe = 0;
+                }
+            }
+            if (!safe || !o1_step_dst_only_latch_copy(
+                             fn, fn->insts.data[step_i].dst, iv)) {
+                free(add_is); free(add_cs);
+                free(cmp_is); free(in_loop); continue;
+            }
 
             IRValue kc_init = o1_insert_const(fn, new_init, w, u, fn->loc, init_i);
             /* Everything at/after init_i shifted +1. */
@@ -32939,6 +32978,8 @@ static int opt_iv_bias(IRFunction *fn) {
             size_t bias_i2 = bias_i + (bias_i >= shift_after ? 1 : 0);
             for (int c = 0; c < ncmp; c++)
                 if (cmp_is[c] >= shift_after) cmp_is[c]++;
+            for (int a = 0; a < nadd; a++)
+                if (add_is[a] >= shift_after) add_is[a]++;
 
             IRInst *init_ins = &fn->insts.data[init_i2];
             if (init_ins->op == IR_COPY && init_ins->dst == iv)
@@ -32946,6 +32987,7 @@ static int opt_iv_bias(IRFunction *fn) {
             else if (init_ins->op == IR_CONST && init_ins->dst == iv)
                 init_ins->imm = new_init;
             else {
+                free(add_is); free(add_cs);
                 free(cmp_is); free(in_loop); break;
             }
 
@@ -32957,12 +32999,43 @@ static int opt_iv_bias(IRFunction *fn) {
             bias_i2 += (bias_i2 >= first_cmp ? 1 : 0);
             for (int c = 0; c < ncmp; c++)
                 if (cmp_is[c] >= first_cmp) cmp_is[c]++;
+            for (int a = 0; a < nadd; a++)
+                if (add_is[a] >= first_cmp) add_is[a]++;
 
             for (int c = 0; c < ncmp; c++) {
                 IRInst *cp = &fn->insts.data[cmp_is[c]];
                 if ((cp->op == IR_LT || cp->op == IR_GE))
                     cp->b = kc_bound;
             }
+
+            /* Rewrite other iv+C uses in descending index order so inserts do
+             * not invalidate earlier indices; delete bias_i2 last. */
+            for (int a = 0; a < nadd; a++) {
+                for (int b = a + 1; b < nadd; b++) {
+                    if (add_is[b] > add_is[a]) {
+                        size_t ti = add_is[a]; add_is[a] = add_is[b]; add_is[b] = ti;
+                        int64_t tc = add_cs[a]; add_cs[a] = add_cs[b]; add_cs[b] = tc;
+                    }
+                }
+            }
+            for (int a = 0; a < nadd; a++) {
+                size_t ai = add_is[a];
+                if (ai == bias_i2) continue;
+                IRInst *ad = &fn->insts.data[ai];
+                if (ad->op != IR_ADD) continue;
+                if (add_cs[a] == bias_c) {
+                    ad->op = IR_COPY;
+                    ad->a = iv;
+                    ad->b = -1;
+                    ad->imm = 0;
+                } else {
+                    int64_t nc = add_cs[a] - bias_c;
+                    IRValue kc = o1_insert_const(fn, nc, w, u, ad->loc, ai);
+                    if (bias_i2 >= ai) bias_i2++;
+                    fn->insts.data[ai + 1].b = kc;
+                }
+            }
+            free(add_is); free(add_cs);
 
             IRInst *bias = &fn->insts.data[bias_i2];
             if (bias->op == IR_ADD) {
@@ -39718,8 +39791,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
                 scalar_opt_o1(fn);
             /* Promote secondary IV to the trip test before countdown rewrites
              * the step-1 primary into sub/jne (allocation_dce/gvn gcc shape). */
-            if (opt_lftr_to_secondary(fn))
+            if (opt_lftr_to_secondary(fn)) {
                 scalar_opt_o1(fn);
+                if (opt_iv_bias(fn))
+                    scalar_opt_o1(fn);
+            }
             if (opt_iv_peel_init_to_lea(fn))
                 scalar_opt_o1(fn);
         }
@@ -39840,6 +39916,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
                 scalar_opt_o1(fn);
             if (opt_iv_expand_lea_sr(fn))
                 scalar_opt_o1(fn);
+            if (opt_iv_bias(fn))
+                scalar_opt_o1(fn);
         }
         if (opt_dup_latch_br(fn))
             scalar_opt_o1(fn);
@@ -39851,6 +39929,10 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         for (int sc = 0; sc < 4 && opt_sink_cbr_block_copies(fn); sc++)
             scalar_opt_o1(fn);
+        if (has_loop && opt_ivopts_enabled() && opt_iv_bias(fn)) {
+            scalar_opt_o1(fn);
+            opt_sink_add_imm_after_base(fn);
+        }
         if (opt_fold_arm_header_copies(fn))
             scalar_opt_o1(fn);
         for (int fb = 0; fb < 4 && opt_coalesce_fibonacci_add(fn); fb++)
