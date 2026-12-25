@@ -57,7 +57,8 @@ def parse_args(argv):
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     p.add_argument("--fakecc", required=True)
     p.add_argument("--gcc", default="gcc")
-    p.add_argument("--cases", default="")
+    p.add_argument("--cases", default="",
+                   help="alias of --only: comma-separated case names")
     p.add_argument("--only", default="",
                    help="comma-separated case names (include 'selfhost' for the -O0 compiler self-compile)")
     p.add_argument("--no-selfhost", action="store_true",
@@ -84,6 +85,12 @@ def parse_args(argv):
                    help="fail if microbench -O2 geomean ratio exceeds this")
     p.add_argument("--max-selfhost-o0", type=float, default=0.0,
                    help="fail if selfhost -O0 compiler ratio exceeds this")
+    p.add_argument("--max-o0-case", type=float, default=0.0,
+                   help="fail if any individual microbench -O0 ratio exceeds this")
+    p.add_argument("--max-o1-case", type=float, default=0.0,
+                   help="fail if any individual microbench -O1 ratio exceeds this")
+    p.add_argument("--max-o2-case", type=float, default=0.0,
+                   help="fail if any individual microbench -O2 ratio exceeds this")
     return p.parse_args(argv)
 
 
@@ -455,6 +462,8 @@ def run_selfhost_case(root, work, args, env):
 
 def main(argv):
     args = parse_args(argv)
+    if args.cases and not args.only:
+        args.only = args.cases
     if args.min_reps < 1 or args.max_reps < args.min_reps:
         sys.stderr.write("measure: need 1 <= min-reps <= max-reps\n")
         return 2
@@ -476,6 +485,8 @@ def main(argv):
     max_o1 = args.max_o1_geomean or (DEFAULT_MAX_O1_GEOMEAN if (args.gate and full_micro) else 0.0)
     max_o2 = args.max_o2_geomean or (DEFAULT_MAX_O2_GEOMEAN if (args.gate and full_micro) else 0.0)
     max_sh = args.max_selfhost_o0 or (DEFAULT_MAX_SELFHOST_O0 if (args.gate and want_selfhost) else 0.0)
+    # Per-case caps are opt-in only; --gate keeps its aggregate defaults.
+    case_caps = (("O0", args.max_o0_case), ("O1", args.max_o1_case), ("O2", args.max_o2_case))
 
     env = dict(os.environ)
     if not env.get("FAKECC_RT"):
@@ -512,6 +523,9 @@ def main(argv):
         gates.append("-O2 geomean <= %.2fx" % max_o2)
     if max_sh > 0:
         gates.append("selfhost -O0 <= %.2fx" % max_sh)
+    for lvl, cap in case_caps:
+        if cap > 0:
+            gates.append("each -%s case <= %.2fx" % (lvl, cap))
     if gates:
         print("gates:  %s" % ", ".join(gates))
     print(flush=True)
@@ -673,6 +687,14 @@ def main(argv):
     if selfhost_summary is not None and max_sh > 0 and selfhost_summary["ratio"] > max_sh:
         redline_fails.append("selfhost -O0 ratio %.2fx > max %.2fx"
                              % (selfhost_summary["ratio"], max_sh))
+    for lvl, cap in case_caps:
+        if cap <= 0:
+            continue
+        over = [(r["name"], r[lvl]["ratio"]) for r in rows if r[lvl]["ratio"] > cap]
+        if over:
+            redline_fails.append(
+                "microbench -%s per-case ratio > max %.2fx: %s"
+                % (lvl, cap, ", ".join("%s %.2fx" % (n, x) for n, x in over)))
     for msg in redline_fails:
         print("REDLINE FAIL: %s" % msg)
     if redline_fails:

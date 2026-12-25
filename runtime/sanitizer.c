@@ -1,6 +1,7 @@
 package runtime;
 
 static int g_asan_inited;
+int __fakecc_asan_active = 0;
 
 static void asan_write_str(int fd, const char *s) {
     size_t len = 0;
@@ -65,6 +66,7 @@ void __asan_init(void) {
      * multi-terabyte VirtualAlloc on every allocation never succeeds on
      * Windows.  Callers treat any value other than 1 as "no shadow". */
     if (p != 0x100000000000L) g_asan_inited = -1;
+    else __fakecc_asan_active = 1;
 }
 
 void __asan_poison_memory_region(void *addr, size_t size) {

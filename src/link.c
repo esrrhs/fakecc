@@ -2052,7 +2052,7 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
      * code_vaddr (and therefore every label_off / fn entry) sits on a
      * 16-byte boundary.  Shared objects with odd phnum hit the same
      * case when hdr_size is not 16-aligned. */
-    size_t text_pad = pad_size_to(text_offset, 16) - text_offset;
+    size_t text_pad = pad_size_to(text_offset, 64) - text_offset;
     text_offset += text_pad;
     uint64_t base = is_shared ? 0 : g_image_base;
     uint64_t code_vaddr = base + text_offset;
