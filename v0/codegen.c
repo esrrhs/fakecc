@@ -18670,6 +18670,20 @@ int sc;
         int vec16_live_off = 0;
         IRValue vec16_live_slot = -1;
         int vec16_live_b_off = 0;
+        int vloop_active = 0;
+        size_t vloop_end = 0;
+        int vloop_nslots = 0;
+        IRValue vloop_slot[12];
+        int vloop_off[12];
+        int vloop_xmm[12];
+        int vloop_written[12];
+        unsigned vloop_used_xmm = 0;
+        if (ra_xmm) {
+            for (int vi = 0; vi < ra_xmm->num_values; vi++) {
+                int r = ra_xmm->reg[vi];
+                if (r >= 0 && r < 16) vloop_used_xmm |= (1u << r);
+            }
+        }
         int sw_cur_wrap = 1;
         int sw_prolog_emitted = 0;
         for (size_t j = 0; j < fn->insts.len; j++) {
@@ -19637,26 +19651,14 @@ int add_r;
                                 src = REG_RCX;
                             }
                             if (uadd) {
-                                emit_movl_rr(&out->text, REG_RDX, src);
-                                if (umag <= 0x7fffffffU) {
-                                    emit_imul_imm_w(&out->text, REG_RDX,
-                                                    (int32_t)umag, 8);
-                                } else {
-                                    emit_mov_imm32(&out->text, REG_RAX,
-                                                   (int32_t)umag);
-                                    emit_imul_rr_w(&out->text, REG_RDX,
-                                                   REG_RAX, 8);
-                                }
-                                emit_shift_imm_w(&out->text, 5, REG_RDX, 32, 8);
+                                uint64_t d64 = (uint64_t)(uint32_t)div_imm;
+                                uint64_t m64 = (0xffffffffffffffffULL / d64) + 1ULL;
                                 emit_movl_rr(&out->text, REG_RAX, src);
-                                emit_arith_rr_w(&out->text, 0x29, REG_RAX,
-                                                REG_RDX, 4);
-                                emit_shift_imm_w(&out->text, 5, REG_RAX, 1, 4);
-                                emit_arith_rr_w(&out->text, 0x01, REG_RAX,
-                                                REG_RDX, 4);
-                                if (us > 1)
-                                    emit_shift_imm_w(&out->text, 5, REG_RAX,
-                                                     us - 1, 4);
+                                emit_mov_imm64(&out->text, REG_RDX, (int64_t)m64);
+                                emit_rex_if(&out->text, 1, 0, 0, REG_RDX);
+                                emit_byte(&out->text, 0xF7);
+                                emit_modrm(&out->text, 3, 4, REG_RDX);
+                                emit_mov_rr(&out->text, REG_RAX, REG_RDX);
                             } else {
                                 emit_movl_rr(&out->text, REG_RAX, src);
                                 emit_mov_imm32(&out->text, REG_RDX,
@@ -22177,6 +22179,48 @@ int add_r;
             case IR_VBAND:
             case IR_VBOR:
             case IR_VBXOR: {
+                if (vloop_active && j < vloop_end && inst->width == 16
+                    && (int)inst->imm == 4 && !inst->is_float && inst->op != IR_VDIV) {
+                    int da = -1, db = -1, dd = -1;
+                    IRValue sa = -1, sb = -1, sd = -1;
+                    for (size_t k = 0; k < j; k++) {
+                        const IRInst *ad = &fn->insts.data[k];
+                        if (ad->op == IR_ADDR) {
+                            if (ad->dst == inst->a) sa = ad->a;
+                            if (ad->dst == inst->b) sb = ad->a;
+                            if (ad->dst == inst->dst) sd = ad->a;
+                        }
+                    }
+                    for (int k = 0; k < vloop_nslots; k++) {
+                        if (vloop_slot[k] == sa) da = vloop_xmm[k];
+                        if (vloop_slot[k] == sb) db = vloop_xmm[k];
+                        if (vloop_slot[k] == sd) dd = vloop_xmm[k];
+                    }
+                    if (da >= 0 && db >= 0 && dd >= 0) {
+                        if (dd == da) {
+                            emit_vec16_packed_op(&out->text, inst, dd, 0, db, 0);
+                        } else if (dd == db && inst->op != IR_VSUB) {
+                            emit_vec16_packed_op(&out->text, inst, dd, 0, da, 0);
+                        } else if (dd == db && inst->op == IR_VSUB) {
+                            emit_byte(&out->text, 0x66);
+                            emit_rex_wrb(&out->text, 0, 14, da);
+                            emit_byte(&out->text, 0x0F); emit_byte(&out->text, 0x6F);
+                            emit_modrm(&out->text, 3, 14, da);
+                            emit_vec16_packed_op(&out->text, inst, 14, 0, db, 0);
+                            emit_byte(&out->text, 0x66);
+                            emit_rex_wrb(&out->text, 0, dd, 14);
+                            emit_byte(&out->text, 0x0F); emit_byte(&out->text, 0x6F);
+                            emit_modrm(&out->text, 3, dd, 14);
+                        } else {
+                            emit_byte(&out->text, 0x66);
+                            emit_rex_wrb(&out->text, 0, dd, da);
+                            emit_byte(&out->text, 0x0F); emit_byte(&out->text, 0x6F);
+                            emit_modrm(&out->text, 3, dd, da);
+                            emit_vec16_packed_op(&out->text, inst, dd, 0, db, 0);
+                        }
+                        break;
+                    }
+                }
                 int vec_sz = inst->width;
                 int elem_sz = (int)inst->imm;
                 int is_float = inst->is_float;
@@ -22494,6 +22538,111 @@ int add_r;
                 last_mov_hold = 0;
                 rcp_force_clear();
                 spill_fwd_clear();
+                if (vloop_active && j == vloop_end + 1) {
+                    for (int vk = 0; vk < vloop_nslots; vk++) {
+                        if (!vloop_written[vk]) continue;
+                        emit_lea_rbp(&out->text, REG_RAX, vloop_off[vk]);
+                        emit_movups_store_disp(&out->text, REG_RAX, vloop_xmm[vk], 0);
+                    }
+                    vloop_active = 0;
+                    vloop_nslots = 0;
+                } else if (g_codegen_o1_mode && !vloop_active && !fn_has_asm
+                           && j > 0 && inst->imm >= 0 && inst->imm < nlabels) {
+                    IROpcode prev_op = fn->insts.data[j - 1].op;
+                    int prev_falls = (prev_op != IR_BR && prev_op != IR_RETURN
+                                      && prev_op != IR_JMP_PTR && prev_op != IR_BR_TABLE);
+                    int llbl = (int)inst->imm;
+                    size_t j1 = j + 1;
+                    while (j1 < fn->insts.len && fn->insts.data[j1].op != IR_LABEL
+                           && fn->insts.data[j1].op != IR_CBR
+                           && fn->insts.data[j1].op != IR_BR
+                           && fn->insts.data[j1].op != IR_RETURN)
+                        j1++;
+                    if (prev_falls && j1 < fn->insts.len && fn->insts.data[j1].op == IR_CBR
+                        && (int)fn->insts.data[j1].imm == llbl
+                        && fn->insts.data[j1].b != llbl
+                        && j1 + 1 < fn->insts.len
+                        && fn->insts.data[j1 + 1].op == IR_LABEL
+                        && (int)fn->insts.data[j1 + 1].imm == fn->insts.data[j1].b) {
+                        int exit_lbl = fn->insts.data[j1].b;
+                        int cfg_ok = 1;
+                        for (size_t k = 0; k < fn->insts.len && cfg_ok; k++) {
+                            if (k == j1) continue;
+                            const IRInst *ci = &fn->insts.data[k];
+                            if (ci->op == IR_BR && ((int)ci->imm == llbl || (int)ci->imm == exit_lbl))
+                                cfg_ok = 0;
+                            else if (ci->op == IR_CBR && ((int)ci->imm == llbl || ci->b == llbl
+                                     || (int)ci->imm == exit_lbl || ci->b == exit_lbl))
+                                cfg_ok = 0;
+                            else if (ci->op == IR_BR_TABLE || ci->op == IR_JMP_PTR)
+                                cfg_ok = 0;
+                        }
+                        int nvops = 0, nsl = 0;
+                        IRValue sl[12];
+                        int sl_off[12], sl_w[12], sl_r_before_w[12];
+                        for (size_t k = j + 1; k < j1 && cfg_ok; k++) {
+                            const IRInst *ci = &fn->insts.data[k];
+                            if (ci->op == IR_VADD || ci->op == IR_VSUB || ci->op == IR_VMUL
+                                || ci->op == IR_VBAND || ci->op == IR_VBOR || ci->op == IR_VBXOR) {
+                                if (ci->width != 16 || (int)ci->imm != 4 || ci->is_float) {
+                                    cfg_ok = 0; break;
+                                }
+                                IRValue ptrs[3] = { ci->a, ci->b, ci->dst };
+                                for (int p = 0; p < 3; p++) {
+                                    IRValue aslot = -1;
+                                    for (size_t m = 0; m < j; m++) {
+                                        const IRInst *ad = &fn->insts.data[m];
+                                        if (ad->op == IR_ADDR && ad->dst == ptrs[p]) { aslot = ad->a; break; }
+                                    }
+                                    if (aslot < 0 || aslot >= fn->next_value_id
+                                        || alloca_off[aslot] == 0
+                                        || alloca_dyn_align(fn, ssa_def, aslot)) {
+                                        cfg_ok = 0; break;
+                                    }
+                                    int idx = -1;
+                                    for (int s = 0; s < nsl; s++) if (sl[s] == aslot) { idx = s; break; }
+                                    if (idx < 0) {
+                                        if (nsl >= 12) { cfg_ok = 0; break; }
+                                        idx = nsl++;
+                                        sl[idx] = aslot;
+                                        sl_off[idx] = alloca_off[aslot];
+                                        sl_w[idx] = 0;
+                                        sl_r_before_w[idx] = 0;
+                                    }
+                                    if (p < 2 && !sl_w[idx]) sl_r_before_w[idx] = 1;
+                                    if (p == 2) sl_w[idx] = 1;
+                                }
+                                nvops++;
+                            } else if (ci->op == IR_CALL || ci->op == IR_LOAD_PTR
+                                       || ci->op == IR_STORE_PTR || ci->op == IR_LOAD
+                                       || ci->op == IR_STORE
+                                       || ci->op == IR_ASM || ci->is_float) {
+                                cfg_ok = 0;
+                            }
+                        }
+                        int max_xr = (target_current()->os == TOS_WINDOWS) ? 6 : 14;
+                        int avail_xmm[14], navail = 0;
+                        for (int xr = 0; xr < max_xr; xr++) {
+                            if (!(vloop_used_xmm & (1u << xr)))
+                                avail_xmm[navail++] = xr;
+                        }
+                        if (cfg_ok && nvops >= 2 && nsl > 0 && nsl <= navail) {
+                            vloop_active = 1;
+                            vloop_end = j1;
+                            vloop_nslots = nsl;
+                            for (int s = 0; s < nsl; s++) {
+                                vloop_slot[s] = sl[s];
+                                vloop_off[s] = sl_off[s];
+                                vloop_xmm[s] = avail_xmm[s];
+                                vloop_written[s] = sl_w[s];
+                                if (sl_r_before_w[s]) {
+                                    emit_lea_rbp(&out->text, REG_RAX, sl_off[s]);
+                                    emit_movups_load_disp(&out->text, avail_xmm[s], REG_RAX, 0);
+                                }
+                            }
+                        }
+                    }
+                }
                 if (inst->imm >= 0 && inst->imm < nlabels) {
                     if (g_codegen_o1_mode && x87_loop_hdr
                         && x87_loop_hdr[inst->imm]) {
