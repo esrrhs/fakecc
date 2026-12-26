@@ -24332,7 +24332,7 @@ static int opt_sink(IRFunction *fn) {
  * it from the dispatch block.  Iterating backwards sinks whole address/load
  * chains out of hot switch headers. */
 static int opt_sink_switch(IRFunction *fn) {
-    if (!g_opt_o2_mode || !opt_pass_flag_enabled(OPT_PF_TREE_SINK)) return 0;
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_SINK)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn))
         return 0;
 
@@ -24472,7 +24472,8 @@ static int opt_sink_switch(IRFunction *fn) {
                 }
                 int nneed = 0;
                 for (int k = 0; k < nsucc; k++) if (need_succ[k]) nneed++;
-                if (!ok || nuses == 0 || nneed == 0 || nneed * 4 > nsucc * 3) {
+                if (!ok || nuses == 0 || nneed == 0 || nneed * 4 > nsucc * 3
+                    || (!g_opt_o2_mode && nneed * 5 > nsucc * 3)) {
                     free(need_succ);
                     continue;
                 }
@@ -42740,7 +42741,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_compare_elim(fn))
             scalar_opt_o1(fn);
-        if (g_opt_o2_mode && opt_sink_switch(fn)) scalar_opt_o1(fn);
+        if (opt_sink_switch(fn)) scalar_opt_o1(fn);
         for (int sk = 0; sk < 4 && opt_sink(fn); sk++)
             scalar_opt_o1(fn);
         for (int po = 0; po < 4 && opt_phiopt(fn); po++)
