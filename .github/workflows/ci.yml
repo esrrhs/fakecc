@@ -528,8 +528,8 @@ jobs:
             cov: true
             cov_flag: windows
             ctest_args: "-E difftest"
-            pacboy: gcc:p cmake:p ninja:p gdb:p lcov:p
-            install: ""
+            pacboy: gcc:p cmake:p ninja:p gdb:p
+            install: lcov
     steps:
       - uses: actions/checkout@v4
 
@@ -603,7 +603,7 @@ jobs:
         run: |
           set -x
           cd build
-          # MSYS2 pacboy ships lcov 1.16: it knows --ignore-errors source, but
+          # MSYS2 ships lcov 1.16 (msys/lcov): it knows --ignore-errors source, but
           # not "mismatch" (that arrived in lcov 2.x, which the Linux leg
           # installs from source). Passing mismatch here exits 25.
           lcov --directory ./ --capture --output-file coverage.info --ignore-errors source
@@ -1198,7 +1198,7 @@ jobs:
   # against GCC 16 (installed like the other jobs, so the oracle matches local
   # GCC 16.2.0) and failing on output/binary mismatch or red-line regression.
   # Red lines: -O0 geomean <= 0.95x, every -O0 case <= 1.35x,
-  # -O1 geomean <= 1.20x, selfhost -O0 <= 1.15x.
+  # -O1 geomean <= 1.20x, every -O1 case <= 1.35x, selfhost -O0 <= 1.15x.
   benchmark:
     name: benchmark (red-line gate)
     runs-on: ubuntu-latest
@@ -1233,4 +1233,5 @@ jobs:
             --max-o0-geomean 0.95 \
             --max-o0-case 1.35 \
             --max-o1-geomean 1.20 \
+            --max-o1-case 1.35 \
             --max-selfhost-o0 1.15

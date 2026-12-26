@@ -3207,6 +3207,68 @@ int scalar_cfg_simplify(IRFunction *fn) {
             }
             fn->insts.len = w;
         }
+        if (peephole_o1_mode && fn->insts.len > 0) {
+            CFG mcfg;
+            cfg_build(&mcfg, &fn->insts);
+            int mb1 = -1, mb2 = -1;
+            for (size_t b1 = 0; b1 < mcfg.num && mb1 < 0; b1++) {
+                if (mcfg.blocks[b1].end <= mcfg.blocks[b1].start) continue;
+                const IRInst *last1 = &fn->insts.data[mcfg.blocks[b1].end - 1];
+                if (last1->op != IR_BR || mcfg.blocks[b1].num_succs != 1) continue;
+                int b2 = mcfg.blocks[b1].succs[0];
+                if (b2 <= (int)b1 || (size_t)b2 >= mcfg.num
+                    || b2 == mcfg.entry)
+                    continue;
+                if (mcfg.blocks[b2].num_preds != 1
+                    || mcfg.blocks[b2].preds[0] != (int)b1)
+                    continue;
+                if (mcfg.blocks[b2].label != (int)last1->imm) continue;
+                int addr_taken = 0;
+                for (size_t li = 0; li < fn->insts.len; li++) {
+                    if (fn->insts.data[li].op == IR_LADDR
+                        && fn->insts.data[li].imm == mcfg.blocks[b2].label) {
+                        addr_taken = 1;
+                        break;
+                    }
+                }
+                if (addr_taken) continue;
+                if (mcfg.blocks[b2].end <= mcfg.blocks[b2].start) continue;
+                IROpcode op2 = fn->insts.data[mcfg.blocks[b2].end - 1].op;
+                if (op2 != IR_BR && op2 != IR_CBR && op2 != IR_RETURN
+                    && op2 != IR_BR_TABLE && op2 != IR_JMP_PTR)
+                    continue;
+                mb1 = (int)b1;
+                mb2 = b2;
+            }
+            if (mb1 >= 0 && mb2 >= 0) {
+                IRInstArray out;
+                out.cap = fn->insts.len;
+                out.len = 0;
+                out.data = xmalloc((out.cap ? out.cap : 1) * sizeof(IRInst));
+                for (size_t bi = 0; bi < mcfg.num; bi++) {
+                    if ((int)bi == mb2) continue;
+                    size_t st = mcfg.blocks[bi].start;
+                    size_t en = mcfg.blocks[bi].end;
+                    if ((int)bi == mb1) {
+                        for (size_t ii = st; ii + 1 < en; ii++)
+                            out.data[out.len++] = fn->insts.data[ii];
+                        size_t s2 = mcfg.blocks[mb2].start;
+                        size_t e2 = mcfg.blocks[mb2].end;
+                        if (s2 < e2 && fn->insts.data[s2].op == IR_LABEL)
+                            s2++;
+                        for (size_t ii = s2; ii < e2; ii++)
+                            out.data[out.len++] = fn->insts.data[ii];
+                    } else {
+                        for (size_t ii = st; ii < en; ii++)
+                            out.data[out.len++] = fn->insts.data[ii];
+                    }
+                }
+                runtime.free(fn->insts.data);
+                fn->insts = out;
+                changed = 1;
+            }
+            cfg_free(&mcfg);
+        }
     }
     return changed;
 }
