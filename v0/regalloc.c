@@ -1346,6 +1346,11 @@ static unsigned ra_inline_builtin_clobbers(const IRInst *inst,
                                            int float_class) {
     if (!ra_o2_mode || !inst || inst->op != IR_CALL || !inst->call_name)
         return cls->caller_saved;
+    if (runtime.strcmp(inst->call_name, "__fcc_va_gp_base") == 0
+        || runtime.strcmp(inst->call_name, "__fcc_va_fp_base") == 0
+        || runtime.strcmp(inst->call_name, "__fcc_va_ov_ptr") == 0
+        || runtime.strcmp(inst->call_name, "__fcc_va_rs_ptr") == 0)
+        return 0;
     if (runtime.strcmp(inst->call_name, "va_start") != 0
         && runtime.strcmp(inst->call_name, "va_arg") != 0
         && runtime.strcmp(inst->call_name, "va_end") != 0)
@@ -1424,7 +1429,11 @@ static unsigned ra_call_clobbers(const IRFunction *fn, const IRInst *inst,
     if (inst->call_name
         && (runtime.strcmp(inst->call_name, "va_start") == 0
             || runtime.strcmp(inst->call_name, "va_arg") == 0
-            || runtime.strcmp(inst->call_name, "va_end") == 0)) {
+            || runtime.strcmp(inst->call_name, "va_end") == 0
+            || runtime.strcmp(inst->call_name, "__fcc_va_gp_base") == 0
+            || runtime.strcmp(inst->call_name, "__fcc_va_fp_base") == 0
+            || runtime.strcmp(inst->call_name, "__fcc_va_ov_ptr") == 0
+            || runtime.strcmp(inst->call_name, "__fcc_va_rs_ptr") == 0)) {
         return ra_inline_builtin_clobbers(inst, cls, float_class);
     }
     uint32_t gp_mask = 0, xmm_mask = 0;
@@ -1768,16 +1777,24 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
         {
             int *def_cnt2 = xmalloc((size_t)nv * sizeof(int));
             char *g_cand = xmalloc((size_t)nv);
+            char *g_local = xmalloc((size_t)nv);
+            char *g_used = xmalloc((size_t)nv);
+            int non_pe = (target_current()->objfmt != TARGET_OBJFMT_PE);
             runtime.memset(def_cnt2, 0, (size_t)nv * sizeof(int));
             runtime.memset(g_cand, 0, (size_t)nv);
+            runtime.memset(g_local, 0, (size_t)nv);
+            runtime.memset(g_used, 0, (size_t)nv);
             for (size_t i = 0; i < fn->insts.len; i++) {
                 const IRInst *in = &fn->insts.data[i];
                 if (in->dst >= 0 && in->dst < nv)
                     def_cnt2[in->dst]++;
                 if (in->op == IR_GADDR
                     && in->dst >= 0 && in->dst < nv
-                    && !value_is_float_class(fn, in->dst))
+                    && !value_is_float_class(fn, in->dst)) {
                     g_cand[in->dst] = 1;
+                    if (non_pe && ra_gaddr_local(in->call_name))
+                        g_local[in->dst] = 1;
+                }
             }
             for (int v = 0; v < nv; v++) {
                 if (g_cand[v] && def_cnt2[v] != 1) g_cand[v] = 0;
@@ -1796,13 +1813,26 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                                                && in->call_arg_on_stack[k])
                                               ? in->call_arg_on_stack[k] : 0;
                         if (flags || is_sp_builtin) g_cand[av] = 0;
+                        else g_used[av] = 1;
                     }
                     if (in->call_callee >= 0 && in->call_callee < nv)
                         g_cand[in->call_callee] = 0;
                     continue;
                 }
-                if (in->a >= 0 && in->a < nv) g_cand[in->a] = 0;
-                if (in->op != IR_CBR && in->b >= 0 && in->b < nv)
+                int a_ok = 0, b_ok = 0;
+                if (in->op == IR_LOAD_PTR || in->op == IR_STORE_PTR) {
+                    if (in->a >= 0 && in->a < nv && g_local[in->a]) {
+                        a_ok = 1;
+                        g_used[in->a] = 1;
+                    }
+                } else if (in->op == IR_ADD && !in->is_float) {
+                    int al = (in->a >= 0 && in->a < nv && g_local[in->a]);
+                    int bl = (in->b >= 0 && in->b < nv && g_local[in->b]);
+                    if (al && !bl) { a_ok = 1; g_used[in->a] = 1; }
+                    else if (bl && !al) { b_ok = 1; g_used[in->b] = 1; }
+                }
+                if (in->a >= 0 && in->a < nv && !a_ok) g_cand[in->a] = 0;
+                if (in->op != IR_CBR && in->b >= 0 && in->b < nv && !b_ok)
                     g_cand[in->b] = 0;
                 if (in->op == IR_RETURN || in->op == IR_SELECT) {
                     if (in->c >= 0 && in->c < nv) g_cand[in->c] = 0;
@@ -1810,21 +1840,12 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                         g_cand[in->d] = 0;
                 }
             }
-            char *as_arg = xmalloc((size_t)nv);
-            runtime.memset(as_arg, 0, (size_t)nv);
-            for (size_t i = 0; i < fn->insts.len; i++) {
-                const IRInst *in = &fn->insts.data[i];
-                if (in->op != IR_CALL || !in->call_args) continue;
-                for (int k = 0; k < in->call_nargs; k++) {
-                    IRValue av = in->call_args[k];
-                    if (av >= 0 && av < nv) as_arg[av] = 1;
-                }
-            }
             for (int v = 0; v < nv; v++) {
-                if (g_cand[v] && as_arg[v])
+                if (g_cand[v] && g_used[v])
                     ra_pinned_alloca_skip[v] = 1;
             }
-            runtime.free(as_arg);
+            runtime.free(g_used);
+            runtime.free(g_local);
             runtime.free(def_cnt2);
             runtime.free(g_cand);
         }
