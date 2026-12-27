@@ -19465,14 +19465,17 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         /* Labels that have a textual backedge (branch after the LABEL). */
         char *x87_loop_hdr = NULL;
         char *x87_hdr_live = NULL;
+        char *jt_align_lbl = NULL;
         if (nlabels > 0) {
             int *lab_at = xmalloc((size_t)nlabels * sizeof(int));
             x87_loop_hdr = xmalloc((size_t)nlabels);
             x87_hdr_live = xmalloc((size_t)nlabels);
+            jt_align_lbl = xmalloc((size_t)nlabels);
             for (int L = 0; L < nlabels; L++) {
                 lab_at[L] = -1;
                 x87_loop_hdr[L] = 0;
                 x87_hdr_live[L] = 0;
+                jt_align_lbl[L] = 0;
             }
             for (size_t ji = 0; ji < fn->insts.len; ji++) {
                 const IRInst *in = &fn->insts.data[ji];
@@ -19494,7 +19497,42 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     if (f >= 0 && f < nlabels && lab_at[f] >= 0
                         && (int)ji > lab_at[f])
                         x87_loop_hdr[f] = 1;
+                } else if (in->op == IR_BR_TABLE && opt_get_level() >= 2) {
+                    for (int k = 0; k < in->call_nargs; k++) {
+                        int tl = in->call_args ? in->call_args[k] : -1;
+                        if (tl >= 0 && tl < nlabels && lab_at[tl] > 0) {
+                            IROpcode pop = fn->insts.data[lab_at[tl] - 1].op;
+                            if (pop == IR_BR || pop == IR_RETURN
+                                || pop == IR_BR_TABLE || pop == IR_JMP_PTR)
+                                jt_align_lbl[tl] = 1;
+                        }
+                    }
                 }
+            }
+            /* gcc -O2 -falign-jumps=16: align non-fallthrough jump targets
+             * (preceded by an unconditional terminator, so padding NOPs are
+             * never executed on fall-through) when targeted by >= 2 edges. */
+            if (opt_get_level() >= 2) {
+                int *jpreds = xmalloc((size_t)nlabels * sizeof(int));
+                memset(jpreds, 0, (size_t)nlabels * sizeof(int));
+                for (size_t ji = 0; ji < fn->insts.len; ji++) {
+                    const IRInst *in = &fn->insts.data[ji];
+                    if (in->op == IR_BR && in->imm >= 0 && in->imm < nlabels)
+                        jpreds[in->imm]++;
+                    else if (in->op == IR_CBR) {
+                        if (in->imm >= 0 && in->imm < nlabels) jpreds[in->imm]++;
+                        if (in->b >= 0 && in->b < nlabels) jpreds[in->b]++;
+                    }
+                }
+                for (int L = 0; L < nlabels; L++) {
+                    if (jpreds[L] >= 2 && lab_at[L] > 0) {
+                        IROpcode pop = fn->insts.data[lab_at[L] - 1].op;
+                        if (pop == IR_BR || pop == IR_RETURN
+                            || pop == IR_BR_TABLE || pop == IR_JMP_PTR)
+                            jt_align_lbl[L] = 1;
+                    }
+                }
+                free(jpreds);
             }
             free(lab_at);
         }
@@ -25041,11 +25079,22 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * the hot header sits on a cache-line friendly boundary.
                      * Fall-through executes the NOPs once; the label and all
                      * patched jumps land after the padding. */
-                    if (g_codegen_o1_mode && x87_loop_hdr
-                        && x87_loop_hdr[inst->imm]) {
+                    if (g_codegen_o1_mode
+                        && ((x87_loop_hdr && x87_loop_hdr[inst->imm])
+                            || (jt_align_lbl && jt_align_lbl[inst->imm]))) {
                         {
                             size_t pad_at = out->text.len;
-                            size_t pad_n = (16 - (pad_at & 15)) & 15;
+                            /* Non-loop jump / jump-table targets: align to 4.
+                             * Full 16-byte alignment of every case body pads
+                             * the dispatch region heavily and can slow dense
+                             * indirect dispatch; 4 keeps targets off odd-byte
+                             * boundaries without the bloat.  Loop headers
+                             * keep 16-byte alignment. */
+                            int paln = 16;
+                            if (jt_align_lbl && jt_align_lbl[inst->imm]
+                                && !(x87_loop_hdr && x87_loop_hdr[inst->imm]))
+                                paln = 4;
+                            size_t pad_n = (paln - (pad_at & (paln - 1))) & (paln - 1);
                             if (pad_n > 0)
                                 emit_x64_nops(&out->text, pad_n);
                             if (align_pad_at) {
@@ -28887,6 +28936,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         free(x87_stubs);
         free(vec16_narrow_store);
         free(x87_loop_hdr);
+        free(jt_align_lbl);
         free(x87_hdr_live);
         free(align_pad_at);
         free(align_pad_len);

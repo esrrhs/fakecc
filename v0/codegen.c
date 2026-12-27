@@ -17878,14 +17878,17 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         int nx87_stubs = 0, cap_x87_stubs = 0;
         char *x87_loop_hdr = ((void*)0);
         char *x87_hdr_live = ((void*)0);
+        char *jt_align_lbl = ((void*)0);
         if (nlabels > 0) {
             int *lab_at = xmalloc((size_t)nlabels * sizeof(int));
             x87_loop_hdr = xmalloc((size_t)nlabels);
             x87_hdr_live = xmalloc((size_t)nlabels);
+            jt_align_lbl = xmalloc((size_t)nlabels);
             for (int L = 0; L < nlabels; L++) {
                 lab_at[L] = -1;
                 x87_loop_hdr[L] = 0;
                 x87_hdr_live[L] = 0;
+                jt_align_lbl[L] = 0;
             }
             for (size_t ji = 0; ji < fn->insts.len; ji++) {
                 const IRInst *in = &fn->insts.data[ji];
@@ -17907,7 +17910,39 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     if (f >= 0 && f < nlabels && lab_at[f] >= 0
                         && (int)ji > lab_at[f])
                         x87_loop_hdr[f] = 1;
+                } else if (in->op == IR_BR_TABLE && opt_get_level() >= 2) {
+                    for (int k = 0; k < in->call_nargs; k++) {
+                        int tl = in->call_args ? in->call_args[k] : -1;
+                        if (tl >= 0 && tl < nlabels && lab_at[tl] > 0) {
+                            IROpcode pop = fn->insts.data[lab_at[tl] - 1].op;
+                            if (pop == IR_BR || pop == IR_RETURN
+                                || pop == IR_BR_TABLE || pop == IR_JMP_PTR)
+                                jt_align_lbl[tl] = 1;
+                        }
+                    }
                 }
+            }
+            if (opt_get_level() >= 2) {
+                int *jpreds = xmalloc((size_t)nlabels * sizeof(int));
+                runtime.memset(jpreds, 0, (size_t)nlabels * sizeof(int));
+                for (size_t ji = 0; ji < fn->insts.len; ji++) {
+                    const IRInst *in = &fn->insts.data[ji];
+                    if (in->op == IR_BR && in->imm >= 0 && in->imm < nlabels)
+                        jpreds[in->imm]++;
+                    else if (in->op == IR_CBR) {
+                        if (in->imm >= 0 && in->imm < nlabels) jpreds[in->imm]++;
+                        if (in->b >= 0 && in->b < nlabels) jpreds[in->b]++;
+                    }
+                }
+                for (int L = 0; L < nlabels; L++) {
+                    if (jpreds[L] >= 2 && lab_at[L] > 0) {
+                        IROpcode pop = fn->insts.data[lab_at[L] - 1].op;
+                        if (pop == IR_BR || pop == IR_RETURN
+                            || pop == IR_BR_TABLE || pop == IR_JMP_PTR)
+                            jt_align_lbl[L] = 1;
+                    }
+                }
+                runtime.free(jpreds);
             }
             runtime.free(lab_at);
         }
@@ -22942,11 +22977,16 @@ int add_r;
                     }
                 }
                 if (inst->imm >= 0 && inst->imm < nlabels) {
-                    if (g_codegen_o1_mode && x87_loop_hdr
-                        && x87_loop_hdr[inst->imm]) {
+                    if (g_codegen_o1_mode
+                        && ((x87_loop_hdr && x87_loop_hdr[inst->imm])
+                            || (jt_align_lbl && jt_align_lbl[inst->imm]))) {
                         {
                             size_t pad_at = out->text.len;
-                            size_t pad_n = (16 - (pad_at & 15)) & 15;
+                            int paln = 16;
+                            if (jt_align_lbl && jt_align_lbl[inst->imm]
+                                && !(x87_loop_hdr && x87_loop_hdr[inst->imm]))
+                                paln = 4;
+                            size_t pad_n = (paln - (pad_at & (paln - 1))) & (paln - 1);
                             if (pad_n > 0)
                                 emit_x64_nops(&out->text, pad_n);
                             if (align_pad_at) {
@@ -26332,6 +26372,7 @@ int dreg;
         runtime.free(x87_stubs);
         runtime.free(vec16_narrow_store);
         runtime.free(x87_loop_hdr);
+        runtime.free(jt_align_lbl);
         runtime.free(x87_hdr_live);
         runtime.free(align_pad_at);
         runtime.free(align_pad_len);

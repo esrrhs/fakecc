@@ -3374,6 +3374,9 @@ static int opt_licm(IRModule *ir, IRFunction *fn) {
                                 allow = 1;
                             else if (want_tier == 2 && cur + net_delta <= thresh + 4)
                                 allow = 1;
+                            else if (!is_fp && (in->op == IR_DIV || in->op == IR_MOD)
+                                     && cur + net_delta <= thresh + 12)
+                                allow = 1;
                             if (!allow) continue;
 
                             cand_done[ci] = 1;
@@ -21258,7 +21261,8 @@ static int strlen_ptr_of(IRFunction *fn, const int *udef, const char *is_const,
     *idx_out = k.idx_v;
     *off_out = k.off;
     *kind_out = k.obj_kind;
-    if (k.obj_kind == 0 && k.base_v >= 0) {
+    if ((k.obj_kind == 0 || k.obj_kind == 3
+         || k.obj_kind == 4 || k.obj_kind == 5) && k.base_v >= 0) {
         *base_out = k.base_v;
         return 1;
     }
@@ -21308,20 +21312,25 @@ static int opt_strlen_idiom(IRFunction *fn) {
             /* Continue while the loaded byte is non-zero. */
             if (term->a < 0 || term->a >= nv || udef[term->a] < 0) continue;
             const IRInst *cmp = &fn->insts.data[udef[term->a]];
-            if ((cmp->op != IR_EQ && cmp->op != IR_NE) || cmp->is_float) continue;
-            int zf = 0, of = 0;
-            int64_t zv = 0, ov = 0;
-            /* is_const is a byte flag; cval holds the immediate. */
-            if (cmp->a >= 0 && cmp->a < nv && is_const[cmp->a]) { zf = 1; zv = cval[cmp->a]; }
-            if (cmp->b >= 0 && cmp->b < nv && is_const[cmp->b]) { of = 1; ov = cval[cmp->b]; }
             IRValue loaded = -1;
-            if (zf && zv == 0) loaded = cmp->b;
-            else if (of && ov == 0) loaded = cmp->a;
-            else continue;
-            /* back-edge taken iff byte != 0. */
-            int cont_if_ne = (cmp->op == IR_NE && back == 1)
-                          || (cmp->op == IR_EQ && back == 0);
-            if (!cont_if_ne) continue;
+            if ((cmp->op == IR_EQ || cmp->op == IR_NE) && !cmp->is_float) {
+                int zf = 0, of = 0;
+                int64_t zv = 0, ov = 0;
+                /* is_const is a byte flag; cval holds the immediate. */
+                if (cmp->a >= 0 && cmp->a < nv && is_const[cmp->a]) { zf = 1; zv = cval[cmp->a]; }
+                if (cmp->b >= 0 && cmp->b < nv && is_const[cmp->b]) { of = 1; ov = cval[cmp->b]; }
+                if (zf && zv == 0) loaded = cmp->b;
+                else if (of && ov == 0) loaded = cmp->a;
+                else continue;
+                /* back-edge taken iff byte != 0. */
+                int cont_if_ne = (cmp->op == IR_NE && back == 1)
+                              || (cmp->op == IR_EQ && back == 0);
+                if (!cont_if_ne) continue;
+            } else if (back == 1) {
+                loaded = term->a;
+            } else {
+                continue;
+            }
 
             IRValue phi = -1, i_next = -1;
             int inc_ok = 0, bad = 0, nload = 0;
@@ -21333,6 +21342,7 @@ static int opt_strlen_idiom(IRFunction *fn) {
                 const IRInst *in = &fn->insts.data[ii];
                 switch (in->op) {
                 case IR_LABEL: case IR_CONST: case IR_DBG_VALUE:
+                case IR_ADDR:
                     break;
                 case IR_COPY:
                 case IR_SEXT: case IR_ZEXT: case IR_TRUNC:
@@ -21438,6 +21448,27 @@ static int opt_strlen_idiom(IRFunction *fn) {
                 npred++;
             }
             if (npred != 1 || header < 0) continue;
+            /* Skip empty pass-through preheader block(s) (label-only
+             * fallthrough or unconditional BR) between the peeled guard
+             * and L. */
+            int guard_target = llbl;
+            for (int hop = 0; hop < 3 && header >= 0; hop++) {
+                const CFGBlock *PT = &cfg.blocks[header];
+                int has_real = 0;
+                for (size_t ii = PT->start; ii < PT->end; ii++) {
+                    IROpcode op = fn->insts.data[ii].op;
+                    if (op != IR_LABEL && op != IR_BR && op != IR_DBG_VALUE) {
+                        has_real = 1;
+                        break;
+                    }
+                }
+                if (has_real || PT->num_preds != 1) break;
+                int p = PT->preds[0];
+                if (p < 0 || (size_t)p >= cfg.num || p == (int)bi || p == header) break;
+                if (PT->start < PT->end && fn->insts.data[PT->start].op == IR_LABEL)
+                    guard_target = (int)fn->insts.data[PT->start].imm;
+                header = p;
+            }
             /* The peeled test must be `s[phi] == 0`, same base. */
             {
                 int hdr_load = 0;
@@ -21445,6 +21476,13 @@ static int opt_strlen_idiom(IRFunction *fn) {
                 for (size_t ii = HB->start; ii < HB->end; ii++) {
                     const IRInst *in = &fn->insts.data[ii];
                     if (in->op != IR_LOAD_PTR || in->width != 1) continue;
+                    MemKey hk;
+                    mem_decompose_ptr(fn, udef, is_const, cval, in->a, &hk);
+                    if (hk.idx_v < 0 && hk.obj_kind == base_kind
+                        && hk.base_v == base && hk.off == base_off) {
+                        hdr_load = 1;
+                        continue;
+                    }
                     IRValue idx = -1, bse = -1;
                     int kind = -1;
                     int64_t off = 0;
@@ -21468,7 +21506,7 @@ static int opt_strlen_idiom(IRFunction *fn) {
             if (H->end <= H->start) continue;
             const IRInst *ht = &fn->insts.data[H->end - 1];
             if (ht->op != IR_CBR) continue;
-            int h_to_l = ((int)ht->imm == llbl) || (ht->b == llbl);
+            int h_to_l = ((int)ht->imm == guard_target) || (ht->b == guard_target);
             int h_to_x = ((int)ht->imm == exit_lbl) || (ht->b == exit_lbl);
             if (!h_to_l || !h_to_x) continue;
 
@@ -21485,16 +21523,14 @@ static int opt_strlen_idiom(IRFunction *fn) {
             }
             if (!init0) continue;
             /* Base must not be defined inside the loop. */
-            if (base_kind == 0 && base >= 0 && base < nv && udef[base] >= 0) {
+            if (base_kind != 2 && base >= 0 && base < nv && udef[base] >= 0) {
                 int di = udef[base];
                 if (di >= (int)L->start && di < (int)L->end) continue;
             }
 
             SourceLoc loc = term->loc;
             IRValue ret64 = fn->next_value_id++;
-            IRValue ret32 = fn->next_value_id++;
             opt_set_value_meta(fn, ret64, 8, 1, 0);
-            opt_set_value_meta(fn, ret32, 4, 0, 0);
             IRInstArray out;
             out.data = xmalloc((fn->insts.len + 8) * sizeof(IRInst));
             out.len = 0;
@@ -21527,10 +21563,8 @@ static int opt_strlen_idiom(IRFunction *fn) {
                     call.call_args[0] = arg;
                     call.call_callee = -1;
                     opt_push_inst(&out, call);
-                    opt_push_inst(&out, opt_make_inst(IR_TRUNC, ret32, ret64, -1,
+                    opt_push_inst(&out, opt_make_inst(IR_TRUNC, phi, ret64, -1,
                                                        8, 4, 0, 0, loc));
-                    opt_push_inst(&out, opt_make_inst(IR_COPY, phi, ret32, -1,
-                                                       0, 4, 0, 0, loc));
                     opt_push_inst(&out, opt_make_inst(IR_BR, -1, -1, -1, exit_lbl,
                                                        0, 0, 0, loc));
                     ii = L->end - 1; /* skip the old body; for-loop increments */
@@ -43090,10 +43124,6 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (g_opt_o2_mode && opt_fold_ro_load(ir, fn))
             scalar_opt_o1(fn);
-        /* strlen-shaped scans become a call to the word-at-a-time runtime
-         * strlen.  Run before if-conversion so the zero test is still a branch. */
-        if (g_opt_o2_mode && has_loop && opt_strlen_idiom(fn))
-            scalar_opt_o1(fn);
         if (g_opt_o2_mode && has_loop && opt_memset_idiom(fn))
             scalar_opt_o1(fn);
         if (g_opt_o2_mode) {
@@ -43106,6 +43136,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             if (opt_skip_same_size(fn))
                 scalar_opt_o1(fn);
         }
+        /* strlen-shaped scans become a call to the word-at-a-time runtime
+         * strlen.  Run after byte-compare packing and before if-conversion
+         * so the zero test is still a branch. */
+        if (g_opt_o2_mode && has_loop && opt_strlen_idiom(fn))
+            scalar_opt_o1(fn);
         if (g_opt_o2_mode && opt_correlate_switch(fn))
             scalar_opt_o1(fn);
         if (opt_compare_elim(fn))
