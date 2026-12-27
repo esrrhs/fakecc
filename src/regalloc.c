@@ -1879,6 +1879,11 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                     if (!value_in_class(fn, (int)other, float_class, cls->exclude_16byte_ld))
                         continue;
                     if ((int)other != inst->dst) {
+                        /* A copy's source holds the same value as the dest
+                         * afterwards, so they may share a register.  Real
+                         * conflicts are recorded at other definitions. */
+                        if (inst->op == IR_COPY && (int)other == inst->a)
+                            continue;
                         ig_add_edge(g, inst->dst, (int)other);
                     }
                 }
