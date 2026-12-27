@@ -18642,11 +18642,24 @@ int sc;
             arith_lea_idx[uj] = idx;
             arith_lea_sc[uj] = sc;
             arith_lea_disp[uj] = 0;
-            if (sc == 1 && idx >= 0 && idx < nvals_f && value_unique_def(fn, idx)
-                && ssa_def[idx] >= 0) {
+            if (sc == 1 && idx >= 0 && idx < nvals_f && raw_uses[idx] == 1
+                && value_unique_def(fn, idx) && ssa_def[idx] >= 0
+                && (size_t)ssa_def[idx] < uj && divmod_at[ssa_def[idx]] < 0) {
+                int br_h = gp_home(ra, base);
                 const IRInst *qd = &fn->insts.data[ssa_def[idx]];
-                if (qd->op == IR_DIV && !qd->is_float && qd->width == 4)
-                    div_lea_rax[idx] = 1;
+                if (qd->op == IR_DIV && !qd->is_float && qd->width == 4
+                    && br_h >= 0 && br_h != REG_RAX) {
+                    int adj_ok = 1;
+                    for (size_t k = (size_t)ssa_def[idx] + 1; k < uj; k++) {
+                        if (skip_body[k] || fused_skip[k]
+                            || fn->insts.data[k].op == IR_DBG_VALUE)
+                            continue;
+                        adj_ok = 0;
+                        break;
+                    }
+                    if (adj_ok)
+                        div_lea_rax[idx] = 1;
+                }
             }
         }
         char *fp_rip_src = xmalloc(ninst_f ? ninst_f : 1);
