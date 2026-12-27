@@ -12553,7 +12553,9 @@ static int remat_sib_index(Buffer *b, const IRFunction *fn, const int *def,
                     enc = (int32_t)(uint32_t)imm;
                 }
                 if (b) emit_arith_imm_w(b, ext, dst, enc, ew);
-                if (b && need_sext)
+                if (b && need_sext
+                    && !(d->op == IR_BAND && ew == 4 && imm >= 0
+                         && (imm & 0x80000000u) == 0))
                     emit_movsxd_rr(b, dst, dst);
                 return 1;
             }
@@ -12567,7 +12569,9 @@ static int remat_sib_index(Buffer *b, const IRFunction *fn, const int *def,
                     if (d->op == IR_SHR)
                         ext = d->is_unsigned ? 5 : 7;
                     emit_shift_imm_w(b, ext, dst, (uint8_t)imm, width);
-                    if (need_sext)
+                    if (need_sext
+                        && !(d->op == IR_SHR && d->is_unsigned && width == 4
+                             && imm >= 1 && imm <= 31))
                         emit_movsxd_rr(b, dst, dst);
                 }
                 return 1;
@@ -12575,6 +12579,49 @@ static int remat_sib_index(Buffer *b, const IRFunction *fn, const int *def,
         }
     }
     return 0;
+}
+
+static int rmw_index_needs_sext(const IRFunction *fn, const int *ssa_def,
+                                IRValue ix) {
+    int nv = fn->next_value_id;
+    IRValue cur = ix;
+    int saw_sext = 0;
+    for (int depth = 0; depth < 8 && cur >= 0 && cur < nv
+         && ssa_def[cur] >= 0; depth++) {
+        if (!value_unique_def(fn, cur)) break;
+        const IRInst *d = &fn->insts.data[ssa_def[cur]];
+        if (d->op == IR_COPY || d->op == IR_TRUNC) {
+            cur = d->a;
+            continue;
+        }
+        if (d->op == IR_ZEXT) {
+            if (!saw_sext && d->imm == 4) return 0;
+            cur = d->a;
+            continue;
+        }
+        if (d->op == IR_SEXT) {
+            saw_sext = 1;
+            cur = d->a;
+            continue;
+        }
+        if (d->op == IR_SHR && d->is_unsigned && d->width == 4) {
+            int64_t sh = 0;
+            if (ssa_extended_const(fn, ssa_def, d->b, &sh)
+                && sh >= 1 && sh <= 31)
+                return 0;
+        }
+        if (d->op == IR_BAND && d->width == 4) {
+            int64_t imm = 0;
+            int ok = ssa_extended_const(fn, ssa_def, d->b, &imm)
+                     || ssa_extended_const(fn, ssa_def, d->a, &imm);
+            if (ok && imm >= 0
+                && (imm_fits_i32(imm) || imm_fits_bitwise_u32(imm))
+                && (imm & 0x80000000u) == 0)
+                return 0;
+        }
+        break;
+    }
+    return 1;
 }
 
 static int can_remat_sib_index(const IRFunction *fn, const int *def,
@@ -12668,7 +12715,10 @@ static int remat_testmem_index(Buffer *b, const IRFunction *fn, const int *def,
                     enc = (int32_t)(uint32_t)imm;
                 }
                 if (b) emit_arith_imm_w(b, ext, dst, enc, ew);
-                if (b && need_sext) emit_movsxd_rr(b, dst, dst);
+                if (b && need_sext
+                    && !(d->op == IR_BAND && ew == 4 && imm >= 0
+                         && (imm & 0x80000000u) == 0))
+                    emit_movsxd_rr(b, dst, dst);
                 return 1;
             }
             if (base >= 0 && (d->op == IR_SHL || d->op == IR_SHR)
@@ -12681,7 +12731,10 @@ static int remat_testmem_index(Buffer *b, const IRFunction *fn, const int *def,
                     if (d->op == IR_SHR)
                         ext = d->is_unsigned ? 5 : 7;
                     emit_shift_imm_w(b, ext, dst, (uint8_t)imm, width);
-                    if (need_sext) emit_movsxd_rr(b, dst, dst);
+                    if (need_sext
+                        && !(d->op == IR_SHR && d->is_unsigned && width == 4
+                             && imm >= 1 && imm <= 31))
+                        emit_movsxd_rr(b, dst, dst);
                 }
                 return 1;
             }
@@ -16265,6 +16318,27 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (s->op == IR_COPY || s->op == IR_ZEXT || s->op == IR_TRUNC) {
                     cur = s->a;
                     continue;
+                }
+                if (s->op == IR_SHR && s->is_unsigned && s->width == 4
+                    && s->b >= 0) {
+                    IRValue v = s->b;
+                    for (int k = 0; k < 4 && v >= 0 && v < nvals_f
+                         && ssa_def[v] >= 0; k++) {
+                        if (!value_unique_def(fn, v)) break;
+                        const IRInst *c = &fn->insts.data[ssa_def[v]];
+                        if (c->op == IR_CONST && !c->is_float) {
+                            if (c->imm >= 1 && c->imm <= 31)
+                                mask_nop[uj] = 1;
+                            break;
+                        }
+                        if (c->op == IR_COPY || c->op == IR_ZEXT
+                            || c->op == IR_TRUNC) {
+                            v = c->a;
+                            continue;
+                        }
+                        break;
+                    }
+                    break;
                 }
                 if (s->op != IR_BAND) break;
                 int64_t imm = 0;
@@ -22513,6 +22587,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             cur = d->a;
                             continue;
                         }
+                        if (d->op == IR_SHR && d->is_unsigned && d->width == 4) {
+                            int64_t sh = 0;
+                            if (ssa_extended_const(fn, ssa_def, d->b, &sh)
+                                && sh >= 1 && sh <= 31)
+                                already = 1;
+                            break;
+                        }
                         if (d->op != IR_BAND) break;
                         int64_t imm = 0;
                         int ok = 0;
@@ -22596,6 +22677,15 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         if (d->op == IR_COPY || d->op == IR_ZEXT) {
                             cur = d->a;
                             continue;
+                        }
+                        if (d->op == IR_SHR && d->is_unsigned && d->width == 4) {
+                            int64_t sh = 0;
+                            if (ssa_extended_const(fn, ssa_def, d->b, &sh)
+                                && sh >= 1 && sh <= 31) {
+                                trunc_u = 1;
+                                trunc_nop = 1;
+                            }
+                            break;
                         }
                         if (d->op != IR_BAND) break;
                         int64_t imm = 0;
@@ -23808,7 +23898,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             if (!remat_rmw_operand(&out->text, fn, ssa_def, ra,
                                                    alloca_off, ix, idx_r, 0))
                                 idx_r = ensure_index(&out->text, ix, ra);
-                            else {
+                            else if (rmw_index_needs_sext(fn, ssa_def, ix)) {
                                 emit_rex_wrb(&out->text, 1, idx_r, idx_r);
                                 emit_byte(&out->text, 0x63); /* movsxd */
                                 emit_modrm(&out->text, 3, idx_r & 7, idx_r & 7);
@@ -23824,7 +23914,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             if (!remat_rmw_operand(&out->text, fn, ssa_def, ra,
                                                    alloca_off, ix, idx_r, 0)) {
                                 idx_r = ensure_index(&out->text, ix, ra);
-                            } else {
+                            } else if (rmw_index_needs_sext(fn, ssa_def, ix)) {
                                 /* cltq-equivalent for signed i>>3 index. */
                                 emit_rex_wrb(&out->text, 1, idx_r, idx_r);
                                 emit_byte(&out->text, 0x63); /* movsxd */

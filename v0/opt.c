@@ -7206,6 +7206,405 @@ static int ipa_modref_call_may_read(const IRModule *ir, const IRFunction *fn,
     }
     return 0;
 }
+struct SubwordOp {
+    size_t idx;
+    int off;
+    int width;
+    int is_store;
+};typedef struct SubwordOp SubwordOp;
+struct SubwordGroup {
+    MemKey wk;
+    int64_t woff;
+    IRValue word_ptr;
+    unsigned read_mask;
+    unsigned write_mask;
+    int n_loads;
+    int n_stores;
+    int n_ops;
+    int cap_ops;
+    SubwordOp *ops;
+    size_t first_idx;
+    size_t last_store_idx;
+    int coalesce_stores;
+    IRValue cur_w;
+};typedef struct SubwordGroup SubwordGroup;
+static int subword_same_word(const MemKey *a, int64_t a_woff,
+                             const MemKey *b, int64_t b_woff) {
+    if (a->obj_kind != b->obj_kind || a_woff != b_woff) return 0;
+    if (a->idx_v != b->idx_v || a->idx_scale != b->idx_scale) return 0;
+    if (a->obj_kind == 1)
+        return a->gname && b->gname && runtime.strcmp(a->gname, b->gname) == 0;
+    return a->base_v >= 0 && a->base_v == b->base_v;
+}
+static void subword_group_free(SubwordGroup *g) {
+    runtime.free(g->ops);
+    g->ops = ((void*)0);
+    g->n_ops = 0;
+    g->cap_ops = 0;
+}
+static void subword_group_add(SubwordGroup *g, size_t idx, int off, int width,
+                              int is_store) {
+    if (g->n_ops >= g->cap_ops) {
+        g->cap_ops = g->cap_ops ? g->cap_ops * 2 : 8;
+        g->ops = xrealloc(g->ops, (size_t)g->cap_ops * sizeof(SubwordOp));
+    }
+    g->ops[g->n_ops].idx = idx;
+    g->ops[g->n_ops].off = off;
+    g->ops[g->n_ops].width = width;
+    g->ops[g->n_ops].is_store = is_store;
+    g->n_ops++;
+    unsigned m = ((1u << width) - 1u) << off;
+    if (is_store) {
+        g->write_mask |= m;
+        g->n_stores++;
+        g->last_store_idx = idx;
+    } else {
+        g->read_mask |= m;
+        g->n_loads++;
+    }
+}
+static IRValue subword_find_word_ptr(const IRFunction *fn, const int *def_cnt,
+                                     const int *udef, const char *is_const,
+                                     const int64_t *cval,
+                                     const SubwordGroup *g) {
+    int nv = fn->next_value_id;
+    size_t first = g->first_idx;
+    if (g->n_ops <= 0) return -1;
+    if (g->ops[0].off == 0) {
+        IRValue p = fn->insts.data[first].a;
+        if (p >= 0 && p < nv) return p;
+    }
+    {
+        IRValue p = fn->insts.data[first].a;
+        int d = g->ops[0].off;
+        if (p >= 0 && p < nv && udef[p] >= 0) {
+            const IRInst *pd = &fn->insts.data[udef[p]];
+            if (pd->op == IR_ADD && !pd->is_float) {
+                if (pd->b >= 0 && pd->b < nv && is_const[pd->b] && cval[pd->b] == d
+                    && pd->a >= 0 && pd->a < nv && def_cnt[pd->a] == 1
+                    && udef[pd->a] >= 0 && (size_t)udef[pd->a] < first)
+                    return pd->a;
+                if (pd->a >= 0 && pd->a < nv && is_const[pd->a] && cval[pd->a] == d
+                    && pd->b >= 0 && pd->b < nv && def_cnt[pd->b] == 1
+                    && udef[pd->b] >= 0 && (size_t)udef[pd->b] < first)
+                    return pd->b;
+            }
+        }
+    }
+    for (int k = 1; k < g->n_ops; k++) {
+        if (g->ops[k].off != 0) continue;
+        IRValue p = fn->insts.data[g->ops[k].idx].a;
+        if (p >= 0 && p < nv && def_cnt[p] == 1 && udef[p] >= 0
+            && (size_t)udef[p] < first)
+            return p;
+    }
+    return -1;
+}
+static void subword_flush_group(const IRFunction *fn, const int *def_cnt,
+                                const int *udef, const char *is_const,
+                                const int64_t *cval, SubwordGroup *g,
+                                SubwordGroup **done, int *n_done, int *cap_done) {
+    unsigned all_mask = g->read_mask | g->write_mask;
+    int coal_st = (g->write_mask == 0xFu);
+    int has_overlap = 0;
+    {
+        unsigned seen = 0;
+        for (int k = 0; k < g->n_ops; k++) {
+            unsigned m = ((1u << g->ops[k].width) - 1u) << g->ops[k].off;
+            if (seen & m) { has_overlap = 1; break; }
+            seen |= m;
+        }
+    }
+    int profitable = (all_mask == 0xFu && g->n_ops >= 2 && g->n_stores >= 1 && has_overlap)
+                     && ((coal_st && g->n_stores >= 2) || g->n_loads >= 2);
+    if (profitable) {
+        IRValue wp = subword_find_word_ptr(fn, def_cnt, udef, is_const, cval, g);
+        if (wp >= 0) {
+            size_t last_idx = g->ops[g->n_ops - 1].idx;
+            int clob = 0;
+            for (size_t j = g->first_idx; j <= last_idx; j++) {
+                if (fn->insts.data[j].dst == wp) { clob = 1; break; }
+            }
+            if (!clob) {
+                g->word_ptr = wp;
+                g->coalesce_stores = coal_st;
+                g->cur_w = -1;
+                if (*n_done >= *cap_done) {
+                    *cap_done = *cap_done ? *cap_done * 2 : 16;
+                    *done = xrealloc(*done, (size_t)(*cap_done) * sizeof(SubwordGroup));
+                }
+                (*done)[(*n_done)++] = *g;
+                runtime.memset(g, 0, sizeof(*g));
+                return;
+            }
+        }
+    }
+    subword_group_free(g);
+}
+static int opt_coalesce_subword_mem(const IRModule *ir, IRFunction *fn) {
+    int allow_fre = opt_pass_flag_enabled(OPT_PF_TREE_FRE);
+    if (!allow_fre) return 0;
+    int nv = fn->next_value_id;
+    if (nv <= 0 || fn->insts.len == 0 || fn_has_setjmp_or_asm(fn)) return 0;
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    char *is_const = xmalloc((size_t)nv);
+    int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
+    opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+    PtaResult pta;
+    pta_build(&pta, ir, fn, opt_pta_callee_query, (void *)ir);
+    SubwordGroup *done = ((void*)0);
+    int n_done = 0, cap_done = 0;
+    for (size_t bi = 0; bi < cfg.num; bi++) {
+        const CFGBlock *blk = &cfg.blocks[bi];
+        enum { MAX_ACT = 16 };
+        SubwordGroup act[MAX_ACT];
+        int nact = 0;
+        for (size_t i = blk->start; i < blk->end; i++) {
+            const IRInst *in = &fn->insts.data[i];
+            if (in->dst >= 0 && in->dst < nv && !opt_op_vec_store(in->op)) {
+                IRValue wd = in->dst;
+                int w = 0;
+                for (int g = 0; g < nact; g++) {
+                    if (act[g].wk.base_v == wd || act[g].wk.idx_v == wd
+                        || act[g].word_ptr == wd) {
+                        subword_flush_group(fn, def_cnt, udef, is_const, cval,
+                                            &act[g], &done, &n_done, &cap_done);
+                    } else {
+                        act[w++] = act[g];
+                    }
+                }
+                nact = w;
+            }
+            if (in->op == IR_CALL || in->op == IR_ASM || opt_op_vec_store(in->op)
+                || in->is_volatile || in->op == IR_DIV || in->op == IR_MOD) {
+                for (int g = 0; g < nact; g++)
+                    subword_flush_group(fn, def_cnt, udef, is_const, cval,
+                                        &act[g], &done, &n_done, &cap_done);
+                nact = 0;
+                continue;
+            }
+            if (in->op == IR_LOAD_PTR || in->op == IR_STORE_PTR
+                || in->op == IR_LOAD || in->op == IR_STORE) {
+                int is_st = (in->op == IR_STORE_PTR || in->op == IR_STORE);
+                int w = in->width;
+                MemKey k;
+                if (in->op == IR_LOAD || in->op == IR_STORE) {
+                    runtime.memset(&k, 0, sizeof(k));
+                    k.obj_kind = 2;
+                    k.base_v = in->a;
+                    k.ptr_v = -1;
+                    k.idx_v = -1;
+                } else {
+                    mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
+                }
+                int can_group = 0;
+                int64_t woff = 0;
+                int d = 0;
+                if (in->op == IR_LOAD_PTR || in->op == IR_STORE_PTR) {
+                    int isf = is_st ? opt_val_float(fn, in->b)
+                                    : (in->dst >= 0 ? opt_val_float(fn, in->dst) : 1);
+                    int ok_val = is_st ? (in->b >= 0 && in->b < nv)
+                                       : (in->dst >= 0 && in->dst < nv
+                                          && def_cnt[in->dst] == 1
+                                          && opt_val_width(fn, in->dst) == w);
+                    if ((w == 1 || w == 2 || w == 4) && !isf && ok_val) {
+                        woff = k.off & ~(int64_t)3;
+                        d = (int)(k.off - woff);
+                        if (d >= 0 && d + w <= 4)
+                            can_group = 1;
+                    }
+                }
+                int match = -1;
+                if (can_group) {
+                    for (int g = 0; g < nact; g++) {
+                        if (subword_same_word(&k, woff, &act[g].wk, act[g].woff)) {
+                            match = g;
+                            break;
+                        }
+                    }
+                }
+                {
+                    int wr = 0;
+                    for (int g = 0; g < nact; g++) {
+                        if (g == match) {
+                            match = wr;
+                            act[wr++] = act[g];
+                            continue;
+                        }
+                        if ((is_st || act[g].write_mask != 0)
+                            && mem_alias_pta(ir, &pta, &k, w > 0 ? w : 8,
+                                             &act[g].wk, 4) != 0) {
+                            subword_flush_group(fn, def_cnt, udef, is_const, cval,
+                                                &act[g], &done, &n_done, &cap_done);
+                        } else {
+                            act[wr++] = act[g];
+                        }
+                    }
+                    nact = wr;
+                }
+                if (can_group) {
+                    if (match >= 0) {
+                        subword_group_add(&act[match], i, d, w, is_st);
+                    } else {
+                        if (nact >= MAX_ACT) {
+                            subword_flush_group(fn, def_cnt, udef, is_const, cval,
+                                                &act[0], &done, &n_done, &cap_done);
+                            runtime.memmove(&act[0], &act[1], (MAX_ACT - 1) * sizeof(act[0]));
+                            nact = MAX_ACT - 1;
+                        }
+                        SubwordGroup *ng = &act[nact++];
+                        runtime.memset(ng, 0, sizeof(*ng));
+                        ng->wk = k;
+                        ng->wk.off = woff;
+                        ng->wk.tbaa_mask = 0;
+                        ng->woff = woff;
+                        ng->word_ptr = -1;
+                        ng->first_idx = i;
+                        subword_group_add(ng, i, d, w, is_st);
+                    }
+                }
+            }
+        }
+        for (int g = 0; g < nact; g++)
+            subword_flush_group(fn, def_cnt, udef, is_const, cval,
+                                &act[g], &done, &n_done, &cap_done);
+    }
+    int changed = 0;
+    if (n_done > 0) {
+        size_t ninst = fn->insts.len;
+        int *op_grp = xmalloc(ninst * sizeof(int));
+        int *op_pos = xmalloc(ninst * sizeof(int));
+        for (size_t i = 0; i < ninst; i++) { op_grp[i] = -1; op_pos[i] = -1; }
+        for (int g = 0; g < n_done; g++) {
+            for (int k = 0; k < done[g].n_ops; k++) {
+                op_grp[done[g].ops[k].idx] = g;
+                op_pos[done[g].ops[k].idx] = k;
+            }
+        }
+        IRInstArray out;
+        runtime.memset(&out, 0, sizeof(out));
+        for (size_t i = 0; i < ninst; i++) {
+            IRInst in = fn->insts.data[i];
+            int gi = op_grp[i];
+            if (gi < 0) {
+                opt_push_inst(&out, in);
+                continue;
+            }
+            SubwordGroup *g = &done[gi];
+            SubwordOp *op = &g->ops[op_pos[i]];
+            if (i == g->first_idx) {
+                IRValue wv = fn->next_value_id++;
+                opt_set_value_meta(fn, wv, 4, 1, 0);
+                opt_push_inst(&out, opt_make_inst(IR_LOAD_PTR, wv, g->word_ptr,
+                                                  -1, 0, 4, 1, 0, in.loc));
+                g->cur_w = wv;
+            }
+            if (!op->is_store) {
+                IRValue t = g->cur_w;
+                if (op->off > 0) {
+                    IRValue shc = fn->next_value_id++;
+                    IRValue shv = fn->next_value_id++;
+                    opt_set_value_meta(fn, shc, 4, 1, 0);
+                    opt_set_value_meta(fn, shv, 4, 1, 0);
+                    opt_push_inst(&out, opt_make_inst(IR_CONST, shc, -1, -1,
+                                                      op->off * 8, 4, 1, 0, in.loc));
+                    opt_push_inst(&out, opt_make_inst(IR_SHR, shv, t, shc, 0,
+                                                      4, 1, 0, in.loc));
+                    t = shv;
+                }
+                if (op->width < 4) {
+                    opt_push_inst(&out, opt_make_inst(IR_TRUNC, in.dst, t, -1, 4,
+                                                      op->width, in.is_unsigned,
+                                                      0, in.loc));
+                } else {
+                    opt_push_inst(&out, opt_make_inst(IR_COPY, in.dst, t, -1, 0,
+                                                      4, in.is_unsigned, 0, in.loc));
+                }
+            } else {
+                IRValue v32 = in.b;
+                int vw = opt_val_width(fn, v32);
+                if (vw < 4) {
+                    IRValue vz = fn->next_value_id++;
+                    opt_set_value_meta(fn, vz, 4, 1, 0);
+                    opt_push_inst(&out, opt_make_inst(IR_ZEXT, vz, v32, -1, vw,
+                                                      4, 1, 0, in.loc));
+                    v32 = vz;
+                } else if (vw > 4) {
+                    IRValue vt = fn->next_value_id++;
+                    opt_set_value_meta(fn, vt, 4, 1, 0);
+                    opt_push_inst(&out, opt_make_inst(IR_TRUNC, vt, v32, -1, vw,
+                                                      4, 1, 0, in.loc));
+                    v32 = vt;
+                }
+                if (op->width == 4) {
+                    g->cur_w = v32;
+                } else {
+                    uint32_t mask = (op->width == 1) ? 0xffu : 0xffffu;
+                    IRValue mc = fn->next_value_id++;
+                    IRValue vm = fn->next_value_id++;
+                    opt_set_value_meta(fn, mc, 4, 1, 0);
+                    opt_set_value_meta(fn, vm, 4, 1, 0);
+                    opt_push_inst(&out, opt_make_inst(IR_CONST, mc, -1, -1,
+                                                      (int64_t)mask, 4, 1, 0, in.loc));
+                    opt_push_inst(&out, opt_make_inst(IR_BAND, vm, v32, mc, 0,
+                                                      4, 1, 0, in.loc));
+                    IRValue ins = vm;
+                    if (op->off > 0) {
+                        IRValue shc = fn->next_value_id++;
+                        IRValue shv = fn->next_value_id++;
+                        opt_set_value_meta(fn, shc, 4, 1, 0);
+                        opt_set_value_meta(fn, shv, 4, 1, 0);
+                        opt_push_inst(&out, opt_make_inst(IR_CONST, shc, -1, -1,
+                                                          op->off * 8, 4, 1, 0, in.loc));
+                        opt_push_inst(&out, opt_make_inst(IR_SHL, shv, vm, shc, 0,
+                                                          4, 1, 0, in.loc));
+                        ins = shv;
+                    }
+                    uint32_t cmask = ~(mask << (op->off * 8));
+                    IRValue cmc = fn->next_value_id++;
+                    IRValue wc = fn->next_value_id++;
+                    IRValue wn = fn->next_value_id++;
+                    opt_set_value_meta(fn, cmc, 4, 1, 0);
+                    opt_set_value_meta(fn, wc, 4, 1, 0);
+                    opt_set_value_meta(fn, wn, 4, 1, 0);
+                    opt_push_inst(&out, opt_make_inst(IR_CONST, cmc, -1, -1,
+                                                      (int64_t)cmask, 4, 1, 0, in.loc));
+                    opt_push_inst(&out, opt_make_inst(IR_BAND, wc, g->cur_w, cmc, 0,
+                                                      4, 1, 0, in.loc));
+                    opt_push_inst(&out, opt_make_inst(IR_BOR, wn, wc, ins, 0,
+                                                      4, 1, 0, in.loc));
+                    g->cur_w = wn;
+                }
+                if (g->coalesce_stores) {
+                    if (i == g->last_store_idx) {
+                        opt_push_inst(&out, opt_make_inst(IR_STORE_PTR, -1,
+                                                          g->word_ptr, g->cur_w,
+                                                          0, 4, 1, 0, in.loc));
+                    }
+                } else {
+                    opt_push_inst(&out, in);
+                }
+            }
+        }
+        runtime.free(fn->insts.data);
+        fn->insts = out;
+        runtime.free(op_grp);
+        runtime.free(op_pos);
+        changed = 1;
+    }
+    for (int g = 0; g < n_done; g++) subword_group_free(&done[g]);
+    runtime.free(done);
+    pta_free(&pta);
+    runtime.free(def_cnt);
+    runtime.free(udef);
+    runtime.free(is_const);
+    runtime.free(cval);
+    cfg_free(&cfg);
+    return changed;
+}
 static int opt_local_mem(const IRModule *ir, IRFunction *fn) {
     int allow_fre = opt_pass_flag_enabled(OPT_PF_TREE_FRE);
     int allow_dse = opt_pass_flag_enabled(OPT_PF_TREE_DSE);
@@ -40215,6 +40614,13 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             ch = 1;
         }
         if (opt_local_mem(ir, fn)) { scalar_opt_o1(fn); ch = 1; }
+        if (g_opt_o2_mode && opt_coalesce_subword_mem(ir, fn)) {
+            scalar_opt_o1(fn);
+            opt_local_mem(ir, fn);
+            opt_gvn(fn);
+            scalar_opt_o1(fn);
+            ch = 1;
+        }
         if (opt_gcse_lm_enabled()) {
             for (int glm = 0; glm < 4 && opt_gcse_lm(ir, fn); glm++) {
                 scalar_opt_o1(fn);
