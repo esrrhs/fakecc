@@ -87,6 +87,11 @@ enum IROpcode {
     IR_VBAND,
     IR_VBOR,
     IR_VBXOR,
+    IR_VCMPEQ,
+    IR_VBANDN,
+    IR_VUMULH,
+    IR_VSRL,
+    IR_VSHL,
     IR_VNARROW,
     IR_SITOFP,
     IR_FPTOSI,
@@ -1673,10 +1678,7 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
         runtime.memset(cand, 0, (size_t)nv);
         for (size_t i = 0; i < fn->insts.len; i++) {
             const IRInst *in = &fn->insts.data[i];
-            int is_vec = (in->op == IR_VADD || in->op == IR_VSUB || in->op == IR_VMUL
-                          || in->op == IR_VDIV || in->op == IR_VBAND
-                          || in->op == IR_VBOR || in->op == IR_VBXOR
-                          || in->op == IR_VNARROW);
+            int is_vec = (in->op >= IR_VADD && in->op <= IR_VNARROW);
             if (in->dst >= 0 && in->dst < nv && !is_vec)
                 def_cnt[in->dst]++;
             if (in->op == IR_CALL) {
@@ -2178,9 +2180,7 @@ static void liv_add_use(LiveInfo *l, int pt) {
     l->use_points[l->num_uses++] = pt;
 }
 static int ir_op_vec_store(int op) {
-    return op == IR_VADD || op == IR_VSUB || op == IR_VMUL || op == IR_VDIV
-        || op == IR_VBAND || op == IR_VBOR || op == IR_VBXOR
-        || op == IR_VNARROW;
+    return op >= IR_VADD && op <= IR_VNARROW;
 }
 static int add_gep_fold_extras(const IRFunction *fn, const int *def,
                                const IRInst *inst, IRValue *extra, int cap) {

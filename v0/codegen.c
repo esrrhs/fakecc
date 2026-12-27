@@ -366,6 +366,11 @@ enum IROpcode {
     IR_VBAND,
     IR_VBOR,
     IR_VBXOR,
+    IR_VCMPEQ,
+    IR_VBANDN,
+    IR_VUMULH,
+    IR_VSRL,
+    IR_VSHL,
     IR_VNARROW,
     IR_SITOFP,
     IR_FPTOSI,
@@ -2940,6 +2945,65 @@ static void emit_vmovaps_rr(Buffer *b, int dst, int src) {
     emit_vex_0f(b, dst, src, 1);
     emit_byte(b, 0x28);
     emit_modrm(b, 3, dst & 7, src & 7);
+}
+static void emit_vex3(Buffer *b, int R, int X, int B, int mm, int W, int vvvv, int L, int pp) {
+    emit_byte(b, 0xC4);
+    emit_byte(b, (uint8_t)(((R ? 0 : 1) << 7) | ((X ? 0 : 1) << 6)
+                           | ((B ? 0 : 1) << 5) | (mm & 0x1F)));
+    emit_byte(b, (uint8_t)(((W & 1) << 7) | (((~vvvv) & 0xF) << 3)
+                           | ((L & 1) << 2) | (pp & 3)));
+}
+static void emit_vzeroupper(Buffer *b) {
+    emit_byte(b, 0xC5);
+    emit_byte(b, 0xF8);
+    emit_byte(b, 0x77);
+}
+static void emit_vex_vec32_rrr(Buffer *b, IROpcode op, int elem_sz,
+                               int dst, int src1, int src2) {
+    int mm = 1;
+    uint8_t opc = 0xFE;
+    if (op == IR_VBAND) opc = 0xDB;
+    else if (op == IR_VBOR) opc = 0xEB;
+    else if (op == IR_VBXOR) opc = 0xEF;
+    else if (op == IR_VBANDN) opc = 0xDF;
+    else if (op == IR_VCMPEQ) opc = (elem_sz == 1) ? 0x74 : (elem_sz == 2 ? 0x75 : 0x76);
+    else if (elem_sz == 1) opc = (op == IR_VSUB) ? 0xF8 : 0xFC;
+    else if (elem_sz == 2) opc = (op == IR_VADD) ? 0xFD : (op == IR_VSUB ? 0xF9 : 0xD5);
+    else if (elem_sz == 4) {
+        if (op == IR_VMUL) { mm = 2; opc = 0x40; }
+        else opc = (op == IR_VSUB) ? 0xFA : 0xFE;
+    } else {
+        opc = (op == IR_VSUB) ? 0xFB : 0xD4;
+    }
+    emit_vex3(b, (dst >> 3) & 1, 0, (src2 >> 3) & 1, mm, 0, src1, 1, 1);
+    emit_byte(b, opc);
+    emit_modrm(b, 3, dst & 7, src2 & 7);
+}
+static void emit_vex_vec32_shift_imm(Buffer *b, uint8_t opc, int ext,
+                                     int dst, int src, int imm8) {
+    emit_vex3(b, 0, 0, (src >> 3) & 1, 1, 0, dst, 1, 1);
+    emit_byte(b, opc);
+    emit_modrm(b, 3, ext, src & 7);
+    emit_byte(b, (uint8_t)(imm8 & 0xFF));
+}
+static void emit_vex_vec32_umulh(Buffer *b, int dd, int da, int db) {
+    int t0 = 14, t1 = 15;
+    emit_vex3(b, (t0 >> 3) & 1, 0, (db >> 3) & 1, 1, 0, da, 1, 1);
+    emit_byte(b, 0xF4);
+    emit_modrm(b, 3, t0 & 7, db & 7);
+    emit_vex_vec32_shift_imm(b, 0x73, 2, t1, da, 32);
+    emit_vex_vec32_shift_imm(b, 0x73, 2, dd, db, 32);
+    emit_vex3(b, (dd >> 3) & 1, 0, (dd >> 3) & 1, 1, 0, t1, 1, 1);
+    emit_byte(b, 0xF4);
+    emit_modrm(b, 3, dd & 7, dd & 7);
+    emit_vex3(b, (t0 >> 3) & 1, 0, (t0 >> 3) & 1, 1, 0, 0, 1, 1);
+    emit_byte(b, 0x70);
+    emit_modrm(b, 3, t0 & 7, t0 & 7);
+    emit_byte(b, 0xF5);
+    emit_vex3(b, (dd >> 3) & 1, 0, (t0 >> 3) & 1, 3, 0, dd, 1, 1);
+    emit_byte(b, 0x02);
+    emit_modrm(b, 3, dd & 7, t0 & 7);
+    emit_byte(b, 0x55);
 }
 static void emit_sse_load_spill(Buffer *b, int dst, int off) {
     int base = REG_RBP;
@@ -5593,6 +5657,15 @@ static void vnarrow_broadcast_round(Buffer *b, const RAResult *ra, IRValue round
                                     int reserved, int xmm) {
     int rr = (reserved == REG_RDX) ? REG_RAX : REG_RDX;
     ensure_reg(b, round, rr, ra);
+    if (!g_no_avx) {
+        emit_vex3(b, (xmm >> 3) & 1, 0, (rr >> 3) & 1, 1, 0, 0, 0, 1);
+        emit_byte(b, 0x6E);
+        emit_modrm(b, 3, xmm & 7, rr & 7);
+        emit_vex3(b, (xmm >> 3) & 1, 0, (xmm >> 3) & 1, 2, 0, 0, 1, 1);
+        emit_byte(b, 0x79);
+        emit_modrm(b, 3, xmm & 7, xmm & 7);
+        return;
+    }
     emit_movd_xmm_gp(b, xmm, rr);
     emit_sse_pshuflw0(b, xmm);
     emit_sse_pshufd0(b, xmm);
@@ -5651,6 +5724,37 @@ static void emit_vnarrow16_regs(Buffer *b, const RAResult *ra,
     int uw_r = vnarrow_base(b, uw, ra, REG_RCX, reserved);
     int db_r = vnarrow_base(b, dstb, ra, REG_RAX, reserved);
     int ds_r = vnarrow_base(b, dsts, ra, REG_RCX, reserved);
+    if (!g_no_avx) {
+        int vt = T[0], vu = T[1], vw = T[2], vm = T[3], vs = T[4];
+        emit_vex_0f(b, vs, sb_r, 0); emit_byte(b, 0x10); emit_modrm_indirect(b, vs, sb_r);
+        emit_vex3(b, (vt >> 3) & 1, 0, (vs >> 3) & 1, 2, 0, 0, 1, 1);
+        emit_byte(b, 0x20);
+        emit_modrm(b, 3, vt & 7, vs & 7);
+        emit_vmovups_via_ptr(b, vs, ss_r, 0);
+        emit_vex_vec32_rrr(b, IR_VADD, 2, vt, vt, vs);
+        emit_vex_0f(b, vs, ub_r, 0); emit_byte(b, 0x10); emit_modrm_indirect(b, vs, ub_r);
+        emit_vex3(b, (vu >> 3) & 1, 0, (vs >> 3) & 1, 2, 0, 0, 1, 1);
+        emit_byte(b, 0x30);
+        emit_modrm(b, 3, vu & 7, vs & 7);
+        emit_vmovups_via_ptr(b, vw, uw_r, 0);
+        emit_vex_vec32_rrr(b, IR_VADD, 2, vu, vu, vw);
+        emit_vex_vec32_rrr(b, IR_VADD, 2, vu, vu, vt);
+        emit_vex_vec32_rrr(b, IR_VADD, 2, vu, vu, R);
+        emit_vex_vec32_rrr(b, IR_VCMPEQ, 2, vm, vm, vm);
+        emit_vex_vec32_shift_imm(b, 0x71, 2, vm, vm, 8);
+        emit_vex_vec32_rrr(b, IR_VBAND, 2, vu, vu, vm);
+        emit_vex3(b, (vu >> 3) & 1, 0, (vu >> 3) & 1, 1, 0, vu, 1, 1);
+        emit_byte(b, 0x67);
+        emit_modrm(b, 3, vu & 7, vu & 7);
+        emit_vex3(b, (vu >> 3) & 1, 0, (vu >> 3) & 1, 3, 1, 0, 1, 1);
+        emit_byte(b, 0x00);
+        emit_modrm(b, 3, vu & 7, vu & 7);
+        emit_byte(b, 0xD8);
+        emit_vex_0f(b, vu, db_r, 0); emit_byte(b, 0x11); emit_modrm_indirect(b, vu, db_r);
+        emit_vex_vec32_rrr(b, IR_VBXOR, 2, vt, vt, vw);
+        emit_vmovups_via_ptr(b, vt, ds_r, 1);
+        return;
+    }
     int sbyte = T[0];
     int sign = T[1];
     int tlo = T[2];
@@ -8857,6 +8961,10 @@ static void emit_vec16_packed_op(Buffer *b, const IRInst *inst, int dst_xmm,
         emit_byte(b, 0xEB);
     else if (inst->op == IR_VBXOR)
         emit_byte(b, 0xEF);
+    else if (inst->op == IR_VBANDN)
+        emit_byte(b, 0xDF);
+    else if (inst->op == IR_VCMPEQ)
+        emit_byte(b, 0x76);
     else if (elem_sz == 1)
         emit_byte(b, inst->op == IR_VSUB ? 0xF8 : 0xFC);
     else if (elem_sz == 2) {
@@ -12832,9 +12940,7 @@ static void codegen_mark_inst_roots(char *needed, int *uses,
             mark_reg(needed, uses, nv, inst->call_args[k]);
         return;
     }
-    if (inst->op == IR_VADD || inst->op == IR_VSUB || inst->op == IR_VMUL
-        || inst->op == IR_VDIV || inst->op == IR_VBAND || inst->op == IR_VBOR
-        || inst->op == IR_VBXOR) {
+    if (inst->op >= IR_VADD && inst->op <= IR_VSHL) {
         mark_reg(needed, uses, nv, inst->dst);
         mark_reg(needed, uses, nv, inst->a);
         mark_reg(needed, uses, nv, inst->b);
@@ -14002,11 +14108,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 raw_uses[u->b]++;
             if (u->op == IR_SELECT && u->c >= 0 && u->c < nvals_f)
                 raw_uses[u->c]++;
-            if ((u->op == IR_VNARROW
-                 || u->op == IR_VADD || u->op == IR_VSUB || u->op == IR_VMUL
-                 || u->op == IR_VDIV || u->op == IR_VBAND || u->op == IR_VBOR
-                 || u->op == IR_VBXOR)
-                && u->dst >= 0)
+            if ((u->op >= IR_VADD && u->op <= IR_VNARROW) && u->dst >= 0)
                 raw_uses[u->dst]++;
             if (u->op == IR_VNARROW) {
                 if (u->c >= 0) raw_uses[u->c]++;
@@ -16517,9 +16619,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
             const IRInst *v = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj]) continue;
-            if (v->op != IR_VADD && v->op != IR_VSUB && v->op != IR_VMUL
-                && v->op != IR_VDIV && v->op != IR_VBAND && v->op != IR_VBOR
-                && v->op != IR_VBXOR)
+            if (!(v->op >= IR_VADD && v->op <= IR_VSHL))
                 continue;
             if (v->width != 16) continue;
             int elem_sz = (int)v->imm;
@@ -18587,8 +18687,7 @@ int sc;
                 int op = fn->insts.data[vi].op;
                 if (op == IR_ASM) has_asm = 1;
                 if (fn->insts.data[vi].width == 16
-                    && (op == IR_VADD || op == IR_VSUB || op == IR_VMUL
-                        || op == IR_VBAND || op == IR_VBOR || op == IR_VBXOR))
+                    && (op >= IR_VADD && op <= IR_VSHL))
                     has_vec16 = 1;
             }
             if (has_vec16) {
@@ -18671,12 +18770,28 @@ int sc;
         IRValue vec16_live_slot = -1;
         int vec16_live_b_off = 0;
         int vloop_active = 0;
+        int vloop_vec_sz = 16;
         size_t vloop_end = 0;
         int vloop_nslots = 0;
-        IRValue vloop_slot[12];
-        int vloop_off[12];
-        int vloop_xmm[12];
-        int vloop_written[12];
+        int fn_used_ymm = 0;
+        if (!g_no_avx) {
+            for (size_t vi = 0; vi < fn->insts.len; vi++) {
+                const IRInst *vi_in = &fn->insts.data[vi];
+                if (vi_in->op == IR_VNARROW
+                    || (vi_in->op >= IR_VADD && vi_in->op <= IR_VSHL && vi_in->width == 32)) {
+                    fn_used_ymm = 1;
+                    break;
+                }
+            }
+        }
+        IRValue vloop_slot[14];
+        int vloop_off[14];
+        int vloop_xmm[14];
+        int vloop_written[14];
+        int mac_hoist_active = 0;
+        size_t mac_hoist_end = 0;
+        IRValue mac_hoist_ptr = -1;
+        int mac_hoist_ymm = -1;
         unsigned vloop_used_xmm = 0;
         if (ra_xmm) {
             for (int vi = 0; vi < ra_xmm->num_values; vi++) {
@@ -18899,9 +19014,7 @@ int sc;
                 emit_module_add_dbg_line(out, inst->loc.file, inst->loc.line,
                                          inst->loc.col, out->text.len);
             }
-            if (inst->op != IR_VADD && inst->op != IR_VSUB && inst->op != IR_VMUL
-                && inst->op != IR_VDIV && inst->op != IR_VBAND && inst->op != IR_VBOR
-                && inst->op != IR_VBXOR) {
+            if (!(inst->op >= IR_VADD && inst->op <= IR_VSHL)) {
                 vec16_live_b_off = 0;
                 if (vec16_live_off != 0) {
                     int keep_v16 = 0;
@@ -20640,10 +20753,6 @@ int add_r;
                     if (!trunc_nop)
                         mask_to_width(&out->text, REG_RAX, inst->width,
                                       trunc_u);
-                    if (trunc_nop) {
-                        trunc_fwd_v = inst->dst;
-                        trunc_fwd_reg = REG_RAX;
-                    }
                     spill_if_needed(&out->text, inst->dst, REG_RAX, ra);
                 }
                 break;
@@ -22178,30 +22287,61 @@ int add_r;
             case IR_VDIV:
             case IR_VBAND:
             case IR_VBOR:
-            case IR_VBXOR: {
-                if (vloop_active && j < vloop_end && inst->width == 16
+            case IR_VBXOR:
+            case IR_VCMPEQ:
+            case IR_VBANDN:
+            case IR_VUMULH:
+            case IR_VSRL:
+            case IR_VSHL: {
+                if (vloop_active && j < vloop_end && inst->width == vloop_vec_sz
                     && (int)inst->imm == 4 && !inst->is_float && inst->op != IR_VDIV) {
+                    int is_shift = (inst->op == IR_VSRL || inst->op == IR_VSHL);
                     int da = -1, db = -1, dd = -1;
                     IRValue sa = -1, sb = -1, sd = -1;
                     for (size_t k = 0; k < j; k++) {
                         const IRInst *ad = &fn->insts.data[k];
                         if (ad->op == IR_ADDR) {
                             if (ad->dst == inst->a) sa = ad->a;
-                            if (ad->dst == inst->b) sb = ad->a;
+                            if (!is_shift && ad->dst == inst->b) sb = ad->a;
                             if (ad->dst == inst->dst) sd = ad->a;
                         }
                     }
                     for (int k = 0; k < vloop_nslots; k++) {
                         if (vloop_slot[k] == sa) da = vloop_xmm[k];
-                        if (vloop_slot[k] == sb) db = vloop_xmm[k];
+                        if (!is_shift && vloop_slot[k] == sb) db = vloop_xmm[k];
                         if (vloop_slot[k] == sd) dd = vloop_xmm[k];
                     }
-                    if (da >= 0 && db >= 0 && dd >= 0) {
+                    if (da >= 0 && dd >= 0 && (is_shift || db >= 0)) {
+                        if (vloop_vec_sz == 32) {
+                            if (is_shift) {
+                                emit_vex_vec32_shift_imm(&out->text, 0x72,
+                                    inst->op == IR_VSRL ? 2 : 6, dd, da, inst->c);
+                            } else if (inst->op == IR_VUMULH) {
+                                emit_vex_vec32_umulh(&out->text, dd, da, db);
+                            } else {
+                                emit_vex_vec32_rrr(&out->text, inst->op, 4, dd, da, db);
+                            }
+                            break;
+                        }
+                        if (is_shift) {
+                            if (dd != da) {
+                                emit_byte(&out->text, 0x66);
+                                emit_rex_wrb(&out->text, 0, dd, da);
+                                emit_byte(&out->text, 0x0F); emit_byte(&out->text, 0x6F);
+                                emit_modrm(&out->text, 3, dd, da);
+                            }
+                            emit_byte(&out->text, 0x66);
+                            emit_rex_wrb(&out->text, 0, 0, dd);
+                            emit_byte(&out->text, 0x0F); emit_byte(&out->text, 0x72);
+                            emit_modrm(&out->text, 3, inst->op == IR_VSRL ? 2 : 6, dd);
+                            emit_byte(&out->text, (uint8_t)(inst->c & 31));
+                            break;
+                        }
                         if (dd == da) {
                             emit_vec16_packed_op(&out->text, inst, dd, 0, db, 0);
-                        } else if (dd == db && inst->op != IR_VSUB) {
+                        } else if (dd == db && inst->op != IR_VSUB && inst->op != IR_VBANDN) {
                             emit_vec16_packed_op(&out->text, inst, dd, 0, da, 0);
-                        } else if (dd == db && inst->op == IR_VSUB) {
+                        } else if (dd == db) {
                             emit_byte(&out->text, 0x66);
                             emit_rex_wrb(&out->text, 0, 14, da);
                             emit_byte(&out->text, 0x0F); emit_byte(&out->text, 0x6F);
@@ -22395,40 +22535,92 @@ int add_r;
                 vec16_live_off = 0;
                 vec16_live_slot = -1;
                 vec16_live_b_off = 0;
-                if (inst->op == IR_VMUL && !is_float && vec_sz == 16
+                if (inst->op == IR_VMUL && !is_float
+                    && (vec_sz == 16 || (vec_sz == 32 && !g_no_avx))
                     && elem_sz == 4 && j + 1 < fn->insts.len
                     && !skip_body[j + 1]) {
                     const IRInst *ni = &fn->insts.data[j + 1];
-                    if (ni->op == IR_VADD && ni->width == 16
+                    if (ni->op == IR_VADD && ni->width == vec_sz
                         && !ni->is_float && ni->imm == 4
                         && ni->b == inst->dst && ni->a == ni->dst
                         && ni->dst == ni->a) {
-                        ensure_reg(&out->text, inst->a, REG_RAX, ra);
-                        ensure_reg(&out->text, inst->b, REG_RCX, ra);
-                        emit_vec_load_xmm(&out->text, 14,
-                                          REG_RAX, vec_sz);
-                        emit_vec_load_xmm(&out->text, 15,
-                                          REG_RCX, vec_sz);
-                        emit_byte(&out->text, 0x66);
-                        emit_rex_wrb(&out->text, 0, 14,
-                                     15);
-                        emit_byte(&out->text, 0x0F);
-                        emit_byte(&out->text, 0x38);
-                        emit_byte(&out->text, 0x40);
-                        emit_modrm(&out->text, 3, 14,
-                                   15);
-                        ensure_reg(&out->text, ni->a, REG_RDX, ra);
-                        emit_vec_load_xmm(&out->text, 15,
-                                          REG_RDX, vec_sz);
-                        emit_byte(&out->text, 0x66);
-                        emit_rex_wrb(&out->text, 0, 15,
-                                     14);
-                        emit_byte(&out->text, 0x0F);
-                        emit_byte(&out->text, 0xFE);
-                        emit_modrm(&out->text, 3, 15,
-                                   14);
-                        emit_vec_store_xmm(&out->text, REG_RDX,
-                                           15, vec_sz);
+                        if (vec_sz == 32) {
+                            int src_a_ymm = 14;
+                            if (mac_hoist_active && j < mac_hoist_end && inst->a == mac_hoist_ptr) {
+                                src_a_ymm = mac_hoist_ymm;
+                            } else {
+                                ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                                emit_vec_load_xmm(&out->text, 14, REG_RAX, 32);
+                            }
+                            int rb = gp_home_raw(ra, inst->b);
+                            if (rb < 0 || rb == REG_RAX) {
+                                ensure_reg(&out->text, inst->b, REG_RCX, ra);
+                                rb = REG_RCX;
+                            }
+                            emit_vex3(&out->text, (14 >> 3) & 1, 0,
+                                      (rb >> 3) & 1, 2, 0, src_a_ymm, 1, 1);
+                            emit_byte(&out->text, 0x40);
+                            emit_modrm_indirect(&out->text, 14, rb);
+                            int rd = gp_home_raw(ra, ni->a);
+                            if (rd < 0 || rd == REG_RAX) {
+                                ensure_reg(&out->text, ni->a, REG_RDX, ra);
+                                rd = REG_RDX;
+                            }
+                            emit_vex3(&out->text, (14 >> 3) & 1, 0,
+                                      (rd >> 3) & 1, 1, 0, 14, 1, 1);
+                            emit_byte(&out->text, 0xFE);
+                            emit_modrm_indirect(&out->text, 14, rd);
+                            emit_vec_store_xmm(&out->text, rd, 14, 32);
+                        } else if (!g_no_avx && fn_used_ymm && vec_sz == 16) {
+                            ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                            ensure_reg(&out->text, inst->b, REG_RCX, ra);
+                            emit_vex_0f(&out->text, 14, REG_RAX, 0);
+                            emit_byte(&out->text, 0x10);
+                            emit_modrm_indirect(&out->text, 14, REG_RAX);
+                            emit_vex_0f(&out->text, 15, REG_RCX, 0);
+                            emit_byte(&out->text, 0x10);
+                            emit_modrm_indirect(&out->text, 15, REG_RCX);
+                            emit_vex3(&out->text, (14 >> 3) & 1, 0,
+                                      (15 >> 3) & 1, 2, 0, 14, 0, 1);
+                            emit_byte(&out->text, 0x40);
+                            emit_modrm(&out->text, 3, 14 & 7, 15 & 7);
+                            ensure_reg(&out->text, ni->a, REG_RDX, ra);
+                            emit_vex_0f(&out->text, 15, REG_RDX, 0);
+                            emit_byte(&out->text, 0x10);
+                            emit_modrm_indirect(&out->text, 15, REG_RDX);
+                            emit_vex3(&out->text, (15 >> 3) & 1, 0,
+                                      (14 >> 3) & 1, 1, 0, 15, 0, 1);
+                            emit_byte(&out->text, 0xFE);
+                            emit_modrm(&out->text, 3, 15 & 7, 14 & 7);
+                            emit_vex_0f(&out->text, 15, REG_RDX, 0);
+                            emit_byte(&out->text, 0x11);
+                            emit_modrm_indirect(&out->text, 15, REG_RDX);
+                        } else {
+                            ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                            ensure_reg(&out->text, inst->b, REG_RCX, ra);
+                            emit_vec_load_xmm(&out->text, 14, REG_RAX, vec_sz);
+                            emit_vec_load_xmm(&out->text, 15, REG_RCX, vec_sz);
+                            emit_byte(&out->text, 0x66);
+                            emit_rex_wrb(&out->text, 0, 14,
+                                         15);
+                            emit_byte(&out->text, 0x0F);
+                            emit_byte(&out->text, 0x38);
+                            emit_byte(&out->text, 0x40);
+                            emit_modrm(&out->text, 3, 14,
+                                       15);
+                            ensure_reg(&out->text, ni->a, REG_RDX, ra);
+                            emit_vec_load_xmm(&out->text, 15,
+                                              REG_RDX, vec_sz);
+                            emit_byte(&out->text, 0x66);
+                            emit_rex_wrb(&out->text, 0, 15,
+                                         14);
+                            emit_byte(&out->text, 0x0F);
+                            emit_byte(&out->text, 0xFE);
+                            emit_modrm(&out->text, 3, 15,
+                                       14);
+                            emit_vec_store_xmm(&out->text, REG_RDX,
+                                               15, vec_sz);
+                        }
                         skip_body[j + 1] = 1;
                         break;
                     }
@@ -22471,6 +22663,21 @@ int add_r;
                         emit_store_via_ptr(&out->text, REG_RCX, REG_RAX, elem_sz);
                     }
                     emit_add_rsp_imm32(&out->text, 24);
+                    break;
+                }
+                if (!is_float && vec_sz == 32 && !g_no_avx) {
+                    emit_vec_load_xmm(&out->text, 14, REG_RAX, 32);
+                    if (inst->op == IR_VSRL || inst->op == IR_VSHL) {
+                        emit_vex_vec32_shift_imm(&out->text, 0x72,
+                            inst->op == IR_VSRL ? 2 : 6,
+                            14, 14, inst->c);
+                    } else {
+                        emit_vec_load_xmm(&out->text, 15, REG_RCX, 32);
+                        emit_vex_vec32_rrr(&out->text, inst->op, elem_sz,
+                                           14, 14, 15);
+                    }
+                    ensure_reg(&out->text, inst->dst, REG_RAX, ra);
+                    emit_vec_store_xmm(&out->text, REG_RAX, 14, 32);
                     break;
                 }
                 emit_vec_load_xmm(&out->text, 14, REG_RAX, vec_sz);
@@ -22538,12 +22745,22 @@ int add_r;
                 last_mov_hold = 0;
                 rcp_force_clear();
                 spill_fwd_clear();
+                if (mac_hoist_active && j == mac_hoist_end + 1) {
+                    mac_hoist_active = 0;
+                    mac_hoist_ptr = -1;
+                    mac_hoist_ymm = -1;
+                }
                 if (vloop_active && j == vloop_end + 1) {
                     for (int vk = 0; vk < vloop_nslots; vk++) {
                         if (!vloop_written[vk]) continue;
                         emit_lea_rbp(&out->text, REG_RAX, vloop_off[vk]);
-                        emit_movups_store_disp(&out->text, REG_RAX, vloop_xmm[vk], 0);
+                        if (vloop_vec_sz == 32)
+                            emit_vmovups_via_ptr(&out->text, vloop_xmm[vk], REG_RAX, 1);
+                        else
+                            emit_movups_store_disp(&out->text, REG_RAX, vloop_xmm[vk], 0);
                     }
+                    if (vloop_vec_sz == 32)
+                        emit_vzeroupper(&out->text);
                     vloop_active = 0;
                     vloop_nslots = 0;
                 } else if (g_codegen_o1_mode && !vloop_active && !fn_has_asm
@@ -22577,18 +22794,22 @@ int add_r;
                             else if (ci->op == IR_BR_TABLE || ci->op == IR_JMP_PTR)
                                 cfg_ok = 0;
                         }
-                        int nvops = 0, nsl = 0;
-                        IRValue sl[12];
-                        int sl_off[12], sl_w[12], sl_r_before_w[12];
+                        int nvops = 0, nsl = 0, loop_vsz = 0;
+                        IRValue sl[14];
+                        int sl_off[14], sl_w[14], sl_r_before_w[14];
                         for (size_t k = j + 1; k < j1 && cfg_ok; k++) {
                             const IRInst *ci = &fn->insts.data[k];
-                            if (ci->op == IR_VADD || ci->op == IR_VSUB || ci->op == IR_VMUL
-                                || ci->op == IR_VBAND || ci->op == IR_VBOR || ci->op == IR_VBXOR) {
-                                if (ci->width != 16 || (int)ci->imm != 4 || ci->is_float) {
+                            if (ci->op >= IR_VADD && ci->op <= IR_VSHL && ci->op != IR_VDIV) {
+                                int ok_w = (ci->width == 16 || (ci->width == 32 && !g_no_avx));
+                                if (!ok_w || (int)ci->imm != 4 || ci->is_float) {
                                     cfg_ok = 0; break;
                                 }
-                                IRValue ptrs[3] = { ci->a, ci->b, ci->dst };
+                                if (loop_vsz == 0) loop_vsz = ci->width;
+                                else if (loop_vsz != ci->width) { cfg_ok = 0; break; }
+                                int is_sh = (ci->op == IR_VSRL || ci->op == IR_VSHL);
+                                IRValue ptrs[3] = { ci->a, is_sh ? -1 : ci->b, ci->dst };
                                 for (int p = 0; p < 3; p++) {
+                                    if (ptrs[p] < 0) continue;
                                     IRValue aslot = -1;
                                     for (size_t m = 0; m < j; m++) {
                                         const IRInst *ad = &fn->insts.data[m];
@@ -22602,7 +22823,7 @@ int add_r;
                                     int idx = -1;
                                     for (int s = 0; s < nsl; s++) if (sl[s] == aslot) { idx = s; break; }
                                     if (idx < 0) {
-                                        if (nsl >= 12) { cfg_ok = 0; break; }
+                                        if (nsl >= 14) { cfg_ok = 0; break; }
                                         idx = nsl++;
                                         sl[idx] = aslot;
                                         sl_off[idx] = alloca_off[aslot];
@@ -22626,8 +22847,9 @@ int add_r;
                             if (!(vloop_used_xmm & (1u << xr)))
                                 avail_xmm[navail++] = xr;
                         }
-                        if (cfg_ok && nvops >= 2 && nsl > 0 && nsl <= navail) {
+                        if (cfg_ok && nvops >= 2 && nsl > 0 && nsl <= navail && loop_vsz > 0) {
                             vloop_active = 1;
+                            vloop_vec_sz = loop_vsz;
                             vloop_end = j1;
                             vloop_nslots = nsl;
                             for (int s = 0; s < nsl; s++) {
@@ -22637,8 +22859,71 @@ int add_r;
                                 vloop_written[s] = sl_w[s];
                                 if (sl_r_before_w[s]) {
                                     emit_lea_rbp(&out->text, REG_RAX, sl_off[s]);
-                                    emit_movups_load_disp(&out->text, avail_xmm[s], REG_RAX, 0);
+                                    if (loop_vsz == 32)
+                                        emit_vmovups_via_ptr(&out->text, avail_xmm[s], REG_RAX, 0);
+                                    else
+                                        emit_movups_load_disp(&out->text, avail_xmm[s], REG_RAX, 0);
                                 }
+                            }
+                        } else if (!g_no_avx && !mac_hoist_active && navail >= 1) {
+                            int m_ok = 1;
+                            IRValue cand_ptr = -1;
+                            int cand_off = 0;
+                            for (size_t k = j + 1; k < j1 && m_ok; k++) {
+                                const IRInst *ci = &fn->insts.data[k];
+                                if (ci->op == IR_CALL || ci->op == IR_ASM || ci->is_float) {
+                                    m_ok = 0; break;
+                                }
+                                if (ci->op == IR_VMUL && ci->width == 32 && ci->imm == 4
+                                    && cand_ptr < 0) {
+                                    IRValue aslot = -1;
+                                    for (size_t m = 0; m < j; m++) {
+                                        const IRInst *ad = &fn->insts.data[m];
+                                        if (ad->op == IR_ADDR && ad->dst == ci->a) { aslot = ad->a; break; }
+                                    }
+                                    if (aslot >= 0 && aslot < fn->next_value_id
+                                        && alloca_off[aslot] != 0
+                                        && !alloca_dyn_align(fn, ssa_def, aslot)) {
+                                        cand_ptr = ci->a;
+                                        cand_off = alloca_off[aslot];
+                                    }
+                                }
+                            }
+                            if (m_ok && cand_ptr >= 0) {
+                                for (size_t k = j + 1; k < j1 && m_ok; k++) {
+                                    const IRInst *ci = &fn->insts.data[k];
+                                    if (ci->op == IR_STORE_PTR && ci->a == cand_ptr) m_ok = 0;
+                                    if (ci->op >= IR_VADD && ci->op <= IR_VSHL && ci->dst == cand_ptr) m_ok = 0;
+                                }
+                            }
+                            if (m_ok && cand_ptr >= 0) {
+                                int is_splat4 = 0;
+                                if (j >= 8 && fn->insts.data[j - 1].op == IR_STORE_PTR
+                                    && fn->insts.data[j - 1].width == 4) {
+                                    IRValue sv = fn->insts.data[j - 1].b;
+                                    int same_s = 1;
+                                    for (size_t si = j - 8; si < j; si++) {
+                                        const IRInst *st = &fn->insts.data[si];
+                                        if (st->op != IR_STORE_PTR || st->width != 4 || st->b != sv) {
+                                            same_s = 0; break;
+                                        }
+                                    }
+                                    if (same_s && fn->insts.data[j - 8].a == cand_ptr)
+                                        is_splat4 = 1;
+                                }
+                                int hr = avail_xmm[0];
+                                emit_lea_rbp(&out->text, REG_RAX, cand_off);
+                                if (is_splat4) {
+                                    emit_vex3(&out->text, (hr >> 3) & 1, 0, 0, 2, 0, 0, 1, 1);
+                                    emit_byte(&out->text, 0x58);
+                                    emit_modrm_indirect(&out->text, hr, REG_RAX);
+                                } else {
+                                    emit_vmovups_via_ptr(&out->text, hr, REG_RAX, 0);
+                                }
+                                mac_hoist_active = 1;
+                                mac_hoist_end = j1;
+                                mac_hoist_ptr = cand_ptr;
+                                mac_hoist_ymm = hr;
                             }
                         }
                     }
@@ -23200,6 +23485,8 @@ int add_r;
             case IR_PARAM:
                 break;
             case IR_CALL: {
+                if (fn_used_ymm)
+                    emit_vzeroupper(&out->text);
                 trunc_fwd_v = -1;
                 cc_kill(&cc_st);
                 x87_flush_stack(&out->text, &x87, ld_off, fn, ssa_def);
@@ -24808,6 +25095,8 @@ int add_r;
                 break;
             }
             case IR_RETURN: {
+                if (fn_used_ymm)
+                    emit_vzeroupper(&out->text);
                 if (deferred_rsp_cleanup > 0) {
                     emit_lea_add_rsp_imm32(&out->text, deferred_rsp_cleanup);
                     deferred_rsp_cleanup = 0;

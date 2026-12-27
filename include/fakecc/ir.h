@@ -54,6 +54,11 @@ typedef enum {
     IR_VBAND,       /* *dst = *a & *b (vector SIMD) */
     IR_VBOR,        /* *dst = *a | *b (vector SIMD) */
     IR_VBXOR,       /* *dst = *a ^ *b (vector SIMD) */
+    IR_VCMPEQ,      /* *dst = (*a == *b) ? -1 : 0 per lane (vector SIMD) */
+    IR_VBANDN,      /* *dst = (~*a) & *b (vector SIMD) */
+    IR_VUMULH,      /* *dst = (uint32_t)(((uint64_t)*a * *b) >> 32) per lane */
+    IR_VSRL,        /* *dst = *a >> c (logical right shift by imm c) */
+    IR_VSHL,        /* *dst = *a << c (left shift by imm c) */
     /* x86-64 narrow mixed signedness loop kernel.  This is a memory
      * operation, not an SSA definition: dst is the byte output, a/b are
      * signed-byte/signed-short inputs, c/d are the byte/word inputs, and
