@@ -29,6 +29,7 @@ typedef struct {
     int entry;            /* index of entry block (always 0)          */
     int *label_map;       /* label_id -> block index, or -1           */
     int label_map_cap;
+    unsigned long cache_gen; /* non-zero when built from cfg_build cache */
 } CFG;
 
 /* Build the CFG from a flat instruction array.

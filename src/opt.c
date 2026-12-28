@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define ir_op_with_overflow(op) ((op) == IR_ADDO || (op) == IR_SUBO || (op) == IR_MULO)
 
 static int g_opt_o2_mode;
 static int g_opt_level_cur;
@@ -862,10 +863,7 @@ static int opt_val_is_ld(const IRFunction *fn, IRValue v) {
     return opt_val_width(fn, v) == 16;
 }
 
-static int opt_op_vec_store(IROpcode op) {
-    return (op >= IR_VADD && op <= IR_VSHL)
-        || op == IR_VNARROW;
-}
+#define opt_op_vec_store(op) (((op) >= IR_VADD && (op) <= IR_VSHL) || (op) == IR_VNARROW)
 
 static void opt_free_inst_aux(IRInst *in) {
     free(in->call_name);
@@ -1083,25 +1081,34 @@ static int sroa_build_partition(SroaInfo *si) {
     return si->n_fields > 0;
 }
 
+static int opt_is_setjmp_name(const char *s) {
+    char c = s[0];
+    if (c == 's')
+        return strcmp(s, "setjmp") == 0 || strcmp(s, "sigsetjmp") == 0;
+    if (c == 'l')
+        return strcmp(s, "longjmp") == 0;
+    if (c == '_') {
+        char c1 = s[1];
+        if (c1 == 's') return strcmp(s, "_setjmp") == 0;
+        if (c1 == 'l') return strcmp(s, "_longjmp") == 0;
+        if (c1 == '_' && s[2] == 'b')
+            return strcmp(s, "__builtin_setjmp") == 0 || strcmp(s, "__builtin_longjmp") == 0;
+    }
+    return 0;
+}
+
 static int fn_has_setjmp_or_asm(const IRFunction *fn) {
     if (!fn) return 0;
     int has_laddr = 0, has_jmp_ptr = 0;
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *in = &fn->insts.data[i];
-        if (in->op == IR_LONGJMP || in->op == IR_ASM || in->op == IR_FRAME_ADDR)
+        IROpcode op = in->op;
+        if (op == IR_LONGJMP || op == IR_ASM || op == IR_FRAME_ADDR)
             return 1;
-        if (in->op == IR_LADDR) has_laddr = 1;
-        else if (in->op == IR_JMP_PTR) has_jmp_ptr = 1;
-        if (in->op == IR_CALL && in->call_name) {
-            if (strcmp(in->call_name, "setjmp") == 0
-                || strcmp(in->call_name, "_setjmp") == 0
-                || strcmp(in->call_name, "__builtin_setjmp") == 0
-                || strcmp(in->call_name, "sigsetjmp") == 0
-                || strcmp(in->call_name, "longjmp") == 0
-                || strcmp(in->call_name, "_longjmp") == 0
-                || strcmp(in->call_name, "__builtin_longjmp") == 0)
-                return 1;
-        }
+        if (op == IR_LADDR) has_laddr = 1;
+        else if (op == IR_JMP_PTR) has_jmp_ptr = 1;
+        else if (op == IR_CALL && in->call_name && opt_is_setjmp_name(in->call_name))
+            return 1;
     }
     if (has_laddr && !has_jmp_ptr) return 1;
     return 0;
@@ -1109,10 +1116,13 @@ static int fn_has_setjmp_or_asm(const IRFunction *fn) {
 
 static int fn_has_nonlocal_cf(const IRFunction *fn) {
     if (!fn) return 0;
-    if (fn_has_setjmp_or_asm(fn)) return 1;
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *in = &fn->insts.data[i];
-        if (in->op == IR_LADDR || in->op == IR_JMP_PTR)
+        IROpcode op = in->op;
+        if (op == IR_LONGJMP || op == IR_ASM || op == IR_FRAME_ADDR
+            || op == IR_LADDR || op == IR_JMP_PTR)
+            return 1;
+        if (op == IR_CALL && in->call_name && opt_is_setjmp_name(in->call_name))
             return 1;
     }
     return 0;
@@ -2738,12 +2748,13 @@ static void opt_build_def_counts_uncached(const IRFunction *fn, int *def_cnt,
     if (is_const) memset(is_const, 0, nvs);
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *in = &fn->insts.data[i];
-        if (in->dst >= 0 && in->dst < nv && !opt_op_vec_store(in->op)) {
+        IROpcode iop = in->op;
+        if (in->dst >= 0 && in->dst < nv && !opt_op_vec_store(iop)) {
             def_cnt[in->dst]++;
             if (unique_def_idx)
                 unique_def_idx[in->dst] = (def_cnt[in->dst] == 1) ? (int)i : -2;
         }
-        if (in->op == IR_CALL) {
+        if (iop == IR_CALL) {
             if (in->b >= 0 && in->b < nv) {
                 def_cnt[in->b]++;
                 if (unique_def_idx) unique_def_idx[in->b] = -2;
@@ -2756,17 +2767,17 @@ static void opt_build_def_counts_uncached(const IRFunction *fn, int *def_cnt,
                 def_cnt[in->d]++;
                 if (unique_def_idx) unique_def_idx[in->d] = -2;
             }
-        } else if (ir_op_with_overflow(in->op)) {
+        } else if (ir_op_with_overflow(iop)) {
             if (in->c >= 0 && in->c < nv) {
                 def_cnt[in->c]++;
                 if (unique_def_idx)
                     unique_def_idx[in->c] = (def_cnt[in->c] == 1) ? (int)i : -2;
             }
         }
-        if (is_const && in->op == IR_CONST && !in->is_float
+        if (is_const && iop == IR_CONST && !in->is_float
             && in->dst >= 0 && in->dst < nv) {
             is_const[in->dst] = 1;
-            cval[in->dst] = in->imm;
+            if (cval) cval[in->dst] = in->imm;
         }
     }
     if (is_const) {
@@ -2777,99 +2788,11 @@ static void opt_build_def_counts_uncached(const IRFunction *fn, int *def_cnt,
 }
 
 
-typedef struct {
-    int op;
-    int dst, b, c, d;
-    int is_float;
-    int64_t imm;
-} DefSigEnt;
-
-static DefSigEnt *g_def_sig;
-static size_t g_def_sig_len, g_def_sig_cap;
-static int g_def_sig_nv;
-static int g_def_cache_valid;
-static int *g_def_cnt_c;
-static int *g_def_uidx_c;
-static char *g_def_isconst_c;
-static int64_t *g_def_cval_c;
-static int g_def_cache_nv;
-
-static int def_sig_equal(const IRFunction *fn) {
-    if (!g_def_cache_valid) return 0;
-    if (fn->next_value_id != g_def_sig_nv) return 0;
-    if (fn->insts.len != g_def_sig_len) return 0;
-    for (size_t i = 0; i < fn->insts.len; i++) {
-        const IRInst *in = &fn->insts.data[i];
-        const DefSigEnt *e = &g_def_sig[i];
-        if (e->op != (int)in->op || e->dst != in->dst || e->b != in->b
-            || e->c != in->c || e->d != in->d || e->is_float != in->is_float
-            || e->imm != in->imm)
-            return 0;
-    }
-    return 1;
-}
-
-static void def_sig_capture(const IRFunction *fn) {
-    size_t n = fn->insts.len;
-    if (n > g_def_sig_cap) {
-        size_t nc = g_def_sig_cap ? g_def_sig_cap * 2 : 64;
-        while (nc < n) nc *= 2;
-        g_def_sig = xrealloc(g_def_sig, nc * sizeof(DefSigEnt));
-        g_def_sig_cap = nc;
-    }
-    for (size_t i = 0; i < n; i++) {
-        const IRInst *in = &fn->insts.data[i];
-        g_def_sig[i].op = (int)in->op;
-        g_def_sig[i].dst = in->dst;
-        g_def_sig[i].b = in->b;
-        g_def_sig[i].c = in->c;
-        g_def_sig[i].d = in->d;
-        g_def_sig[i].is_float = in->is_float;
-        g_def_sig[i].imm = in->imm;
-    }
-    g_def_sig_len = n;
-    g_def_sig_nv = fn->next_value_id;
-}
-
-static void def_cache_ensure(int nv) {
-    if (nv <= g_def_cache_nv) return;
-    int nc = g_def_cache_nv ? g_def_cache_nv * 2 : 64;
-    while (nc < nv) nc *= 2;
-    g_def_cnt_c = xrealloc(g_def_cnt_c, (size_t)nc * sizeof(int));
-    g_def_uidx_c = xrealloc(g_def_uidx_c, (size_t)nc * sizeof(int));
-    g_def_isconst_c = xrealloc(g_def_isconst_c, (size_t)nc);
-    g_def_cval_c = xrealloc(g_def_cval_c, (size_t)nc * sizeof(int64_t));
-    g_def_cache_nv = nc;
-}
-
 static void opt_build_def_counts(const IRFunction *fn, int *def_cnt,
                                  int *unique_def_idx, char *is_const,
                                  int64_t *cval) {
-    int nv = fn->next_value_id;
-    if (nv <= 0) return;
-    if (def_sig_equal(fn) && g_def_cnt_c) {
-        memcpy(def_cnt, g_def_cnt_c, (size_t)nv * sizeof(int));
-        if (unique_def_idx)
-            memcpy(unique_def_idx, g_def_uidx_c, (size_t)nv * sizeof(int));
-        if (is_const) {
-            memcpy(is_const, g_def_isconst_c, (size_t)nv);
-            if (cval)
-                memcpy(cval, g_def_cval_c, (size_t)nv * sizeof(int64_t));
-        }
-        return;
-    }
-    def_cache_ensure(nv);
-    opt_build_def_counts_uncached(fn, g_def_cnt_c, g_def_uidx_c, g_def_isconst_c, g_def_cval_c);
-    memcpy(def_cnt, g_def_cnt_c, (size_t)nv * sizeof(int));
-    if (unique_def_idx)
-        memcpy(unique_def_idx, g_def_uidx_c, (size_t)nv * sizeof(int));
-    if (is_const) {
-        memcpy(is_const, g_def_isconst_c, (size_t)nv);
-        if (cval)
-            memcpy(cval, g_def_cval_c, (size_t)nv * sizeof(int64_t));
-    }
-    def_sig_capture(fn);
-    g_def_cache_valid = 1;
+    if (fn->next_value_id <= 0) return;
+    opt_build_def_counts_uncached(fn, def_cnt, unique_def_idx, is_const, cval);
 }
 
 /* ================================================================== */
@@ -19034,6 +18957,11 @@ static int opt_select_abs(IRFunction *fn) {
     if (!opt_pass_flag_enabled(OPT_PF_IF_CONVERSION)) return 0;
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 4) return 0;
+    int has_sel = 0;
+    for (size_t si = 0; si < fn->insts.len; si++) {
+        if (fn->insts.data[si].op == IR_SELECT) { has_sel = 1; break; }
+    }
+    if (!has_sel) return 0;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
     int *udef = xmalloc((size_t)nv * sizeof(int));
     char *is_const = xmalloc((size_t)nv);
@@ -19578,6 +19506,11 @@ static int opt_match_bxor1(const IRFunction *fn, const int *udef,
 static int opt_select_xor1(IRFunction *fn) {
     if (!opt_pass_flag_enabled(OPT_PF_IF_CONVERSION)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0) return 0;
+    int has_sel = 0;
+    for (size_t si = 0; si < fn->insts.len; si++) {
+        if (fn->insts.data[si].op == IR_SELECT) { has_sel = 1; break; }
+    }
+    if (!has_sel) return 0;
     int nv = fn->next_value_id;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
     int *udef = xmalloc((size_t)nv * sizeof(int));
@@ -22106,6 +22039,11 @@ static int opt_fold_ro_load(const IRModule *ir, IRFunction *fn) {
 static int opt_select_factor_binop(IRFunction *fn) {
     if (!opt_pass_flag_enabled(OPT_PF_IF_CONVERSION)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0) return 0;
+    int has_sel = 0;
+    for (size_t si = 0; si < fn->insts.len; si++) {
+        if (fn->insts.data[si].op == IR_SELECT) { has_sel = 1; break; }
+    }
+    if (!has_sel) return 0;
     int nv = fn->next_value_id;
     int *def_cnt = xmalloc((size_t)nv * sizeof(int));
     int *udef = xmalloc((size_t)nv * sizeof(int));
@@ -45562,6 +45500,31 @@ static int ipap_inline_blocked(const IRModule *ir, const IRFunction *caller,
 
 extern unsigned long fakecc_compile_epoch;
 
+typedef struct {
+    uint64_t lo;
+    uint64_t hi;
+    int ncbr;
+} OptFnOps;
+
+static void opt_scan_fn_ops(const IRFunction *fn, OptFnOps *o) {
+    uint64_t lo = 0, hi = 0;
+    int ncbr = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        unsigned op = (unsigned)fn->insts.data[i].op;
+        if (op < 64u) lo |= (1ULL << op);
+        else if (op < 128u) hi |= (1ULL << (op - 64u));
+        if (op == (unsigned)IR_CBR) ncbr++;
+    }
+    o->lo = lo;
+    o->hi = hi;
+    o->ncbr = ncbr;
+}
+
+#define OPT_HAS_OP(o, op) (((unsigned)(op) < 64u) ? (((o).lo >> (unsigned)(op)) & 1ULL) : (((o).hi >> ((unsigned)(op) - 64u)) & 1ULL))
+#define OPT_HAS_BIT(o) (OPT_HAS_OP((o), IR_BAND) || OPT_HAS_OP((o), IR_BOR) || OPT_HAS_OP((o), IR_BXOR) || OPT_HAS_OP((o), IR_SHL) || OPT_HAS_OP((o), IR_SHR))
+#define OPT_HAS_DIVMOD(o) (OPT_HAS_OP((o), IR_DIV) || OPT_HAS_OP((o), IR_MOD))
+#define OPT_SCALAR_O1(fn, ops) do { scalar_opt_o1(fn); opt_scan_fn_ops((fn), &(ops)); } while (0)
+
 void opt(IRModule *ir, int opt_level, int want_debug) {
     fakecc_compile_epoch++;
     g_opt_o2_mode = opt_level >= 2;
@@ -45655,6 +45618,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
         int has_loop = opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE) && fn_has_potential_loop(fn);
+        OptFnOps fops;
+        opt_scan_fn_ops(fn, &fops);
         int ch = 0;
         /* gcc -fmalloc-dce: non-escaping malloc/free pairs on the stack. */
         if (opt_malloc_dce(fn)) {
@@ -45752,33 +45717,33 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
          * then rotate loops to bottom-tested form for 1 branch/iteration. */
         /* One loop per call.  A function can have several multiplied IVs
          * (init loops plus the hot loop); keep going until they are gone. */
-        if (!g_opt_o2_mode && has_loop && opt_ivopts_enabled()) {
+        if (!g_opt_o2_mode && has_loop && opt_ivopts_enabled() && OPT_HAS_OP(fops, IR_MUL)) {
             int sr_did = 0;
             for (int sr = 0; sr < 12 && opt_iv_sr(fn); sr++) {
-                scalar_opt_o1(fn);
+                OPT_SCALAR_O1(fn, fops);
                 sr_did = 1;
             }
             if (sr_did) {
                 opt_gvn(fn);
-                scalar_opt_o1(fn);
+                OPT_SCALAR_O1(fn, fops);
             }
         }
         if (has_loop && opt_loop_rotate(fn)) {
-            scalar_opt_o1(fn);
+            OPT_SCALAR_O1(fn, fops);
         }
         if (has_loop && opt_skip_known_trip(fn)) {
-            scalar_opt_o1(fn);
+            OPT_SCALAR_O1(fn, fops);
         }
-        if (has_loop && opt_nonneg_iv_divmod(fn)) {
-            scalar_opt_o1(fn);
+        if (has_loop && OPT_HAS_DIVMOD(fops) && opt_nonneg_iv_divmod(fn)) {
+            OPT_SCALAR_O1(fn, fops);
         }
-        if (opt_reassoc_add(fn)) {
-            scalar_opt_o1(fn);
+        if (OPT_HAS_OP(fops, IR_ADD) && opt_reassoc_add(fn)) {
+            OPT_SCALAR_O1(fn, fops);
         }
         /* gcc -O1 -ftree-slsr: collapse same-base multiples in additive
          * trees to a single multiply (before SCEV/IV passes see the tree). */
-        if (opt_slsr(fn)) {
-            scalar_opt_o1(fn);
+        if (OPT_HAS_OP(fops, IR_MUL) && opt_slsr(fn)) {
+            OPT_SCALAR_O1(fn, fops);
         }
         /* SCEV before unroll while the IV step is still +1. */
         if (has_loop) {
@@ -45873,36 +45838,40 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         /* Prove (x&K)==0 from IV range before if-conversion eats the CBR.
          * mask_ifconv first so K|M combine happens while the diamond exists. */
-        if (opt_bit_disjoint_add(fn))
-            scalar_opt_o1(fn);
-        if (opt_bit_mask_ifconv(fn))
-            scalar_opt_o1(fn);
-        if (opt_bit_cbr_range(fn))
-            scalar_opt_o1(fn);
-        int ncbr = fn_count_cbr(fn);
-        if (ncbr >= 1 && opt_if_convert(fn, 0))
-            scalar_opt_o1(fn);
-        if (opt_select_abs(fn))
-            scalar_opt_o1(fn);
-        if (opt_select_xor1(fn))
-            scalar_opt_o1(fn);
-        for (int sf = 0; sf < 4 && opt_select_factor_binop(fn); sf++)
-            scalar_opt_o1(fn);
-        if (g_opt_o2_mode && ncbr >= 2 && opt_thread_const_phi(fn))
-            scalar_opt_o1(fn);
-        if (ncbr >= 2 && opt_jump_thread(fn))
-            scalar_opt_o1(fn);
-        if (ncbr >= 1 && opt_if_convert(fn, 1))
-            scalar_opt_o1(fn);
-        if (opt_select_abs(fn))
-            scalar_opt_o1(fn);
-        if (opt_select_xor1(fn))
-            scalar_opt_o1(fn);
-        for (int sf = 0; sf < 4 && opt_select_factor_binop(fn); sf++)
-            scalar_opt_o1(fn);
+        opt_scan_fn_ops(fn, &fops);
+        if (OPT_HAS_BIT(fops) && opt_bit_disjoint_add(fn))
+            OPT_SCALAR_O1(fn, fops);
+        if (OPT_HAS_BIT(fops) && opt_bit_mask_ifconv(fn))
+            OPT_SCALAR_O1(fn, fops);
+        if (OPT_HAS_BIT(fops) && opt_bit_cbr_range(fn))
+            OPT_SCALAR_O1(fn, fops);
+        if (fops.ncbr >= 1 && opt_if_convert(fn, 0))
+            OPT_SCALAR_O1(fn, fops);
+        if (OPT_HAS_OP(fops, IR_SELECT)) {
+            if (opt_select_abs(fn))
+                OPT_SCALAR_O1(fn, fops);
+            if (opt_select_xor1(fn))
+                OPT_SCALAR_O1(fn, fops);
+            for (int sf = 0; sf < 4 && OPT_HAS_OP(fops, IR_SELECT) && opt_select_factor_binop(fn); sf++)
+                OPT_SCALAR_O1(fn, fops);
+        }
+        if (g_opt_o2_mode && fops.ncbr >= 2 && opt_thread_const_phi(fn))
+            OPT_SCALAR_O1(fn, fops);
+        if (fops.ncbr >= 2 && opt_jump_thread(fn))
+            OPT_SCALAR_O1(fn, fops);
+        if (fops.ncbr >= 1 && opt_if_convert(fn, 1))
+            OPT_SCALAR_O1(fn, fops);
+        if (OPT_HAS_OP(fops, IR_SELECT)) {
+            if (opt_select_abs(fn))
+                OPT_SCALAR_O1(fn, fops);
+            if (opt_select_xor1(fn))
+                OPT_SCALAR_O1(fn, fops);
+            for (int sf = 0; sf < 4 && OPT_HAS_OP(fops, IR_SELECT) && opt_select_factor_binop(fn); sf++)
+                OPT_SCALAR_O1(fn, fops);
+        }
         /* gcc -O1 tree-dominator-opts / tree-ccp / forwprop / sink / phiopt */
-        if (opt_bit_disjoint_add(fn))
-            scalar_opt_o1(fn);
+        if (OPT_HAS_BIT(fops) && opt_bit_disjoint_add(fn))
+            OPT_SCALAR_O1(fn, fops);
         for (int dom = 0; dom < 4 && opt_dom_opts(fn); dom++)
             scalar_opt_o1(fn);
         for (int ccp = 0; ccp < 4 && opt_ccp(fn); ccp++)
@@ -45920,34 +45889,41 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             opt_slsr(fn);
             scalar_opt_o1(fn);
         }
-        if (opt_form_xor_ab_sum(fn))
-            scalar_opt_o1(fn);
+        opt_scan_fn_ops(fn, &fops);
+        if (OPT_HAS_OP(fops, IR_BXOR) && opt_form_xor_ab_sum(fn))
+            OPT_SCALAR_O1(fn, fops);
         /* CCP may fold an arm to a single ADD/const (e.g. x==K → x*3+1
          * becomes +52).  Re-run diamond if-conversion so the cheaper form
          * fits the -O1 real_ops budget and becomes IR_SELECT / cmov. */
-        if (fn_count_cbr(fn) >= 1 && opt_if_convert(fn, 1))
-            scalar_opt_o1(fn);
-        if (opt_select_xor1(fn))
-            scalar_opt_o1(fn);
-        for (int sf = 0; sf < 4 && opt_select_factor_binop(fn); sf++)
-            scalar_opt_o1(fn);
-        if (opt_bit_disjoint_add(fn))
-            scalar_opt_o1(fn);
-        for (int bccp = 0; bccp < 4 && opt_bit_ccp(fn); bccp++)
-            scalar_opt_o1(fn);
+        if (fops.ncbr >= 1 && opt_if_convert(fn, 1))
+            OPT_SCALAR_O1(fn, fops);
+        if (OPT_HAS_OP(fops, IR_SELECT)) {
+            if (opt_select_xor1(fn))
+                OPT_SCALAR_O1(fn, fops);
+            for (int sf = 0; sf < 4 && OPT_HAS_OP(fops, IR_SELECT) && opt_select_factor_binop(fn); sf++)
+                OPT_SCALAR_O1(fn, fops);
+        }
+        if (OPT_HAS_BIT(fops) && opt_bit_disjoint_add(fn))
+            OPT_SCALAR_O1(fn, fops);
+        if (OPT_HAS_BIT(fops)) {
+            for (int bccp = 0; bccp < 4 && OPT_HAS_BIT(fops) && opt_bit_ccp(fn); bccp++)
+                OPT_SCALAR_O1(fn, fops);
+        }
         if (g_opt_o2_mode && has_loop && opt_loop_vectorize_red4(fn))
-            scalar_opt_o1(fn);
+            OPT_SCALAR_O1(fn, fops);
         /* gcc -O1 -fssa-backprop: backward demanded-bits + sign-agnostic
          * simplification (redundant masks/shifts/sext and sign-agnostic neg). */
-        for (int bp = 0; bp < 4 && opt_ssa_backprop(fn); bp++)
-            scalar_opt_o1(fn);
+        if (OPT_HAS_BIT(fops) || OPT_HAS_OP(fops, IR_SEXT) || OPT_HAS_OP(fops, IR_ZEXT) || OPT_HAS_OP(fops, IR_NEG)) {
+            for (int bp = 0; bp < 4 && opt_ssa_backprop(fn); bp++)
+                OPT_SCALAR_O1(fn, fops);
+        }
         /* gcc -fbit-tests: BAND(x, 1<<k) boolean -> shr + test $1. */
-        if (opt_bit_test_var(fn))
-            scalar_opt_o1(fn);
-        if (opt_bit_cbr_range(fn))
-            scalar_opt_o1(fn);
-        if (opt_bit_mask_ifconv(fn))
-            scalar_opt_o1(fn);
+        if (OPT_HAS_OP(fops, IR_BAND) && opt_bit_test_var(fn))
+            OPT_SCALAR_O1(fn, fops);
+        if (OPT_HAS_BIT(fops) && opt_bit_cbr_range(fn))
+            OPT_SCALAR_O1(fn, fops);
+        if (OPT_HAS_BIT(fops) && opt_bit_mask_ifconv(fn))
+            OPT_SCALAR_O1(fn, fops);
         if (opt_ivcanon(fn))
             scalar_opt_o1(fn);
         if (has_loop && opt_ivopts_enabled()) {
@@ -45955,9 +45931,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
              * indexing, promote affine pointer IVs with candidate sharing and
              * symbolic/constant LFTR, and widen no-wrap 32-bit IVs to 64-bit. */
             int rb_did = 0;
-            for (int rb = 0; rb < 6 && opt_iv_hoist_row_base(fn); rb++) {
-                scalar_opt_o1(fn);
-                rb_did = 1;
+            if (OPT_HAS_OP(fops, IR_MUL)) {
+                for (int rb = 0; rb < 6 && opt_iv_hoist_row_base(fn); rb++) {
+                    OPT_SCALAR_O1(fn, fops);
+                    rb_did = 1;
+                }
             }
             if (rb_did) {
                 opt_gvn(fn);
@@ -45972,8 +45950,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
              * `lea C(%acc,%i,1)`.  Skip IV bias that rewrites init/bound by +C. */
             for (int ivp = 0; ivp < 6 && opt_ivopts(fn); ivp++)
                 scalar_opt_o1(fn);
-            if (opt_iv_bias_mul_add_const(fn))
-                scalar_opt_o1(fn);
+            if (OPT_HAS_OP(fops, IR_MUL) && opt_iv_bias_mul_add_const(fn))
+                OPT_SCALAR_O1(fn, fops);
             if (opt_iv_bias(fn))
                 scalar_opt_o1(fn);
             if (opt_lftr(fn))
@@ -46036,7 +46014,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_compare_elim(fn))
             scalar_opt_o1(fn);
-        if (opt_sink_switch(fn)) scalar_opt_o1(fn);
+        opt_scan_fn_ops(fn, &fops);
+        if (OPT_HAS_OP(fops, IR_BR_TABLE) && opt_sink_switch(fn)) OPT_SCALAR_O1(fn, fops);
         for (int sk = 0; sk < 4 && opt_sink(fn); sk++)
             scalar_opt_o1(fn);
         for (int po = 0; po < 4 && opt_phiopt(fn); po++)
@@ -46045,8 +46024,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_cbr_same_target(fn))
             scalar_opt_o1(fn);
-        if (opt_fre_div(fn))
-            scalar_opt_o1(fn);
+        if (OPT_HAS_DIVMOD(fops) && opt_fre_div(fn))
+            OPT_SCALAR_O1(fn, fops);
         /* gcc -ftree-fre load PRE, classic join diamonds only (loop-tail
          * diamonds excluded -- see opt_load_pre2). */
         for (int lpre = 0; lpre < 8 && opt_load_pre2(ir, fn); lpre++)
@@ -46100,21 +46079,24 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
                 scalar_opt_o1(fn);
             }
         }
-        for (int ld = 0; ld < 4; ld++) {
-            int lch = 0;
-            if (opt_lifetime_dse(fn)) {
-                scalar_opt_o1(fn);
-                lch = 1;
+        opt_scan_fn_ops(fn, &fops);
+        if (OPT_HAS_OP(fops, IR_ALLOCA) || OPT_HAS_OP(fops, IR_CALL)) {
+            for (int ld = 0; ld < 4 && (OPT_HAS_OP(fops, IR_ALLOCA) || OPT_HAS_OP(fops, IR_CALL)); ld++) {
+                int lch = 0;
+                if (opt_lifetime_dse(fn)) {
+                    OPT_SCALAR_O1(fn, fops);
+                    lch = 1;
+                }
+                if (opt_dead_alloc_stores(fn)) {
+                    OPT_SCALAR_O1(fn, fops);
+                    lch = 1;
+                }
+                if (opt_allocation_dce(fn)) {
+                    OPT_SCALAR_O1(fn, fops);
+                    lch = 1;
+                }
+                if (!lch) break;
             }
-            if (opt_dead_alloc_stores(fn)) {
-                scalar_opt_o1(fn);
-                lch = 1;
-            }
-            if (opt_allocation_dce(fn)) {
-                scalar_opt_o1(fn);
-                lch = 1;
-            }
-            if (!lch) break;
         }
         /* After dead malloc/store/free chains drop, additive trees that
          * previously had store uses become SLSR-eligible (opt_pta:
@@ -46136,8 +46118,11 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
         for (int cd = 0; cd < 4 && opt_dup_join_all_br(fn); cd++)
             scalar_opt_o1(fn);
-        for (int cs = 0; cs < 4 && opt_split_corr_select(fn); cs++)
-            scalar_opt_o1(fn);
+        opt_scan_fn_ops(fn, &fops);
+        if (OPT_HAS_OP(fops, IR_SELECT)) {
+            for (int cs = 0; cs < 4 && OPT_HAS_OP(fops, IR_SELECT) && opt_split_corr_select(fn); cs++)
+                OPT_SCALAR_O1(fn, fops);
+        }
         if (opt_dup_latch_br(fn))
             scalar_opt_o1(fn);
         if (opt_layout_diamond_cross_jmp(fn))
@@ -46150,8 +46135,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (g_opt_o2_mode && opt_dup_header_on_fallthrough_arm(fn))
             scalar_opt_o1(fn);
-        if (opt_layout_band_fallthrough(fn))
-            scalar_opt_o1(fn);
+        if (OPT_HAS_OP(fops, IR_BAND) && opt_layout_band_fallthrough(fn))
+            OPT_SCALAR_O1(fn, fops);
         if (g_opt_o2_mode) {
             for (int bccp = 0; bccp < 16 && opt_bit_ccp(fn); bccp++)
                 scalar_opt_o1(fn);
@@ -46172,24 +46157,33 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         for (int fb = 0; fb < 4 && opt_coalesce_fibonacci_add(fn); fb++)
             scalar_opt_o1(fn);
-        for (int sx = 0; sx < 4 && opt_select_xor1(fn); sx++)
-            scalar_opt_o1(fn);
-        for (int sf = 0; sf < 4 && opt_select_factor_binop(fn); sf++)
-            scalar_opt_o1(fn);
+        opt_scan_fn_ops(fn, &fops);
+        if (OPT_HAS_OP(fops, IR_SELECT)) {
+            for (int sx = 0; sx < 4 && OPT_HAS_OP(fops, IR_SELECT) && opt_select_xor1(fn); sx++)
+                OPT_SCALAR_O1(fn, fops);
+            for (int sf = 0; sf < 4 && OPT_HAS_OP(fops, IR_SELECT) && opt_select_factor_binop(fn); sf++)
+                OPT_SCALAR_O1(fn, fops);
+        }
         for (int ca = 0; ca < 4 && opt_coalesce_inplace_phi_add(fn); ca++)
-            scalar_opt_o1(fn);
+            OPT_SCALAR_O1(fn, fops);
         for (int rt = 0; rt < 4 && opt_retarget_dying_operand_def(fn); rt++)
             ;
-        for (int cx = 0; cx < 4 && opt_coalesce_inplace_phi_bxor(fn); cx++)
-            scalar_opt_o1(fn);
-        for (int sx = 0; sx < 4 && opt_select_xor1(fn); sx++)
-            scalar_opt_o1(fn);
-        for (int sf = 0; sf < 4 && opt_select_factor_binop(fn); sf++)
-            scalar_opt_o1(fn);
+        if (OPT_HAS_OP(fops, IR_BXOR)) {
+            for (int cx = 0; cx < 4 && OPT_HAS_OP(fops, IR_BXOR) && opt_coalesce_inplace_phi_bxor(fn); cx++)
+                OPT_SCALAR_O1(fn, fops);
+        }
+        if (OPT_HAS_OP(fops, IR_SELECT)) {
+            for (int sx = 0; sx < 4 && OPT_HAS_OP(fops, IR_SELECT) && opt_select_xor1(fn); sx++)
+                OPT_SCALAR_O1(fn, fops);
+            for (int sf = 0; sf < 4 && OPT_HAS_OP(fops, IR_SELECT) && opt_select_factor_binop(fn); sf++)
+                OPT_SCALAR_O1(fn, fops);
+        }
         for (int rt = 0; rt < 4 && opt_retarget_dying_operand_def(fn); rt++)
             ;
-        for (int cx = 0; cx < 4 && opt_coalesce_inplace_phi_bxor(fn); cx++)
-            scalar_opt_o1(fn);
+        if (OPT_HAS_OP(fops, IR_BXOR)) {
+            for (int cx = 0; cx < 4 && OPT_HAS_OP(fops, IR_BXOR) && opt_coalesce_inplace_phi_bxor(fn); cx++)
+                OPT_SCALAR_O1(fn, fops);
+        }
         if (has_loop && opt_end_add_use_ptr_iv(fn))
             scalar_opt_o1(fn);
         /* After arm COPY fold, re-commute so ifconv BXOR keeps the dying
@@ -46205,21 +46199,27 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (opt_cbr_same_target(fn))
             scalar_opt_o1(fn);
-        for (int sx = 0; sx < 4 && opt_select_xor1(fn); sx++)
-            scalar_opt_o1(fn);
-        for (int sf = 0; sf < 4 && opt_select_factor_binop(fn); sf++)
-            scalar_opt_o1(fn);
-        if (opt_get_level() >= 1 && opt_select_cond_add(fn))
-            scalar_opt_o1(fn);
+        opt_scan_fn_ops(fn, &fops);
+        if (OPT_HAS_OP(fops, IR_SELECT)) {
+            for (int sx = 0; sx < 4 && OPT_HAS_OP(fops, IR_SELECT) && opt_select_xor1(fn); sx++)
+                OPT_SCALAR_O1(fn, fops);
+            for (int sf = 0; sf < 4 && OPT_HAS_OP(fops, IR_SELECT) && opt_select_factor_binop(fn); sf++)
+                OPT_SCALAR_O1(fn, fops);
+            if (opt_get_level() >= 1 && OPT_HAS_OP(fops, IR_SELECT) && opt_select_cond_add(fn))
+                OPT_SCALAR_O1(fn, fops);
+        }
         if (g_opt_o2_mode && has_loop && opt_loop_vectorize_red4(fn))
-            scalar_opt_o1(fn);
+            OPT_SCALAR_O1(fn, fops);
         /* After inlining, IV, GEP distribution and if-conversion, pack
          * adjacent 4-int adds into a 16-byte IR_VADD (SSE paddd). */
         if (g_opt_o2_mode && opt_slp_i32x4(fn))
-            scalar_opt_o1(fn);
-        opt_pair_divmod(fn);
-        for (int st = 0; st < 8 && opt_sched_mask_test(fn); st++)
-            ;
+            OPT_SCALAR_O1(fn, fops);
+        if (OPT_HAS_DIVMOD(fops))
+            opt_pair_divmod(fn);
+        if (OPT_HAS_OP(fops, IR_BAND)) {
+            for (int st = 0; st < 8 && opt_sched_mask_test(fn); st++)
+                ;
+        }
     }
 
 

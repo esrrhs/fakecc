@@ -1008,6 +1008,7 @@ struct CFG {
     int entry;
     int *label_map;
     int label_map_cap;
+    unsigned long cache_gen;
 };typedef struct CFG CFG;
 void cfg_build(CFG *g, const IRInstArray *insts);
 void cfg_free(CFG *g);
@@ -1118,6 +1119,15 @@ static void domtree_build_idom_uncached(DomTree *dt, const CFG *cfg) {
     dt->idom = packed;
     dt->tin = packed + n;
     dt->tout = packed + 2 * n;
+    static unsigned long g_dt_cache_gen;
+    static size_t g_dt_cache_n;
+    static int *g_dt_cache_buf;
+    static size_t g_dt_cache_cap;
+    if (cfg->cache_gen != 0 && cfg->cache_gen == g_dt_cache_gen
+        && n == g_dt_cache_n && g_dt_cache_buf) {
+        runtime.memcpy(packed, g_dt_cache_buf, 3 * n * sizeof(int));
+        return;
+    }
     for (size_t i = 0; i < n; i++) dt->idom[i] = -1;
     dt->idom[cfg->entry] = (int)cfg->entry;
     static int *g_dt_scratch;
@@ -1175,6 +1185,18 @@ static void domtree_build_idom_uncached(DomTree *dt, const CFG *cfg) {
     }
     dt->idom[cfg->entry] = -1;
     domtree_build_intervals(dt, scratch);
+    if (cfg->cache_gen != 0) {
+        size_t need_c = 3 * n;
+        if (need_c > g_dt_cache_cap) {
+            size_t nc = g_dt_cache_cap ? g_dt_cache_cap * 2 : 192;
+            while (nc < need_c) nc *= 2;
+            g_dt_cache_buf = xrealloc(g_dt_cache_buf, nc * sizeof(int));
+            g_dt_cache_cap = nc;
+        }
+        runtime.memcpy(g_dt_cache_buf, packed, need_c * sizeof(int));
+        g_dt_cache_n = n;
+        g_dt_cache_gen = cfg->cache_gen;
+    }
 }
 void domtree_build(DomTree *dt, const CFG *cfg) {
     domtree_build_idom(dt, cfg);

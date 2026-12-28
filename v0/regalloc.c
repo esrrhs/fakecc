@@ -1258,6 +1258,7 @@ struct CFG {
     int entry;
     int *label_map;
     int label_map_cap;
+    unsigned long cache_gen;
 };typedef struct CFG CFG;
 void cfg_build(CFG *g, const IRInstArray *insts);
 void cfg_free(CFG *g);
@@ -1730,7 +1731,7 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                 if (in->b >= 0 && in->b < nv) def_cnt[in->b]++;
                 if (in->c >= 0 && in->c < nv) def_cnt[in->c]++;
                 if (in->d >= 0 && in->d < nv) def_cnt[in->d]++;
-            } else if (ir_op_with_overflow(in->op) && in->c >= 0 && in->c < nv) {
+            } else if (((in->op) == IR_ADDO || (in->op) == IR_SUBO || (in->op) == IR_MULO) && in->c >= 0 && in->c < nv) {
                 def_cnt[in->c]++;
             }
             if (in->op == IR_CONST && !in->is_float
@@ -1969,7 +1970,7 @@ static char *ra_build_unique_def(const IRFunction *fn) {
         const IRInst *in = &fn->insts.data[i];
         if (in->dst >= 0 && in->dst < nv && cnt[in->dst] < 2)
             cnt[in->dst]++;
-        if (ir_op_with_overflow(in->op) && in->c >= 0 && in->c < nv
+        if (((in->op) == IR_ADDO || (in->op) == IR_SUBO || (in->op) == IR_MULO) && in->c >= 0 && in->c < nv
             && cnt[in->c] < 2)
             cnt[in->c]++;
     }
@@ -2202,25 +2203,36 @@ struct LiveInfo {
     size_t cap_uses;
     int live_start;
     int live_end;
+    int inline_uses[4];
 };typedef struct LiveInfo LiveInfo;
 static void liv_init(LiveInfo *liv, int n) {
     for (int i = 0; i < n; i++) {
         liv[i].def_point = -1;
-        liv[i].use_points = ((void*)0);
+        liv[i].use_points = liv[i].inline_uses;
         liv[i].num_uses = 0;
-        liv[i].cap_uses = 0;
+        liv[i].cap_uses = 4;
         liv[i].live_start = -1;
         liv[i].live_end = -1;
     }
 }
 static void liv_free(LiveInfo *liv, int n) {
-    for (int i = 0; i < n; i++) runtime.free(liv[i].use_points);
+    for (int i = 0; i < n; i++) {
+        if (liv[i].use_points != liv[i].inline_uses)
+            runtime.free(liv[i].use_points);
+    }
     runtime.free(liv);
 }
 static void liv_add_use(LiveInfo *l, int pt) {
     if (l->num_uses >= l->cap_uses) {
-        l->cap_uses = l->cap_uses ? l->cap_uses * 2 : 4;
-        l->use_points = xrealloc(l->use_points, l->cap_uses * sizeof(int));
+        size_t ncap = l->cap_uses * 2;
+        if (l->use_points == l->inline_uses) {
+            int *p = xmalloc(ncap * sizeof(int));
+            runtime.memcpy(p, l->inline_uses, l->num_uses * sizeof(int));
+            l->use_points = p;
+        } else {
+            l->use_points = xrealloc(l->use_points, ncap * sizeof(int));
+        }
+        l->cap_uses = ncap;
     }
     l->use_points[l->num_uses++] = pt;
 }
@@ -2258,7 +2270,7 @@ static LiveInfo *compute_liveness(const IRFunction *fn) {
                 liv[inst->c].def_point = (int)i;
             if (inst->d >= 0 && inst->d < nv)
                 liv[inst->d].def_point = (int)i;
-        } else if (ir_op_with_overflow(inst->op)) {
+        } else if (((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO)) {
             if (inst->c >= 0 && inst->c < nv)
                 liv[inst->c].def_point = (int)i;
         }
@@ -2335,6 +2347,7 @@ struct IGANode {
     int *neighbors;
     size_t degree;
     size_t cap;
+    int inline_nbrs[8];
 };typedef struct IGANode IGANode;
 struct InterfGraph {
     IGANode *nodes;
@@ -2344,13 +2357,16 @@ static void ig_init(InterfGraph *g, int n) {
     g->n = n;
     g->nodes = xmalloc(n * sizeof(IGANode));
     for (int i = 0; i < n; i++) {
-        g->nodes[i].neighbors = ((void*)0);
+        g->nodes[i].neighbors = g->nodes[i].inline_nbrs;
         g->nodes[i].degree = 0;
-        g->nodes[i].cap = 0;
+        g->nodes[i].cap = 8;
     }
 }
 static void ig_free(InterfGraph *g) {
-    for (int i = 0; i < g->n; i++) runtime.free(g->nodes[i].neighbors);
+    for (int i = 0; i < g->n; i++) {
+        if (g->nodes[i].neighbors != g->nodes[i].inline_nbrs)
+            runtime.free(g->nodes[i].neighbors);
+    }
     runtime.free(g->nodes);
     g->nodes = ((void*)0);
     g->n = 0;
@@ -2361,14 +2377,28 @@ static void ig_add_edge(InterfGraph *g, int u, int v) {
     for (size_t i = 0; i < un->degree; i++)
         if (un->neighbors[i] == v) return;
     if (un->degree >= un->cap) {
-        un->cap = un->cap ? un->cap * 2 : 8;
-        un->neighbors = xrealloc(un->neighbors, un->cap * sizeof(int));
+        size_t ncap = un->cap * 2;
+        if (un->neighbors == un->inline_nbrs) {
+            int *p = xmalloc(ncap * sizeof(int));
+            runtime.memcpy(p, un->inline_nbrs, un->degree * sizeof(int));
+            un->neighbors = p;
+        } else {
+            un->neighbors = xrealloc(un->neighbors, ncap * sizeof(int));
+        }
+        un->cap = ncap;
     }
     un->neighbors[un->degree++] = v;
     IGANode *vn = &g->nodes[v];
     if (vn->degree >= vn->cap) {
-        vn->cap = vn->cap ? vn->cap * 2 : 8;
-        vn->neighbors = xrealloc(vn->neighbors, vn->cap * sizeof(int));
+        size_t ncap = vn->cap * 2;
+        if (vn->neighbors == vn->inline_nbrs) {
+            int *p = xmalloc(ncap * sizeof(int));
+            runtime.memcpy(p, vn->inline_nbrs, vn->degree * sizeof(int));
+            vn->neighbors = p;
+        } else {
+            vn->neighbors = xrealloc(vn->neighbors, ncap * sizeof(int));
+        }
+        vn->cap = ncap;
     }
     vn->neighbors[vn->degree++] = u;
 }
@@ -2377,15 +2407,15 @@ struct BitSet {
     int nv;
     int num_words;
 };typedef struct BitSet BitSet;
-static void bs_init(BitSet *b, int nv) {
+static uint64_t *g_ra_bs_slab;
+static size_t g_ra_bs_slab_cap;
+static uint64_t *g_ra_tmp_bs;
+static size_t g_ra_tmp_bs_cap;
+static void bs_init_buf(BitSet *b, int nv, uint64_t *buf) {
     b->nv = nv;
     b->num_words = (nv + 63) / 64;
-    b->w = xmalloc((size_t)b->num_words * sizeof(uint64_t));
+    b->w = buf;
     runtime.memset(b->w, 0, (size_t)b->num_words * sizeof(uint64_t));
-}
-static void bs_free(BitSet *b) {
-    runtime.free(b->w);
-    b->w = ((void*)0);
 }
 static void bs_clear(BitSet *b) {
     runtime.memset(b->w, 0, (size_t)b->num_words * sizeof(uint64_t));
@@ -2524,7 +2554,7 @@ static void compute_use_def(const IRFunction *fn, const CFG *cfg,
                     bs_set(&def_b[bi], inst->c);
                 if (inst->d >= 0 && inst->d < def_b[bi].nv)
                     bs_set(&def_b[bi], inst->d);
-            } else if (ir_op_with_overflow(inst->op)) {
+            } else if (((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO)) {
                 if (inst->c >= 0 && inst->c < def_b[bi].nv)
                     bs_set(&def_b[bi], inst->c);
             }
@@ -2537,7 +2567,14 @@ static void compute_live_in_out(const CFG *cfg,
                                 BitSet *in_b, BitSet *out_b) {
     int changed = 1;
     BitSet tmp;
-    bs_init(&tmp, use_b[0].nv);
+    size_t tmp_nw = (size_t)((use_b[0].nv + 63) / 64);
+    if (tmp_nw > g_ra_tmp_bs_cap) {
+        size_t nc = g_ra_tmp_bs_cap ? g_ra_tmp_bs_cap * 2 : 16;
+        while (nc < tmp_nw) nc *= 2;
+        g_ra_tmp_bs = xrealloc(g_ra_tmp_bs, nc * sizeof(uint64_t));
+        g_ra_tmp_bs_cap = nc;
+    }
+    bs_init_buf(&tmp, use_b[0].nv, g_ra_tmp_bs);
     while (changed) {
         changed = 0;
         for (int bi = (int)cfg->num - 1; bi >= 0; bi--) {
@@ -2562,7 +2599,7 @@ static void compute_live_in_out(const CFG *cfg,
             bs_copy(&in_b[bi], &tmp);
         }
     }
-    bs_free(&tmp);
+    tmp.w = ((void*)0);
 }
 static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                                     int nv, InterfGraph *g,
@@ -2690,16 +2727,26 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
     BitSet *def_b = xmalloc(cfg->num * sizeof(BitSet));
     BitSet *in_b = xmalloc(cfg->num * sizeof(BitSet));
     BitSet *out_b = xmalloc(cfg->num * sizeof(BitSet));
+    size_t nw = (size_t)((nv + 63) / 64);
+    size_t slab_need = (4 * cfg->num + 1) * (nw ? nw : 1);
+    if (slab_need > g_ra_bs_slab_cap) {
+        size_t nc = g_ra_bs_slab_cap ? g_ra_bs_slab_cap * 2 : 1024;
+        while (nc < slab_need) nc *= 2;
+        g_ra_bs_slab = xrealloc(g_ra_bs_slab, nc * sizeof(uint64_t));
+        g_ra_bs_slab_cap = nc;
+    }
+    runtime.memset(g_ra_bs_slab, 0, slab_need * sizeof(uint64_t));
+    size_t stride = nw ? nw : 1;
     for (size_t bi = 0; bi < cfg->num; bi++) {
-        bs_init(&use_b[bi], nv);
-        bs_init(&def_b[bi], nv);
-        bs_init(&in_b[bi], nv);
-        bs_init(&out_b[bi], nv);
+        use_b[bi].nv = nv; use_b[bi].num_words = (int)nw; use_b[bi].w = g_ra_bs_slab + (4 * bi + 0) * stride;
+        def_b[bi].nv = nv; def_b[bi].num_words = (int)nw; def_b[bi].w = g_ra_bs_slab + (4 * bi + 1) * stride;
+        in_b[bi].nv = nv; in_b[bi].num_words = (int)nw; in_b[bi].w = g_ra_bs_slab + (4 * bi + 2) * stride;
+        out_b[bi].nv = nv; out_b[bi].num_words = (int)nw; out_b[bi].w = g_ra_bs_slab + (4 * bi + 3) * stride;
     }
     compute_use_def(fn, cfg, ssa_def, use_b, def_b);
     compute_live_in_out(cfg, use_b, def_b, in_b, out_b);
     BitSet live;
-    bs_init(&live, nv);
+    live.nv = nv; live.num_words = (int)nw; live.w = g_ra_bs_slab + (4 * cfg->num) * stride;
     for (size_t bi = 0; bi < cfg->num; bi++) {
         const CFGBlock *blk = &cfg->blocks[bi];
         bs_copy(&live, &out_b[bi]);
@@ -2738,7 +2785,7 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                         value_in_class(fn, dv[q], float_class, cls->exclude_16byte_ld))
                         bs_clr(&live, dv[q]);
                 }
-            } else if (ir_op_with_overflow(inst->op) && inst->c >= 0 && inst->c < nv
+            } else if (((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO) && inst->c >= 0 && inst->c < nv
                        && value_in_class(fn, inst->c, float_class, cls->exclude_16byte_ld)) {
                 bs_clr(&live, inst->c);
             }
@@ -2912,7 +2959,7 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                                        cls->exclude_16byte_ld))
                         bs_clr(&live, rv[r]);
                 }
-            } else if (ir_op_with_overflow(inst->op) && inst->c >= 0 && inst->c < nv
+            } else if (((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO) && inst->c >= 0 && inst->c < nv
                        && value_in_class(fn, inst->c, float_class,
                                          cls->exclude_16byte_ld)) {
                 for (int _wi = 0; _wi < (&live)->num_words; _wi++) if ((&live)->w[_wi] != 0) for (int _bi = 0, _base = _wi << 6; _bi < 64 && _base + _bi < (&live)->nv; _bi++) if (((&live)->w[_wi] >> _bi) & 1ULL) for (int other = _base + _bi, _once = 1; _once; _once = 0) {
@@ -3041,13 +3088,6 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
         for (int a = 0; a < np; a++)
             for (int b = a + 1; b < np; b++)
                 ig_add_edge(g, ps[a], ps[b]);
-    }
-    bs_free(&live);
-    for (size_t bi = 0; bi < cfg->num; bi++) {
-        bs_free(&use_b[bi]);
-        bs_free(&def_b[bi]);
-        bs_free(&in_b[bi]);
-        bs_free(&out_b[bi]);
     }
     runtime.free(use_b); runtime.free(def_b); runtime.free(in_b); runtime.free(out_b);
     runtime.free(ssa_def);
@@ -3269,22 +3309,31 @@ static void greedy_color(const InterfGraph *g, const int *order,
                                            inst_blk, block_freq);
     if (ra_o1_mode && fn && n > 0) {
         int *ndef = xmalloc((size_t)n * sizeof(int));
-        runtime.memset(ndef, 0, (size_t)n * sizeof(int));
+        int *min_f = xmalloc((size_t)n * sizeof(int));
+        int *max_f = xmalloc((size_t)n * sizeof(int));
+        for (int v = 0; v < n; v++) { ndef[v] = 0; min_f[v] = 0x7fffffff; max_f[v] = -1; }
         for (size_t ii = 0; ii < fn->insts.len; ii++) {
             int d = fn->insts.data[ii].dst;
             if (d < 0 || d >= n) continue;
-            if (fn->insts.data[ii].op != IR_COPY || ndef[d] >= 3)
-                ndef[d] = 3;
-            else
+            if (fn->insts.data[ii].op != IR_COPY) {
+                ndef[d] = -1;
+            } else if (ndef[d] >= 0) {
                 ndef[d]++;
+                int f = (inst_blk && block_freq) ? block_freq[inst_blk[ii]] : 1;
+                if (f < min_f[d]) min_f[d] = f;
+                if (f > max_f[d]) max_f[d] = f;
+            }
         }
         for (int v = 0; v < n; v++) {
-            if (ndef[v] == 2 && spill_cost[v] >= 8) {
+            if ((ndef[v] == 2 || (ndef[v] >= 3 && max_f[v] > min_f[v]))
+                && spill_cost[v] >= 8) {
                 int64_t c = (int64_t)spill_cost[v] * 32;
                 spill_cost[v] = c > 0x3fffffff ? 0x3fffffff : (int)c;
             }
         }
         runtime.free(ndef);
+        runtime.free(min_f);
+        runtime.free(max_f);
     }
     if (ra_o1_mode && fn && target_current()->arch == TARGET_ARCH_X86_64) {
         char *gep_cand = xmalloc((size_t)(n ? n : 1));
@@ -3299,7 +3348,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 if (in->b >= 0 && in->b < n) dc[in->b]++;
                 if (in->c >= 0 && in->c < n) dc[in->c]++;
                 if (in->d >= 0 && in->d < n) dc[in->d]++;
-            } else if (ir_op_with_overflow(in->op) && in->c >= 0 && in->c < n) {
+            } else if (((in->op) == IR_ADDO || (in->op) == IR_SUBO || (in->op) == IR_MULO) && in->c >= 0 && in->c < n) {
                 dc[in->c]++;
             }
         }
@@ -3406,7 +3455,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
                                      || fn->insts.data[aff_def[in->a]].op == IR_LOAD)
                                  && fn->insts.data[aff_def[in->a]].width <= 2);
             int is_zext_aff = 0;
-            if (in->op == IR_ZEXT && (int)in->imm == 4
+            if ((in->op == IR_ZEXT || in->op == IR_SEXT) && (int)in->imm == 4
                 && in->a >= 0 && in->a < n && aff_def[in->a] >= 0) {
                 IROpcode aop = fn->insts.data[aff_def[in->a]].op;
                 if (aop == IR_BAND || aop == IR_BOR || aop == IR_BXOR)

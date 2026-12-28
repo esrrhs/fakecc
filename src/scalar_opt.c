@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define ir_op_with_overflow(op) ((op) == IR_ADDO || (op) == IR_SUBO || (op) == IR_MULO)
 
 /* ================================================================== */
 /* Internal helpers                                                     */
@@ -28,9 +29,23 @@ static int64_t *g_cc_imm;
 static char    *g_cc_valid;
 static int     *g_cc_defs;
 static int      g_cc_cap;
+static const IRFunction *g_cc_fn;
+static int      g_cc_fresh;
+static int      g_cc_shared;
+
+static void const_cache_invalidate(void) {
+    g_cc_fresh = 0;
+}
 
 static void const_cache_build(ConstCache *c, const IRFunction *fn) {
     int cap = fn->next_value_id;
+    if (cap <= 0) cap = 1;
+    if (g_cc_shared && g_cc_fresh && g_cc_fn == fn && cap <= g_cc_cap) {
+        c->imm   = g_cc_imm;
+        c->valid = g_cc_valid;
+        c->cap   = cap;
+        return;
+    }
     if (cap <= 0) cap = 1;
     if (cap > g_cc_cap) {
         int ncap = g_cc_cap ? g_cc_cap * 2 : 256;
@@ -70,6 +85,8 @@ static void const_cache_build(ConstCache *c, const IRFunction *fn) {
             c->valid[inst->dst] = 1;
         }
     }
+    g_cc_fn = fn;
+    g_cc_fresh = 1;
 }
 
 static inline void const_cache_lookup(const ConstCache *c, IRValue v, int *found, int64_t *imm) {
@@ -415,11 +432,7 @@ static void dce_keep_line_anchors(IRFunction *fn, char *live_inst, size_t ni) {
  * fold can delete that read; the flag still says the constant was a real
  * value, so debug info may keep it.  A store nobody ever loads does not
  * get the flag and must stay optimized out. */
-static void mark_int_const_use(IRFunction *fn, const int *defi, int nv, IRValue v) {
-    if (v < 0 || v >= nv) return;
-    int di = defi[v];
-    if (di >= 0) fn->insts.data[di].alloca_bytes = 1;
-}
+#define mark_int_const_use(fn, defi, nv, v) do {     IRValue _mv = (v);     if (_mv >= 0 && _mv < (nv)) {         int _mdi = (defi)[_mv];         if (_mdi >= 0) (fn)->insts.data[_mdi].alloca_bytes = 1;     } } while (0)
 
 static int *g_muic_defi;
 static int  g_muic_cap;
@@ -695,8 +708,16 @@ int scalar_dce(IRFunction *fn) {
     /* Mark which dst values are used as a source operand.
      * IR_CBR's `b` field is a label id, not a value; IR_LABEL/IR_BR have
      * no value operands at all.  IR_CALL has additional args in call_args. */
-    char *used = xmalloc(fn->next_value_id * sizeof(char));
-    memset(used, 0, fn->next_value_id * sizeof(char));
+    static char *g_dce_used;
+    static int g_dce_used_cap;
+    if (fn->next_value_id > g_dce_used_cap) {
+        int nc = g_dce_used_cap ? g_dce_used_cap * 2 : 256;
+        while (nc < fn->next_value_id) nc *= 2;
+        g_dce_used = xrealloc(g_dce_used, (size_t)nc);
+        g_dce_used_cap = nc;
+    }
+    char *used = g_dce_used;
+    memset(used, 0, (size_t)fn->next_value_id);
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *inst = &fn->insts.data[i];
         if (inst->op == IR_LABEL || inst->op == IR_BR) continue;
@@ -747,8 +768,6 @@ int scalar_dce(IRFunction *fn) {
         }
         out.data[out.len++] = *inst;
     }
-    free(used);
-
     if (changed) {
         free(fn->insts.data);
         fn->insts = out;
@@ -2395,7 +2414,15 @@ int scalar_cfg_simplify(IRFunction *fn) {
                     cfg_build(&hcfg, &fn->insts);
                     DomTree hdt;
                     domtree_build_idom(&hdt, &hcfg);
-                    char *is_hdr = xmalloc((size_t)max_lbl);
+                    static char *g_ishdr_buf;
+                    static int g_ishdr_cap;
+                    if (max_lbl > g_ishdr_cap) {
+                        int nc = g_ishdr_cap ? g_ishdr_cap * 2 : 64;
+                        while (nc < max_lbl) nc *= 2;
+                        g_ishdr_buf = xrealloc(g_ishdr_buf, (size_t)nc);
+                        g_ishdr_cap = nc;
+                    }
+                    char *is_hdr = g_ishdr_buf;
                     memset(is_hdr, 0, (size_t)max_lbl);
                     for (size_t b = 0; b < hcfg.num; b++) {
                         int lbl = hcfg.blocks[b].label;
@@ -2409,7 +2436,6 @@ int scalar_cfg_simplify(IRFunction *fn) {
                     }
                     for (int l = 0; l < max_lbl; l++)
                         if (fwd[l] >= 0 && is_hdr[fwd[l]]) fwd[l] = -1;
-                    free(is_hdr);
                     domtree_free(&hdt);
                     cfg_free(&hcfg);
                 }
@@ -2828,6 +2854,7 @@ void scalar_renumber(IRFunction *fn) {
 /* ================================================================== */
 
 void scalar_cleanup(IRFunction *fn) {
+    const_cache_invalidate();
     peephole_o1_mode = 0;
     for (;;) {
         int changed = 0;
@@ -2899,6 +2926,8 @@ static int scalar_kill_shadowed_copies(IRFunction *fn) {
 
 void scalar_opt_o1(IRFunction *fn) {
     peephole_o1_mode = 1;
+    g_cc_shared = 1;
+    int any_changed = 0;
     for (int iter = 0; iter < 16; iter++) {
         int changed = 0;
         /* Before this iteration folds uses away. */
@@ -2906,18 +2935,29 @@ void scalar_opt_o1(IRFunction *fn) {
         changed |= scalar_kill_shadowed_copies(fn);
         if (opt_pass_flag_enabled(OPT_PF_TREE_COPY_PROP))
             changed |= scalar_copyprop(fn);
-        changed |= scalar_constfold(fn);
+        const_cache_invalidate();
+        int c;
+        c = scalar_constfold(fn);
+        if (c) { changed = 1; const_cache_invalidate(); }
         if (opt_pass_flag_enabled(OPT_PF_PEEPHOLE)) {
-            changed |= scalar_peephole(fn);
-            changed |= scalar_strength_reduce(fn);
+            c = scalar_peephole(fn);
+            if (c) { changed = 1; const_cache_invalidate(); }
+            c = scalar_strength_reduce(fn);
+            if (c) { changed = 1; const_cache_invalidate(); }
         }
-        changed |= scalar_cfg_simplify(fn);
+        c = scalar_cfg_simplify(fn);
+        if (c) { changed = 1; const_cache_invalidate(); }
         if (opt_pass_flag_enabled(OPT_PF_TREE_DCE) && opt_pass_flag_enabled(OPT_PF_DCE))
             changed |= scalar_dce_o1(fn);
+        const_cache_invalidate();
         if (!changed) break;
+        any_changed = 1;
     }
+    g_cc_shared = 0;
+    const_cache_invalidate();
     peephole_o1_mode = 0;
-    scalar_renumber(fn);
+    if (any_changed)
+        scalar_renumber(fn);
 }
 
 

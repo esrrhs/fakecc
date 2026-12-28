@@ -12433,15 +12433,27 @@ static void lower_stmt(IRFunction *fn, IRSymTable *st, const Stmt *s,
         int L_head = new_label(fn);
         int L_body = new_label(fn);
         int L_exit = new_label(fn);
-        emit_br(fn, L_head, s->loc);
-        emit_label(fn, L_head, s->loc);
-        lower_cond_br(fn, st, s->u.while_s.cond, L_body, L_exit);
-        emit_label(fn, L_body, s->loc);
-        push_loop(L_head, L_exit);
-        lower_stmt(fn, st, s->u.while_s.body, cur_fd);
-        pop_loop();
-        emit_br(fn, L_head, s->loc);
-        emit_label(fn, L_exit, s->loc);
+        if (opt_get_level() == 0) {
+            emit_br(fn, L_head, s->loc);
+            emit_label(fn, L_body, s->loc);
+            push_loop(L_head, L_exit);
+            lower_stmt(fn, st, s->u.while_s.body, cur_fd);
+            pop_loop();
+            emit_br(fn, L_head, s->loc);
+            emit_label(fn, L_head, s->loc);
+            lower_cond_br(fn, st, s->u.while_s.cond, L_body, L_exit);
+            emit_label(fn, L_exit, s->loc);
+        } else {
+            emit_br(fn, L_head, s->loc);
+            emit_label(fn, L_head, s->loc);
+            lower_cond_br(fn, st, s->u.while_s.cond, L_body, L_exit);
+            emit_label(fn, L_body, s->loc);
+            push_loop(L_head, L_exit);
+            lower_stmt(fn, st, s->u.while_s.body, cur_fd);
+            pop_loop();
+            emit_br(fn, L_head, s->loc);
+            emit_label(fn, L_exit, s->loc);
+        }
         break;
     }
     case ST_DO_WHILE: {
@@ -12494,22 +12506,37 @@ static void lower_stmt(IRFunction *fn, IRSymTable *st, const Stmt *s,
         int L_body = new_label(fn);
         int L_step = new_label(fn);
         int L_exit = new_label(fn);
-        emit_br(fn, L_head, s->loc);
-        emit_label(fn, L_head, s->loc);
-        if (s->u.for_s.cond) {
+        if (opt_get_level() == 0 && s->u.for_s.cond) {
+            emit_br(fn, L_head, s->loc);
+            emit_label(fn, L_body, s->loc);
+            push_loop(L_step, L_exit);
+            lower_stmt(fn, st, s->u.for_s.body, cur_fd);
+            pop_loop();
+            emit_br(fn, L_step, s->loc);
+            emit_label(fn, L_step, s->loc);
+            if (s->u.for_s.step) lower_expr(fn, st, s->u.for_s.step);
+            emit_br(fn, L_head, s->loc);
+            emit_label(fn, L_head, s->loc);
             lower_cond_br(fn, st, s->u.for_s.cond, L_body, L_exit);
+            emit_label(fn, L_exit, s->loc);
         } else {
-            emit_br(fn, L_body, s->loc);
+            emit_br(fn, L_head, s->loc);
+            emit_label(fn, L_head, s->loc);
+            if (s->u.for_s.cond) {
+                lower_cond_br(fn, st, s->u.for_s.cond, L_body, L_exit);
+            } else {
+                emit_br(fn, L_body, s->loc);
+            }
+            emit_label(fn, L_body, s->loc);
+            push_loop(L_step, L_exit);
+            lower_stmt(fn, st, s->u.for_s.body, cur_fd);
+            pop_loop();
+            emit_br(fn, L_step, s->loc);
+            emit_label(fn, L_step, s->loc);
+            if (s->u.for_s.step) lower_expr(fn, st, s->u.for_s.step);
+            emit_br(fn, L_head, s->loc);
+            emit_label(fn, L_exit, s->loc);
         }
-        emit_label(fn, L_body, s->loc);
-        push_loop(L_step, L_exit);
-        lower_stmt(fn, st, s->u.for_s.body, cur_fd);
-        pop_loop();
-        emit_br(fn, L_step, s->loc);
-        emit_label(fn, L_step, s->loc);
-        if (s->u.for_s.step) lower_expr(fn, st, s->u.for_s.step);
-        emit_br(fn, L_head, s->loc);
-        emit_label(fn, L_exit, s->loc);
         st->len = mark;
         break;
     }

@@ -1148,6 +1148,7 @@ struct CFG {
     int entry;
     int *label_map;
     int label_map_cap;
+    unsigned long cache_gen;
 };typedef struct CFG CFG;
 void cfg_build(CFG *g, const IRInstArray *insts);
 void cfg_free(CFG *g);
@@ -1178,8 +1179,21 @@ static int64_t *g_cc_imm;
 static char *g_cc_valid;
 static int *g_cc_defs;
 static int g_cc_cap;
+static const IRFunction *g_cc_fn;
+static int g_cc_fresh;
+static int g_cc_shared;
+static void const_cache_invalidate(void) {
+    g_cc_fresh = 0;
+}
 static void const_cache_build(ConstCache *c, const IRFunction *fn) {
     int cap = fn->next_value_id;
+    if (cap <= 0) cap = 1;
+    if (g_cc_shared && g_cc_fresh && g_cc_fn == fn && cap <= g_cc_cap) {
+        c->imm = g_cc_imm;
+        c->valid = g_cc_valid;
+        c->cap = cap;
+        return;
+    }
     if (cap <= 0) cap = 1;
     if (cap > g_cc_cap) {
         int ncap = g_cc_cap ? g_cc_cap * 2 : 256;
@@ -1206,7 +1220,7 @@ static void const_cache_build(ConstCache *c, const IRFunction *fn) {
             if (inst->b >= 0 && inst->b < cap) defs[inst->b]++;
             if (inst->c >= 0 && inst->c < cap) defs[inst->c]++;
             if (inst->d >= 0 && inst->d < cap) defs[inst->d]++;
-        } else if (ir_op_with_overflow(inst->op)
+        } else if (((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO)
                    && inst->c >= 0 && inst->c < cap) {
             defs[inst->c]++;
         }
@@ -1219,6 +1233,8 @@ static void const_cache_build(ConstCache *c, const IRFunction *fn) {
             c->valid[inst->dst] = 1;
         }
     }
+    g_cc_fn = fn;
+    g_cc_fresh = 1;
 }
 static inline void const_cache_lookup(const ConstCache *c, IRValue v, int *found, int64_t *imm) {
     if (v >= 0 && v < c->cap && c->valid[v]) {
@@ -1513,11 +1529,6 @@ static void dce_keep_line_anchors(IRFunction *fn, char *live_inst, size_t ni) {
     }
     runtime.free(covered);
 }
-static void mark_int_const_use(IRFunction *fn, const int *defi, int nv, IRValue v) {
-    if (v < 0 || v >= nv) return;
-    int di = defi[v];
-    if (di >= 0) fn->insts.data[di].alloca_bytes = 1;
-}
 static int *g_muic_defi;
 static int g_muic_cap;
 static void mark_used_int_consts(IRFunction *fn) {
@@ -1541,18 +1552,18 @@ static void mark_used_int_consts(IRFunction *fn) {
         IRInst *in = &fn->insts.data[i];
         if (in->op == IR_DBG_VALUE || in->op == IR_LABEL || in->op == IR_BR)
             continue;
-        mark_int_const_use(fn, defi, nv, in->a);
+        do { IRValue _mv = (in->a); if (_mv >= 0 && _mv < (nv)) { int _mdi = (defi)[_mv]; if (_mdi >= 0) (fn)->insts.data[_mdi].alloca_bytes = 1; } } while (0);
         if (in->op != IR_CBR && in->op != IR_CALL)
-            mark_int_const_use(fn, defi, nv, in->b);
+            do { IRValue _mv = (in->b); if (_mv >= 0 && _mv < (nv)) { int _mdi = (defi)[_mv]; if (_mdi >= 0) (fn)->insts.data[_mdi].alloca_bytes = 1; } } while (0);
         if (in->op == IR_RETURN || in->op == IR_SELECT)
-            mark_int_const_use(fn, defi, nv, in->c);
+            do { IRValue _mv = (in->c); if (_mv >= 0 && _mv < (nv)) { int _mdi = (defi)[_mv]; if (_mdi >= 0) (fn)->insts.data[_mdi].alloca_bytes = 1; } } while (0);
         if (in->op == IR_RETURN)
-            mark_int_const_use(fn, defi, nv, in->d);
+            do { IRValue _mv = (in->d); if (_mv >= 0 && _mv < (nv)) { int _mdi = (defi)[_mv]; if (_mdi >= 0) (fn)->insts.data[_mdi].alloca_bytes = 1; } } while (0);
         if (in->op == IR_CALL)
-            mark_int_const_use(fn, defi, nv, in->call_callee);
+            do { IRValue _mv = (in->call_callee); if (_mv >= 0 && _mv < (nv)) { int _mdi = (defi)[_mv]; if (_mdi >= 0) (fn)->insts.data[_mdi].alloca_bytes = 1; } } while (0);
         if ((in->op == IR_CALL || in->op == IR_ASM) && in->call_args) {
             for (int k = 0; k < in->call_nargs; k++)
-                mark_int_const_use(fn, defi, nv, in->call_args[k]);
+                do { IRValue _mv = (in->call_args[k]); if (_mv >= 0 && _mv < (nv)) { int _mdi = (defi)[_mv]; if (_mdi >= 0) (fn)->insts.data[_mdi].alloca_bytes = 1; } } while (0);
         }
     }
 }
@@ -1601,7 +1612,7 @@ static int scalar_dce_o1(IRFunction *fn) {
         const IRInst *in = &fn->insts.data[i];
         if (in->dst >= 0 && in->dst < nv) max_edges++;
         if (in->op == IR_CALL) max_edges += 3;
-        else if (ir_op_with_overflow(in->op)) max_edges++;
+        else if (((in->op) == IR_ADDO || (in->op) == IR_SUBO || (in->op) == IR_MULO)) max_edges++;
     }
     if (max_edges == 0) max_edges = 1;
     if (max_edges > g_dce_edge_cap) {
@@ -1633,7 +1644,7 @@ static int scalar_dce_o1(IRFunction *fn) {
                     def_head[rv[r]] = edge_cnt++;
                 }
             }
-        } else if (ir_op_with_overflow(in->op) && in->c >= 0 && in->c < nv) {
+        } else if (((in->op) == IR_ADDO || (in->op) == IR_SUBO || (in->op) == IR_MULO) && in->c >= 0 && in->c < nv) {
             def_inst[edge_cnt] = (int)i;
             def_next[edge_cnt] = def_head[in->c];
             def_head[in->c] = edge_cnt++;
@@ -1761,8 +1772,16 @@ static int scalar_dce_o1(IRFunction *fn) {
     return changed;
 }
 int scalar_dce(IRFunction *fn) {
-    char *used = xmalloc(fn->next_value_id * sizeof(char));
-    runtime.memset(used, 0, fn->next_value_id * sizeof(char));
+    static char *g_dce_used;
+    static int g_dce_used_cap;
+    if (fn->next_value_id > g_dce_used_cap) {
+        int nc = g_dce_used_cap ? g_dce_used_cap * 2 : 256;
+        while (nc < fn->next_value_id) nc *= 2;
+        g_dce_used = xrealloc(g_dce_used, (size_t)nc);
+        g_dce_used_cap = nc;
+    }
+    char *used = g_dce_used;
+    runtime.memset(used, 0, (size_t)fn->next_value_id);
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *inst = &fn->insts.data[i];
         if (inst->op == IR_LABEL || inst->op == IR_BR) continue;
@@ -1794,7 +1813,7 @@ int scalar_dce(IRFunction *fn) {
         IRInst *inst = &fn->insts.data[i];
         if (!inst_has_side_effect(inst) && inst->dst >= 0 &&
             inst->dst < fn->next_value_id && !used[inst->dst]
-            && !(ir_op_with_overflow(inst->op) && inst->c >= 0
+            && !(((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO) && inst->c >= 0
                  && inst->c < fn->next_value_id && used[inst->c])) {
             changed = 1;
             continue;
@@ -1805,7 +1824,6 @@ int scalar_dce(IRFunction *fn) {
         }
         out.data[out.len++] = *inst;
     }
-    runtime.free(used);
     if (changed) {
         runtime.free(fn->insts.data);
         fn->insts = out;
@@ -1842,7 +1860,7 @@ static int *build_unique_def_map(const IRFunction *fn) {
             if (in->b >= 0 && in->b < nv) m[in->b] = (m[in->b] == -1) ? (int)i : -2;
             if (in->c >= 0 && in->c < nv) m[in->c] = (m[in->c] == -1) ? (int)i : -2;
             if (in->d >= 0 && in->d < nv) m[in->d] = (m[in->d] == -1) ? (int)i : -2;
-        } else if (ir_op_with_overflow(in->op)) {
+        } else if (((in->op) == IR_ADDO || (in->op) == IR_SUBO || (in->op) == IR_MULO)) {
             if (in->c >= 0 && in->c < nv) m[in->c] = (m[in->c] == -1) ? (int)i : -2;
         }
     }
@@ -1860,7 +1878,7 @@ static int val_safe_between(const IRFunction *fn, const int *udef, IRValue v,
             return 0;
         if (in->dst == v) return 0;
         if (in->op == IR_CALL && (in->b == v || in->c == v || in->d == v)) return 0;
-        if (ir_op_with_overflow(in->op) && in->c == v) return 0;
+        if (((in->op) == IR_ADDO || (in->op) == IR_SUBO || (in->op) == IR_MULO) && in->c == v) return 0;
     }
     return 1;
 }
@@ -2939,7 +2957,7 @@ static int cp_inst_defines(const IRInst *inst, IRValue v) {
     if (inst->dst == v && !cp_op_vec_store(inst->op)) return 1;
     if (inst->op == IR_CALL) {
         if (inst->b == v || inst->c == v || inst->d == v) return 1;
-    } else if (ir_op_with_overflow(inst->op)) {
+    } else if (((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO)) {
         if (inst->c == v) return 1;
     }
     return 0;
@@ -2983,7 +3001,7 @@ int scalar_copyprop(IRFunction *fn) {
             if (in->b >= 0 && in->b < nv) def_cnt[in->b]++;
             if (in->c >= 0 && in->c < nv) def_cnt[in->c]++;
             if (in->d >= 0 && in->d < nv) def_cnt[in->d]++;
-        } else if (ir_op_with_overflow(in->op)) {
+        } else if (((in->op) == IR_ADDO || (in->op) == IR_SUBO || (in->op) == IR_MULO)) {
             if (in->c >= 0 && in->c < nv) def_cnt[in->c]++;
         }
     }
@@ -3325,7 +3343,15 @@ int scalar_cfg_simplify(IRFunction *fn) {
                     cfg_build(&hcfg, &fn->insts);
                     DomTree hdt;
                     domtree_build_idom(&hdt, &hcfg);
-                    char *is_hdr = xmalloc((size_t)max_lbl);
+                    static char *g_ishdr_buf;
+                    static int g_ishdr_cap;
+                    if (max_lbl > g_ishdr_cap) {
+                        int nc = g_ishdr_cap ? g_ishdr_cap * 2 : 64;
+                        while (nc < max_lbl) nc *= 2;
+                        g_ishdr_buf = xrealloc(g_ishdr_buf, (size_t)nc);
+                        g_ishdr_cap = nc;
+                    }
+                    char *is_hdr = g_ishdr_buf;
                     runtime.memset(is_hdr, 0, (size_t)max_lbl);
                     for (size_t b = 0; b < hcfg.num; b++) {
                         int lbl = hcfg.blocks[b].label;
@@ -3339,7 +3365,6 @@ int scalar_cfg_simplify(IRFunction *fn) {
                     }
                     for (int l = 0; l < max_lbl; l++)
                         if (fwd[l] >= 0 && is_hdr[fwd[l]]) fwd[l] = -1;
-                    runtime.free(is_hdr);
                     domtree_free(&hdt);
                     cfg_free(&hcfg);
                 }
@@ -3540,7 +3565,7 @@ void scalar_renumber(IRFunction *fn) {
         if (inst->a >= max_vid) max_vid = inst->a + 1;
         if (inst->op != IR_CBR && inst->b >= max_vid) max_vid = inst->b + 1;
         if ((inst->op == IR_CALL || inst->op == IR_RETURN
-             || inst->op == IR_SELECT || ir_op_with_overflow(inst->op)) && inst->c >= 0) {
+             || inst->op == IR_SELECT || ((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO)) && inst->c >= 0) {
             if (inst->c >= max_vid) max_vid = inst->c + 1;
             if (inst->op != IR_SELECT && inst->d >= max_vid) max_vid = inst->d + 1;
         }
@@ -3575,7 +3600,7 @@ void scalar_renumber(IRFunction *fn) {
         if (inst->op != IR_CBR && inst->b >= 0 && inst->b < max_vid && map[inst->b] == -1)
             map[inst->b] = next++;
         if (inst->op == IR_CALL || inst->op == IR_RETURN
-            || inst->op == IR_SELECT || ir_op_with_overflow(inst->op)) {
+            || inst->op == IR_SELECT || ((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO)) {
             if (inst->c >= 0 && inst->c < max_vid && map[inst->c] == -1)
                 map[inst->c] = next++;
             if (inst->op != IR_SELECT && inst->d >= 0 && inst->d < max_vid && map[inst->d] == -1)
@@ -3615,7 +3640,7 @@ void scalar_renumber(IRFunction *fn) {
         if (inst->a >= 0 && inst->a < max_vid) inst->a = map[inst->a];
         if (inst->op != IR_CBR && inst->b >= 0 && inst->b < max_vid) inst->b = map[inst->b];
         if (inst->op == IR_RETURN || inst->op == IR_CALL
-            || inst->op == IR_SELECT || ir_op_with_overflow(inst->op)) {
+            || inst->op == IR_SELECT || ((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO)) {
             if (inst->c >= 0 && inst->c < max_vid) inst->c = map[inst->c];
             if (inst->op != IR_SELECT && inst->d >= 0 && inst->d < max_vid) inst->d = map[inst->d];
         }
@@ -3693,6 +3718,7 @@ void scalar_renumber(IRFunction *fn) {
     fn->next_value_id = next;
 }
 void scalar_cleanup(IRFunction *fn) {
+    const_cache_invalidate();
     peephole_o1_mode = 0;
     for (;;) {
         int changed = 0;
@@ -3759,22 +3785,35 @@ static int scalar_kill_shadowed_copies(IRFunction *fn) {
 }
 void scalar_opt_o1(IRFunction *fn) {
     peephole_o1_mode = 1;
+    g_cc_shared = 1;
+    int any_changed = 0;
     for (int iter = 0; iter < 16; iter++) {
         int changed = 0;
         mark_used_int_consts(fn);
         changed |= scalar_kill_shadowed_copies(fn);
         if (opt_pass_flag_enabled(OPT_PF_TREE_COPY_PROP))
             changed |= scalar_copyprop(fn);
-        changed |= scalar_constfold(fn);
+        const_cache_invalidate();
+        int c;
+        c = scalar_constfold(fn);
+        if (c) { changed = 1; const_cache_invalidate(); }
         if (opt_pass_flag_enabled(OPT_PF_PEEPHOLE)) {
-            changed |= scalar_peephole(fn);
-            changed |= scalar_strength_reduce(fn);
+            c = scalar_peephole(fn);
+            if (c) { changed = 1; const_cache_invalidate(); }
+            c = scalar_strength_reduce(fn);
+            if (c) { changed = 1; const_cache_invalidate(); }
         }
-        changed |= scalar_cfg_simplify(fn);
+        c = scalar_cfg_simplify(fn);
+        if (c) { changed = 1; const_cache_invalidate(); }
         if (opt_pass_flag_enabled(OPT_PF_TREE_DCE) && opt_pass_flag_enabled(OPT_PF_DCE))
             changed |= scalar_dce_o1(fn);
+        const_cache_invalidate();
         if (!changed) break;
+        any_changed = 1;
     }
+    g_cc_shared = 0;
+    const_cache_invalidate();
     peephole_o1_mode = 0;
-    scalar_renumber(fn);
+    if (any_changed)
+        scalar_renumber(fn);
 }
