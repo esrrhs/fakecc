@@ -5714,6 +5714,61 @@ static void emit_vnarrow_regs(Buffer *b, const RAResult *ra,
     p = vnarrow_base(b, dsts, ra, REG_RAX, reserved);
     emit_vec_store_xmm_disp(b, p, A, sdisp, 16);
 }
+static void emit_vnarrow32_regs(Buffer *b, const RAResult *ra,
+                                IRValue sb, IRValue ss, IRValue ub, IRValue uw,
+                                IRValue dstb, IRValue dsts,
+                                int reserved, int R, const int *T) {
+    int sb_r = vnarrow_base(b, sb, ra, REG_RAX, reserved);
+    int ss_r = vnarrow_base(b, ss, ra, REG_RCX, reserved);
+    int ub_r = vnarrow_base(b, ub, ra, REG_RAX, reserved);
+    int uw_r = vnarrow_base(b, uw, ra, REG_RCX, reserved);
+    int db_r = vnarrow_base(b, dstb, ra, REG_RAX, reserved);
+    int ds_r = vnarrow_base(b, dsts, ra, REG_RCX, reserved);
+    int vt0 = T[0], vu0 = T[1], vw0 = T[2], vm = T[3];
+    int vt1 = T[4], vu1 = T[5], vw1 = T[6];
+    emit_vex_vec32_rrr(b, IR_VCMPEQ, 2, vm, vm, vm);
+    emit_vex_vec32_shift_imm(b, 0x71, 2, vm, vm, 8);
+    emit_vex3(b, (vt0 >> 3) & 1, 0, (sb_r >> 3) & 1, 2, 0, 0, 1, 1);
+    emit_byte(b, 0x20);
+    emit_modrm_disp(b, vt0, sb_r, 0);
+    emit_vex3(b, (vt0 >> 3) & 1, 0, (ss_r >> 3) & 1, 1, 0, vt0, 1, 1);
+    emit_byte(b, 0xFD);
+    emit_modrm_disp(b, vt0, ss_r, 0);
+    emit_vex3(b, (vu0 >> 3) & 1, 0, (ub_r >> 3) & 1, 2, 0, 0, 1, 1);
+    emit_byte(b, 0x30);
+    emit_modrm_disp(b, vu0, ub_r, 0);
+    emit_vmovups_mem(b, vw0, uw_r, 0, 0);
+    emit_vex_vec32_rrr(b, IR_VADD, 2, vu0, vu0, vw0);
+    emit_vex_vec32_rrr(b, IR_VADD, 2, vu0, vu0, vt0);
+    emit_vex_vec32_rrr(b, IR_VADD, 2, vu0, vu0, R);
+    emit_vex_vec32_rrr(b, IR_VBAND, 2, vu0, vu0, vm);
+    emit_vex_vec32_rrr(b, IR_VBXOR, 2, vt0, vt0, vw0);
+    emit_vmovups_mem(b, vt0, ds_r, 0, 1);
+    emit_vex3(b, (vt1 >> 3) & 1, 0, (sb_r >> 3) & 1, 2, 0, 0, 1, 1);
+    emit_byte(b, 0x20);
+    emit_modrm_disp(b, vt1, sb_r, 16);
+    emit_vex3(b, (vt1 >> 3) & 1, 0, (ss_r >> 3) & 1, 1, 0, vt1, 1, 1);
+    emit_byte(b, 0xFD);
+    emit_modrm_disp(b, vt1, ss_r, 32);
+    emit_vex3(b, (vu1 >> 3) & 1, 0, (ub_r >> 3) & 1, 2, 0, 0, 1, 1);
+    emit_byte(b, 0x30);
+    emit_modrm_disp(b, vu1, ub_r, 16);
+    emit_vmovups_mem(b, vw1, uw_r, 32, 0);
+    emit_vex_vec32_rrr(b, IR_VADD, 2, vu1, vu1, vw1);
+    emit_vex_vec32_rrr(b, IR_VADD, 2, vu1, vu1, vt1);
+    emit_vex_vec32_rrr(b, IR_VADD, 2, vu1, vu1, R);
+    emit_vex_vec32_rrr(b, IR_VBAND, 2, vu1, vu1, vm);
+    emit_vex_vec32_rrr(b, IR_VBXOR, 2, vt1, vt1, vw1);
+    emit_vmovups_mem(b, vt1, ds_r, 32, 1);
+    emit_vex3(b, (vu0 >> 3) & 1, 0, (vu1 >> 3) & 1, 1, 0, vu0, 1, 1);
+    emit_byte(b, 0x67);
+    emit_modrm(b, 3, vu0 & 7, vu1 & 7);
+    emit_vex3(b, (vu0 >> 3) & 1, 0, (vu0 >> 3) & 1, 3, 1, 0, 1, 1);
+    emit_byte(b, 0x00);
+    emit_modrm(b, 3, vu0 & 7, vu0 & 7);
+    emit_byte(b, 0xD8);
+    emit_vmovups_mem(b, vu0, db_r, 0, 1);
+}
 static void emit_vnarrow16_regs(Buffer *b, const RAResult *ra,
                                 IRValue sb, IRValue ss, IRValue ub, IRValue uw,
                                 IRValue dstb, IRValue dsts,
@@ -5725,18 +5780,17 @@ static void emit_vnarrow16_regs(Buffer *b, const RAResult *ra,
     int db_r = vnarrow_base(b, dstb, ra, REG_RAX, reserved);
     int ds_r = vnarrow_base(b, dsts, ra, REG_RCX, reserved);
     if (!g_no_avx) {
-        int vt = T[0], vu = T[1], vw = T[2], vm = T[3], vs = T[4];
-        emit_vex_0f(b, vs, sb_r, 0); emit_byte(b, 0x10); emit_modrm_indirect(b, vs, sb_r);
-        emit_vex3(b, (vt >> 3) & 1, 0, (vs >> 3) & 1, 2, 0, 0, 1, 1);
+        int vt = T[0], vu = T[1], vw = T[2], vm = T[3];
+        emit_vex3(b, (vt >> 3) & 1, 0, (sb_r >> 3) & 1, 2, 0, 0, 1, 1);
         emit_byte(b, 0x20);
-        emit_modrm(b, 3, vt & 7, vs & 7);
-        emit_vmovups_via_ptr(b, vs, ss_r, 0);
-        emit_vex_vec32_rrr(b, IR_VADD, 2, vt, vt, vs);
-        emit_vex_0f(b, vs, ub_r, 0); emit_byte(b, 0x10); emit_modrm_indirect(b, vs, ub_r);
-        emit_vex3(b, (vu >> 3) & 1, 0, (vs >> 3) & 1, 2, 0, 0, 1, 1);
+        emit_modrm_disp(b, vt, sb_r, 0);
+        emit_vex3(b, (vt >> 3) & 1, 0, (ss_r >> 3) & 1, 1, 0, vt, 1, 1);
+        emit_byte(b, 0xFD);
+        emit_modrm_disp(b, vt, ss_r, 0);
+        emit_vex3(b, (vu >> 3) & 1, 0, (ub_r >> 3) & 1, 2, 0, 0, 1, 1);
         emit_byte(b, 0x30);
-        emit_modrm(b, 3, vu & 7, vs & 7);
-        emit_vmovups_via_ptr(b, vw, uw_r, 0);
+        emit_modrm_disp(b, vu, ub_r, 0);
+        emit_vmovups_mem(b, vw, uw_r, 0, 0);
         emit_vex_vec32_rrr(b, IR_VADD, 2, vu, vu, vw);
         emit_vex_vec32_rrr(b, IR_VADD, 2, vu, vu, vt);
         emit_vex_vec32_rrr(b, IR_VADD, 2, vu, vu, R);
@@ -5752,7 +5806,7 @@ static void emit_vnarrow16_regs(Buffer *b, const RAResult *ra,
         emit_byte(b, 0xD8);
         emit_vex_0f(b, vu, db_r, 0); emit_byte(b, 0x11); emit_modrm_indirect(b, vu, db_r);
         emit_vex_vec32_rrr(b, IR_VBXOR, 2, vt, vt, vw);
-        emit_vmovups_via_ptr(b, vt, ds_r, 1);
+        emit_vmovups_mem(b, vt, ds_r, 0, 1);
         return;
     }
     int sbyte = T[0];
@@ -6581,6 +6635,7 @@ struct RelPad {
     size_t old_at;
     int old_len;
     int label;
+    int align;
 };typedef struct RelPad RelPad;
 struct RelSpan {
     size_t old_at;
@@ -6657,7 +6712,8 @@ static size_t rel_compute_remap(size_t fn_start, size_t fn_end,
     while (old_at < fn_end) {
         if (si < ns && sp[si].old_at == old_at) {
             size_t ol = sp[si].old_len;
-            size_t nl = (sp[si].kind == 1) ? ((16 - (new_at & 15)) & 15) : sp[si].new_len;
+            size_t pal = (sp[si].kind == 1 && pads[sp[si].idx].align > 0) ? (size_t)pads[sp[si].idx].align : 16;
+            size_t nl = (sp[si].kind == 1) ? ((pal - (new_at & (pal - 1))) & (pal - 1)) : sp[si].new_len;
             for (size_t k = 0; k < ol; k++) {
                 size_t slot = (nl == 0) ? new_at
                             : (k < nl ? new_at + k : new_at + nl);
@@ -6724,7 +6780,7 @@ static int rel_resolve_lab(const int *label_alias, int nlabels, int lab) {
 static void relax_fn_branches(
     EmitModule *out, size_t fn_start,
     size_t *label_off, int *label_alias, int nlabels,
-    size_t *align_pad_at, int *align_pad_len,
+    size_t *align_pad_at, int *align_pad_len, int *align_pad_align,
     Patch **patches_io, size_t *num_patches_io,
     CallPatch *call_patches, size_t num_call_patches,
     FnAddrPatch *fnaddr_patches, size_t num_fnaddr_patches,
@@ -6783,6 +6839,7 @@ static void relax_fn_branches(
             pads[npads].old_at = align_pad_at[L];
             pads[npads].old_len = align_pad_len[L];
             pads[npads].label = L;
+            pads[npads].align = (align_pad_align && align_pad_align[L] > 0) ? align_pad_align[L] : 16;
             npads++;
         }
     }
@@ -6882,7 +6939,8 @@ static void relax_fn_branches(
     while (old_at < fn_end) {
         if (si < ns && sp[si].old_at == old_at) {
             if (sp[si].kind == 1) {
-                size_t nl = (16 - ((fn_start + out_at) & 15)) & 15;
+                size_t pal = pads[sp[si].idx].align > 0 ? (size_t)pads[sp[si].idx].align : 16;
+                size_t nl = (pal - ((fn_start + out_at) & (pal - 1))) & (pal - 1);
                 emit_x64_nop_bytes(nb + out_at, nl);
                 out_at += nl;
                 if (align_pad_len) {
@@ -17944,6 +18002,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         int *label_alias = ((void*)0);
         size_t *align_pad_at = ((void*)0);
         int *align_pad_len = ((void*)0);
+        int *align_pad_align = nlabels > 0 ? xmalloc((size_t)nlabels * sizeof(int)) : ((void*)0);
+        if (align_pad_align) runtime.memset(align_pad_align, 0, (size_t)nlabels * sizeof(int));
         if (nlabels > 0) {
             label_off = xmalloc(nlabels * sizeof(size_t));
             label_alias = xmalloc((size_t)nlabels * sizeof(int));
@@ -20725,14 +20785,37 @@ int add_r;
                     break;
                 }
                 int already = mask_nop[j];
-                if ((src_w == 1 || src_w == 2) && inst->a >= 0
-                    && inst->a < fn->next_value_id && ssa_def[inst->a] >= 0) {
-                    const IRInst *ld = &fn->insts.data[ssa_def[inst->a]];
-                    if ((ld->op == IR_LOAD_PTR || ld->op == IR_LOAD)
-                        && ld->width == src_w
-                        && ((inst->op == IR_ZEXT && ld->is_unsigned)
-                            || (inst->op == IR_SEXT && !ld->is_unsigned)))
-                        already = 1;
+                if (!already && (src_w == 1 || src_w == 2) && inst->a >= 0
+                    && inst->a < fn->next_value_id) {
+                    if (ssa_def[inst->a] >= 0 && value_unique_def(fn, inst->a)) {
+                        const IRInst *ld = &fn->insts.data[ssa_def[inst->a]];
+                        if ((ld->op == IR_LOAD_PTR || ld->op == IR_LOAD)
+                            && ld->width == src_w
+                            && ((inst->op == IR_ZEXT && ld->is_unsigned)
+                                || (inst->op == IR_SEXT && !ld->is_unsigned)))
+                            already = 1;
+                    } else {
+                        int nd = 0, all_m = 1;
+                        for (size_t di = 0; di < fn->insts.len && all_m; di++) {
+                            const IRInst *d = &fn->insts.data[di];
+                            if (d->dst != inst->a || d->op == IR_DBG_VALUE
+                                || d->op == IR_VNARROW)
+                                continue;
+                            nd++;
+                            if (d->op == IR_COPY && !d->is_float
+                                && d->a >= 0 && d->a < fn->next_value_id
+                                && ssa_def[d->a] >= 0) {
+                                const IRInst *ld = &fn->insts.data[ssa_def[d->a]];
+                                if ((ld->op == IR_LOAD_PTR || ld->op == IR_LOAD)
+                                    && ld->width == src_w
+                                    && ((inst->op == IR_ZEXT && ld->is_unsigned)
+                                        || (inst->op == IR_SEXT && !ld->is_unsigned)))
+                                    continue;
+                            }
+                            all_m = 0;
+                        }
+                        if (nd > 0 && all_m) already = 1;
+                    }
                 }
                 if (!already && inst->op == IR_SEXT && src_w == 4
                     && inst->a >= 0 && inst->a < fn->next_value_id) {
@@ -20785,6 +20868,54 @@ int add_r;
                             emit_movzx_rr(&out->text, target, target, src_w);
                     }
                 } else {
+                    int ahome = (inst->a == trunc_fwd_v && trunc_fwd_reg >= 0)
+                                    ? trunc_fwd_reg : gp_home(ra, inst->a);
+                    if ((src_w == 1 || src_w == 2)
+                        && dr >= 0 && ahome >= 0 && ahome != REG_RSP && ahome != dr
+                        && inst->dst >= 0 && inst->dst < nvals_f
+                        && raw_uses[inst->dst] == 1) {
+                        int fwd_ok = 0;
+                        for (size_t uj = (size_t)j + 1; uj < fn->insts.len; uj++) {
+                            if (skip_body[uj] || fused_skip[uj]) continue;
+                            const IRInst *u = &fn->insts.data[uj];
+                            if (u->op == IR_DBG_VALUE) continue;
+                            if (u->op == IR_COPY && !u->is_float
+                                && u->dst >= 0 && u->a >= 0
+                                && gp_home(ra, u->dst) >= 0
+                                && gp_home(ra, u->dst) == gp_home(ra, u->a)
+                                && u->a != inst->dst && u->dst != inst->dst)
+                                continue;
+                            if ((u->op == IR_ADD || u->op == IR_SUB || u->op == IR_MUL
+                                 || u->op == IR_BAND || u->op == IR_BOR || u->op == IR_BXOR)
+                                && !u->is_float && u->width > 0 && u->width <= 4
+                                && (u->a == inst->dst || u->b == inst->dst)
+                                && (uj >= ninst_f || (arith_lea_sc[uj] < 0 && acc_lea_bxor_at[uj] < 0))
+                                && !peel_gaddr_name(fn, ssa_def, u->a)
+                                && !peel_gaddr_name(fn, ssa_def, u->b)) {
+                                int64_t tmp_imm = 0;
+                                if (!ssa_const_imm(fn, ssa_def, u->a, &tmp_imm)
+                                    && !ssa_const_imm(fn, ssa_def, u->b, &tmp_imm)
+                                    && !ssa_const_imm_chain(fn, ssa_def, u->a, &tmp_imm)
+                                    && !ssa_const_imm_chain(fn, ssa_def, u->b, &tmp_imm))
+                                    fwd_ok = 1;
+                            } else if ((u->op == IR_STORE || u->op == IR_STORE_PTR)
+                                       && !u->is_float && u->b == inst->dst
+                                       && u->a != inst->dst) {
+                                fwd_ok = 1;
+                            } else if (u->op == IR_CBR && fused_cmp_at[uj] >= 0
+                                       && fn->insts.data[fused_cmp_at[uj]].op != IR_FCMP
+                                       && (fn->insts.data[fused_cmp_at[uj]].a == inst->dst
+                                           || fn->insts.data[fused_cmp_at[uj]].b == inst->dst)) {
+                                fwd_ok = 1;
+                            }
+                            break;
+                        }
+                        if (fwd_ok) {
+                            trunc_fwd_v = inst->dst;
+                            trunc_fwd_reg = ahome;
+                            break;
+                        }
+                    }
                     ensure_reg(&out->text, inst->a, target, ra);
                 }
                 spill_if_needed(&out->text, inst->dst, target, ra);
@@ -22319,7 +22450,7 @@ int add_r;
                         tmp_off = 0;
                     }
                     int reserved = tmp_folded ? -1 : REG_RDX;
-                    int nchunk = (inst->imm == 16) ? 2 : 1;
+                    int nchunk = (inst->imm >= 8) ? (int)(inst->imm / 8) : 1;
                     char used[16];
                     runtime.memset(used, 0, sizeof(used));
                     used[14] = 1;
@@ -22334,6 +22465,15 @@ int add_r;
                     int free_xmm[14], nfree = 0;
                     for (int xr = 0; xr < 14; xr++)
                         if (!used[xr]) free_xmm[nfree++] = xr;
+                    if (inst->imm == 32 && !g_no_avx && nfree >= 10) {
+                        int R = free_xmm[9];
+                        vnarrow_broadcast_round(&out->text, ra, round,
+                                                reserved, R);
+                        emit_vnarrow32_regs(&out->text, ra, inst->a, inst->b,
+                                            inst->c, inst->d, inst->dst,
+                                            short_dst, reserved, R, free_xmm);
+                        break;
+                    }
                     if (inst->imm == 16 && nfree >= 10) {
                         int R = free_xmm[9];
                         vnarrow_broadcast_round(&out->text, ra, round,
@@ -23087,7 +23227,7 @@ int add_r;
                             || (jt_align_lbl && jt_align_lbl[inst->imm]))) {
                         {
                             size_t pad_at = out->text.len;
-                            int paln = 16;
+                            int paln = (opt_get_level() >= 2) ? 32 : 16;
                             if (jt_align_lbl && jt_align_lbl[inst->imm]
                                 && !(x87_loop_hdr && x87_loop_hdr[inst->imm]))
                                 paln = 4;
@@ -23097,6 +23237,7 @@ int add_r;
                             if (align_pad_at) {
                                 align_pad_at[inst->imm] = pad_at;
                                 align_pad_len[inst->imm] = (int)pad_n;
+                                if (align_pad_align) align_pad_align[inst->imm] = paln;
                             }
                         }
                     }
@@ -23368,9 +23509,9 @@ int add_r;
                             reuse = cc_jcc_vs0(&cc_st, cmp->a,
                                                cwidth, cmp->op, cmp->is_unsigned,
                                                fused_inv_at[j]);
-                        int ah = gp_home(ra, cmp->a);
+                        int ah = store_val_reg(ra, cmp->a);
                         int ar = (ah >= 0) ? ah : REG_RAX;
-                        int bh = gp_home(ra, cmp->b);
+                        int bh = store_val_reg(ra, cmp->b);
                         int br = (bh >= 0) ? bh : REG_RCX;
                         if (!reuse) {
                             if (!a_mem && !a_rm) {
@@ -26227,7 +26368,7 @@ int add_r;
         if (g_codegen_o1_mode && !fn_has_asm && !fn->is_naked) {
             relax_fn_branches(out, start_offset,
                                label_off, label_alias, nlabels,
-                               align_pad_at, align_pad_len,
+                               align_pad_at, align_pad_len, align_pad_align,
                                &patches, &num_patches,
                                call_patches, num_call_patches,
                                fnaddr_patches, num_fnaddr_patches,
@@ -26480,7 +26621,7 @@ int dreg;
         runtime.free(jt_align_lbl);
         runtime.free(x87_hdr_live);
         runtime.free(align_pad_at);
-        runtime.free(align_pad_len);
+        runtime.free(align_pad_len); runtime.free(align_pad_align);
         runtime.free(label_off);
         runtime.free(label_alias);
         runtime.free(alloca_off);
