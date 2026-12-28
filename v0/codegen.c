@@ -15338,6 +15338,22 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             mask_nop[uj] = 1;
         }
         for (size_t uj = 0; uj < fn->insts.len; uj++) {
+            if (skip_body[uj] || fused_skip[uj] || mask_nop[uj]) continue;
+            const IRInst *tr = &fn->insts.data[uj];
+            if (tr->op != IR_TRUNC || !tr->is_unsigned) continue;
+            if (tr->width != 1 && tr->width != 2) continue;
+            if ((int)tr->imm == tr->width) continue;
+            if (tr->a < 0 || tr->a >= nvals_f || ssa_def[tr->a] < 0) continue;
+            if (!value_unique_def(fn, tr->a)) continue;
+            const IRInst *s = &fn->insts.data[ssa_def[tr->a]];
+            if (s->op == IR_SHR && s->is_unsigned && s->width == 4 && s->b >= 0) {
+                int64_t sh = 0;
+                if (ssa_extended_const(fn, ssa_def, s->b, &sh)
+                    && sh >= 32 - tr->width * 8 && sh <= 31)
+                    mask_nop[uj] = 1;
+            }
+        }
+        for (size_t uj = 0; uj < fn->insts.len; uj++) {
             const IRInst *st = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj]) continue;
             if (st->op != IR_STORE_PTR && st->op != IR_STORE) continue;
@@ -17983,7 +17999,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     if (f >= 0 && f < nlabels && lab_at[f] >= 0
                         && (int)ji > lab_at[f])
                         x87_loop_hdr[f] = 1;
-                } else if (in->op == IR_BR_TABLE && opt_get_level() >= 2) {
+                } else if (in->op == IR_BR_TABLE && opt_get_level() >= 1) {
                     for (int k = 0; k < in->call_nargs; k++) {
                         int tl = in->call_args ? in->call_args[k] : -1;
                         if (tl >= 0 && tl < nlabels && lab_at[tl] > 0) {
@@ -17995,7 +18011,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     }
                 }
             }
-            if (opt_get_level() >= 2) {
+            if (opt_get_level() >= 1) {
                 int *jpreds = xmalloc((size_t)nlabels * sizeof(int));
                 runtime.memset(jpreds, 0, (size_t)nlabels * sizeof(int));
                 for (size_t ji = 0; ji < fn->insts.len; ji++) {

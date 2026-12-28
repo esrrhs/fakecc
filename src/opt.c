@@ -271,6 +271,295 @@ int opt_lifetime_dse_level(void) {
 /* Only -O0 skips mem2reg and pins scalars to the stack.  -g is         */
 /* orthogonal: it adds IR_DBG_VALUE markers that no other pass observes.*/
 
+/* -O0 short-window store-to-load forwarding for non-volatile, non-escaping
+ * integer scalar allocas: keeps every store intact (for -g debuggers) and
+ * forwards an immediate reload of a recently stored value (within 12 insns,
+ * including across a single-predecessor CBR false-target like `if (c) break;`)
+ * to break store-to-load forwarding stalls without inflating -O0 reg pressure. */
+static void opt_o0_local_slot_fwd(IRFunction *fn) {
+    int nv = fn->next_value_id;
+    int nl = fn->next_label_id;
+    if (nv <= 0 || fn->insts.len == 0) return;
+
+    char *ok_slot = xmalloc((size_t)nv);
+    int *slot_w = xmalloc((size_t)nv * sizeof(int));
+    memset(ok_slot, 0, (size_t)nv);
+    memset(slot_w, 0, (size_t)nv * sizeof(int));
+    int n_ok = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ALLOCA && in->dst >= 0 && in->dst < nv
+            && !in->is_float && in->width > 0 && in->width <= 8
+            && in->alloca_bytes > 0 && in->alloca_bytes <= 8
+            && !(fn->value_is_float && in->dst < fn->value_meta_cap
+                 && fn->value_is_float[in->dst])) {
+            ok_slot[in->dst] = 1;
+            slot_w[in->dst] = in->width;
+            n_ok++;
+        }
+    }
+    if (n_ok == 0) { free(slot_w); free(ok_slot); return; }
+
+    int *addr_slot = xmalloc((size_t)nv * sizeof(int));
+    for (int v = 0; v < nv; v++) addr_slot[v] = -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ADDR && in->dst >= 0 && in->dst < nv
+            && in->a >= 0 && in->a < nv && ok_slot[in->a]) {
+            if (addr_slot[in->dst] == -1) addr_slot[in->dst] = in->a;
+            else { ok_slot[in->a] = 0; addr_slot[in->dst] = -2; }
+        }
+    }
+
+    int nlsz = nl > 0 ? nl : 1;
+    int *lref = xmalloc((size_t)nlsz * sizeof(int));
+    memset(lref, 0, (size_t)nlsz * sizeof(int));
+    int has_indirect_br = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_BR) {
+            if (in->imm >= 0 && in->imm < nl) lref[in->imm]++;
+        } else if (in->op == IR_CBR) {
+            if (in->imm >= 0 && in->imm < nl) lref[in->imm]++;
+            if (in->b >= 0 && in->b < nl) lref[in->b]++;
+        } else if (in->op == IR_LADDR || in->op == IR_BR_TABLE) {
+            has_indirect_br = 1;
+        }
+        int tslot = -1;
+        if ((in->op == IR_LOAD || in->op == IR_STORE)
+            && in->a >= 0 && in->a < nv && ok_slot[in->a])
+            tslot = in->a;
+        else if ((in->op == IR_LOAD_PTR || in->op == IR_STORE_PTR)
+                 && in->a >= 0 && in->a < nv && addr_slot[in->a] >= 0
+                 && ok_slot[addr_slot[in->a]])
+            tslot = addr_slot[in->a];
+        if (tslot >= 0) {
+            int bad = in->is_volatile || in->is_float || in->width != slot_w[tslot];
+            if (!bad && fn->value_is_float) {
+                if (in->dst >= 0 && in->dst < fn->value_meta_cap && fn->value_is_float[in->dst])
+                    bad = 1;
+                if ((in->op == IR_STORE || in->op == IR_STORE_PTR)
+                    && in->b >= 0 && in->b < fn->value_meta_cap && fn->value_is_float[in->b])
+                    bad = 1;
+            }
+            if (bad) ok_slot[tslot] = 0;
+        }
+        if (in->op != IR_LOAD_PTR && in->op != IR_STORE_PTR) {
+            if (in->a >= 0 && in->a < nv && addr_slot[in->a] >= 0)
+                ok_slot[addr_slot[in->a]] = 0;
+        }
+        if (in->b >= 0 && in->b < nv && addr_slot[in->b] >= 0)
+            ok_slot[addr_slot[in->b]] = 0;
+        if (in->c >= 0 && in->c < nv && addr_slot[in->c] >= 0)
+            ok_slot[addr_slot[in->c]] = 0;
+        if (in->d >= 0 && in->d < nv && addr_slot[in->d] >= 0)
+            ok_slot[addr_slot[in->d]] = 0;
+        if (in->op == IR_CALL && in->call_args) {
+            for (int k = 0; k < in->call_nargs; k++) {
+                IRValue av = in->call_args[k];
+                if (av >= 0 && av < nv && addr_slot[av] >= 0)
+                    ok_slot[addr_slot[av]] = 0;
+            }
+        }
+        if (in->op == IR_ASM) {
+            if (in->a >= 0 && in->a < nv) ok_slot[in->a] = 0;
+            if (in->b >= 0 && in->b < nv) ok_slot[in->b] = 0;
+        }
+    }
+
+    IRValue *sval = xmalloc((size_t)nv * sizeof(IRValue));
+    int *sw = xmalloc((size_t)nv * sizeof(int));
+    int *su = xmalloc((size_t)nv * sizeof(int));
+    size_t *spos = xmalloc((size_t)nv * sizeof(size_t));
+    char *srmw = xmalloc((size_t)nv);
+    char *snap_rmw = xmalloc((size_t)nv);
+    for (int v = 0; v < nv; v++) { sval[v] = -1; sw[v] = 0; su[v] = 0; spos[v] = 0; srmw[v] = 0; }
+
+    int snap_label = -1;
+    IRValue *snap_val = xmalloc((size_t)nv * sizeof(IRValue));
+    int *snap_w = xmalloc((size_t)nv * sizeof(int));
+    int *snap_u = xmalloc((size_t)nv * sizeof(int));
+    size_t *snap_pos = xmalloc((size_t)nv * sizeof(size_t));
+    IRValue *repl = xmalloc((size_t)nv * sizeof(IRValue));
+    for (int v = 0; v < nv; v++) repl[v] = -1;
+    int live = 0;
+    int prev_term = 0;
+
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst *in = &fn->insts.data[i];
+        /* Substitute forwarded loads directly so no dead IR_COPY survives -O0. */
+        if (in->op != IR_ALLOCA && in->op != IR_LABEL && in->op != IR_BR
+            && in->op != IR_LADDR && in->op != IR_DBG_VALUE) {
+            if (in->a >= 0 && in->a < nv && repl[in->a] >= 0) in->a = repl[in->a];
+            if (in->op != IR_CBR && in->b >= 0 && in->b < nv && repl[in->b] >= 0)
+                in->b = repl[in->b];
+            if (in->c >= 0 && in->c < nv && repl[in->c] >= 0) in->c = repl[in->c];
+            if (in->d >= 0 && in->d < nv && repl[in->d] >= 0) in->d = repl[in->d];
+            if (in->op == IR_CALL && in->call_args) {
+                for (int k = 0; k < in->call_nargs; k++) {
+                    IRValue av = in->call_args[k];
+                    if (av >= 0 && av < nv && repl[av] >= 0)
+                        in->call_args[k] = repl[av];
+                }
+            }
+        }
+        if (in->op == IR_LABEL) {
+            int lb = (int)in->imm;
+            if (!has_indirect_br && prev_term && lb >= 0 && lb == snap_label) {
+                memcpy(sval, snap_val, (size_t)nv * sizeof(IRValue));
+                memcpy(sw, snap_w, (size_t)nv * sizeof(int));
+                memcpy(su, snap_u, (size_t)nv * sizeof(int));
+                memcpy(spos, snap_pos, (size_t)nv * sizeof(size_t));
+                memcpy(srmw, snap_rmw, (size_t)nv);
+                live = 1;
+                snap_label = -1;
+            } else if (has_indirect_br || (lb >= 0 && lb < nl && lref[lb] > 0)) {
+                if (live) {
+                    for (int v = 0; v < nv; v++) sval[v] = -1;
+                    live = 0;
+                }
+                if (lb == snap_label) snap_label = -1;
+            }
+            prev_term = 0;
+            continue;
+        }
+        if (in->op == IR_CBR) {
+            int flb = in->b;
+            if (!has_indirect_br && live && flb >= 0 && flb < nl && lref[flb] == 1) {
+                memcpy(snap_val, sval, (size_t)nv * sizeof(IRValue));
+                memcpy(snap_w, sw, (size_t)nv * sizeof(int));
+                memcpy(snap_u, su, (size_t)nv * sizeof(int));
+                memcpy(snap_pos, spos, (size_t)nv * sizeof(size_t));
+                memcpy(snap_rmw, srmw, (size_t)nv);
+                snap_label = flb;
+            } else {
+                snap_label = -1;
+            }
+            if (live) {
+                for (int v = 0; v < nv; v++) sval[v] = -1;
+                live = 0;
+            }
+            prev_term = 1;
+            continue;
+        }
+        if (in->op == IR_BR || in->op == IR_RETURN || in->op == IR_JMP_PTR
+            || in->op == IR_BR_TABLE || in->op == IR_CALL || in->op == IR_ASM
+            || in->op == IR_LONGJMP) {
+            if (live) {
+                for (int v = 0; v < nv; v++) sval[v] = -1;
+                live = 0;
+            }
+            if (in->op == IR_CALL || in->op == IR_ASM) {
+                snap_label = -1;
+                prev_term = 0;
+            } else {
+                prev_term = 1;
+            }
+            continue;
+        }
+        prev_term = 0;
+        int slot = -1;
+        if ((in->op == IR_STORE || in->op == IR_LOAD)
+            && in->a >= 0 && in->a < nv && ok_slot[in->a])
+            slot = in->a;
+        else if ((in->op == IR_STORE_PTR || in->op == IR_LOAD_PTR)
+                 && in->a >= 0 && in->a < nv && addr_slot[in->a] >= 0
+                 && ok_slot[addr_slot[in->a]])
+            slot = addr_slot[in->a];
+        if (slot < 0) continue;
+
+        if (in->op == IR_STORE || in->op == IR_STORE_PTR) {
+            /* Remember whether this store writes back a modification of a
+             * value loaded from the same slot (read-modify-write). */
+            srmw[slot] = 0;
+            for (size_t k = 0; k < i; k++) {
+                const IRInst *ld = &fn->insts.data[k];
+                if ((ld->op != IR_LOAD && ld->op != IR_LOAD_PTR) || ld->dst < 0) continue;
+                int lslot = -1;
+                if (ld->op == IR_LOAD && ld->a == slot) lslot = slot;
+                else if (ld->op == IR_LOAD_PTR && ld->a >= 0 && ld->a < nv
+                         && addr_slot[ld->a] == slot) lslot = slot;
+                if (lslot < 0) continue;
+                for (size_t m = k + 1; m < i; m++) {
+                    const IRInst *u = &fn->insts.data[m];
+                    if (u->dst < 0 || (u->a != ld->dst && u->b != ld->dst)) continue;
+                    if (u->op == IR_LOAD || u->op == IR_LOAD_PTR || u->op == IR_STORE
+                        || u->op == IR_STORE_PTR || u->op == IR_ADDR) continue;
+                    if (u->dst == in->b) { srmw[slot] = 1; break; }
+                }
+                if (srmw[slot]) break;
+            }
+            sval[slot] = in->b;
+            sw[slot] = in->width;
+            su[slot] = in->is_unsigned;
+            spos[slot] = i;
+            live = 1;
+        } else {
+            /* Forward ONLY a recently stored value (breaks STLF stall without
+             * extending load-to-load live ranges across -O0 blocks). */
+            /* Keep a load that feeds a read-modify-write stored back to the
+             * same slot: codegen folds load/op/store into one memory RMW
+             * (e.g. orl $imm, mem), which forwarding would break apart. */
+            int rmw_back = 0;
+            if (in->dst >= 0 && in->dst < nv) {
+                for (size_t k = i + 1; k < fn->insts.len && !rmw_back; k++) {
+                    const IRInst *u = &fn->insts.data[k];
+                    if (u->dst < 0 || u->dst >= nv || u->dst == in->dst) continue;
+                    if (u->op == IR_LABEL || u->op == IR_BR || u->op == IR_CBR
+                        || u->op == IR_RETURN || u->op == IR_CALL) break;
+                    int uses_load = (u->a == in->dst && u->op != IR_STORE
+                                     && u->op != IR_STORE_PTR && u->op != IR_LOAD
+                                     && u->op != IR_LOAD_PTR)
+                                 || (u->b == in->dst && u->op != IR_STORE
+                                     && u->op != IR_STORE_PTR);
+                    if (!uses_load) continue;
+                    if (u->op == IR_COPY || u->op == IR_TRUNC || u->op == IR_ZEXT
+                        || u->op == IR_SEXT) continue;
+                    for (size_t m = k + 1; m < fn->insts.len; m++) {
+                        const IRInst *st = &fn->insts.data[m];
+                        if (st->op == IR_LABEL || st->op == IR_BR || st->op == IR_CBR)
+                            break;
+                        int sslot = -1;
+                        if ((st->op == IR_STORE) && st->a == slot) sslot = slot;
+                        else if (st->op == IR_STORE_PTR && st->a >= 0 && st->a < nv
+                                 && addr_slot[st->a] == slot) sslot = slot;
+                        if (sslot < 0) continue;
+                        if (st->b == u->dst) rmw_back = 1;
+                        break;
+                    }
+                }
+            }
+            if (sval[slot] >= 0 && sw[slot] == in->width && su[slot] == in->is_unsigned
+                && i - spos[slot] <= 12 && in->dst >= 0 && in->dst < nv && !rmw_back
+                && !srmw[slot]) {
+                IRValue fv = sval[slot];
+                in->op = IR_COPY;
+                in->a = fv;
+                in->b = -1;
+                repl[in->dst] = fv;
+                /* Consume once so we don't fan out multi-use live ranges. */
+                sval[slot] = -1;
+            }
+        }
+    }
+
+    free(repl);
+    free(snap_pos);
+    free(snap_u);
+    free(snap_w);
+    free(snap_val);
+    free(spos);
+    free(srmw);
+    free(snap_rmw);
+    free(su);
+    free(sw);
+    free(sval);
+    free(lref);
+    free(addr_slot);
+    free(slot_w);
+    free(ok_slot);
+}
+
 static void pin_scalar_allocas(IRFunction *fn) {
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *inst = &fn->insts.data[i];
@@ -43720,6 +44009,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             IRFunction *fn = &ir->functions.data[i];
             ra_set_reserve_va_scratch(0);
             pin_scalar_allocas(fn);
+            opt_o0_local_slot_fwd(fn);
             scalar_cleanup(fn);
             if (want_debug) {
                 ExtractedMarker *markers = NULL;

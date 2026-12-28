@@ -2062,6 +2062,76 @@ static int peephole_select_diff(IRFunction *fn, const ConstCache *cc, const int 
     }
     return changed;
 }
+static uint64_t scalar_possible_bits(const IRFunction *fn, const int *udef,
+                                     const ConstCache *cc, IRValue v,
+                                     int depth) {
+    if (depth > 8 || v < 0 || v >= fn->next_value_id) return ~(uint64_t)0;
+    int cf = 0; int64_t cv = 0;
+    const_cache_lookup(cc, v, &cf, &cv);
+    if (cf) {
+        int cw = (fn->value_width && v < fn->value_meta_cap && fn->value_width[v] > 0)
+                 ? fn->value_width[v] : 8;
+        uint64_t cm = (cw >= 8) ? ~(uint64_t)0 : (((uint64_t)1 << (cw * 8)) - 1);
+        return (uint64_t)cv & cm;
+    }
+    if (!udef || udef[v] < 0) {
+        if (fn->value_width && fn->value_is_unsigned && v < fn->value_meta_cap) {
+            int vw = fn->value_width[v];
+            if (vw > 0 && vw < 8 && (fn->value_is_unsigned[v] || vw == 4))
+                return ((uint64_t)1 << (vw * 8)) - 1;
+        }
+        return ~(uint64_t)0;
+    }
+    const IRInst *d = &fn->insts.data[udef[v]];
+    if (d->is_float) return ~(uint64_t)0;
+    int w = d->width > 0 ? d->width : 4;
+    uint64_t wmask = (w >= 8) ? ~(uint64_t)0 : (((uint64_t)1 << (w * 8)) - 1);
+    switch (d->op) {
+    case IR_CONST:
+        return (uint64_t)d->imm & wmask;
+    case IR_COPY:
+        return scalar_possible_bits(fn, udef, cc, d->a, depth + 1) & wmask;
+    case IR_ZEXT: {
+        int sw = (int)d->imm;
+        uint64_t sm = (sw > 0 && sw < 8) ? (((uint64_t)1 << (sw * 8)) - 1) : ~(uint64_t)0;
+        return scalar_possible_bits(fn, udef, cc, d->a, depth + 1) & sm & wmask;
+    }
+    case IR_TRUNC:
+        if (d->is_unsigned)
+            return scalar_possible_bits(fn, udef, cc, d->a, depth + 1) & wmask;
+        return ~(uint64_t)0;
+    case IR_BAND:
+        return scalar_possible_bits(fn, udef, cc, d->a, depth + 1)
+             & scalar_possible_bits(fn, udef, cc, d->b, depth + 1) & wmask;
+    case IR_BOR:
+    case IR_BXOR:
+        return (scalar_possible_bits(fn, udef, cc, d->a, depth + 1)
+              | scalar_possible_bits(fn, udef, cc, d->b, depth + 1)) & wmask;
+    case IR_SHR:
+        if (d->is_unsigned) {
+            int sf = 0; int64_t sv = 0;
+            const_cache_lookup(cc, d->b, &sf, &sv);
+            if (sf && sv >= 0 && sv < 64)
+                return (scalar_possible_bits(fn, udef, cc, d->a, depth + 1) & wmask) >> sv;
+            return wmask;
+        }
+        return ~(uint64_t)0;
+    case IR_SHL: {
+        int sf = 0; int64_t sv = 0;
+        const_cache_lookup(cc, d->b, &sf, &sv);
+        if (sf && sv >= 0 && sv < 64)
+            return (scalar_possible_bits(fn, udef, cc, d->a, depth + 1) << sv) & wmask;
+        return (d->is_unsigned || w == 4 || w == 8) ? wmask : ~(uint64_t)0;
+    }
+    case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+        return 1ULL;
+    case IR_LOAD:
+    case IR_LOAD_PTR:
+        return (d->is_unsigned || w == 4 || w == 8) ? wmask : ~(uint64_t)0;
+    default:
+        return (d->is_unsigned || w == 4 || w == 8) ? wmask : ~(uint64_t)0;
+    }
+}
 int scalar_peephole(IRFunction *fn) {
     int changed = 0;
     ConstCache cc;
@@ -2286,6 +2356,71 @@ int64_t rv;
                         }
                     }
                 }
+                if (inst->op == IR_BAND && peephole_o1_mode && udef
+                    && ((rf && !lf) || (lf && !rf))) {
+                    IRValue tv = rf ? inst->a : inst->b;
+                    int64_t m = rf ? rv : lv;
+                    int w = inst->width ? inst->width : 4;
+                    uint64_t all1 = (w >= 8) ? ~(uint64_t)0 : ((uint64_t)1 << (w * 8)) - 1;
+                    uint64_t rm = (uint64_t)m & all1;
+                    if ((scalar_possible_bits(fn, udef, &cc, tv, 0) & ~rm) == 0) {
+                        inst->op = IR_COPY; inst->a = tv; inst->b = -1; changed = 1;
+                    } else if (tv >= 0 && tv < fn->next_value_id && udef[tv] >= 0) {
+                        const IRInst *d = &fn->insts.data[udef[tv]];
+                        if ((d->op == IR_ZEXT || (d->op == IR_TRUNC && d->is_unsigned))
+                            && !d->is_float) {
+                            IRValue cur = tv;
+                            IRValue peeled = -1;
+                            for (int hop = 0; hop < 3 && cur >= 0
+                                 && cur < fn->next_value_id && udef[cur] >= 0; hop++) {
+                                const IRInst *cd = &fn->insts.data[udef[cur]];
+                                if (cd->is_float) break;
+                                if (cd->op == IR_COPY) {
+                                    if (cd->a < 0 || cd->a >= fn->next_value_id
+                                        || !val_safe_between(fn, udef, cd->a, (size_t)udef[cur], i))
+                                        break;
+                                    cur = cd->a;
+                                    continue;
+                                }
+                                if (cd->op == IR_ZEXT || (cd->op == IR_TRUNC && cd->is_unsigned)) {
+                                    int sw = (cd->op == IR_ZEXT) ? (int)cd->imm : cd->width;
+                                    if (sw <= 0 || sw >= 8) break;
+                                    uint64_t sm = ((uint64_t)1 << (sw * 8)) - 1;
+                                    if ((rm & ~sm) != 0) break;
+                                    if (cd->a < 0 || cd->a >= fn->next_value_id
+                                        || udef[cd->a] < 0
+                                        || !val_safe_between(fn, udef, cd->a, (size_t)udef[cur], i))
+                                        break;
+                                    cur = cd->a;
+                                    int daw = (fn->value_width && cur < fn->value_meta_cap
+                                               && fn->value_width[cur] > 0)
+                                              ? fn->value_width[cur]
+                                              : fn->insts.data[udef[cur]].width;
+                                    if (daw == w) { peeled = cur; break; }
+                                    continue;
+                                }
+                                break;
+                            }
+                            if (peeled >= 0) {
+                                if (rf) inst->a = peeled; else inst->b = peeled;
+                                changed = 1;
+                            }
+                        } else if ((d->op == IR_BOR || d->op == IR_BXOR)
+                                   && !d->is_float && d->width == w) {
+                            if ((scalar_possible_bits(fn, udef, &cc, d->b, 0) & rm) == 0
+                                && d->a >= 0 && d->a < fn->next_value_id
+                                && val_safe_between(fn, udef, d->a, (size_t)udef[tv], i)) {
+                                if (rf) inst->a = d->a; else inst->b = d->a;
+                                changed = 1;
+                            } else if ((scalar_possible_bits(fn, udef, &cc, d->a, 0) & rm) == 0
+                                       && d->b >= 0 && d->b < fn->next_value_id
+                                       && val_safe_between(fn, udef, d->b, (size_t)udef[tv], i)) {
+                                if (rf) inst->a = d->b; else inst->b = d->b;
+                                changed = 1;
+                            }
+                        }
+                    }
+                }
                 if (inst->op == IR_BAND && peephole_o1_mode) {
                     int w = inst->width ? inst->width : 4;
                     uint64_t all1 = (w >= 8) ? ~(uint64_t)0 : ((uint64_t)1 << (w * 8)) - 1;
@@ -2316,6 +2451,42 @@ int64_t rv;
                         inst->b = -1;
                         inst->imm = 0;
                         changed = 1;
+                    } else if (inst->is_unsigned && rv > 0 && rv < 64
+                               && s->op == IR_SHL && !s->is_float
+                               && s->width == inst->width && s->a >= 0
+                               && s->a < fn->next_value_id) {
+                        int lf2 = 0; int64_t lv2 = 0;
+                        const_cache_lookup(&cc, s->b, &lf2, &lv2);
+                        int sw = inst->width ? inst->width : 4;
+                        int bits = sw * 8;
+                        if (lf2 && lv2 == rv && rv < bits
+                            && val_safe_between(fn, udef, s->a, (size_t)udef[inst->a], i)) {
+                            uint64_t wmask = (bits >= 64) ? ~(uint64_t)0
+                                                          : (((uint64_t)1 << bits) - 1);
+                            uint64_t keep = ((uint64_t)1 << (bits - (int)rv)) - 1;
+                            if ((scalar_possible_bits(fn, udef, &cc, s->a, 0) & wmask & ~keep) == 0) {
+                                inst->op = IR_COPY;
+                                inst->a = s->a;
+                                inst->b = -1;
+                                changed = 1;
+                            }
+                        }
+                    } else if (inst->is_unsigned && rv < 64
+                               && (s->op == IR_BOR || s->op == IR_BXOR)
+                               && !s->is_float && s->width == inst->width) {
+                        int sw = inst->width ? inst->width : 4;
+                        uint64_t wmask = (sw >= 8) ? ~(uint64_t)0 : (((uint64_t)1 << (sw * 8)) - 1);
+                        if (((scalar_possible_bits(fn, udef, &cc, s->b, 0) & wmask) >> rv) == 0
+                            && s->a >= 0 && s->a < fn->next_value_id
+                            && val_safe_between(fn, udef, s->a, (size_t)udef[inst->a], i)) {
+                            inst->a = s->a;
+                            changed = 1;
+                        } else if (((scalar_possible_bits(fn, udef, &cc, s->a, 0) & wmask) >> rv) == 0
+                                   && s->b >= 0 && s->b < fn->next_value_id
+                                   && val_safe_between(fn, udef, s->b, (size_t)udef[inst->a], i)) {
+                            inst->a = s->b;
+                            changed = 1;
+                        }
                     }
                 }
             } else if (peephole_o1_mode && inst->op == IR_DIV) {
@@ -2393,6 +2564,28 @@ int64_t rv;
             inst->op = IR_COPY;
             inst->b = -1;
             changed = 1;
+        } else if (peephole_o1_mode && udef && !inst->is_float
+                   && inst->op == IR_ZEXT && inst->imm > 0
+                   && inst->imm < inst->width && inst->a >= 0
+                   && inst->a < fn->next_value_id && udef[inst->a] >= 0) {
+            const IRInst *tr = &fn->insts.data[udef[inst->a]];
+            if (tr->op == IR_TRUNC && tr->is_unsigned && !tr->is_float
+                && tr->width == (int)inst->imm && tr->a >= 0
+                && tr->a < fn->next_value_id && udef[tr->a] >= 0
+                && val_safe_between(fn, udef, tr->a, (size_t)udef[inst->a], i)) {
+                int tw = (fn->value_width && tr->a < fn->value_meta_cap
+                          && fn->value_width[tr->a] > 0)
+                         ? fn->value_width[tr->a]
+                         : fn->insts.data[udef[tr->a]].width;
+                uint64_t sm = ((uint64_t)1 << ((int)inst->imm * 8)) - 1;
+                if (tw == inst->width
+                    && (scalar_possible_bits(fn, udef, &cc, tr->a, 0) & ~sm) == 0) {
+                    inst->op = IR_COPY;
+                    inst->a = tr->a;
+                    inst->b = -1;
+                    changed = 1;
+                }
+            }
         }
     }
     const_cache_free(&cc);
