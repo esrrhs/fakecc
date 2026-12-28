@@ -3290,22 +3290,15 @@ static size_t emit_jcc_rel32(Buffer *b, uint8_t cc_opcode) {
     return patch;
 }
 static int emit_jmp_short_to(Buffer *b, size_t target) {
-    if (g_codegen_o1_mode) return 0;
-    size_t after = b->len + 2;
-    int64_t rel = (int64_t)target - (int64_t)after;
-    if (rel < -128 || rel > 127) return 0;
-    emit_byte(b, 0xEB);
-    emit_byte(b, (uint8_t)rel);
-    return 1;
+    (void)b;
+    (void)target;
+    return 0;
 }
 static int emit_jcc_short_to(Buffer *b, uint8_t cc_opcode, size_t target) {
-    if (g_codegen_o1_mode) return 0;
-    size_t after = b->len + 2;
-    int64_t rel = (int64_t)target - (int64_t)after;
-    if (rel < -128 || rel > 127) return 0;
-    emit_byte(b, (uint8_t)(0x70 | (cc_opcode & 0x0F)));
-    emit_byte(b, (uint8_t)rel);
-    return 1;
+    (void)b;
+    (void)cc_opcode;
+    (void)target;
+    return 0;
 }
 static int curr_omit_fp = 0;
 static int curr_prologue_stack = 0;
@@ -11099,14 +11092,64 @@ static int tls_le_ok(EmitModule *out, const char *name, int *gsym_out) {
     if (gsym_out) *gsym_out = gsym;
     return 1;
 }
+static const IRModule *g_cg_gnm_ir;
+static const void *g_cg_gnm_data;
+static size_t g_cg_gnm_len;
+static unsigned long g_cg_gnm_epoch;
+static int *g_cg_gnm_ht;
+static size_t g_cg_gnm_cap;
+static uint32_t cg_gnm_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
+static void cg_gnm_sync(const IRModule *ir) {
+    if (g_cg_gnm_ht && g_cg_gnm_ir == ir
+        && g_cg_gnm_data == (const void *)ir->globals.data
+        && g_cg_gnm_len == ir->globals.len
+        && g_cg_gnm_epoch == fakecc_compile_epoch)
+        return;
+    size_t cap = 16;
+    while (cap < (ir->globals.len + 1) * 2) cap <<= 1;
+    if (cap > g_cg_gnm_cap) {
+        runtime.free(g_cg_gnm_ht);
+        g_cg_gnm_ht = xmalloc(cap * sizeof(int));
+        g_cg_gnm_cap = cap;
+    }
+    runtime.memset(g_cg_gnm_ht, 0, g_cg_gnm_cap * sizeof(int));
+    size_t mask = g_cg_gnm_cap - 1;
+    for (size_t i = 0; i < ir->globals.len; i++) {
+        const char *nm = ir->globals.data[i].name;
+        if (!nm) continue;
+        size_t slot = cg_gnm_hash(nm) & mask;
+        while (g_cg_gnm_ht[slot] != 0) {
+            const char *kn = ir->globals.data[g_cg_gnm_ht[slot] - 1].name;
+            if (kn && runtime.strcmp(kn, nm) == 0) break;
+            slot = (slot + 1) & mask;
+        }
+        if (g_cg_gnm_ht[slot] == 0)
+            g_cg_gnm_ht[slot] = (int)i + 1;
+    }
+    g_cg_gnm_ir = ir;
+    g_cg_gnm_data = (const void *)ir->globals.data;
+    g_cg_gnm_len = ir->globals.len;
+    g_cg_gnm_epoch = fakecc_compile_epoch;
+}
 static int gaddr_is_local_abs(const IRModule *ir, const char *name) {
     if (!ir || !name) return 0;
     if (target_current()->objfmt == TARGET_OBJFMT_PE)
         return 0;
-    for (size_t i = 0; i < ir->globals.len; i++) {
-        const IRGlobal *g = &ir->globals.data[i];
+    cg_gnm_sync(ir);
+    size_t mask = g_cg_gnm_cap - 1;
+    size_t slot = cg_gnm_hash(name) & mask;
+    while (g_cg_gnm_ht[slot] != 0) {
+        const IRGlobal *g = &ir->globals.data[g_cg_gnm_ht[slot] - 1];
         if (g->name && runtime.strcmp(g->name, name) == 0)
             return !g->is_tls;
+        slot = (slot + 1) & mask;
     }
     return 0;
 }
@@ -15837,10 +15880,18 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 IRValue oth = side ? ad->a : ad->b;
                 npeel = 0;
                 int lj = -1;
+                int shared_lj = 0;
                 int loff = 0;
                 for (int depth = 0; depth < 4 && cand >= 0 && cand < nvals_f;
                      depth++) {
-                    if (raw_uses[cand] != 1 || ssa_def[cand] < 0) break;
+                    if (ssa_def[cand] < 0) break;
+                    if (raw_uses[cand] != 1) {
+                        const IRInst *sd = &fn->insts.data[ssa_def[cand]];
+                        if (opt_get_level() != 0
+                            || (sd->op != IR_LOAD && sd->op != IR_LOAD_PTR))
+                            break;
+                        shared_lj = 1;
+                    }
                     int di = ssa_def[cand];
                     if (skip_body[di] || fused_skip[di]) break;
                     const IRInst *d = &fn->insts.data[di];
@@ -15905,6 +15956,14 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     break;
                 }
                 if (lj < 0) continue;
+                if (shared_lj) {
+                    if (npeel > 0) {
+                        lj = peel_skip[npeel - 1];
+                        npeel--;
+                    } else {
+                        lj = ai;
+                    }
+                }
                 if (fn->insts.data[lj].width > 0
                     && fn->insts.data[lj].width != st->width)
                     continue;
@@ -22604,6 +22663,79 @@ int add_r;
                         if (!is_shift && vloop_slot[k] == sb) db = vloop_xmm[k];
                         if (vloop_slot[k] == sd) dd = vloop_xmm[k];
                     }
+                    if (dd < 0 && !is_shift && inst->op != IR_VUMULH
+                        && (da >= 0 || db >= 0)) {
+                        int ea = da, eb = db;
+                        if (da < 0) {
+                            int pr = ensure_ptr(&out->text, inst->a, ra, 1);
+                            if (vloop_vec_sz == 32)
+                                emit_vmovups_via_ptr(&out->text, 14, pr, 0);
+                            else
+                                emit_movups_load_disp(&out->text, 14, pr, 0);
+                            ea = 14;
+                        }
+                        if (db < 0) {
+                            int pr = ensure_ptr(&out->text, inst->b, ra, 1);
+                            if (vloop_vec_sz == 32)
+                                emit_vmovups_via_ptr(&out->text, 15, pr, 0);
+                            else
+                                emit_movups_load_disp(&out->text, 15, pr, 0);
+                            eb = 15;
+                        }
+                        if (vloop_vec_sz == 32)
+                            emit_vex_vec32_rrr(&out->text, inst->op, 4, 14 == ea ? 15 : 14, ea, eb);
+                        else {
+                            int tmp = (ea == 14) ? 15 : 14;
+                            emit_byte(&out->text, 0x66);
+                            emit_rex_wrb(&out->text, 0, tmp, ea);
+                            emit_byte(&out->text, 0x0F); emit_byte(&out->text, 0x6F);
+                            emit_modrm(&out->text, 3, tmp, ea);
+                            emit_vec16_packed_op(&out->text, inst, tmp, 0, eb, 0);
+                        }
+                        {
+                            int tmp = (vloop_vec_sz == 32)
+                                ? (14 == ea ? 15 : 14)
+                                : ((ea == 14) ? 15 : 14);
+                            int pr = ensure_ptr(&out->text, inst->dst, ra, 1);
+                            if (vloop_vec_sz == 32)
+                                emit_vmovups_via_ptr(&out->text, tmp, pr, 1);
+                            else
+                                emit_movups_store_via_ptr(&out->text, pr, tmp);
+                        }
+                        break;
+                    }
+                    if (dd >= 0 && !is_shift && inst->op != IR_VUMULH
+                        && (da < 0 || db < 0)) {
+                        int ea = da, eb = db;
+                        if (da < 0) {
+                            int pr = ensure_ptr(&out->text, inst->a, ra, 1);
+                            if (vloop_vec_sz == 32)
+                                emit_vmovups_via_ptr(&out->text, 14, pr, 0);
+                            else
+                                emit_movups_load_disp(&out->text, 14, pr, 0);
+                            ea = 14;
+                        }
+                        if (db < 0) {
+                            int pr = ensure_ptr(&out->text, inst->b, ra, 1);
+                            if (vloop_vec_sz == 32)
+                                emit_vmovups_via_ptr(&out->text, 15, pr, 0);
+                            else
+                                emit_movups_load_disp(&out->text, 15, pr, 0);
+                            eb = 15;
+                        }
+                        if (vloop_vec_sz == 32) {
+                            emit_vex_vec32_rrr(&out->text, inst->op, 4, dd, ea, eb);
+                        } else if (dd == ea) {
+                            emit_vec16_packed_op(&out->text, inst, dd, 0, eb, 0);
+                        } else {
+                            emit_byte(&out->text, 0x66);
+                            emit_rex_wrb(&out->text, 0, dd, ea);
+                            emit_byte(&out->text, 0x0F); emit_byte(&out->text, 0x6F);
+                            emit_modrm(&out->text, 3, dd, ea);
+                            emit_vec16_packed_op(&out->text, inst, dd, 0, eb, 0);
+                        }
+                        break;
+                    }
                     if (da >= 0 && dd >= 0 && (is_shift || db >= 0)) {
                         if (vloop_vec_sz == 32) {
                             if (is_shift) {
@@ -23107,6 +23239,17 @@ int add_r;
                                     for (size_t m = 0; m < j; m++) {
                                         const IRInst *ad = &fn->insts.data[m];
                                         if (ad->op == IR_ADDR && ad->dst == ptrs[p]) { aslot = ad->a; break; }
+                                    }
+                                    if ((aslot < 0 || aslot >= fn->next_value_id
+                                        || alloca_off[aslot] == 0
+                                        || alloca_dyn_align(fn, ssa_def, aslot))
+                                        && p == 2) {
+                                        continue;
+                                    }
+                                    if (p < 2 && (aslot < 0 || aslot >= fn->next_value_id
+                                        || alloca_off[aslot] == 0
+                                        || alloca_dyn_align(fn, ssa_def, aslot))) {
+                                        continue;
                                     }
                                     if (aslot < 0 || aslot >= fn->next_value_id
                                         || alloca_off[aslot] == 0
@@ -26365,7 +26508,7 @@ int add_r;
         }
         x64_post_clear();
         g_track_rel_locals = 0;
-        if (g_codegen_o1_mode && !fn_has_asm && !fn->is_naked) {
+        if (!fn_has_asm && !fn->is_naked) {
             relax_fn_branches(out, start_offset,
                                label_off, label_alias, nlabels,
                                align_pad_at, align_pad_len, align_pad_align,

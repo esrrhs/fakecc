@@ -75,12 +75,63 @@ void ra_set_module(const IRModule *ir) {
     ra_module = ir;
 }
 
+/* Name -> first global index (+1), rebuilt when the module's global table
+ * storage or length changes.  Register allocation asks this per global
+ * address, so scanning the whole global table made it quadratic in modules
+ * with many globals. */
+static const void *g_ra_gnm_data;
+static size_t g_ra_gnm_len;
+static const IRModule *g_ra_gnm_ir;
+static int *g_ra_gnm_ht;
+static size_t g_ra_gnm_cap;
+
+static uint32_t ra_gnm_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
+
 static int ra_gaddr_local(const char *name) {
     if (!ra_module || !name) return 0;
-    for (size_t i = 0; i < ra_module->globals.len; i++) {
-        const IRGlobal *g = &ra_module->globals.data[i];
+    const IRModule *ir = ra_module;
+    if (!g_ra_gnm_ht || g_ra_gnm_ir != ir
+        || g_ra_gnm_data != (const void *)ir->globals.data
+        || g_ra_gnm_len != ir->globals.len) {
+        size_t cap = 16;
+        while (cap < (ir->globals.len + 1) * 2) cap <<= 1;
+        if (cap > g_ra_gnm_cap) {
+            free(g_ra_gnm_ht);
+            g_ra_gnm_ht = xmalloc(cap * sizeof(int));
+            g_ra_gnm_cap = cap;
+        }
+        memset(g_ra_gnm_ht, 0, g_ra_gnm_cap * sizeof(int));
+        size_t mask = g_ra_gnm_cap - 1;
+        for (size_t i = 0; i < ir->globals.len; i++) {
+            const char *nm = ir->globals.data[i].name;
+            if (!nm) continue;
+            size_t slot = ra_gnm_hash(nm) & mask;
+            while (g_ra_gnm_ht[slot] != 0) {
+                const char *kn = ir->globals.data[g_ra_gnm_ht[slot] - 1].name;
+                if (kn && strcmp(kn, nm) == 0) break;
+                slot = (slot + 1) & mask;
+            }
+            if (g_ra_gnm_ht[slot] == 0)
+                g_ra_gnm_ht[slot] = (int)i + 1;
+        }
+        g_ra_gnm_ir = ir;
+        g_ra_gnm_data = (const void *)ir->globals.data;
+        g_ra_gnm_len = ir->globals.len;
+    }
+    size_t mask = g_ra_gnm_cap - 1;
+    size_t slot = ra_gnm_hash(name) & mask;
+    while (g_ra_gnm_ht[slot] != 0) {
+        const IRGlobal *g = &ir->globals.data[g_ra_gnm_ht[slot] - 1];
         if (g->name && strcmp(g->name, name) == 0)
             return !g->is_tls;
+        slot = (slot + 1) & mask;
     }
     return 0;
 }

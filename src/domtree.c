@@ -101,7 +101,7 @@ static void domtree_build_intervals(DomTree *dt, int *scratch) {
     }
 }
 
-void domtree_build_idom(DomTree *dt, const CFG *cfg) {
+static void domtree_build_idom_uncached(DomTree *dt, const CFG *cfg) {
     size_t n = cfg->num;
     dt->n = n;
     dt->df = NULL;
@@ -261,4 +261,42 @@ void domtree_free(DomTree *dt) {
     dt->df = NULL;
     dt->df_len = NULL;
     dt->n = 0;
+}
+
+
+extern unsigned long cfg_analysis_generation(void);
+
+static int *g_dt_cache_packed;
+static size_t g_dt_cache_n;
+static unsigned long g_dt_cache_gen;
+static int g_dt_cache_valid;
+
+void domtree_build_idom(DomTree *dt, const CFG *cfg) {
+    unsigned long gen = cfg_analysis_generation();
+    if (g_dt_cache_valid && g_dt_cache_gen == gen && g_dt_cache_n == cfg->num && cfg->num > 0) {
+        size_t n = cfg->num;
+        dt->n = n;
+        dt->df = NULL;
+        dt->df_len = NULL;
+        int *packed = dt_pool_alloc(3 * n);
+        memcpy(packed, g_dt_cache_packed, 3 * n * sizeof(int));
+        dt->idom = packed;
+        dt->tin = packed + n;
+        dt->tout = packed + 2 * n;
+        return;
+    }
+    domtree_build_idom_uncached(dt, cfg);
+    if (cfg->num > 0 && dt->idom) {
+        size_t n = cfg->num;
+        free(g_dt_cache_packed);
+        g_dt_cache_packed = malloc(3 * n * sizeof(int));
+        if (g_dt_cache_packed) {
+            memcpy(g_dt_cache_packed, dt->idom, 3 * n * sizeof(int));
+            g_dt_cache_n = n;
+            g_dt_cache_gen = gen;
+            g_dt_cache_valid = 1;
+        } else {
+            g_dt_cache_valid = 0;
+        }
+    }
 }

@@ -276,6 +276,84 @@ enum {
     PTA_MAX_ROUNDS = 64
 };
 
+
+/* Scratch / pool buffers for points-to analysis.
+ *
+ * pta_build runs once per alias-sensitive pass per function, and each run
+ * allocated ~20 arrays.  Temporary arrays freed before pta_build returns use
+ * static growable scratch.  The four arrays owned by the PtaResult live until
+ * pta_free; they come from a small pool of slots so nested/overlapping
+ * results still get private storage, and pta_free returns a slot to the pool.
+ * Contents are always fully initialized by pta_build, as with xmalloc. */
+typedef struct {
+    void *p;
+    size_t cap;
+} PtaScratch;
+
+static void *pta_scratch(PtaScratch *s, size_t n) {
+    if (n == 0) n = 1;
+    if (n > s->cap) {
+        size_t nc = s->cap ? s->cap * 2 : 256;
+        while (nc < n) nc *= 2;
+        free(s->p);
+        s->p = xmalloc(nc);
+        s->cap = nc;
+    }
+    memset(s->p, 0, n);
+    return s->p;
+}
+
+#define PTA_POOL_SLOTS 4
+typedef struct {
+    void *p;
+    size_t cap;
+    int busy;
+} PtaPoolSlot;
+static PtaPoolSlot g_pta_pool[4][PTA_POOL_SLOTS];
+
+static void *pta_pool_alloc(int kind, size_t n) {
+    if (n == 0) n = 1;
+    for (int i = 0; i < PTA_POOL_SLOTS; i++) {
+        PtaPoolSlot *sl = &g_pta_pool[kind][i];
+        if (!sl->busy) {
+            if (n > sl->cap) {
+                size_t nc = sl->cap ? sl->cap * 2 : 256;
+                while (nc < n) nc *= 2;
+                free(sl->p);
+                sl->p = xmalloc(nc);
+                sl->cap = nc;
+            }
+            sl->busy = 1;
+            memset(sl->p, 0, n);
+            return sl->p;
+        }
+    }
+    return xmalloc(n);
+}
+
+static void pta_pool_free(int kind, void *p) {
+    if (!p) return;
+    for (int i = 0; i < PTA_POOL_SLOTS; i++) {
+        PtaPoolSlot *sl = &g_pta_pool[kind][i];
+        if (sl->p == p && sl->busy) {
+            sl->busy = 0;
+            return;
+        }
+    }
+    free(p);
+}
+
+static PtaScratch g_ps_is_plain_param;
+static PtaScratch g_ps_is_const_nz;
+static PtaScratch g_ps_is_concrete_ptr;
+static PtaScratch g_ps_def_cnt;
+static PtaScratch g_ps_inst_loc;
+static PtaScratch g_ps_copy_head;
+static PtaScratch g_ps_copy_next;
+static PtaScratch g_ps_copy_dst;
+static PtaScratch g_ps_wl;
+static PtaScratch g_ps_in_wl;
+
 void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
                PtaCalleeQueryFn callee_fn, void *callee_ctx) {
     memset(pta, 0, sizeof(*pta));
@@ -299,8 +377,8 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
     }
 
     pta->nv = nv;
-    pta->locs = xmalloc(PTA_MAX_LOCS * sizeof(PtaLocInfo));
-    pta->alloca_loc = xmalloc((size_t)nv * sizeof(int));
+    pta->locs = pta_pool_alloc(0, PTA_MAX_LOCS * sizeof(PtaLocInfo));
+    pta->alloca_loc = pta_pool_alloc(1, (size_t)nv * sizeof(int));
     for (int i = 0; i < nv; i++) pta->alloca_loc[i] = -1;
 
     /* Special abstract locations 0..2. */
@@ -311,10 +389,10 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
 
     /* Helper tags for SSA values: plain non-restrict PARAM, nonzero CONST,
      * concrete-only pointer root (for ADD(ptr, long_param) disambiguation). */
-    char *is_plain_param = xmalloc((size_t)nv);
-    char *is_const_nz = xmalloc((size_t)nv);
-    char *is_concrete_ptr = xmalloc((size_t)nv);
-    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    char *is_plain_param = pta_scratch(&g_ps_is_plain_param, (size_t)nv);
+    char *is_const_nz = pta_scratch(&g_ps_is_const_nz, (size_t)nv);
+    char *is_concrete_ptr = pta_scratch(&g_ps_is_concrete_ptr, (size_t)nv);
+    int *def_cnt = pta_scratch(&g_ps_def_cnt, (size_t)nv * sizeof(int));
     memset(is_plain_param, 0, (size_t)nv);
     memset(is_const_nz, 0, (size_t)nv);
     memset(is_concrete_ptr, 0, (size_t)nv);
@@ -322,7 +400,7 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
 
     /* Pass 1: allocate abstract locations for allocas, globals, fresh heap,
      * and restrict parameters. */
-    int *inst_loc = xmalloc(fn->insts.len * sizeof(int));
+    int *inst_loc = pta_scratch(&g_ps_inst_loc, fn->insts.len * sizeof(int));
     for (size_t i = 0; i < fn->insts.len; i++) inst_loc[i] = -1;
 
     for (size_t i = 0; i < fn->insts.len; i++) {
@@ -400,8 +478,8 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
     if (nw > PTA_WORDS) nw = PTA_WORDS;
     pta->nwords = nw;
 
-    pta->pt = xmalloc((size_t)nv * sizeof(PtaSet));
-    pta->loc_pt = xmalloc((size_t)pta->nlocs * sizeof(PtaSet));
+    pta->pt = pta_pool_alloc(2, (size_t)nv * sizeof(PtaSet));
+    pta->loc_pt = pta_pool_alloc(3, (size_t)pta->nlocs * sizeof(PtaSet));
     memset(pta->pt, 0, (size_t)nv * sizeof(PtaSet));
     memset(pta->loc_pt, 0, (size_t)pta->nlocs * sizeof(PtaSet));
     ps_zero(&pta->escaped, nw);
@@ -696,9 +774,9 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
     #undef PUSH_ESC
 
     /* Build CSR adjacency list for COPY edges. */
-    int *copy_head = xmalloc((size_t)nv * sizeof(int));
-    int *copy_next = n_copy ? xmalloc(n_copy * sizeof(int)) : NULL;
-    IRValue *copy_dst = n_copy ? xmalloc(n_copy * sizeof(IRValue)) : NULL;
+    int *copy_head = pta_scratch(&g_ps_copy_head, (size_t)nv * sizeof(int));
+    int *copy_next = n_copy ? pta_scratch(&g_ps_copy_next, n_copy * sizeof(int)) : NULL;
+    IRValue *copy_dst = n_copy ? pta_scratch(&g_ps_copy_dst, n_copy * sizeof(IRValue)) : NULL;
     for (int i = 0; i < nv; i++) copy_head[i] = -1;
     for (size_t e = 0; e < n_copy; e++) {
         IRValue s = copies[e].src;
@@ -709,8 +787,8 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
 
     /* FIFO worklist for SSA propagation. */
     int wl_cap = nv + 1;
-    IRValue *wl = xmalloc((size_t)wl_cap * sizeof(IRValue));
-    char *in_wl = xmalloc((size_t)nv);
+    IRValue *wl = pta_scratch(&g_ps_wl, (size_t)wl_cap * sizeof(IRValue));
+    char *in_wl = pta_scratch(&g_ps_in_wl, (size_t)nv);
     memset(in_wl, 0, (size_t)nv);
     int wl_h = 0, wl_t = 0;
 
@@ -985,22 +1063,22 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
     ps_union(&pta->external_mask, &pta->restrict_mask, nw);
     ps_union(&pta->external_mask, &pta->escaped, nw);
 
-    free(wl);
-    free(in_wl);
-    free(copy_head);
-    free(copy_next);
-    free(copy_dst);
+    
+    
+    
+    
+    
     free(copies);
     free(stores);
     free(loads);
     free(stnls);
     free(mcs);
     free(escs);
-    free(inst_loc);
-    free(is_plain_param);
-    free(is_const_nz);
-    free(is_concrete_ptr);
-    free(def_cnt);
+    
+    
+    
+    
+    
 
     pta->valid = converged;
     if (!converged) {
@@ -1010,10 +1088,10 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
 
 void pta_free(PtaResult *pta) {
     if (!pta) return;
-    free(pta->locs);
-    free(pta->pt);
-    free(pta->loc_pt);
-    free(pta->alloca_loc);
+    pta_pool_free(0, pta->locs);
+    pta_pool_free(2, pta->pt);
+    pta_pool_free(3, pta->loc_pt);
+    pta_pool_free(1, pta->alloca_loc);
     memset(pta, 0, sizeof(*pta));
 }
 

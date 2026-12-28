@@ -1403,6 +1403,68 @@ enum {
     PTA_MAX_NV = 32768,
     PTA_MAX_ROUNDS = 64
 };
+struct PtaScratch {
+    void *p;
+    size_t cap;
+};typedef struct PtaScratch PtaScratch;
+static void *pta_scratch(PtaScratch *s, size_t n) {
+    if (n == 0) n = 1;
+    if (n > s->cap) {
+        size_t nc = s->cap ? s->cap * 2 : 256;
+        while (nc < n) nc *= 2;
+        runtime.free(s->p);
+        s->p = xmalloc(nc);
+        s->cap = nc;
+    }
+    runtime.memset(s->p, 0, n);
+    return s->p;
+}
+struct PtaPoolSlot {
+    void *p;
+    size_t cap;
+    int busy;
+};typedef struct PtaPoolSlot PtaPoolSlot;
+static PtaPoolSlot g_pta_pool[4][4];
+static void *pta_pool_alloc(int kind, size_t n) {
+    if (n == 0) n = 1;
+    for (int i = 0; i < 4; i++) {
+        PtaPoolSlot *sl = &g_pta_pool[kind][i];
+        if (!sl->busy) {
+            if (n > sl->cap) {
+                size_t nc = sl->cap ? sl->cap * 2 : 256;
+                while (nc < n) nc *= 2;
+                runtime.free(sl->p);
+                sl->p = xmalloc(nc);
+                sl->cap = nc;
+            }
+            sl->busy = 1;
+            runtime.memset(sl->p, 0, n);
+            return sl->p;
+        }
+    }
+    return xmalloc(n);
+}
+static void pta_pool_free(int kind, void *p) {
+    if (!p) return;
+    for (int i = 0; i < 4; i++) {
+        PtaPoolSlot *sl = &g_pta_pool[kind][i];
+        if (sl->p == p && sl->busy) {
+            sl->busy = 0;
+            return;
+        }
+    }
+    runtime.free(p);
+}
+static PtaScratch g_ps_is_plain_param;
+static PtaScratch g_ps_is_const_nz;
+static PtaScratch g_ps_is_concrete_ptr;
+static PtaScratch g_ps_def_cnt;
+static PtaScratch g_ps_inst_loc;
+static PtaScratch g_ps_copy_head;
+static PtaScratch g_ps_copy_next;
+static PtaScratch g_ps_copy_dst;
+static PtaScratch g_ps_wl;
+static PtaScratch g_ps_in_wl;
 void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
                PtaCalleeQueryFn callee_fn, void *callee_ctx) {
     runtime.memset(pta, 0, sizeof(*pta));
@@ -1422,22 +1484,22 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
             has_frame_addr = 1;
     }
     pta->nv = nv;
-    pta->locs = xmalloc(512 * sizeof(PtaLocInfo));
-    pta->alloca_loc = xmalloc((size_t)nv * sizeof(int));
+    pta->locs = pta_pool_alloc(0, 512 * sizeof(PtaLocInfo));
+    pta->alloca_loc = pta_pool_alloc(1, (size_t)nv * sizeof(int));
     for (int i = 0; i < nv; i++) pta->alloca_loc[i] = -1;
     pta->nlocs = 0;
     pta_add_loc(pta, PTA_OBJ_SPECIAL, -1, ((void*)0));
     pta_add_loc(pta, PTA_OBJ_SPECIAL, -1, ((void*)0));
     pta_add_loc(pta, PTA_OBJ_SPECIAL, -1, ((void*)0));
-    char *is_plain_param = xmalloc((size_t)nv);
-    char *is_const_nz = xmalloc((size_t)nv);
-    char *is_concrete_ptr = xmalloc((size_t)nv);
-    int *def_cnt = xmalloc((size_t)nv * sizeof(int));
+    char *is_plain_param = pta_scratch(&g_ps_is_plain_param, (size_t)nv);
+    char *is_const_nz = pta_scratch(&g_ps_is_const_nz, (size_t)nv);
+    char *is_concrete_ptr = pta_scratch(&g_ps_is_concrete_ptr, (size_t)nv);
+    int *def_cnt = pta_scratch(&g_ps_def_cnt, (size_t)nv * sizeof(int));
     runtime.memset(is_plain_param, 0, (size_t)nv);
     runtime.memset(is_const_nz, 0, (size_t)nv);
     runtime.memset(is_concrete_ptr, 0, (size_t)nv);
     runtime.memset(def_cnt, 0, (size_t)nv * sizeof(int));
-    int *inst_loc = xmalloc(fn->insts.len * sizeof(int));
+    int *inst_loc = pta_scratch(&g_ps_inst_loc, fn->insts.len * sizeof(int));
     for (size_t i = 0; i < fn->insts.len; i++) inst_loc[i] = -1;
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *in = &fn->insts.data[i];
@@ -1509,8 +1571,8 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
     if (nw < 1) nw = 1;
     if (nw > 8) nw = 8;
     pta->nwords = nw;
-    pta->pt = xmalloc((size_t)nv * sizeof(PtaSet));
-    pta->loc_pt = xmalloc((size_t)pta->nlocs * sizeof(PtaSet));
+    pta->pt = pta_pool_alloc(2, (size_t)nv * sizeof(PtaSet));
+    pta->loc_pt = pta_pool_alloc(3, (size_t)pta->nlocs * sizeof(PtaSet));
     runtime.memset(pta->pt, 0, (size_t)nv * sizeof(PtaSet));
     runtime.memset(pta->loc_pt, 0, (size_t)pta->nlocs * sizeof(PtaSet));
     ps_zero(&pta->escaped, nw);
@@ -1765,9 +1827,9 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
             continue;
         }
     }
-    int *copy_head = xmalloc((size_t)nv * sizeof(int));
-    int *copy_next = n_copy ? xmalloc(n_copy * sizeof(int)) : ((void*)0);
-    IRValue *copy_dst = n_copy ? xmalloc(n_copy * sizeof(IRValue)) : ((void*)0);
+    int *copy_head = pta_scratch(&g_ps_copy_head, (size_t)nv * sizeof(int));
+    int *copy_next = n_copy ? pta_scratch(&g_ps_copy_next, n_copy * sizeof(int)) : ((void*)0);
+    IRValue *copy_dst = n_copy ? pta_scratch(&g_ps_copy_dst, n_copy * sizeof(IRValue)) : ((void*)0);
     for (int i = 0; i < nv; i++) copy_head[i] = -1;
     for (size_t e = 0; e < n_copy; e++) {
         IRValue s = copies[e].src;
@@ -1776,8 +1838,8 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
         copy_head[s] = (int)e;
     }
     int wl_cap = nv + 1;
-    IRValue *wl = xmalloc((size_t)wl_cap * sizeof(IRValue));
-    char *in_wl = xmalloc((size_t)nv);
+    IRValue *wl = pta_scratch(&g_ps_wl, (size_t)wl_cap * sizeof(IRValue));
+    char *in_wl = pta_scratch(&g_ps_in_wl, (size_t)nv);
     runtime.memset(in_wl, 0, (size_t)nv);
     int wl_h = 0, wl_t = 0;
     for (int v = 0; v < nv; v++) {
@@ -2022,22 +2084,12 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
     ps_union(&pta->external_mask, &pta->global_mask, nw);
     ps_union(&pta->external_mask, &pta->restrict_mask, nw);
     ps_union(&pta->external_mask, &pta->escaped, nw);
-    runtime.free(wl);
-    runtime.free(in_wl);
-    runtime.free(copy_head);
-    runtime.free(copy_next);
-    runtime.free(copy_dst);
     runtime.free(copies);
     runtime.free(stores);
     runtime.free(loads);
     runtime.free(stnls);
     runtime.free(mcs);
     runtime.free(escs);
-    runtime.free(inst_loc);
-    runtime.free(is_plain_param);
-    runtime.free(is_const_nz);
-    runtime.free(is_concrete_ptr);
-    runtime.free(def_cnt);
     pta->valid = converged;
     if (!converged) {
         pta_free(pta);
@@ -2045,10 +2097,10 @@ void pta_build(PtaResult *pta, const IRModule *ir, const IRFunction *fn,
 }
 void pta_free(PtaResult *pta) {
     if (!pta) return;
-    runtime.free(pta->locs);
-    runtime.free(pta->pt);
-    runtime.free(pta->loc_pt);
-    runtime.free(pta->alloca_loc);
+    pta_pool_free(0, pta->locs);
+    pta_pool_free(2, pta->pt);
+    pta_pool_free(3, pta->loc_pt);
+    pta_pool_free(1, pta->alloca_loc);
     runtime.memset(pta, 0, sizeof(*pta));
 }
 static int pta_resolve_mem_set(const PtaResult *pta,

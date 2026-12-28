@@ -348,7 +348,15 @@ static int fn_has_backedge(const IRFunction *fn) {
     }
     if (max_lbl < 0) return 0;
     if (max_lbl > 100000) return 1;
-    char *seen = xmalloc((size_t)max_lbl + 1);
+    static char *g_be_seen;
+    static int g_be_seen_cap;
+    if (max_lbl + 1 > g_be_seen_cap) {
+        int nc = g_be_seen_cap ? g_be_seen_cap * 2 : 256;
+        while (nc < max_lbl + 1) nc *= 2;
+        g_be_seen = xrealloc(g_be_seen, (size_t)nc);
+        g_be_seen_cap = nc;
+    }
+    char *seen = g_be_seen;
     memset(seen, 0, (size_t)max_lbl + 1);
     int back = 0;
     for (size_t i = 0; i < fn->insts.len && !back; i++) {
@@ -363,7 +371,6 @@ static int fn_has_backedge(const IRFunction *fn) {
                 back = 1;
         }
     }
-    free(seen);
     return back;
 }
 
@@ -1119,7 +1126,17 @@ int scalar_peephole(IRFunction *fn) {
          * Float negation is lowered as subtraction from -0.0, so a negated
          * literal otherwise stays a load plus subsd. */
         int nv = fn->next_value_id;
-        int *fdef = xmalloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
+        /* Reusable scratch: scalar_peephole is not re-entered. */
+        static int *g_ph_fdef;
+        static int g_ph_fdef_cap;
+        int fdef_need = nv > 0 ? nv : 1;
+        if (fdef_need > g_ph_fdef_cap) {
+            int nc = g_ph_fdef_cap ? g_ph_fdef_cap * 2 : 256;
+            while (nc < fdef_need) nc *= 2;
+            g_ph_fdef = xrealloc(g_ph_fdef, (size_t)nc * sizeof(int));
+            g_ph_fdef_cap = nc;
+        }
+        int *fdef = g_ph_fdef;
         for (int v = 0; v < (nv > 0 ? nv : 1); v++) fdef[v] = -1;
         for (size_t i = 0; i < fn->insts.len; i++) {
             const IRInst *d = &fn->insts.data[i];
@@ -1149,7 +1166,6 @@ int scalar_peephole(IRFunction *fn) {
             inst->float_imm = db->float_imm ^ sign;
             changed = 1;
         }
-        free(fdef);
     }
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *inst = &fn->insts.data[i];
@@ -2763,25 +2779,45 @@ void scalar_renumber(IRFunction *fn) {
             }
             fn->value_meta_cap = grow;
         }
-        fn->value_width = xmalloc(next * sizeof(int));
-        fn->value_is_unsigned = xmalloc(next * sizeof(int));
-        fn->value_is_float = xmalloc(next * sizeof(int));
-        fn->value_meta_cap = next;
+        /* Remap into reusable scratch, then copy back into the function's
+         * existing metadata arrays (grown if needed) instead of allocating
+         * three fresh arrays and freeing the old ones on every renumber. */
+        static int *g_ren_w, *g_ren_u, *g_ren_f;
+        static int g_ren_meta_cap;
+        if (next > g_ren_meta_cap) {
+            int nc = g_ren_meta_cap ? g_ren_meta_cap * 2 : 256;
+            while (nc < next) nc *= 2;
+            g_ren_w = xrealloc(g_ren_w, (size_t)nc * sizeof(int));
+            g_ren_u = xrealloc(g_ren_u, (size_t)nc * sizeof(int));
+            g_ren_f = xrealloc(g_ren_f, (size_t)nc * sizeof(int));
+            g_ren_meta_cap = nc;
+        }
         for (int nv = 0; nv < next; nv++) {
-            fn->value_width[nv] = 4;
-            fn->value_is_unsigned[nv] = 0;
-            fn->value_is_float[nv] = 0;
+            g_ren_w[nv] = 4;
+            g_ren_u[nv] = 0;
+            g_ren_f[nv] = 0;
         }
         for (int ov = 0; ov < fn->next_value_id; ov++) {
             int nv = map[ov];
             if (nv < 0) continue;
-            fn->value_width[nv] = old_width[ov];
-            fn->value_is_unsigned[nv] = old_unsigned[ov];
-            fn->value_is_float[nv] = old_float[ov];
+            g_ren_w[nv] = old_width[ov];
+            g_ren_u[nv] = old_unsigned[ov];
+            g_ren_f[nv] = old_float[ov];
         }
-        free(old_width);
-        free(old_unsigned);
-        free(old_float);
+        if (fn->value_meta_cap < next) {
+            int grow = fn->value_meta_cap ? fn->value_meta_cap : 16;
+            while (grow < next) grow *= 2;
+            old_width = xrealloc(old_width, (size_t)grow * sizeof(int));
+            old_unsigned = xrealloc(old_unsigned, (size_t)grow * sizeof(int));
+            old_float = xrealloc(old_float, (size_t)grow * sizeof(int));
+            fn->value_meta_cap = grow;
+        }
+        fn->value_width = old_width;
+        fn->value_is_unsigned = old_unsigned;
+        fn->value_is_float = old_float;
+        memcpy(fn->value_width, g_ren_w, (size_t)next * sizeof(int));
+        memcpy(fn->value_is_unsigned, g_ren_u, (size_t)next * sizeof(int));
+        memcpy(fn->value_is_float, g_ren_f, (size_t)next * sizeof(int));
     }
 
     fn->next_value_id = next;
@@ -2883,3 +2919,8 @@ void scalar_opt_o1(IRFunction *fn) {
     peephole_o1_mode = 0;
     scalar_renumber(fn);
 }
+
+
+
+
+
