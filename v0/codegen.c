@@ -3055,6 +3055,117 @@ static void emit_sse_arith_disp(Buffer *b, int op, int dst, int base, int off,
 }
 static void emit_modrm_sib_disp(Buffer *b, int reg_field, int base, int index,
                                 int scale2, int disp);
+static int vec_op_is_commutative(IROpcode op) {
+    return op == IR_VADD || op == IR_VMUL || op == IR_VBAND
+        || op == IR_VBOR || op == IR_VBXOR || op == IR_VCMPEQ;
+}
+static void emit_vex_vec32_rrm(Buffer *b, IROpcode op, int elem_sz,
+                               int dst, int src1, int ptr_reg) {
+    int mm = 1;
+    uint8_t opc = 0xFE;
+    if (op == IR_VBAND) opc = 0xDB;
+    else if (op == IR_VBOR) opc = 0xEB;
+    else if (op == IR_VBXOR) opc = 0xEF;
+    else if (op == IR_VBANDN) opc = 0xDF;
+    else if (op == IR_VCMPEQ) opc = (elem_sz == 1) ? 0x74 : (elem_sz == 2 ? 0x75 : 0x76);
+    else if (elem_sz == 1) opc = (op == IR_VSUB) ? 0xF8 : 0xFC;
+    else if (elem_sz == 2) opc = (op == IR_VADD) ? 0xFD : (op == IR_VSUB ? 0xF9 : 0xD5);
+    else if (elem_sz == 4) {
+        if (op == IR_VMUL) { mm = 2; opc = 0x40; }
+        else opc = (op == IR_VSUB) ? 0xFA : 0xFE;
+    } else {
+        opc = (op == IR_VSUB) ? 0xFB : 0xD4;
+    }
+    emit_vex3(b, (dst >> 3) & 1, 0, (ptr_reg >> 3) & 1, mm, 0, src1, 1, 1);
+    emit_byte(b, opc);
+    emit_modrm_indirect(b, dst, ptr_reg);
+}
+static void emit_vex_vec32_rrm_sib(Buffer *b, IROpcode op, int elem_sz,
+                                   int dst, int src1, int base, int index,
+                                   int scale2, int disp) {
+    int mm = 1;
+    uint8_t opc = 0xFE;
+    if (op == IR_VBAND) opc = 0xDB;
+    else if (op == IR_VBOR) opc = 0xEB;
+    else if (op == IR_VBXOR) opc = 0xEF;
+    else if (op == IR_VBANDN) opc = 0xDF;
+    else if (op == IR_VCMPEQ) opc = (elem_sz == 1) ? 0x74 : (elem_sz == 2 ? 0x75 : 0x76);
+    else if (elem_sz == 1) opc = (op == IR_VSUB) ? 0xF8 : 0xFC;
+    else if (elem_sz == 2) opc = (op == IR_VADD) ? 0xFD : (op == IR_VSUB ? 0xF9 : 0xD5);
+    else if (elem_sz == 4) {
+        if (op == IR_VMUL) { mm = 2; opc = 0x40; }
+        else opc = (op == IR_VSUB) ? 0xFA : 0xFE;
+    } else {
+        opc = (op == IR_VSUB) ? 0xFB : 0xD4;
+    }
+    emit_vex3(b, (dst >> 3) & 1, (index >> 3) & 1, (base >> 3) & 1, mm, 0, src1, 1, 1);
+    emit_byte(b, opc);
+    emit_modrm_sib_disp(b, dst, base, index, scale2, disp);
+}
+static void emit_vmovups_sib(Buffer *b, int xmm, int base, int index,
+                             int scale2, int disp, int is_store) {
+    emit_vex3(b, (xmm >> 3) & 1, (index >> 3) & 1, (base >> 3) & 1, 1, 0, 0, 1, 0);
+    emit_byte(b, is_store ? 0x11 : 0x10);
+    emit_modrm_sib_disp(b, xmm, base, index, scale2, disp);
+}
+static int addr_of_slot_off(const IRFunction *fn, const int *ssa_def,
+                            IRValue ptr, IRValue slot, int64_t *out_off) {
+    if (ptr < 0 || ptr >= fn->next_value_id || ssa_def[ptr] < 0) return 0;
+    const IRInst *di = &fn->insts.data[ssa_def[ptr]];
+    if (di->op == IR_ADDR && di->a == slot) {
+        *out_off = 0;
+        return 1;
+    }
+    if (di->op == IR_ADD) {
+        IRValue va = di->a, vb = di->b;
+        if (va >= 0 && va < fn->next_value_id && ssa_def[va] >= 0
+            && vb >= 0 && vb < fn->next_value_id && ssa_def[vb] >= 0) {
+            const IRInst *da = &fn->insts.data[ssa_def[va]];
+            const IRInst *db = &fn->insts.data[ssa_def[vb]];
+            if (da->op == IR_ADDR && da->a == slot && db->op == IR_CONST) {
+                *out_off = db->imm;
+                return 1;
+            }
+            if (db->op == IR_ADDR && db->a == slot && da->op == IR_CONST) {
+                *out_off = da->imm;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+static int is_splat4_before_loop(const IRFunction *fn, const int *ssa_def,
+                                 size_t loop_hdr, IRValue slot, int vec_sz) {
+    int nlanes = vec_sz / 4;
+    if (nlanes <= 0 || nlanes > 16) return 0;
+    unsigned full = (1u << nlanes) - 1u;
+    unsigned seen = 0;
+    IRValue splat_v = -1;
+    for (size_t k = loop_hdr; k > 0; k--) {
+        const IRInst *ci = &fn->insts.data[k - 1];
+        if (ci->op == IR_LABEL || ci->op == IR_BR || ci->op == IR_CBR
+            || ci->op == IR_BR_TABLE || ci->op == IR_JMP_PTR
+            || ci->op == IR_CALL || ci->op == IR_ASM
+            || (ci->op >= IR_VADD && ci->op <= IR_VSHL))
+            break;
+        if (ci->op == IR_STORE_PTR) {
+            int64_t off = 0;
+            if (addr_of_slot_off(fn, ssa_def, ci->a, slot, &off)) {
+                if (ci->width != 4 || off < 0 || off >= vec_sz || (off & 3) != 0)
+                    return 0;
+                int lane = (int)(off >> 2);
+                if (seen & (1u << lane)) continue;
+                if (splat_v < 0) splat_v = ci->b;
+                else if (ci->b != splat_v) return 0;
+                seen |= (1u << lane);
+                if (seen == full) return 1;
+            } else {
+                break;
+            }
+        }
+    }
+    return 0;
+}
 static void emit_sse_arith_sib(Buffer *b, int op, int dst, int base, int idx,
                                int scale2, int disp, int is_float) {
     if (base != REG_RBP && base != REG_RSP)
@@ -19073,6 +19184,7 @@ int sc;
         size_t vloop_end = 0;
         int vloop_nslots = 0;
         int fn_used_ymm = 0;
+        int fn_has_legacy_sse = 0;
         if (!g_no_avx) {
             for (size_t vi = 0; vi < fn->insts.len; vi++) {
                 const IRInst *vi_in = &fn->insts.data[vi];
@@ -19082,11 +19194,45 @@ int sc;
                     break;
                 }
             }
+            if (fn_used_ymm) {
+                for (size_t vi = 0; vi < fn->insts.len; vi++) {
+                    const IRInst *vi_in = &fn->insts.data[vi];
+                    if (vi_in->is_float || vi_in->op == IR_SITOFP || vi_in->op == IR_FPTOSI
+                        || vi_in->op == IR_FPEXT || vi_in->op == IR_FPTRUNC
+                        || vi_in->op == IR_BITCAST) {
+                        fn_has_legacy_sse = 1;
+                        break;
+                    }
+                    if (vi_in->op >= IR_VADD && vi_in->op <= IR_VSHL && vi_in->width == 16) {
+                        int vex16 = 0;
+                        if (vi_in->op == IR_VMUL && vi_in->imm == 4 && vi + 1 < fn->insts.len) {
+                            const IRInst *ni = &fn->insts.data[vi + 1];
+                            if (ni->op == IR_VADD && ni->width == 16 && !ni->is_float
+                                && ni->imm == 4 && ni->b == vi_in->dst && ni->a == ni->dst)
+                                vex16 = 1;
+                        } else if (vi_in->op == IR_VADD && vi_in->imm == 4 && vi > 0) {
+                            const IRInst *pi = &fn->insts.data[vi - 1];
+                            if (pi->op == IR_VMUL && pi->width == 16 && !pi->is_float
+                                && pi->imm == 4 && vi_in->b == pi->dst && vi_in->a == vi_in->dst)
+                                vex16 = 1;
+                        }
+                        if (!vex16) {
+                            fn_has_legacy_sse = 1;
+                            break;
+                        }
+                    }
+                }
+            }
         }
         IRValue vloop_slot[14];
         int vloop_off[14];
         int vloop_xmm[14];
         int vloop_written[14];
+        int vloop_nsib = 0;
+        IRValue vloop_sib_val[16];
+        int vloop_sib_base[16];
+        int vloop_sib_idx[16];
+        int vloop_sib_scale[16];
         int mac_hoist_active = 0;
         size_t mac_hoist_end = 0;
         IRValue mac_hoist_ptr = -1;
@@ -22730,21 +22876,64 @@ int add_r;
                     }
                     if (dd < 0 && !is_shift && inst->op != IR_VUMULH
                         && (da >= 0 || db >= 0)) {
+                        if (vloop_vec_sz == 32 && ((da >= 0 && db < 0)
+                            || (da < 0 && db >= 0 && vec_op_is_commutative(inst->op)))) {
+                            int rsrc = (da >= 0) ? da : db;
+                            IRValue mptr = (da >= 0) ? inst->b : inst->a;
+                            int si = -1;
+                            for (int sk = 0; sk < vloop_nsib; sk++)
+                                if (vloop_sib_val[sk] == mptr) { si = sk; break; }
+                            if (si >= 0) {
+                                emit_vex_vec32_rrm_sib(&out->text, inst->op, 4, 14, rsrc,
+                                                       vloop_sib_base[si], vloop_sib_idx[si],
+                                                       vloop_sib_scale[si], 0);
+                            } else {
+                                int pr = ensure_ptr(&out->text, mptr, ra, 1);
+                                emit_vex_vec32_rrm(&out->text, inst->op, 4, 14, rsrc, pr);
+                            }
+                            int dsi = -1;
+                            for (int sk = 0; sk < vloop_nsib; sk++)
+                                if (vloop_sib_val[sk] == inst->dst) { dsi = sk; break; }
+                            if (dsi >= 0) {
+                                emit_vmovups_sib(&out->text, 14, vloop_sib_base[dsi],
+                                                 vloop_sib_idx[dsi], vloop_sib_scale[dsi], 0, 1);
+                            } else {
+                                int pr = ensure_ptr(&out->text, inst->dst, ra, 1);
+                                emit_vmovups_via_ptr(&out->text, 14, pr, 1);
+                            }
+                            break;
+                        }
                         int ea = da, eb = db;
                         if (da < 0) {
-                            int pr = ensure_ptr(&out->text, inst->a, ra, 1);
-                            if (vloop_vec_sz == 32)
-                                emit_vmovups_via_ptr(&out->text, 14, pr, 0);
-                            else
-                                emit_movups_load_disp(&out->text, 14, pr, 0);
+                            int si = -1;
+                            for (int sk = 0; sk < vloop_nsib; sk++)
+                                if (vloop_sib_val[sk] == inst->a) { si = sk; break; }
+                            if (vloop_vec_sz == 32 && si >= 0) {
+                                emit_vmovups_sib(&out->text, 14, vloop_sib_base[si],
+                                                 vloop_sib_idx[si], vloop_sib_scale[si], 0, 0);
+                            } else {
+                                int pr = ensure_ptr(&out->text, inst->a, ra, 1);
+                                if (vloop_vec_sz == 32)
+                                    emit_vmovups_via_ptr(&out->text, 14, pr, 0);
+                                else
+                                    emit_movups_load_disp(&out->text, 14, pr, 0);
+                            }
                             ea = 14;
                         }
                         if (db < 0) {
-                            int pr = ensure_ptr(&out->text, inst->b, ra, 1);
-                            if (vloop_vec_sz == 32)
-                                emit_vmovups_via_ptr(&out->text, 15, pr, 0);
-                            else
-                                emit_movups_load_disp(&out->text, 15, pr, 0);
+                            int si = -1;
+                            for (int sk = 0; sk < vloop_nsib; sk++)
+                                if (vloop_sib_val[sk] == inst->b) { si = sk; break; }
+                            if (vloop_vec_sz == 32 && si >= 0) {
+                                emit_vmovups_sib(&out->text, 15, vloop_sib_base[si],
+                                                 vloop_sib_idx[si], vloop_sib_scale[si], 0, 0);
+                            } else {
+                                int pr = ensure_ptr(&out->text, inst->b, ra, 1);
+                                if (vloop_vec_sz == 32)
+                                    emit_vmovups_via_ptr(&out->text, 15, pr, 0);
+                                else
+                                    emit_movups_load_disp(&out->text, 15, pr, 0);
+                            }
                             eb = 15;
                         }
                         if (vloop_vec_sz == 32)
@@ -22761,31 +22950,72 @@ int add_r;
                             int tmp = (vloop_vec_sz == 32)
                                 ? (14 == ea ? 15 : 14)
                                 : ((ea == 14) ? 15 : 14);
-                            int pr = ensure_ptr(&out->text, inst->dst, ra, 1);
-                            if (vloop_vec_sz == 32)
-                                emit_vmovups_via_ptr(&out->text, tmp, pr, 1);
-                            else
-                                emit_movups_store_via_ptr(&out->text, pr, tmp);
+                            int dsi = -1;
+                            for (int sk = 0; sk < vloop_nsib; sk++)
+                                if (vloop_sib_val[sk] == inst->dst) { dsi = sk; break; }
+                            if (vloop_vec_sz == 32 && dsi >= 0) {
+                                emit_vmovups_sib(&out->text, tmp, vloop_sib_base[dsi],
+                                                 vloop_sib_idx[dsi], vloop_sib_scale[dsi], 0, 1);
+                            } else {
+                                int pr = ensure_ptr(&out->text, inst->dst, ra, 1);
+                                if (vloop_vec_sz == 32)
+                                    emit_vmovups_via_ptr(&out->text, tmp, pr, 1);
+                                else
+                                    emit_movups_store_via_ptr(&out->text, pr, tmp);
+                            }
                         }
                         break;
                     }
                     if (dd >= 0 && !is_shift && inst->op != IR_VUMULH
                         && (da < 0 || db < 0)) {
+                        if (vloop_vec_sz == 32 && ((da >= 0 && db < 0)
+                            || (da < 0 && db >= 0 && vec_op_is_commutative(inst->op)))) {
+                            int rsrc = (da >= 0) ? da : db;
+                            IRValue mptr = (da >= 0) ? inst->b : inst->a;
+                            int si = -1;
+                            for (int sk = 0; sk < vloop_nsib; sk++)
+                                if (vloop_sib_val[sk] == mptr) { si = sk; break; }
+                            if (si >= 0) {
+                                emit_vex_vec32_rrm_sib(&out->text, inst->op, 4, dd, rsrc,
+                                                       vloop_sib_base[si], vloop_sib_idx[si],
+                                                       vloop_sib_scale[si], 0);
+                            } else {
+                                int pr = ensure_ptr(&out->text, mptr, ra, 1);
+                                emit_vex_vec32_rrm(&out->text, inst->op, 4, dd, rsrc, pr);
+                            }
+                            break;
+                        }
                         int ea = da, eb = db;
                         if (da < 0) {
-                            int pr = ensure_ptr(&out->text, inst->a, ra, 1);
-                            if (vloop_vec_sz == 32)
-                                emit_vmovups_via_ptr(&out->text, 14, pr, 0);
-                            else
-                                emit_movups_load_disp(&out->text, 14, pr, 0);
+                            int si = -1;
+                            for (int sk = 0; sk < vloop_nsib; sk++)
+                                if (vloop_sib_val[sk] == inst->a) { si = sk; break; }
+                            if (vloop_vec_sz == 32 && si >= 0) {
+                                emit_vmovups_sib(&out->text, 14, vloop_sib_base[si],
+                                                 vloop_sib_idx[si], vloop_sib_scale[si], 0, 0);
+                            } else {
+                                int pr = ensure_ptr(&out->text, inst->a, ra, 1);
+                                if (vloop_vec_sz == 32)
+                                    emit_vmovups_via_ptr(&out->text, 14, pr, 0);
+                                else
+                                    emit_movups_load_disp(&out->text, 14, pr, 0);
+                            }
                             ea = 14;
                         }
                         if (db < 0) {
-                            int pr = ensure_ptr(&out->text, inst->b, ra, 1);
-                            if (vloop_vec_sz == 32)
-                                emit_vmovups_via_ptr(&out->text, 15, pr, 0);
-                            else
-                                emit_movups_load_disp(&out->text, 15, pr, 0);
+                            int si = -1;
+                            for (int sk = 0; sk < vloop_nsib; sk++)
+                                if (vloop_sib_val[sk] == inst->b) { si = sk; break; }
+                            if (vloop_vec_sz == 32 && si >= 0) {
+                                emit_vmovups_sib(&out->text, 15, vloop_sib_base[si],
+                                                 vloop_sib_idx[si], vloop_sib_scale[si], 0, 0);
+                            } else {
+                                int pr = ensure_ptr(&out->text, inst->b, ra, 1);
+                                if (vloop_vec_sz == 32)
+                                    emit_vmovups_via_ptr(&out->text, 15, pr, 0);
+                                else
+                                    emit_movups_load_disp(&out->text, 15, pr, 0);
+                            }
                             eb = 15;
                         }
                         if (vloop_vec_sz == 32) {
@@ -23249,10 +23479,11 @@ int add_r;
                         else
                             emit_movups_store_disp(&out->text, REG_RAX, vloop_xmm[vk], 0);
                     }
-                    if (vloop_vec_sz == 32)
+                    if (vloop_vec_sz == 32 && fn_has_legacy_sse)
                         emit_vzeroupper(&out->text);
                     vloop_active = 0;
                     vloop_nslots = 0;
+                    vloop_nsib = 0;
                 } else if (g_codegen_o1_mode && !vloop_active && !fn_has_asm
                            && j > 0 && inst->imm >= 0 && inst->imm < nlabels) {
                     IROpcode prev_op = fn->insts.data[j - 1].op;
@@ -23353,17 +23584,154 @@ int add_r;
                             vloop_vec_sz = loop_vsz;
                             vloop_end = j1;
                             vloop_nslots = nsl;
+                            vloop_nsib = 0;
                             for (int s = 0; s < nsl; s++) {
                                 vloop_slot[s] = sl[s];
                                 vloop_off[s] = sl_off[s];
                                 vloop_xmm[s] = avail_xmm[s];
-                                vloop_written[s] = sl_w[s];
+                                int live_out = 0;
+                                if (sl_w[s]) {
+                                    for (size_t k = 0; k < fn->insts.len && !live_out; k++) {
+                                        if (k > j && k < j1) continue;
+                                        const IRInst *ci = &fn->insts.data[k];
+                                        if (ci->op == IR_LOAD && ci->a == sl[s]) {
+                                            live_out = 1;
+                                        } else if (ci->op == IR_ADDR && ci->a == sl[s]) {
+                                            IRValue av = ci->dst;
+                                            for (size_t m = 0; m < fn->insts.len; m++) {
+                                                if (m > j && m < j1) continue;
+                                                const IRInst *mi = &fn->insts.data[m];
+                                                if (mi->a == av || mi->b == av || mi->c == av
+                                                    || (mi->op >= IR_VADD && mi->op <= IR_VSHL && mi->dst == av)) {
+                                                    live_out = 1; break;
+                                                }
+                                                for (int ca = 0; ca < mi->call_nargs; ca++)
+                                                    if (mi->call_args && mi->call_args[ca] == av) { live_out = 1; break; }
+                                                if (live_out) break;
+                                            }
+                                        }
+                                    }
+                                }
+                                vloop_written[s] = live_out ? sl_w[s] : 0;
                                 if (sl_r_before_w[s]) {
                                     emit_lea_rbp(&out->text, REG_RAX, sl_off[s]);
-                                    if (loop_vsz == 32)
+                                    if (loop_vsz == 32 && is_splat4_before_loop(fn, ssa_def, j, sl[s], 32)) {
+                                        int hr = avail_xmm[s];
+                                        emit_vex3(&out->text, (hr >> 3) & 1, 0, 0, 2, 0, 0, 1, 1);
+                                        emit_byte(&out->text, 0x58);
+                                        emit_modrm_indirect(&out->text, hr, REG_RAX);
+                                    } else if (loop_vsz == 32) {
                                         emit_vmovups_via_ptr(&out->text, avail_xmm[s], REG_RAX, 0);
-                                    else
+                                    } else {
                                         emit_movups_load_disp(&out->text, avail_xmm[s], REG_RAX, 0);
+                                    }
+                                }
+                            }
+                            if (loop_vsz == 32 && skip_body && !sw_plan.active) {
+                                for (size_t k = j + 1; k < j1 && vloop_nsib < 16; k++) {
+                                    if (skip_body[k] || (fused_skip && fused_skip[k])) continue;
+                                    const IRInst *ci = &fn->insts.data[k];
+                                    if (ci->op != IR_ADD || ci->dst < 0) continue;
+                                    int v_only = 1;
+                                    size_t last_use = k;
+                                    int nuses = 0;
+                                    for (size_t m = 0; m < fn->insts.len && v_only; m++) {
+                                        if (m == k) continue;
+                                        const IRInst *mi = &fn->insts.data[m];
+                                        int used = (mi->a == ci->dst || mi->b == ci->dst || mi->c == ci->dst
+                                                    || (mi->op >= IR_VADD && mi->op <= IR_VSHL && mi->dst == ci->dst));
+                                        if (!used && mi->call_nargs > 0 && mi->call_args) {
+                                            for (int ca = 0; ca < mi->call_nargs; ca++)
+                                                if (mi->call_args[ca] == ci->dst) { used = 1; break; }
+                                        }
+                                        if (!used) continue;
+                                        if (m <= j || m >= j1 || mi->op < IR_VADD || mi->op > IR_VSHL) {
+                                            v_only = 0; break;
+                                        }
+                                        nuses++;
+                                        if (m > last_use) last_use = m;
+                                    }
+                                    if (!v_only || nuses == 0) continue;
+                                    int breg = -1, ireg = -1, sc = 0;
+                                    for (int side = 0; side < 2 && breg < 0; side++) {
+                                        IRValue cand_idx = side == 0 ? ci->b : ci->a;
+                                        IRValue cand_base = side == 0 ? ci->a : ci->b;
+                                        if (cand_idx >= 0 && cand_idx < fn->next_value_id
+                                            && ssa_def[cand_idx] >= 0) {
+                                            const IRInst *si = &fn->insts.data[ssa_def[cand_idx]];
+                                            int sh = 0;
+                                            IRValue iv_v = -1;
+                                            if (si->op == IR_SHL && si->b >= 0 && si->b < fn->next_value_id
+                                                && ssa_def[si->b] >= 0
+                                                && fn->insts.data[ssa_def[si->b]].op == IR_CONST) {
+                                                int64_t c = fn->insts.data[ssa_def[si->b]].imm;
+                                                if (c >= 1 && c <= 3) { sh = (int)c; iv_v = si->a; }
+                                            } else if (si->op == IR_MUL) {
+                                                int64_t c = 0;
+                                                if (si->b >= 0 && si->b < fn->next_value_id && ssa_def[si->b] >= 0
+                                                    && fn->insts.data[ssa_def[si->b]].op == IR_CONST) {
+                                                    c = fn->insts.data[ssa_def[si->b]].imm; iv_v = si->a;
+                                                } else if (si->a >= 0 && si->a < fn->next_value_id && ssa_def[si->a] >= 0
+                                                           && fn->insts.data[ssa_def[si->a]].op == IR_CONST) {
+                                                    c = fn->insts.data[ssa_def[si->a]].imm; iv_v = si->b;
+                                                }
+                                                if (c == 2) sh = 1;
+                                                else if (c == 4) sh = 2;
+                                                else if (c == 8) sh = 3;
+                                            }
+                                            if (sh >= 1 && sh <= 3 && iv_v >= 0) {
+                                                int br = gp_home_raw(ra, cand_base);
+                                                int ir = gp_home_raw(ra, iv_v);
+                                                if (br >= 0 && ir >= 0 && br != REG_RSP && ir != REG_RSP) {
+                                                    breg = br; ireg = ir; sc = sh;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (breg < 0) {
+                                        int ra0 = gp_home_raw(ra, ci->a);
+                                        int rb0 = gp_home_raw(ra, ci->b);
+                                        if (ra0 >= 0 && rb0 >= 0) {
+                                            if (rb0 != REG_RSP && ra0 != REG_RSP) {
+                                                breg = ra0; ireg = rb0; sc = 0;
+                                            }
+                                        }
+                                    }
+                                    if (breg < 0 || ireg < 0) continue;
+                                    if (breg == REG_RAX || breg == REG_RCX || breg == REG_RDX
+                                        || ireg == REG_RAX || ireg == REG_RCX || ireg == REG_RDX)
+                                        continue;
+                                    int clob = 0;
+                                    for (size_t m = k + 1; m <= last_use; m++) {
+                                        if (skip_body[m] || (fused_skip && fused_skip[m])) continue;
+                                        const IRInst *mi = &fn->insts.data[m];
+                                        if (mi->op >= IR_VADD && mi->op <= IR_VSHL) continue;
+                                        if (mi->dst >= 0) {
+                                            int dr = gp_home_raw(ra, mi->dst);
+                                            if (dr == breg || dr == ireg) { clob = 1; break; }
+                                        }
+                                    }
+                                    if (clob) continue;
+                                    vloop_sib_val[vloop_nsib] = ci->dst;
+                                    vloop_sib_base[vloop_nsib] = breg;
+                                    vloop_sib_idx[vloop_nsib] = ireg;
+                                    vloop_sib_scale[vloop_nsib] = sc;
+                                    vloop_nsib++;
+                                    skip_body[k] = 1;
+                                }
+                                for (size_t k = j + 1; k < j1; k++) {
+                                    if (skip_body[k] || (fused_skip && fused_skip[k])) continue;
+                                    const IRInst *ci = &fn->insts.data[k];
+                                    if ((ci->op != IR_SHL && ci->op != IR_MUL) || ci->dst < 0) continue;
+                                    int live = 0;
+                                    for (size_t m = 0; m < fn->insts.len && !live; m++) {
+                                        if (m == k || skip_body[m] || (fused_skip && fused_skip[m])) continue;
+                                        const IRInst *mi = &fn->insts.data[m];
+                                        if (mi->a == ci->dst || mi->b == ci->dst || mi->c == ci->dst) live = 1;
+                                        for (int ca = 0; ca < mi->call_nargs; ca++)
+                                            if (mi->call_args && mi->call_args[ca] == ci->dst) live = 1;
+                                    }
+                                    if (!live) skip_body[k] = 1;
                                 }
                             }
                         } else if (!g_no_avx && !mac_hoist_active && navail >= 1) {
@@ -23399,18 +23767,11 @@ int add_r;
                             }
                             if (m_ok && cand_ptr >= 0) {
                                 int is_splat4 = 0;
-                                if (j >= 8 && fn->insts.data[j - 1].op == IR_STORE_PTR
-                                    && fn->insts.data[j - 1].width == 4) {
-                                    IRValue sv = fn->insts.data[j - 1].b;
-                                    int same_s = 1;
-                                    for (size_t si = j - 8; si < j; si++) {
-                                        const IRInst *st = &fn->insts.data[si];
-                                        if (st->op != IR_STORE_PTR || st->width != 4 || st->b != sv) {
-                                            same_s = 0; break;
-                                        }
-                                    }
-                                    if (same_s && fn->insts.data[j - 8].a == cand_ptr)
-                                        is_splat4 = 1;
+                                if (cand_ptr >= 0 && cand_ptr < fn->next_value_id
+                                    && ssa_def[cand_ptr] >= 0
+                                    && fn->insts.data[ssa_def[cand_ptr]].op == IR_ADDR) {
+                                    IRValue cslot = fn->insts.data[ssa_def[cand_ptr]].a;
+                                    is_splat4 = is_splat4_before_loop(fn, ssa_def, j, cslot, 32);
                                 }
                                 int hr = avail_xmm[0];
                                 emit_lea_rbp(&out->text, REG_RAX, cand_off);
