@@ -15651,16 +15651,19 @@ static int opt_select_abs(IRFunction *fn) {
         IRValue x = -1;
         int lt_true_is_neg = 1;
         if (cmp->op == IR_LT && !cmp->is_float) {
-            if (cmp->b >= 0 && cmp->b < nv && is_const[cmp->b] && cval[cmp->b] == 0
+            if (cmp->a < 0 || cmp->a >= nv || cmp->b < 0 || cmp->b >= nv)
+                continue;
+            if (is_const[cmp->b] && cval[cmp->b] == 0
                 && !is_const[cmp->a])
                 x = cmp->a;
-            else if (cmp->a >= 0 && cmp->a < nv && is_const[cmp->a] && cval[cmp->a] == 0
+            else if (is_const[cmp->a] && cval[cmp->a] == 0
                      && !is_const[cmp->b]) {
                 x = cmp->b;
                 lt_true_is_neg = 0;
             } else
                 continue;
         } else if (cmp->op == IR_GE && !cmp->is_float
+                   && cmp->a >= 0 && cmp->a < nv
                    && cmp->b >= 0 && cmp->b < nv && is_const[cmp->b] && cval[cmp->b] == 0
                    && !is_const[cmp->a]) {
             x = cmp->a;

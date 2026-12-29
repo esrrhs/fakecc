@@ -201,6 +201,24 @@ def run_timed(cmd, env=None):
     return proc.returncode, wall, wall, proc.stdout, proc.stderr
 
 
+def cpu_model_name():
+    """One-line CPU model for CI diagnostics (Intel vs AMD runners)."""
+    try:
+        with open("/proc/cpuinfo", encoding="latin-1") as fh:
+            for line in fh:
+                key, sep, val = line.partition(":")
+                if sep and key.strip() in ("model name", "Processor", "cpu model"):
+                    if val.strip():
+                        return val.strip()
+    except OSError:
+        pass
+    try:
+        import platform
+        return platform.processor() or platform.machine() or "unknown"
+    except Exception:
+        return "unknown"
+
+
 def compile_one(cmd, err_path, env=None):
     rc, _out, err = run_plain(cmd, env=env)
     if rc != 0:
@@ -506,6 +524,7 @@ def main(argv):
     print("=== fakecc vs gcc  (task-clock, interleaved repetitions) ===")
     print("fakecc: %s  (%s)" % (args.fakecc, kind))
     print("gcc:    %s" % gcc_line)
+    print("cpu:    %s" % cpu_model_name())
     print("clock:  %s" % clock_desc)
     if args.repetitions > 0:
         print("reps:   warmup discarded, then exactly %d" % args.repetitions)

@@ -17470,8 +17470,13 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         }
         /* Immediately-preceding single-use frame LOAD (including volatile,
          * since zero instructions intervene) folded into a memory-operand ALU
-         * instruction (add/sub/and/or/xor disp(%rbp/%rsp), %reg). */
-        for (size_t uj = 1; uj < fn->insts.len; uj++) {
+         * instruction (add/sub/and/or/xor disp(%rbp/%rsp), %reg).
+         * -O1+ only: at -O0 a GP stack-slot load feeding a memory-source ALU
+         * (`add -0x10(%rbp), %edi`) that reloads a slot stored earlier in the
+         * same loop pays a large store-forwarding penalty on AMD Zen, while a
+         * plain `mov -0x10(%rbp), %esi; add %esi, %edi` forwards cheaply on
+         * both Intel and AMD.  Keep -O0 frame loads as mov + register ALU. */
+        for (size_t uj = 1; uj < fn->insts.len && g_codegen_o1_mode; uj++) {
             const IRInst *al = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj] || alu_mem_side[uj] != 0) continue;
             if (al->dst < 0 || al->dst >= nvals_f

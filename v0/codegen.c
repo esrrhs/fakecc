@@ -16405,7 +16405,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 }
             }
         }
-        for (size_t uj = 1; uj < fn->insts.len; uj++) {
+        for (size_t uj = 1; uj < fn->insts.len && g_codegen_o1_mode; uj++) {
             const IRInst *al = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj] || alu_mem_side[uj] != 0) continue;
             if (al->dst < 0 || al->dst >= nvals_f
