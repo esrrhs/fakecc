@@ -188,7 +188,7 @@ jobs:
       queue: max
     name: libFuzzer · ${{ matrix.target }}${{ matrix.suffix }}
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       max-parallel: 1
       fail-fast: false

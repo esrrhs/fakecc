@@ -10971,9 +10971,12 @@ static int imm_fits_i32(int64_t imm) {
 }
 static int isel_ok_index(const IRFunction *fn, const int *def, IRValue v) {
     int depth = 0;
-    while (v >= 0 && v < fn->next_value_id && def[v] >= 0 && depth++ < 8) {
+    int peeled_ext = 0;
+    while (v >= 0 && v < fn->next_value_id && depth++ < 8) {
+        if (def[v] < 0) return peeled_ext;
         int op = fn->insts.data[def[v]].op;
         if (op == IR_COPY || op == IR_SEXT || op == IR_ZEXT) {
+            if (op == IR_SEXT || op == IR_ZEXT) peeled_ext = 1;
             v = fn->insts.data[def[v]].a;
             continue;
         }

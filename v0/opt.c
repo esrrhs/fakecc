@@ -20018,7 +20018,11 @@ static int opt_ipa_fn_eligible(const IRFunction *fn) {
         if (in->op == IR_CALL && in->call_name
             && runtime.strcmp(in->call_name, "va_start") != 0
             && runtime.strcmp(in->call_name, "va_arg") != 0
-            && runtime.strcmp(in->call_name, "va_end") != 0)
+            && runtime.strcmp(in->call_name, "va_end") != 0
+            && runtime.strcmp(in->call_name, "__fcc_va_gp_base") != 0
+            && runtime.strcmp(in->call_name, "__fcc_va_fp_base") != 0
+            && runtime.strcmp(in->call_name, "__fcc_va_ov_ptr") != 0
+            && runtime.strcmp(in->call_name, "__fcc_va_rs_ptr") != 0)
             return 0;
         if (in->op == IR_CALL && !in->call_name)
             return 0;
@@ -23395,7 +23399,7 @@ static int opt_lower_scalar_va(IRFunction *fn) {
     IRValue gp = fn->next_value_id++;
     IRValue ov = fn->next_value_id++;
     IRValue rs = fn->next_value_id++;
-    opt_set_value_meta(fn, gp, 4, 1, 0);
+    opt_set_value_meta(fn, gp, 8, 1, 0);
     opt_set_value_meta(fn, ov, 8, 1, 0);
     opt_set_value_meta(fn, rs, 8, 1, 0);
     IRInstArray out;
@@ -23403,7 +23407,7 @@ static int opt_lower_scalar_va(IRFunction *fn) {
     out.len = 0;
     out.cap = fn->insts.len + (size_t)narg * 24 + 16;
     SourceLoc zloc = fn->insts.data[0].loc;
-    IRInst ag = opt_make_inst(IR_ALLOCA, gp, -1, -1, 0, 4, 1, 0, zloc);
+    IRInst ag = opt_make_inst(IR_ALLOCA, gp, -1, -1, 0, 8, 1, 0, zloc);
     ag.alloca_bytes = 0;
     opt_push_inst(&out, ag);
     IRInst ao = opt_make_inst(IR_ALLOCA, ov, -1, -1, 0, 8, 1, 0, zloc);
@@ -23428,11 +23432,11 @@ static int opt_lower_scalar_va(IRFunction *fn) {
             IRValue g0 = fn->next_value_id++;
             IRValue o0 = fn->next_value_id++;
             IRValue r0 = fn->next_value_id++;
-            opt_set_value_meta(fn, g0, 4, 1, 0);
+            opt_set_value_meta(fn, g0, 8, 1, 0);
             opt_set_value_meta(fn, o0, 8, 1, 0);
             opt_set_value_meta(fn, r0, 8, 1, 0);
             IRInst c;
-            c = opt_make_inst(IR_CALL, g0, -1, -1, 0, 4, 1, 0, loc);
+            c = opt_make_inst(IR_CALL, g0, -1, -1, 0, 8, 1, 0, loc);
             c.call_name = xstrdup("__fcc_va_gp_base");
             opt_push_inst(&out, c);
             c = opt_make_inst(IR_CALL, o0, -1, -1, 0, 8, 1, 0, loc);
@@ -23441,7 +23445,7 @@ static int opt_lower_scalar_va(IRFunction *fn) {
             c = opt_make_inst(IR_CALL, r0, -1, -1, 0, 8, 1, 0, loc);
             c.call_name = xstrdup("__fcc_va_rs_ptr");
             opt_push_inst(&out, c);
-            opt_push_inst(&out, opt_make_inst(IR_STORE, -1, gp, g0, 0, 4, 1, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_STORE, -1, gp, g0, 0, 8, 1, 0, loc));
             opt_push_inst(&out, opt_make_inst(IR_STORE, -1, ov, o0, 0, 8, 1, 0, loc));
             opt_push_inst(&out, opt_make_inst(IR_STORE, -1, rs, r0, 0, 8, 1, 0, loc));
             opt_free_inst_aux(in);
@@ -23470,15 +23474,15 @@ static int opt_lower_scalar_va(IRFunction *fn) {
             IRValue ov2 = fn->next_value_id++;
             IRValue vr = fn->next_value_id++;
             IRValue vo = fn->next_value_id++;
-            opt_set_value_meta(fn, gpv, 4, 1, 0);
-            opt_set_value_meta(fn, c48, 4, 1, 0);
+            opt_set_value_meta(fn, gpv, 8, 1, 0);
+            opt_set_value_meta(fn, c48, 8, 1, 0);
             opt_set_value_meta(fn, ge, 4, 1, 0);
             opt_set_value_meta(fn, rsv, 8, 1, 0);
             opt_set_value_meta(fn, gz, 8, 1, 0);
             opt_set_value_meta(fn, ptr, 8, 1, 0);
             opt_set_value_meta(fn, valr, 8, 1, 0);
-            opt_set_value_meta(fn, c8, 4, 1, 0);
-            opt_set_value_meta(fn, gp2, 4, 1, 0);
+            opt_set_value_meta(fn, c8, 8, 1, 0);
+            opt_set_value_meta(fn, gp2, 8, 1, 0);
             opt_set_value_meta(fn, ovv, 8, 1, 0);
             opt_set_value_meta(fn, valo, 8, 1, 0);
             opt_set_value_meta(fn, c8w, 8, 1, 0);
@@ -23486,18 +23490,18 @@ static int opt_lower_scalar_va(IRFunction *fn) {
             opt_set_value_meta(fn, vr, w, uns, 0);
             opt_set_value_meta(fn, vo, w, uns, 0);
             opt_set_value_meta(fn, dst, w, uns, 0);
-            opt_push_inst(&out, opt_make_inst(IR_LOAD, gpv, gp, -1, 0, 4, 1, 0, loc));
-            opt_push_inst(&out, opt_make_inst(IR_CONST, c48, -1, -1, 48, 4, 1, 0, loc));
-            opt_push_inst(&out, opt_make_inst(IR_CONST, c8, -1, -1, 8, 4, 1, 0, loc));
-            opt_push_inst(&out, opt_make_inst(IR_GE, ge, gpv, c48, 0, 4, 1, 0, loc));
+            (void)gz;
+            opt_push_inst(&out, opt_make_inst(IR_LOAD, gpv, gp, -1, 0, 8, 1, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_CONST, c48, -1, -1, 48, 8, 1, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_CONST, c8, -1, -1, 8, 8, 1, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_GE, ge, gpv, c48, 0, 8, 1, 0, loc));
             opt_push_inst(&out, opt_make_inst(IR_CBR, -1, ge, Lreg, Lov, 4, 1, 0, loc));
             opt_push_inst(&out, opt_make_inst(IR_LABEL, -1, -1, -1, Lreg, 0, 0, 0, loc));
             opt_push_inst(&out, opt_make_inst(IR_LOAD, rsv, rs, -1, 0, 8, 1, 0, loc));
-            opt_push_inst(&out, opt_make_inst(IR_ZEXT, gz, gpv, -1, 4, 8, 1, 0, loc));
-            opt_push_inst(&out, opt_make_inst(IR_ADD, ptr, rsv, gz, 0, 8, 1, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_ADD, ptr, rsv, gpv, 0, 8, 1, 0, loc));
             opt_push_inst(&out, opt_make_inst(IR_LOAD_PTR, valr, ptr, -1, 0, 8, 1, 0, loc));
-            opt_push_inst(&out, opt_make_inst(IR_ADD, gp2, gpv, c8, 0, 4, 1, 0, loc));
-            opt_push_inst(&out, opt_make_inst(IR_STORE, -1, gp, gp2, 0, 4, 1, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_ADD, gp2, gpv, c8, 0, 8, 1, 0, loc));
+            opt_push_inst(&out, opt_make_inst(IR_STORE, -1, gp, gp2, 0, 8, 1, 0, loc));
             if (w == 8)
                 opt_push_inst(&out, opt_make_inst(IR_COPY, vr, valr, -1, 0, 8, uns, 0, loc));
             else
@@ -41291,6 +41295,8 @@ static int opt_reorder_blocks(IRFunction *fn) {
         cfg_free(&cfg);
     }
     if (nv > 0 && fn->insts.len > 0 && !fn_has_nonlocal_cf(fn)) {
+        for (int rot_iter = 0; rot_iter < 16; rot_iter++) {
+        int rot_did = 0;
         CFG cfg;
         cfg_build(&cfg, &fn->insts);
         if (cfg.num > 2) {
@@ -41374,10 +41380,13 @@ static int opt_reorder_blocks(IRFunction *fn) {
                 runtime.free(fn->insts.data);
                 fn->insts = out;
                 changed = 1;
+                rot_did = 1;
             }
             domtree_free(&rdt);
         }
         cfg_free(&cfg);
+        if (!rot_did) break;
+        }
     }
     {
         for (size_t i = 0; i + 1 < fn->insts.len; i++) {

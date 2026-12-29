@@ -1410,7 +1410,22 @@ int64_t lv;
 int64_t rv;
             const_cache_lookup(&cc, inst->a, &lf, &lv);
             const_cache_lookup(&cc, inst->b, &rf, &rv);
-            if (!lf || !rf || inst->is_float) break;
+            if (inst->is_float) break;
+            if (lf && !rf) {
+                IRValue tmp = inst->a;
+                inst->a = inst->b;
+                inst->b = tmp;
+                switch (inst->op) {
+                case IR_LT: inst->op = IR_GT; break;
+                case IR_LE: inst->op = IR_GE; break;
+                case IR_GT: inst->op = IR_LT; break;
+                case IR_GE: inst->op = IR_LE; break;
+                default: break;
+                }
+                changed = 1;
+                break;
+            }
+            if (!lf || !rf) break;
             int w = (inst->width == 8) ? 8 : 4;
             int uns = inst->is_unsigned ? 1 : 0;
             uint64_t lu = (uint64_t)trunc_to_width(lv, w, uns);

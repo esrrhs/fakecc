@@ -28,6 +28,38 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* Give every compiled Mach-O test binary a fresh path inside a per-process
+ * temp directory so APFS never recycles an inode whose XNU AMFI code-signature
+ * cache entry is still live (which causes sporadic SIGKILL / exit 137). */
+static char cg64_tmp_dir[128];
+static unsigned cg64_tmp_seq = 0;
+static char last_exec_path[256];
+
+static void cg64_cleanup_tmp(void) {
+    if (!cg64_tmp_dir[0]) return;
+    char p[256];
+    for (unsigned i = 0; i < cg64_tmp_seq; i++) {
+        snprintf(p, sizeof p, "%s/bin_%u", cg64_tmp_dir, i);
+        unlink(p);
+    }
+    rmdir(cg64_tmp_dir);
+    cg64_tmp_dir[0] = 0;
+}
+
+static const char *next_exec_path(void) {
+    if (!cg64_tmp_dir[0]) {
+        snprintf(cg64_tmp_dir, sizeof cg64_tmp_dir, "/tmp/fakecc_cg64_XXXXXX");
+        if (!mkdtemp(cg64_tmp_dir)) {
+            snprintf(cg64_tmp_dir, sizeof cg64_tmp_dir, "/tmp");
+        } else {
+            atexit(cg64_cleanup_tmp);
+        }
+    }
+    snprintf(last_exec_path, sizeof last_exec_path, "%s/bin_%u",
+             cg64_tmp_dir, cg64_tmp_seq++);
+    return last_exec_path;
+}
+
 /* Compile and run.  extra_argv are appended after the program name;
  * when out != NULL child stdout is piped into out[0..outcap-1]. */
 static int compile_and_run_ex(const char *source, char *const extra_argv[],
@@ -50,7 +82,7 @@ static int compile_and_run_ex(const char *source, char *const extra_argv[],
     emit_module_init(&em);
     codegen(&ir, &em, 0);
 
-    const char *path = "/tmp/fakecc_cg64_native_test";
+    const char *path = next_exec_path();
     if (macho_write_exec(&em, macho_text_offset(), path, 0, NULL) != 0)
         return -1005;
     emit_module_free(&em);
@@ -401,7 +433,9 @@ static void test_pie_rebase(void) {
         "int *p = &g;\n"
         "int main(){ return *p; }\n";
     T_ASSERT_EQ_INT(compile_and_run(src), 7);
-    FILE *fp = popen("/usr/bin/dyld_info -fixup_chains /tmp/fakecc_cg64_native_test", "r");
+    char cmd[320];
+    snprintf(cmd, sizeof cmd, "/usr/bin/dyld_info -fixup_chains %s", last_exec_path);
+    FILE *fp = popen(cmd, "r");
     T_ASSERT(fp != NULL);
     char buf[2048];
     size_t n = fread(buf, 1, sizeof buf - 1, fp);
@@ -414,7 +448,7 @@ static void test_pie_rebase(void) {
     pid_t pid = fork();
     T_ASSERT(pid >= 0);
     if (pid == 0) {
-        execl("/tmp/fakecc_cg64_native_test", "t", (char *)NULL);
+        execl(last_exec_path, "t", (char *)NULL);
         _exit(127);
     }
     int st;
@@ -444,7 +478,7 @@ static int compile_image(const char *source) {
     EmitModule em;
     emit_module_init(&em);
     codegen(&ir, &em, 0);
-    const char *path = "/tmp/fakecc_cg64_native_test";
+    const char *path = next_exec_path();
     int rc = macho_write_exec(&em, macho_text_offset(), path, 0, NULL);
     emit_module_free(&em);
     ir_module_free(&ir);
@@ -563,7 +597,7 @@ static void test_abi_cross(void) {
         "int main(){ return 0; }\n";
     T_ASSERT(compile_image(src) == 0);
     unsigned char *text = NULL; size_t tn = 0;
-    T_ASSERT(read_macho_text("/tmp/fakecc_cg64_native_test", &text, &tn) == 0);
+    T_ASSERT(read_macho_text(last_exec_path, &text, &tn) == 0);
     const unsigned char *id = NULL, *sum = NULL;
     size_t idn = 0, sumn = 0;
     T_ASSERT(nth_func(text, tn, 1, &id, &idn) == 0);
@@ -615,7 +649,7 @@ static void test_abi_cross(void) {
           " return q[0]==1 && q[1]==2; }\n"
           "int main(){ return 0; }\n";
     T_ASSERT(compile_image(src) == 0);
-    T_ASSERT(read_macho_text("/tmp/fakecc_cg64_native_test", &text, &tn) == 0);
+    T_ASSERT(read_macho_text(last_exec_path, &text, &tn) == 0);
     T_ASSERT(nth_func(text, tn, 1, &id, &idn) == 0);
     T_ASSERT(nth_func(text, tn, 2, &sum, &sumn) == 0);
     fp = fopen("/tmp/fakecc_abi_fn.s", "w");
@@ -779,7 +813,7 @@ static void test_varargs(void) {
         "int main(){ return 0; }\n";
     T_ASSERT(compile_image(src) == 0);
     unsigned char *text = NULL; size_t tn = 0;
-    T_ASSERT(read_macho_text("/tmp/fakecc_cg64_native_test", &text, &tn) == 0);
+    T_ASSERT(read_macho_text(last_exec_path, &text, &tn) == 0);
     const unsigned char *sum3 = NULL, *check = NULL;
     size_t sum3n = 0, checkn = 0;
     T_ASSERT(nth_func(text, tn, 1, &sum3, &sum3n) == 0);
@@ -3645,13 +3679,13 @@ static void test_getenv(void) {
 static void test_codesign(void) {
     expect("codesign_runs",
            "package main;\nint main(void){ return 7; }", 7);
-    T_ASSERT_EQ_INT(
-        system("/usr/bin/codesign -v /tmp/fakecc_cg64_native_test"), 0);
+    char cmd[320];
+    snprintf(cmd, sizeof cmd, "/usr/bin/codesign -v %s", last_exec_path);
+    T_ASSERT_EQ_INT(system(cmd), 0);
     /* Signing an image that is already signed must be a no-op, leaving the
      * verified signature intact rather than appending a second one. */
-    T_ASSERT_EQ_INT(macho_codesign("/tmp/fakecc_cg64_native_test"), 0);
-    T_ASSERT_EQ_INT(
-        system("/usr/bin/codesign -v /tmp/fakecc_cg64_native_test"), 0);
+    T_ASSERT_EQ_INT(macho_codesign(last_exec_path), 0);
+    T_ASSERT_EQ_INT(system(cmd), 0);
 }
 
 static void test_macho_link(void) {
