@@ -16695,7 +16695,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             IRValue srcs[2] = { ov->a, ov->b };
             for (int si = 0; si < 2; si++) {
                 IRValue sv = srcs[si];
-                if (sv < 0 || sv >= nvals_f || raw_uses[sv] != 1) continue;
+                if (sv < 0 || sv >= nvals_f || raw_uses[sv] != 1 || ssa_uses_f[sv] != 1) continue;
                 if (!value_unique_def(fn, sv) || ssa_def[sv] < 0) continue;
                 int64_t imm = 0;
                 if (ssa_const_imm(fn, ssa_def, sv, &imm)) continue;
@@ -16738,8 +16738,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             int chain[8], nchain = 0, li = -1;
             IRValue cur = sv;
             for (int depth = 0; depth < 8 && cur >= 0 && cur < nvals_f; depth++) {
-                if (raw_uses[cur] != 1 || !value_unique_def(fn, cur)
-                    || ssa_def[cur] < 0)
+                if (raw_uses[cur] != 1 || ssa_uses_f[cur] != 1
+                    || !value_unique_def(fn, cur) || ssa_def[cur] < 0)
                     break;
                 int di = ssa_def[cur];
                 if (skip_body[di] || fused_skip[di]) break;
@@ -16784,7 +16784,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 IRValue sv = side ? al->b : al->a;
                 int *out = side ? &off_b : &off_a;
                 int *ok = side ? &ok_b : &ok_a;
-                if (sv < 0 || sv >= nvals_f || raw_uses[sv] != 1) continue;
+                if (sv < 0 || sv >= nvals_f || raw_uses[sv] != 1 || ssa_uses_f[sv] != 1) continue;
                 if (!value_unique_def(fn, sv) || ssa_def[sv] < 0) continue;
                 int64_t imm = 0;
                 if (ssa_const_imm(fn, ssa_def, sv, &imm)) continue;
@@ -16845,7 +16845,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (al->op == IR_SUB && side == 0) continue;
                 IRValue sv = side ? al->b : al->a;
                 IRValue ov = side ? al->a : al->b;
-                if (sv < 0 || sv >= nvals_f || raw_uses[sv] != 1) continue;
+                if (sv < 0 || sv >= nvals_f || raw_uses[sv] != 1 || ssa_uses_f[sv] != 1) continue;
                 if (!value_unique_def(fn, sv) || ssa_def[sv] < 0) continue;
                 int64_t imm = 0;
                 if (ssa_const_imm_chain(fn, ssa_def, ov, &imm)) continue;
@@ -16896,7 +16896,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             for (int side = 0; side < 2; side++) {
                 IRValue sv = side ? al->b : al->a;
                 IRValue ov = side ? al->a : al->b;
-                if (sv < 0 || sv >= nvals_f || raw_uses[sv] != 1) continue;
+                if (sv < 0 || sv >= nvals_f || raw_uses[sv] != 1 || ssa_uses_f[sv] != 1) continue;
                 if (!value_unique_def(fn, sv) || ssa_def[sv] < 0) continue;
                 int64_t imm = 0;
                 if (ssa_const_imm_chain(fn, ssa_def, ov, &imm)) continue;
