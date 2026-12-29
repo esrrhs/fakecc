@@ -87,6 +87,11 @@ enum IROpcode {
     IR_VBAND,
     IR_VBOR,
     IR_VBXOR,
+    IR_VCMPEQ,
+    IR_VBANDN,
+    IR_VUMULH,
+    IR_VSRL,
+    IR_VSHL,
     IR_VNARROW,
     IR_SITOFP,
     IR_FPTOSI,
@@ -1003,6 +1008,7 @@ struct CFG {
     int entry;
     int *label_map;
     int label_map_cap;
+    unsigned long cache_gen;
 };typedef struct CFG CFG;
 void cfg_build(CFG *g, const IRInstArray *insts);
 void cfg_free(CFG *g);

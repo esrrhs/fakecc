@@ -87,6 +87,11 @@ enum IROpcode {
     IR_VBAND,
     IR_VBOR,
     IR_VBXOR,
+    IR_VCMPEQ,
+    IR_VBANDN,
+    IR_VUMULH,
+    IR_VSRL,
+    IR_VSHL,
     IR_VNARROW,
     IR_SITOFP,
     IR_FPTOSI,
@@ -1136,6 +1141,7 @@ struct CFG {
     int entry;
     int *label_map;
     int label_map_cap;
+    unsigned long cache_gen;
 };typedef struct CFG CFG;
 void cfg_build(CFG *g, const IRInstArray *insts);
 void cfg_free(CFG *g);
@@ -1244,8 +1250,7 @@ static IRInst scev_make_inst(IROpcode op, IRValue dst, IRValue a, IRValue b,
     return in;
 }
 static int scev_op_vec_store(IROpcode op) {
-    return op == IR_VADD || op == IR_VSUB || op == IR_VMUL || op == IR_VDIV
-        || op == IR_VBAND || op == IR_VBOR || op == IR_VBXOR
+    return (op >= IR_VADD && op <= IR_VSHL)
         || op == IR_VNARROW;
 }
 static int scev_inst_uses_val(const IRInst *in, IRValue v) {

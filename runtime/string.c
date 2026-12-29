@@ -124,9 +124,13 @@ size_t strlen(const char *s) {
         if (*p == 0) return (size_t)(p - s);
         p = p + 1;
     }
-    while (!word_has_zero(*(const unsigned long long *)p)) p = p + 8;
-    while (*p != 0) p = p + 1;
-    return (size_t)(p - s);
+    for (;;) {
+        unsigned long long w = *(const unsigned long long *)p;
+        unsigned long long m = (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL;
+        if (m != 0)
+            return (size_t)(p - s) + (size_t)(__builtin_ctzll(m) >> 3);
+        p = p + 8;
+    }
 }
 
 int strcmp(const char *a, const char *b) {

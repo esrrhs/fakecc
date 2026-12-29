@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define ir_op_with_overflow(op) ((op) == IR_ADDO || (op) == IR_SUBO || (op) == IR_MULO)
 
 /* ================================================================== */
 /* Internal helpers                                                     */
@@ -28,9 +29,23 @@ static int64_t *g_cc_imm;
 static char    *g_cc_valid;
 static int     *g_cc_defs;
 static int      g_cc_cap;
+static const IRFunction *g_cc_fn;
+static int      g_cc_fresh;
+static int      g_cc_shared;
+
+static void const_cache_invalidate(void) {
+    g_cc_fresh = 0;
+}
 
 static void const_cache_build(ConstCache *c, const IRFunction *fn) {
     int cap = fn->next_value_id;
+    if (cap <= 0) cap = 1;
+    if (g_cc_shared && g_cc_fresh && g_cc_fn == fn && cap <= g_cc_cap) {
+        c->imm   = g_cc_imm;
+        c->valid = g_cc_valid;
+        c->cap   = cap;
+        return;
+    }
     if (cap <= 0) cap = 1;
     if (cap > g_cc_cap) {
         int ncap = g_cc_cap ? g_cc_cap * 2 : 256;
@@ -50,10 +65,7 @@ static void const_cache_build(ConstCache *c, const IRFunction *fn) {
         const IRInst *inst = &fn->insts.data[i];
         if (inst->op == IR_DBG_VALUE) continue;
         if (inst->dst >= 0 && inst->dst < cap
-            && inst->op != IR_VADD && inst->op != IR_VSUB
-            && inst->op != IR_VMUL && inst->op != IR_VDIV
-            && inst->op != IR_VBAND && inst->op != IR_VBOR
-            && inst->op != IR_VBXOR && inst->op != IR_VNARROW) {
+            && !(inst->op >= IR_VADD && inst->op <= IR_VNARROW)) {
             defs[inst->dst]++;
         }
         if (inst->op == IR_CALL) {
@@ -73,6 +85,8 @@ static void const_cache_build(ConstCache *c, const IRFunction *fn) {
             c->valid[inst->dst] = 1;
         }
     }
+    g_cc_fn = fn;
+    g_cc_fresh = 1;
 }
 
 static inline void const_cache_lookup(const ConstCache *c, IRValue v, int *found, int64_t *imm) {
@@ -172,8 +186,7 @@ static int inst_has_side_effect(const IRInst *inst) {
            op == IR_BR || op == IR_CBR || op == IR_BR_TABLE ||
            op == IR_JMP_PTR || op == IR_LABEL ||
            op == IR_ALLOCA || op == IR_CALL || op == IR_ASM || op == IR_PARAM ||
-           op == IR_VADD || op == IR_VSUB || op == IR_VMUL || op == IR_VDIV ||
-           op == IR_VBAND || op == IR_VBOR || op == IR_VBXOR;
+           (op >= IR_VADD && op <= IR_VSHL);
 }
 
 /* ================================================================== */
@@ -279,7 +292,22 @@ int scalar_constfold(IRFunction *fn) {
             int64_t lv, rv;
             const_cache_lookup(&cc, inst->a, &lf, &lv);
             const_cache_lookup(&cc, inst->b, &rf, &rv);
-            if (!lf || !rf || inst->is_float) break;
+            if (inst->is_float) break;
+            if (lf && !rf) {
+                IRValue tmp = inst->a;
+                inst->a = inst->b;
+                inst->b = tmp;
+                switch (inst->op) {
+                case IR_LT: inst->op = IR_GT; break;
+                case IR_LE: inst->op = IR_GE; break;
+                case IR_GT: inst->op = IR_LT; break;
+                case IR_GE: inst->op = IR_LE; break;
+                default: break;
+                }
+                changed = 1;
+                break;
+            }
+            if (!lf || !rf) break;
             /* Comparisons in codegen operate on 32-bit or 64-bit registers
              * (never 8/16-bit truncating the RHS, e.g. switch((signed char)i)
              * compared against 255). */
@@ -352,7 +380,15 @@ static int fn_has_backedge(const IRFunction *fn) {
     }
     if (max_lbl < 0) return 0;
     if (max_lbl > 100000) return 1;
-    char *seen = xmalloc((size_t)max_lbl + 1);
+    static char *g_be_seen;
+    static int g_be_seen_cap;
+    if (max_lbl + 1 > g_be_seen_cap) {
+        int nc = g_be_seen_cap ? g_be_seen_cap * 2 : 256;
+        while (nc < max_lbl + 1) nc *= 2;
+        g_be_seen = xrealloc(g_be_seen, (size_t)nc);
+        g_be_seen_cap = nc;
+    }
+    char *seen = g_be_seen;
     memset(seen, 0, (size_t)max_lbl + 1);
     int back = 0;
     for (size_t i = 0; i < fn->insts.len && !back; i++) {
@@ -367,7 +403,6 @@ static int fn_has_backedge(const IRFunction *fn) {
                 back = 1;
         }
     }
-    free(seen);
     return back;
 }
 
@@ -412,11 +447,7 @@ static void dce_keep_line_anchors(IRFunction *fn, char *live_inst, size_t ni) {
  * fold can delete that read; the flag still says the constant was a real
  * value, so debug info may keep it.  A store nobody ever loads does not
  * get the flag and must stay optimized out. */
-static void mark_int_const_use(IRFunction *fn, const int *defi, int nv, IRValue v) {
-    if (v < 0 || v >= nv) return;
-    int di = defi[v];
-    if (di >= 0) fn->insts.data[di].alloca_bytes = 1;
-}
+#define mark_int_const_use(fn, defi, nv, v) do {     IRValue _mv = (v);     if (_mv >= 0 && _mv < (nv)) {         int _mdi = (defi)[_mv];         if (_mdi >= 0) (fn)->insts.data[_mdi].alloca_bytes = 1;     } } while (0)
 
 static int *g_muic_defi;
 static int  g_muic_cap;
@@ -528,9 +559,7 @@ static int scalar_dce_o1(IRFunction *fn) {
 
     for (size_t i = 0; i < ni; i++) {
         const IRInst *in = &fn->insts.data[i];
-        int is_vec = (in->op == IR_VADD || in->op == IR_VSUB || in->op == IR_VMUL
-                      || in->op == IR_VDIV || in->op == IR_VBAND
-                      || in->op == IR_VBOR || in->op == IR_VBXOR);
+        int is_vec = ((in->op >= IR_VADD && in->op <= IR_VSHL));
         if (in->dst >= 0 && in->dst < nv && !is_vec) {
             def_inst[edge_cnt] = (int)i;
             def_next[edge_cnt] = def_head[in->dst];
@@ -588,9 +617,7 @@ static int scalar_dce_o1(IRFunction *fn) {
             if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
                 uses_buf[nuses++] = in->d;
         }
-        if ((in->op == IR_VADD || in->op == IR_VSUB || in->op == IR_VMUL
-             || in->op == IR_VDIV || in->op == IR_VBAND || in->op == IR_VBOR
-             || in->op == IR_VBXOR)
+        if (((in->op >= IR_VADD && in->op <= IR_VSHL))
             && in->dst >= 0 && in->dst < nv)
             uses_buf[nuses++] = in->dst;
         if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv)
@@ -696,8 +723,16 @@ int scalar_dce(IRFunction *fn) {
     /* Mark which dst values are used as a source operand.
      * IR_CBR's `b` field is a label id, not a value; IR_LABEL/IR_BR have
      * no value operands at all.  IR_CALL has additional args in call_args. */
-    char *used = xmalloc(fn->next_value_id * sizeof(char));
-    memset(used, 0, fn->next_value_id * sizeof(char));
+    static char *g_dce_used;
+    static int g_dce_used_cap;
+    if (fn->next_value_id > g_dce_used_cap) {
+        int nc = g_dce_used_cap ? g_dce_used_cap * 2 : 256;
+        while (nc < fn->next_value_id) nc *= 2;
+        g_dce_used = xrealloc(g_dce_used, (size_t)nc);
+        g_dce_used_cap = nc;
+    }
+    char *used = g_dce_used;
+    memset(used, 0, (size_t)fn->next_value_id);
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *inst = &fn->insts.data[i];
         if (inst->op == IR_LABEL || inst->op == IR_BR) continue;
@@ -708,9 +743,7 @@ int scalar_dce(IRFunction *fn) {
         if (inst->op != IR_CBR && inst->op != IR_CALL &&
             inst->b >= 0 && inst->b < fn->next_value_id) used[inst->b] = 1;
         /* Vector SIMD ops store through `dst` — keep the address alive. */
-        if ((inst->op == IR_VADD || inst->op == IR_VSUB || inst->op == IR_VMUL
-             || inst->op == IR_VDIV || inst->op == IR_VBAND || inst->op == IR_VBOR
-             || inst->op == IR_VBXOR)
+        if (((inst->op >= IR_VADD && inst->op <= IR_VSHL))
             && inst->dst >= 0 && inst->dst < fn->next_value_id)
             used[inst->dst] = 1;
         /* An IR_RETURN's c and d are the third/fourth wide-HFA eightbytes;
@@ -750,8 +783,6 @@ int scalar_dce(IRFunction *fn) {
         }
         out.data[out.len++] = *inst;
     }
-    free(used);
-
     if (changed) {
         free(fn->insts.data);
         fn->insts = out;
@@ -790,9 +821,7 @@ static int *build_unique_def_map(const IRFunction *fn) {
     memset(m, -1, (size_t)need * sizeof(int));
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *in = &fn->insts.data[i];
-        int is_vec_st = (in->op == IR_VADD || in->op == IR_VSUB || in->op == IR_VMUL
-                         || in->op == IR_VDIV || in->op == IR_VBAND
-                         || in->op == IR_VBOR || in->op == IR_VBXOR);
+        int is_vec_st = ((in->op >= IR_VADD && in->op <= IR_VSHL));
         if (in->dst >= 0 && in->dst < nv && !is_vec_st)
             m[in->dst] = (m[in->dst] == -1) ? (int)i : -2;
         if (in->op == IR_CALL) {
@@ -1048,6 +1077,77 @@ static int peephole_select_diff(IRFunction *fn, const ConstCache *cc, const int 
     return changed;
 }
 
+static uint64_t scalar_possible_bits(const IRFunction *fn, const int *udef,
+                                     const ConstCache *cc, IRValue v,
+                                     int depth) {
+    if (depth > 8 || v < 0 || v >= fn->next_value_id) return ~(uint64_t)0;
+    int cf = 0; int64_t cv = 0;
+    const_cache_lookup(cc, v, &cf, &cv);
+    if (cf) {
+        int cw = (fn->value_width && v < fn->value_meta_cap && fn->value_width[v] > 0)
+                 ? fn->value_width[v] : 8;
+        uint64_t cm = (cw >= 8) ? ~(uint64_t)0 : (((uint64_t)1 << (cw * 8)) - 1);
+        return (uint64_t)cv & cm;
+    }
+    if (!udef || udef[v] < 0) {
+        if (fn->value_width && fn->value_is_unsigned && v < fn->value_meta_cap) {
+            int vw = fn->value_width[v];
+            if (vw > 0 && vw < 8 && (fn->value_is_unsigned[v] || vw == 4))
+                return ((uint64_t)1 << (vw * 8)) - 1;
+        }
+        return ~(uint64_t)0;
+    }
+    const IRInst *d = &fn->insts.data[udef[v]];
+    if (d->is_float) return ~(uint64_t)0;
+    int w = d->width > 0 ? d->width : 4;
+    uint64_t wmask = (w >= 8) ? ~(uint64_t)0 : (((uint64_t)1 << (w * 8)) - 1);
+    switch (d->op) {
+    case IR_CONST:
+        return (uint64_t)d->imm & wmask;
+    case IR_COPY:
+        return scalar_possible_bits(fn, udef, cc, d->a, depth + 1) & wmask;
+    case IR_ZEXT: {
+        int sw = (int)d->imm;
+        uint64_t sm = (sw > 0 && sw < 8) ? (((uint64_t)1 << (sw * 8)) - 1) : ~(uint64_t)0;
+        return scalar_possible_bits(fn, udef, cc, d->a, depth + 1) & sm & wmask;
+    }
+    case IR_TRUNC:
+        if (d->is_unsigned)
+            return scalar_possible_bits(fn, udef, cc, d->a, depth + 1) & wmask;
+        return ~(uint64_t)0;
+    case IR_BAND:
+        return scalar_possible_bits(fn, udef, cc, d->a, depth + 1)
+             & scalar_possible_bits(fn, udef, cc, d->b, depth + 1) & wmask;
+    case IR_BOR:
+    case IR_BXOR:
+        return (scalar_possible_bits(fn, udef, cc, d->a, depth + 1)
+              | scalar_possible_bits(fn, udef, cc, d->b, depth + 1)) & wmask;
+    case IR_SHR:
+        if (d->is_unsigned) {
+            int sf = 0; int64_t sv = 0;
+            const_cache_lookup(cc, d->b, &sf, &sv);
+            if (sf && sv >= 0 && sv < 64)
+                return (scalar_possible_bits(fn, udef, cc, d->a, depth + 1) & wmask) >> sv;
+            return wmask;
+        }
+        return ~(uint64_t)0;
+    case IR_SHL: {
+        int sf = 0; int64_t sv = 0;
+        const_cache_lookup(cc, d->b, &sf, &sv);
+        if (sf && sv >= 0 && sv < 64)
+            return (scalar_possible_bits(fn, udef, cc, d->a, depth + 1) << sv) & wmask;
+        return (d->is_unsigned || w == 4 || w == 8) ? wmask : ~(uint64_t)0;
+    }
+    case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+        return 1ULL;
+    case IR_LOAD:
+    case IR_LOAD_PTR:
+        return (d->is_unsigned || w == 4 || w == 8) ? wmask : ~(uint64_t)0;
+    default:
+        return (d->is_unsigned || w == 4 || w == 8) ? wmask : ~(uint64_t)0;
+    }
+}
+
 int scalar_peephole(IRFunction *fn) {
     int changed = 0;
     ConstCache cc;
@@ -1060,7 +1160,17 @@ int scalar_peephole(IRFunction *fn) {
          * Float negation is lowered as subtraction from -0.0, so a negated
          * literal otherwise stays a load plus subsd. */
         int nv = fn->next_value_id;
-        int *fdef = xmalloc((size_t)(nv > 0 ? nv : 1) * sizeof(int));
+        /* Reusable scratch: scalar_peephole is not re-entered. */
+        static int *g_ph_fdef;
+        static int g_ph_fdef_cap;
+        int fdef_need = nv > 0 ? nv : 1;
+        if (fdef_need > g_ph_fdef_cap) {
+            int nc = g_ph_fdef_cap ? g_ph_fdef_cap * 2 : 256;
+            while (nc < fdef_need) nc *= 2;
+            g_ph_fdef = xrealloc(g_ph_fdef, (size_t)nc * sizeof(int));
+            g_ph_fdef_cap = nc;
+        }
+        int *fdef = g_ph_fdef;
         for (int v = 0; v < (nv > 0 ? nv : 1); v++) fdef[v] = -1;
         for (size_t i = 0; i < fn->insts.len; i++) {
             const IRInst *d = &fn->insts.data[i];
@@ -1090,7 +1200,6 @@ int scalar_peephole(IRFunction *fn) {
             inst->float_imm = db->float_imm ^ sign;
             changed = 1;
         }
-        free(fdef);
     }
     for (size_t i = 0; i < fn->insts.len; i++) {
         IRInst *inst = &fn->insts.data[i];
@@ -1280,6 +1389,71 @@ int scalar_peephole(IRFunction *fn) {
                         }
                     }
                 }
+                if (inst->op == IR_BAND && peephole_o1_mode && udef
+                    && ((rf && !lf) || (lf && !rf))) {
+                    IRValue tv = rf ? inst->a : inst->b;
+                    int64_t m = rf ? rv : lv;
+                    int w = inst->width ? inst->width : 4;
+                    uint64_t all1 = (w >= 8) ? ~(uint64_t)0 : ((uint64_t)1 << (w * 8)) - 1;
+                    uint64_t rm = (uint64_t)m & all1;
+                    if ((scalar_possible_bits(fn, udef, &cc, tv, 0) & ~rm) == 0) {
+                        inst->op = IR_COPY; inst->a = tv; inst->b = -1; changed = 1;
+                    } else if (tv >= 0 && tv < fn->next_value_id && udef[tv] >= 0) {
+                        const IRInst *d = &fn->insts.data[udef[tv]];
+                        if ((d->op == IR_ZEXT || (d->op == IR_TRUNC && d->is_unsigned))
+                            && !d->is_float) {
+                            IRValue cur = tv;
+                            IRValue peeled = -1;
+                            for (int hop = 0; hop < 3 && cur >= 0
+                                 && cur < fn->next_value_id && udef[cur] >= 0; hop++) {
+                                const IRInst *cd = &fn->insts.data[udef[cur]];
+                                if (cd->is_float) break;
+                                if (cd->op == IR_COPY) {
+                                    if (cd->a < 0 || cd->a >= fn->next_value_id
+                                        || !val_safe_between(fn, udef, cd->a, (size_t)udef[cur], i))
+                                        break;
+                                    cur = cd->a;
+                                    continue;
+                                }
+                                if (cd->op == IR_ZEXT || (cd->op == IR_TRUNC && cd->is_unsigned)) {
+                                    int sw = (cd->op == IR_ZEXT) ? (int)cd->imm : cd->width;
+                                    if (sw <= 0 || sw >= 8) break;
+                                    uint64_t sm = ((uint64_t)1 << (sw * 8)) - 1;
+                                    if ((rm & ~sm) != 0) break;
+                                    if (cd->a < 0 || cd->a >= fn->next_value_id
+                                        || udef[cd->a] < 0
+                                        || !val_safe_between(fn, udef, cd->a, (size_t)udef[cur], i))
+                                        break;
+                                    cur = cd->a;
+                                    int daw = (fn->value_width && cur < fn->value_meta_cap
+                                               && fn->value_width[cur] > 0)
+                                              ? fn->value_width[cur]
+                                              : fn->insts.data[udef[cur]].width;
+                                    if (daw == w) { peeled = cur; break; }
+                                    continue;
+                                }
+                                break;
+                            }
+                            if (peeled >= 0) {
+                                if (rf) inst->a = peeled; else inst->b = peeled;
+                                changed = 1;
+                            }
+                        } else if ((d->op == IR_BOR || d->op == IR_BXOR)
+                                   && !d->is_float && d->width == w) {
+                            if ((scalar_possible_bits(fn, udef, &cc, d->b, 0) & rm) == 0
+                                && d->a >= 0 && d->a < fn->next_value_id
+                                && val_safe_between(fn, udef, d->a, (size_t)udef[tv], i)) {
+                                if (rf) inst->a = d->a; else inst->b = d->a;
+                                changed = 1;
+                            } else if ((scalar_possible_bits(fn, udef, &cc, d->a, 0) & rm) == 0
+                                       && d->b >= 0 && d->b < fn->next_value_id
+                                       && val_safe_between(fn, udef, d->b, (size_t)udef[tv], i)) {
+                                if (rf) inst->a = d->b; else inst->b = d->b;
+                                changed = 1;
+                            }
+                        }
+                    }
+                }
                 if (inst->op == IR_BAND && peephole_o1_mode) {
                     int w = inst->width ? inst->width : 4;
                     uint64_t all1 = (w >= 8) ? ~(uint64_t)0 : ((uint64_t)1 << (w * 8)) - 1;
@@ -1312,6 +1486,45 @@ int scalar_peephole(IRFunction *fn) {
                         inst->b = -1;
                         inst->imm = 0;
                         changed = 1;
+                    } else if (inst->is_unsigned && rv > 0 && rv < 64
+                               && s->op == IR_SHL && !s->is_float
+                               && s->width == inst->width && s->a >= 0
+                               && s->a < fn->next_value_id) {
+                        /* (x << k) >>u k == x when the bits x << k discards
+                         * are known zero; otherwise the later pack/extract
+                         * folds never see the original shift pair. */
+                        int lf2 = 0; int64_t lv2 = 0;
+                        const_cache_lookup(&cc, s->b, &lf2, &lv2);
+                        int sw = inst->width ? inst->width : 4;
+                        int bits = sw * 8;
+                        if (lf2 && lv2 == rv && rv < bits
+                            && val_safe_between(fn, udef, s->a, (size_t)udef[inst->a], i)) {
+                            uint64_t wmask = (bits >= 64) ? ~(uint64_t)0
+                                                          : (((uint64_t)1 << bits) - 1);
+                            uint64_t keep = ((uint64_t)1 << (bits - (int)rv)) - 1;
+                            if ((scalar_possible_bits(fn, udef, &cc, s->a, 0) & wmask & ~keep) == 0) {
+                                inst->op = IR_COPY;
+                                inst->a = s->a;
+                                inst->b = -1;
+                                changed = 1;
+                            }
+                        }
+                    } else if (inst->is_unsigned && rv < 64
+                               && (s->op == IR_BOR || s->op == IR_BXOR)
+                               && !s->is_float && s->width == inst->width) {
+                        int sw = inst->width ? inst->width : 4;
+                        uint64_t wmask = (sw >= 8) ? ~(uint64_t)0 : (((uint64_t)1 << (sw * 8)) - 1);
+                        if (((scalar_possible_bits(fn, udef, &cc, s->b, 0) & wmask) >> rv) == 0
+                            && s->a >= 0 && s->a < fn->next_value_id
+                            && val_safe_between(fn, udef, s->a, (size_t)udef[inst->a], i)) {
+                            inst->a = s->a;
+                            changed = 1;
+                        } else if (((scalar_possible_bits(fn, udef, &cc, s->a, 0) & wmask) >> rv) == 0
+                                   && s->b >= 0 && s->b < fn->next_value_id
+                                   && val_safe_between(fn, udef, s->b, (size_t)udef[inst->a], i)) {
+                            inst->a = s->b;
+                            changed = 1;
+                        }
                     }
                 }
             } else if (peephole_o1_mode && inst->op == IR_DIV) {
@@ -1389,6 +1602,28 @@ int scalar_peephole(IRFunction *fn) {
             inst->op = IR_COPY;
             inst->b = -1;
             changed = 1;
+        } else if (peephole_o1_mode && udef && !inst->is_float
+                   && inst->op == IR_ZEXT && inst->imm > 0
+                   && inst->imm < inst->width && inst->a >= 0
+                   && inst->a < fn->next_value_id && udef[inst->a] >= 0) {
+            const IRInst *tr = &fn->insts.data[udef[inst->a]];
+            if (tr->op == IR_TRUNC && tr->is_unsigned && !tr->is_float
+                && tr->width == (int)inst->imm && tr->a >= 0
+                && tr->a < fn->next_value_id && udef[tr->a] >= 0
+                && val_safe_between(fn, udef, tr->a, (size_t)udef[inst->a], i)) {
+                int tw = (fn->value_width && tr->a < fn->value_meta_cap
+                          && fn->value_width[tr->a] > 0)
+                         ? fn->value_width[tr->a]
+                         : fn->insts.data[udef[tr->a]].width;
+                uint64_t sm = ((uint64_t)1 << ((int)inst->imm * 8)) - 1;
+                if (tw == inst->width
+                    && (scalar_possible_bits(fn, udef, &cc, tr->a, 0) & ~sm) == 0) {
+                    inst->op = IR_COPY;
+                    inst->a = tr->a;
+                    inst->b = -1;
+                    changed = 1;
+                }
+            }
         }
     }
     /* udef is reusable scratch */
@@ -1451,6 +1686,24 @@ static int scalar_strength_reduce(IRFunction *fn) {
                 uint64_t cu = (uint64_t)trunc_to_width(cv, w, 1);
                 int sh = exact_log2_u64(cu);
                 if (sh >= 4 && sh < w * 8) { any = 1; break; }
+            }
+            if ((in->width == 4 || in->width == 8) && ((rf && !lf) || (lf && !rf))) {
+                int64_t c2 = rf ? rv : lv;
+                IRValue xv = rf ? in->a : in->b;
+                if (c2 != 0 && c2 != 1 && xv >= 0 && xv < fn->next_value_id && udef[xv] >= 0) {
+                    const IRInst *xi = &fn->insts.data[udef[xv]];
+                    if (xi->op == IR_ADD && !xi->is_float && xi->width == in->width) {
+                        int xlf, xrf; int64_t xlv, xrv;
+                        const_cache_lookup(&cc, xi->a, &xlf, &xlv);
+                        const_cache_lookup(&cc, xi->b, &xrf, &xrv);
+                        if ((xrf && !xlf) || (xlf && !xrf)) {
+                            IRValue bx = xrf ? xi->a : xi->b;
+                            if (val_safe_between(fn, udef, bx, (size_t)udef[xv], i)) {
+                                any = 1; break;
+                            }
+                        }
+                    }
+                }
             }
         } else if (in->op == IR_ADD && (in->width == 4 || in->width == 8)) {
             int lf, rf; int64_t lv, rv;
@@ -1561,6 +1814,50 @@ static int scalar_strength_reduce(IRFunction *fn) {
                     continue;
                 }
             }
+            /* Distributive constant folding: (x + c1) * c2 -> x * c2 + (c1 * c2)
+             * exposes CSE on x * c2 and lets subsequent + c3 fold with c1 * c2. */
+            if ((in.width == 4 || in.width == 8) && ((rf && !lf) || (lf && !rf))) {
+                IRValue xv = rf ? in.a : in.b;
+                int64_t c2 = rf ? rv : lv;
+                if (c2 != 0 && c2 != 1 && xv >= 0 && xv < fn->next_value_id && udef[xv] >= 0) {
+                    const IRInst *xi = &fn->insts.data[udef[xv]];
+                    if (xi->op == IR_ADD && !xi->is_float && xi->width == in.width) {
+                        int xlf, xrf; int64_t xlv, xrv;
+                        const_cache_lookup(&cc, xi->a, &xlf, &xlv);
+                        const_cache_lookup(&cc, xi->b, &xrf, &xrv);
+                        if ((xrf && !xlf) || (xlf && !xrf)) {
+                            IRValue base = xrf ? xi->a : xi->b;
+                            int64_t c1 = xrf ? xrv : xlv;
+                            if (base >= 0 && base < fn->next_value_id
+                                && val_safe_between(fn, udef, base, (size_t)udef[xv], i)) {
+                                int64_t cprod = trunc_to_width((int64_t)((uint64_t)c1 * (uint64_t)c2), in.width, in.is_unsigned);
+                                IRValue mv = fn->next_value_id++;
+                                IRValue cv = fn->next_value_id++;
+                                ensure_value_meta_slot(fn, mv, in.width, in.is_unsigned ? 1 : 0, 0);
+                                ensure_value_meta_slot(fn, cv, in.width, in.is_unsigned ? 1 : 0, 0);
+                                IRInst mi; memset(&mi, 0, sizeof(mi));
+                                mi.op = IR_MUL; mi.dst = mv; mi.a = base; mi.b = rf ? in.b : in.a;
+                                mi.c = -1; mi.d = -1; mi.call_callee = -1;
+                                mi.width = in.width; mi.is_unsigned = in.is_unsigned; mi.loc = in.loc;
+                                IRInst ci; memset(&ci, 0, sizeof(ci));
+                                ci.op = IR_CONST; ci.dst = cv; ci.a = -1; ci.b = -1; ci.c = -1; ci.d = -1;
+                                ci.call_callee = -1; ci.width = in.width; ci.is_unsigned = in.is_unsigned;
+                                ci.imm = cprod; ci.loc = in.loc;
+                                in.op = IR_ADD; in.a = mv; in.b = cv;
+                                if (out.len + 3 > out.cap) {
+                                    out.cap = out.cap * 2 + 4;
+                                    out.data = xrealloc(out.data, out.cap * sizeof(IRInst));
+                                }
+                                out.data[out.len++] = mi;
+                                out.data[out.len++] = ci;
+                                out.data[out.len++] = in;
+                                changed = 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
         } else if (!in.is_float && in.op == IR_ADD && (in.width == 4 || in.width == 8)) {
             int lf, rf; int64_t lv, rv;
             const_cache_lookup(&cc, in.a, &lf, &lv);
@@ -1632,8 +1929,7 @@ static int scalar_strength_reduce(IRFunction *fn) {
 /* ================================================================== */
 
 static int cp_op_vec_store(IROpcode op) {
-    return op == IR_VADD || op == IR_VSUB || op == IR_VMUL || op == IR_VDIV
-        || op == IR_VBAND || op == IR_VBOR || op == IR_VBXOR;
+    return (op >= IR_VADD && op <= IR_VSHL);
 }
 
 static int cp_meta_compat(const IRFunction *fn, IRValue d, IRValue s) {
@@ -2133,7 +2429,15 @@ int scalar_cfg_simplify(IRFunction *fn) {
                     cfg_build(&hcfg, &fn->insts);
                     DomTree hdt;
                     domtree_build_idom(&hdt, &hcfg);
-                    char *is_hdr = xmalloc((size_t)max_lbl);
+                    static char *g_ishdr_buf;
+                    static int g_ishdr_cap;
+                    if (max_lbl > g_ishdr_cap) {
+                        int nc = g_ishdr_cap ? g_ishdr_cap * 2 : 64;
+                        while (nc < max_lbl) nc *= 2;
+                        g_ishdr_buf = xrealloc(g_ishdr_buf, (size_t)nc);
+                        g_ishdr_cap = nc;
+                    }
+                    char *is_hdr = g_ishdr_buf;
                     memset(is_hdr, 0, (size_t)max_lbl);
                     for (size_t b = 0; b < hcfg.num; b++) {
                         int lbl = hcfg.blocks[b].label;
@@ -2147,7 +2451,6 @@ int scalar_cfg_simplify(IRFunction *fn) {
                     }
                     for (int l = 0; l < max_lbl; l++)
                         if (fwd[l] >= 0 && is_hdr[fwd[l]]) fwd[l] = -1;
-                    free(is_hdr);
                     domtree_free(&hdt);
                     cfg_free(&hcfg);
                 }
@@ -2517,25 +2820,45 @@ void scalar_renumber(IRFunction *fn) {
             }
             fn->value_meta_cap = grow;
         }
-        fn->value_width = xmalloc(next * sizeof(int));
-        fn->value_is_unsigned = xmalloc(next * sizeof(int));
-        fn->value_is_float = xmalloc(next * sizeof(int));
-        fn->value_meta_cap = next;
+        /* Remap into reusable scratch, then copy back into the function's
+         * existing metadata arrays (grown if needed) instead of allocating
+         * three fresh arrays and freeing the old ones on every renumber. */
+        static int *g_ren_w, *g_ren_u, *g_ren_f;
+        static int g_ren_meta_cap;
+        if (next > g_ren_meta_cap) {
+            int nc = g_ren_meta_cap ? g_ren_meta_cap * 2 : 256;
+            while (nc < next) nc *= 2;
+            g_ren_w = xrealloc(g_ren_w, (size_t)nc * sizeof(int));
+            g_ren_u = xrealloc(g_ren_u, (size_t)nc * sizeof(int));
+            g_ren_f = xrealloc(g_ren_f, (size_t)nc * sizeof(int));
+            g_ren_meta_cap = nc;
+        }
         for (int nv = 0; nv < next; nv++) {
-            fn->value_width[nv] = 4;
-            fn->value_is_unsigned[nv] = 0;
-            fn->value_is_float[nv] = 0;
+            g_ren_w[nv] = 4;
+            g_ren_u[nv] = 0;
+            g_ren_f[nv] = 0;
         }
         for (int ov = 0; ov < fn->next_value_id; ov++) {
             int nv = map[ov];
             if (nv < 0) continue;
-            fn->value_width[nv] = old_width[ov];
-            fn->value_is_unsigned[nv] = old_unsigned[ov];
-            fn->value_is_float[nv] = old_float[ov];
+            g_ren_w[nv] = old_width[ov];
+            g_ren_u[nv] = old_unsigned[ov];
+            g_ren_f[nv] = old_float[ov];
         }
-        free(old_width);
-        free(old_unsigned);
-        free(old_float);
+        if (fn->value_meta_cap < next) {
+            int grow = fn->value_meta_cap ? fn->value_meta_cap : 16;
+            while (grow < next) grow *= 2;
+            old_width = xrealloc(old_width, (size_t)grow * sizeof(int));
+            old_unsigned = xrealloc(old_unsigned, (size_t)grow * sizeof(int));
+            old_float = xrealloc(old_float, (size_t)grow * sizeof(int));
+            fn->value_meta_cap = grow;
+        }
+        fn->value_width = old_width;
+        fn->value_is_unsigned = old_unsigned;
+        fn->value_is_float = old_float;
+        memcpy(fn->value_width, g_ren_w, (size_t)next * sizeof(int));
+        memcpy(fn->value_is_unsigned, g_ren_u, (size_t)next * sizeof(int));
+        memcpy(fn->value_is_float, g_ren_f, (size_t)next * sizeof(int));
     }
 
     fn->next_value_id = next;
@@ -2546,6 +2869,7 @@ void scalar_renumber(IRFunction *fn) {
 /* ================================================================== */
 
 void scalar_cleanup(IRFunction *fn) {
+    const_cache_invalidate();
     peephole_o1_mode = 0;
     for (;;) {
         int changed = 0;
@@ -2617,6 +2941,8 @@ static int scalar_kill_shadowed_copies(IRFunction *fn) {
 
 void scalar_opt_o1(IRFunction *fn) {
     peephole_o1_mode = 1;
+    g_cc_shared = 1;
+    int any_changed = 0;
     for (int iter = 0; iter < 16; iter++) {
         int changed = 0;
         /* Before this iteration folds uses away. */
@@ -2624,16 +2950,32 @@ void scalar_opt_o1(IRFunction *fn) {
         changed |= scalar_kill_shadowed_copies(fn);
         if (opt_pass_flag_enabled(OPT_PF_TREE_COPY_PROP))
             changed |= scalar_copyprop(fn);
-        changed |= scalar_constfold(fn);
+        const_cache_invalidate();
+        int c;
+        c = scalar_constfold(fn);
+        if (c) { changed = 1; const_cache_invalidate(); }
         if (opt_pass_flag_enabled(OPT_PF_PEEPHOLE)) {
-            changed |= scalar_peephole(fn);
-            changed |= scalar_strength_reduce(fn);
+            c = scalar_peephole(fn);
+            if (c) { changed = 1; const_cache_invalidate(); }
+            c = scalar_strength_reduce(fn);
+            if (c) { changed = 1; const_cache_invalidate(); }
         }
-        changed |= scalar_cfg_simplify(fn);
+        c = scalar_cfg_simplify(fn);
+        if (c) { changed = 1; const_cache_invalidate(); }
         if (opt_pass_flag_enabled(OPT_PF_TREE_DCE) && opt_pass_flag_enabled(OPT_PF_DCE))
             changed |= scalar_dce_o1(fn);
+        const_cache_invalidate();
         if (!changed) break;
+        any_changed = 1;
     }
+    g_cc_shared = 0;
+    const_cache_invalidate();
     peephole_o1_mode = 0;
-    scalar_renumber(fn);
+    if (any_changed)
+        scalar_renumber(fn);
 }
+
+
+
+
+

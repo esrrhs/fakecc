@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define ir_op_with_overflow(op) ((op) == IR_ADDO || (op) == IR_SUBO || (op) == IR_MULO)
 
 /* ================================================================== */
 /* Register-class selection per compilation target                     */
@@ -75,12 +76,63 @@ void ra_set_module(const IRModule *ir) {
     ra_module = ir;
 }
 
+/* Name -> first global index (+1), rebuilt when the module's global table
+ * storage or length changes.  Register allocation asks this per global
+ * address, so scanning the whole global table made it quadratic in modules
+ * with many globals. */
+static const void *g_ra_gnm_data;
+static size_t g_ra_gnm_len;
+static const IRModule *g_ra_gnm_ir;
+static int *g_ra_gnm_ht;
+static size_t g_ra_gnm_cap;
+
+static uint32_t ra_gnm_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
+
 static int ra_gaddr_local(const char *name) {
     if (!ra_module || !name) return 0;
-    for (size_t i = 0; i < ra_module->globals.len; i++) {
-        const IRGlobal *g = &ra_module->globals.data[i];
+    const IRModule *ir = ra_module;
+    if (!g_ra_gnm_ht || g_ra_gnm_ir != ir
+        || g_ra_gnm_data != (const void *)ir->globals.data
+        || g_ra_gnm_len != ir->globals.len) {
+        size_t cap = 16;
+        while (cap < (ir->globals.len + 1) * 2) cap <<= 1;
+        if (cap > g_ra_gnm_cap) {
+            free(g_ra_gnm_ht);
+            g_ra_gnm_ht = xmalloc(cap * sizeof(int));
+            g_ra_gnm_cap = cap;
+        }
+        memset(g_ra_gnm_ht, 0, g_ra_gnm_cap * sizeof(int));
+        size_t mask = g_ra_gnm_cap - 1;
+        for (size_t i = 0; i < ir->globals.len; i++) {
+            const char *nm = ir->globals.data[i].name;
+            if (!nm) continue;
+            size_t slot = ra_gnm_hash(nm) & mask;
+            while (g_ra_gnm_ht[slot] != 0) {
+                const char *kn = ir->globals.data[g_ra_gnm_ht[slot] - 1].name;
+                if (kn && strcmp(kn, nm) == 0) break;
+                slot = (slot + 1) & mask;
+            }
+            if (g_ra_gnm_ht[slot] == 0)
+                g_ra_gnm_ht[slot] = (int)i + 1;
+        }
+        g_ra_gnm_ir = ir;
+        g_ra_gnm_data = (const void *)ir->globals.data;
+        g_ra_gnm_len = ir->globals.len;
+    }
+    size_t mask = g_ra_gnm_cap - 1;
+    size_t slot = ra_gnm_hash(name) & mask;
+    while (g_ra_gnm_ht[slot] != 0) {
+        const IRGlobal *g = &ir->globals.data[g_ra_gnm_ht[slot] - 1];
         if (g->name && strcmp(g->name, name) == 0)
             return !g->is_tls;
+        slot = (slot + 1) & mask;
     }
     return 0;
 }
@@ -103,6 +155,11 @@ static unsigned ra_inline_builtin_clobbers(const IRInst *inst,
                                            int float_class) {
     if (!ra_o2_mode || !inst || inst->op != IR_CALL || !inst->call_name)
         return cls->caller_saved;
+    if (strcmp(inst->call_name, "__fcc_va_gp_base") == 0
+        || strcmp(inst->call_name, "__fcc_va_fp_base") == 0
+        || strcmp(inst->call_name, "__fcc_va_ov_ptr") == 0
+        || strcmp(inst->call_name, "__fcc_va_rs_ptr") == 0)
+        return 0;
     if (strcmp(inst->call_name, "va_start") != 0
         && strcmp(inst->call_name, "va_arg") != 0
         && strcmp(inst->call_name, "va_end") != 0)
@@ -197,7 +254,11 @@ static unsigned ra_call_clobbers(const IRFunction *fn, const IRInst *inst,
     if (inst->call_name
         && (strcmp(inst->call_name, "va_start") == 0
             || strcmp(inst->call_name, "va_arg") == 0
-            || strcmp(inst->call_name, "va_end") == 0)) {
+            || strcmp(inst->call_name, "va_end") == 0
+            || strcmp(inst->call_name, "__fcc_va_gp_base") == 0
+            || strcmp(inst->call_name, "__fcc_va_fp_base") == 0
+            || strcmp(inst->call_name, "__fcc_va_ov_ptr") == 0
+            || strcmp(inst->call_name, "__fcc_va_rs_ptr") == 0)) {
         return ra_inline_builtin_clobbers(inst, cls, float_class);
     }
     uint32_t gp_mask = 0, xmm_mask = 0;
@@ -469,10 +530,7 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
         memset(cand, 0, (size_t)nv);
         for (size_t i = 0; i < fn->insts.len; i++) {
             const IRInst *in = &fn->insts.data[i];
-            int is_vec = (in->op == IR_VADD || in->op == IR_VSUB || in->op == IR_VMUL
-                          || in->op == IR_VDIV || in->op == IR_VBAND
-                          || in->op == IR_VBOR || in->op == IR_VBXOR
-                          || in->op == IR_VNARROW);
+            int is_vec = (in->op >= IR_VADD && in->op <= IR_VNARROW);
             if (in->dst >= 0 && in->dst < nv && !is_vec)
                 def_cnt[in->dst]++;
             if (in->op == IR_CALL) {
@@ -575,15 +633,23 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
         free(cval);
         free(cand);
 
-        /* Sole-use GADDR/GADDR_TLS used only as a GP call register arg:
-         * codegen remats lea symb(%rip) into the ABI reg at the call
-         * (fused_skip).  Leaving them in the GP class parks a caller-saved
-         * across the whole function and pushes loop values into rbx. */
+        /* Skip single-def IR_GADDRs that codegen never needs in a GP register:
+         * (1) used only as GP call register args (codegen remats lea symb(%rip)
+         *     into the ABI arg register), OR
+         * (2) local non-TLS IR_GADDRs on non-PE x86-64 used only as addressing
+         *     bases (IR_LOAD_PTR/IR_STORE_PTR pointer or IR_ADD base/index, or
+         *     call register args): codegen folds them into symb(%rip)/symb(%idx)
+         *     and remat[v]=2 rematerializes lea symb(%rip) if any use needs it. */
         {
             int *def_cnt2 = xmalloc((size_t)nv * sizeof(int));
             char *g_cand = xmalloc((size_t)nv);
+            char *g_local = xmalloc((size_t)nv);
+            char *g_used = xmalloc((size_t)nv);
+            int non_pe = (target_current()->objfmt != TARGET_OBJFMT_PE);
             memset(def_cnt2, 0, (size_t)nv * sizeof(int));
             memset(g_cand, 0, (size_t)nv);
+            memset(g_local, 0, (size_t)nv);
+            memset(g_used, 0, (size_t)nv);
             for (size_t i = 0; i < fn->insts.len; i++) {
                 const IRInst *in = &fn->insts.data[i];
                 if (in->dst >= 0 && in->dst < nv)
@@ -593,8 +659,11 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                  * (e.g. inlined builtin copies) would be garbage. */
                 if (in->op == IR_GADDR
                     && in->dst >= 0 && in->dst < nv
-                    && !value_is_float_class(fn, in->dst))
+                    && !value_is_float_class(fn, in->dst)) {
                     g_cand[in->dst] = 1;
+                    if (non_pe && ra_gaddr_local(in->call_name))
+                        g_local[in->dst] = 1;
+                }
             }
             for (int v = 0; v < nv; v++) {
                 if (g_cand[v] && def_cnt2[v] != 1) g_cand[v] = 0;
@@ -613,13 +682,26 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                                                && in->call_arg_on_stack[k])
                                               ? in->call_arg_on_stack[k] : 0;
                         if (flags || is_sp_builtin) g_cand[av] = 0; /* need home */
+                        else g_used[av] = 1;
                     }
                     if (in->call_callee >= 0 && in->call_callee < nv)
                         g_cand[in->call_callee] = 0;
                     continue;
                 }
-                if (in->a >= 0 && in->a < nv) g_cand[in->a] = 0;
-                if (in->op != IR_CBR && in->b >= 0 && in->b < nv)
+                int a_ok = 0, b_ok = 0;
+                if (in->op == IR_LOAD_PTR || in->op == IR_STORE_PTR) {
+                    if (in->a >= 0 && in->a < nv && g_local[in->a]) {
+                        a_ok = 1;
+                        g_used[in->a] = 1;
+                    }
+                } else if (in->op == IR_ADD && !in->is_float) {
+                    int al = (in->a >= 0 && in->a < nv && g_local[in->a]);
+                    int bl = (in->b >= 0 && in->b < nv && g_local[in->b]);
+                    if (al && !bl) { a_ok = 1; g_used[in->a] = 1; }
+                    else if (bl && !al) { b_ok = 1; g_used[in->b] = 1; }
+                }
+                if (in->a >= 0 && in->a < nv && !a_ok) g_cand[in->a] = 0;
+                if (in->op != IR_CBR && in->b >= 0 && in->b < nv && !b_ok)
                     g_cand[in->b] = 0;
                 if (in->op == IR_RETURN || in->op == IR_SELECT) {
                     if (in->c >= 0 && in->c < nv) g_cand[in->c] = 0;
@@ -627,22 +709,12 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                         g_cand[in->d] = 0;
                 }
             }
-            /* Must actually appear as a call arg (not a dead GADDR). */
-            char *as_arg = xmalloc((size_t)nv);
-            memset(as_arg, 0, (size_t)nv);
-            for (size_t i = 0; i < fn->insts.len; i++) {
-                const IRInst *in = &fn->insts.data[i];
-                if (in->op != IR_CALL || !in->call_args) continue;
-                for (int k = 0; k < in->call_nargs; k++) {
-                    IRValue av = in->call_args[k];
-                    if (av >= 0 && av < nv) as_arg[av] = 1;
-                }
-            }
             for (int v = 0; v < nv; v++) {
-                if (g_cand[v] && as_arg[v])
+                if (g_cand[v] && g_used[v])
                     ra_pinned_alloca_skip[v] = 1;
             }
-            free(as_arg);
+            free(g_used);
+            free(g_local);
             free(def_cnt2);
             free(g_cand);
         }
@@ -1027,28 +1099,39 @@ typedef struct {
     size_t cap_uses;
     int live_start;        /* first prog point where value is live */
     int live_end;          /* last prog point where value is live */
+    int inline_uses[4];
 } LiveInfo;
 
 static void liv_init(LiveInfo *liv, int n) {
     for (int i = 0; i < n; i++) {
         liv[i].def_point = -1;
-        liv[i].use_points = NULL;
+        liv[i].use_points = liv[i].inline_uses;
         liv[i].num_uses = 0;
-        liv[i].cap_uses = 0;
+        liv[i].cap_uses = 4;
         liv[i].live_start = -1;
         liv[i].live_end = -1;
     }
 }
 
 static void liv_free(LiveInfo *liv, int n) {
-    for (int i = 0; i < n; i++) free(liv[i].use_points);
+    for (int i = 0; i < n; i++) {
+        if (liv[i].use_points != liv[i].inline_uses)
+            free(liv[i].use_points);
+    }
     free(liv);
 }
 
 static void liv_add_use(LiveInfo *l, int pt) {
     if (l->num_uses >= l->cap_uses) {
-        l->cap_uses = l->cap_uses ? l->cap_uses * 2 : 4;
-        l->use_points = xrealloc(l->use_points, l->cap_uses * sizeof(int));
+        size_t ncap = l->cap_uses * 2;
+        if (l->use_points == l->inline_uses) {
+            int *p = xmalloc(ncap * sizeof(int));
+            memcpy(p, l->inline_uses, l->num_uses * sizeof(int));
+            l->use_points = p;
+        } else {
+            l->use_points = xrealloc(l->use_points, ncap * sizeof(int));
+        }
+        l->cap_uses = ncap;
     }
     l->use_points[l->num_uses++] = pt;
 }
@@ -1059,9 +1142,7 @@ static void liv_add_use(LiveInfo *l, int pt) {
  * defined SSA value.  Treating it as a def kills the address early and
  * lets another value reuse its home before the store. */
 static int ir_op_vec_store(int op) {
-    return op == IR_VADD || op == IR_VSUB || op == IR_VMUL || op == IR_VDIV
-        || op == IR_VBAND || op == IR_VBOR || op == IR_VBXOR
-        || op == IR_VNARROW;
+    return op >= IR_VADD && op <= IR_VNARROW;
 }
 
 static int add_gep_fold_extras(const IRFunction *fn, const int *def,
@@ -1203,6 +1284,7 @@ typedef struct {
     int *neighbors;    /* flattened adjacency for vertex v */
     size_t degree;     /* number of neighbors */
     size_t cap;        /* capacity of neighbors array */
+    int inline_nbrs[8];
 } IGANode;
 
 typedef struct {
@@ -1214,14 +1296,17 @@ static void ig_init(InterfGraph *g, int n) {
     g->n = n;
     g->nodes = xmalloc(n * sizeof(IGANode));
     for (int i = 0; i < n; i++) {
-        g->nodes[i].neighbors = NULL;
+        g->nodes[i].neighbors = g->nodes[i].inline_nbrs;
         g->nodes[i].degree = 0;
-        g->nodes[i].cap = 0;
+        g->nodes[i].cap = 8;
     }
 }
 
 static void ig_free(InterfGraph *g) {
-    for (int i = 0; i < g->n; i++) free(g->nodes[i].neighbors);
+    for (int i = 0; i < g->n; i++) {
+        if (g->nodes[i].neighbors != g->nodes[i].inline_nbrs)
+            free(g->nodes[i].neighbors);
+    }
     free(g->nodes);
     g->nodes = NULL;
     g->n = 0;
@@ -1235,16 +1320,30 @@ static void ig_add_edge(InterfGraph *g, int u, int v) {
     for (size_t i = 0; i < un->degree; i++)
         if (un->neighbors[i] == v) return;
     if (un->degree >= un->cap) {
-        un->cap = un->cap ? un->cap * 2 : 8;
-        un->neighbors = xrealloc(un->neighbors, un->cap * sizeof(int));
+        size_t ncap = un->cap * 2;
+        if (un->neighbors == un->inline_nbrs) {
+            int *p = xmalloc(ncap * sizeof(int));
+            memcpy(p, un->inline_nbrs, un->degree * sizeof(int));
+            un->neighbors = p;
+        } else {
+            un->neighbors = xrealloc(un->neighbors, ncap * sizeof(int));
+        }
+        un->cap = ncap;
     }
     un->neighbors[un->degree++] = v;
 
     /* Add u to v's adjacency. */
     IGANode *vn = &g->nodes[v];
     if (vn->degree >= vn->cap) {
-        vn->cap = vn->cap ? vn->cap * 2 : 8;
-        vn->neighbors = xrealloc(vn->neighbors, vn->cap * sizeof(int));
+        size_t ncap = vn->cap * 2;
+        if (vn->neighbors == vn->inline_nbrs) {
+            int *p = xmalloc(ncap * sizeof(int));
+            memcpy(p, vn->inline_nbrs, vn->degree * sizeof(int));
+            vn->neighbors = p;
+        } else {
+            vn->neighbors = xrealloc(vn->neighbors, ncap * sizeof(int));
+        }
+        vn->cap = ncap;
     }
     vn->neighbors[vn->degree++] = u;
 }
@@ -1260,16 +1359,16 @@ typedef struct {
     int num_words;
 } BitSet;
 
-static void bs_init(BitSet *b, int nv) {
+static uint64_t *g_ra_bs_slab;
+static size_t g_ra_bs_slab_cap;
+static uint64_t *g_ra_tmp_bs;
+static size_t g_ra_tmp_bs_cap;
+
+static void bs_init_buf(BitSet *b, int nv, uint64_t *buf) {
     b->nv = nv;
     b->num_words = (nv + 63) / 64;
-    b->w = xmalloc((size_t)b->num_words * sizeof(uint64_t));
+    b->w = buf;
     memset(b->w, 0, (size_t)b->num_words * sizeof(uint64_t));
-}
-
-static void bs_free(BitSet *b) {
-    free(b->w);
-    b->w = NULL;
 }
 
 static void bs_clear(BitSet *b) {
@@ -1465,7 +1564,14 @@ static void compute_live_in_out(const CFG *cfg,
                                 BitSet *in_b, BitSet *out_b) {
     int changed = 1;
     BitSet tmp;
-    bs_init(&tmp, use_b[0].nv);
+    size_t tmp_nw = (size_t)((use_b[0].nv + 63) / 64);
+    if (tmp_nw > g_ra_tmp_bs_cap) {
+        size_t nc = g_ra_tmp_bs_cap ? g_ra_tmp_bs_cap * 2 : 16;
+        while (nc < tmp_nw) nc *= 2;
+        g_ra_tmp_bs = xrealloc(g_ra_tmp_bs, nc * sizeof(uint64_t));
+        g_ra_tmp_bs_cap = nc;
+    }
+    bs_init_buf(&tmp, use_b[0].nv, g_ra_tmp_bs);
 
     while (changed) {
         changed = 0;
@@ -1501,7 +1607,7 @@ static void compute_live_in_out(const CFG *cfg,
             bs_copy(&in_b[bi], &tmp);
         }
     }
-    bs_free(&tmp);
+    tmp.w = NULL;
 }
 
 /* Build interference graph by walking each block backwards, maintaining
@@ -1651,18 +1757,28 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
     BitSet *def_b = xmalloc(cfg->num * sizeof(BitSet));
     BitSet *in_b  = xmalloc(cfg->num * sizeof(BitSet));
     BitSet *out_b = xmalloc(cfg->num * sizeof(BitSet));
+    size_t nw = (size_t)((nv + 63) / 64);
+    size_t slab_need = (4 * cfg->num + 1) * (nw ? nw : 1);
+    if (slab_need > g_ra_bs_slab_cap) {
+        size_t nc = g_ra_bs_slab_cap ? g_ra_bs_slab_cap * 2 : 1024;
+        while (nc < slab_need) nc *= 2;
+        g_ra_bs_slab = xrealloc(g_ra_bs_slab, nc * sizeof(uint64_t));
+        g_ra_bs_slab_cap = nc;
+    }
+    memset(g_ra_bs_slab, 0, slab_need * sizeof(uint64_t));
+    size_t stride = nw ? nw : 1;
     for (size_t bi = 0; bi < cfg->num; bi++) {
-        bs_init(&use_b[bi], nv);
-        bs_init(&def_b[bi], nv);
-        bs_init(&in_b[bi], nv);
-        bs_init(&out_b[bi], nv);
+        use_b[bi].nv = nv; use_b[bi].num_words = (int)nw; use_b[bi].w = g_ra_bs_slab + (4 * bi + 0) * stride;
+        def_b[bi].nv = nv; def_b[bi].num_words = (int)nw; def_b[bi].w = g_ra_bs_slab + (4 * bi + 1) * stride;
+        in_b[bi].nv  = nv; in_b[bi].num_words  = (int)nw; in_b[bi].w  = g_ra_bs_slab + (4 * bi + 2) * stride;
+        out_b[bi].nv = nv; out_b[bi].num_words = (int)nw; out_b[bi].w = g_ra_bs_slab + (4 * bi + 3) * stride;
     }
 
     compute_use_def(fn, cfg, ssa_def, use_b, def_b);
     compute_live_in_out(cfg, use_b, def_b, in_b, out_b);
 
     BitSet live;
-    bs_init(&live, nv);
+    live.nv = nv; live.num_words = (int)nw; live.w = g_ra_bs_slab + (4 * cfg->num) * stride;
 
     /* Pass 1: Walk instructions backwards in each block to collect initial
      * IR_CALL forbid_mask constraints for values live across calls. */
@@ -1861,6 +1977,11 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                     if (!value_in_class(fn, (int)other, float_class, cls->exclude_16byte_ld))
                         continue;
                     if ((int)other != inst->dst) {
+                        /* A copy's source holds the same value as the dest
+                         * afterwards, so they may share a register.  Real
+                         * conflicts are recorded at other definitions. */
+                        if (inst->op == IR_COPY && (int)other == inst->a)
+                            continue;
                         ig_add_edge(g, inst->dst, (int)other);
                     }
                 }
@@ -2052,13 +2173,6 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                 ig_add_edge(g, ps[a], ps[b]);
     }
 
-    bs_free(&live);
-    for (size_t bi = 0; bi < cfg->num; bi++) {
-        bs_free(&use_b[bi]);
-        bs_free(&def_b[bi]);
-        bs_free(&in_b[bi]);
-        bs_free(&out_b[bi]);
-    }
     free(use_b); free(def_b); free(in_b); free(out_b);
     free(ssa_def);
     free(unique_def);
@@ -2349,26 +2463,38 @@ static void greedy_color(const InterfGraph *g, const int *order,
     for (int v = 0; v < n; v++)
         spill_cost[v] = compute_spill_cost(v, liv, cfg, fn, def_at,
                                            inst_blk, block_freq);
-    /* Two COPY defs and nothing else is a loop phi.  It is reloaded on every
-     * trip if it spills, so it outranks values that merely cross one block. */
+    /* Two or more COPY defs and nothing else is a loop phi (including
+     * unrolled/tail-duplicated loops with preheader + main + remainder defs).
+     * For >=3 COPY defs, require at least one COPY def at a strictly higher
+     * block frequency than another (preheader + loop backedge), so an outer
+     * if-diamond phi does not steal registers from an inner loop. */
     if (ra_o1_mode && fn && n > 0) {
         int *ndef = xmalloc((size_t)n * sizeof(int));
-        memset(ndef, 0, (size_t)n * sizeof(int));
+        int *min_f = xmalloc((size_t)n * sizeof(int));
+        int *max_f = xmalloc((size_t)n * sizeof(int));
+        for (int v = 0; v < n; v++) { ndef[v] = 0; min_f[v] = 0x7fffffff; max_f[v] = -1; }
         for (size_t ii = 0; ii < fn->insts.len; ii++) {
             int d = fn->insts.data[ii].dst;
             if (d < 0 || d >= n) continue;
-            if (fn->insts.data[ii].op != IR_COPY || ndef[d] >= 3)
-                ndef[d] = 3;
-            else
+            if (fn->insts.data[ii].op != IR_COPY) {
+                ndef[d] = -1;
+            } else if (ndef[d] >= 0) {
                 ndef[d]++;
+                int f = (inst_blk && block_freq) ? block_freq[inst_blk[ii]] : 1;
+                if (f < min_f[d]) min_f[d] = f;
+                if (f > max_f[d]) max_f[d] = f;
+            }
         }
         for (int v = 0; v < n; v++) {
-            if (ndef[v] == 2 && spill_cost[v] >= 8) {
+            if ((ndef[v] == 2 || (ndef[v] >= 3 && max_f[v] > min_f[v]))
+                && spill_cost[v] >= 8) {
                 int64_t c = (int64_t)spill_cost[v] * 32;
                 spill_cost[v] = c > 0x3fffffff ? 0x3fffffff : (int)c;
             }
         }
         free(ndef);
+        free(min_f);
+        free(max_f);
     }
     /* At -O1 on x86-64, single-def ADD(base, const) field pointers whose every
      * use is a scalar LOAD_PTR/STORE_PTR are folded into [base + disp] by
@@ -2505,7 +2631,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
              * the AND so isel writes the index home directly — no
              * mov %and,%idx.  Broader ZEXT affinity bloated sync CS saves. */
             int is_zext_aff = 0;
-            if (in->op == IR_ZEXT && (int)in->imm == 4
+            if ((in->op == IR_ZEXT || in->op == IR_SEXT) && (int)in->imm == 4
                 && in->a >= 0 && in->a < n && aff_def[in->a] >= 0) {
                 IROpcode aop = fn->insts.data[aff_def[in->a]].op;
                 if (aop == IR_BAND || aop == IR_BOR || aop == IR_BXOR)

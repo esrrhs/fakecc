@@ -1,6 +1,7 @@
 #include "fakecc/cfg.h"
 #include "fakecc/common.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -88,6 +89,7 @@ static void cfg_init(CFG *g) {
     g->entry = 0;
     g->label_map = NULL;
     g->label_map_cap = 0;
+    g->cache_gen = 0;
 }
 
 static CFGBlock *cfg_new_block(CFG *g, size_t start) {
@@ -198,7 +200,7 @@ int cfg_find_label(const CFG *g, int label) {
     return -1;
 }
 
-void cfg_build(CFG *g, const IRInstArray *insts) {
+static void cfg_build_uncached(CFG *g, const IRInstArray *insts) {
     cfg_init(g);
     if (insts->len == 0) {
         cfg_new_block(g, 0);
@@ -377,4 +379,207 @@ int *cfg_rpo(const CFG *g) {
     int *rpo = xmalloc(n * sizeof(int));
     cfg_rpo_into(g, rpo);
     return rpo;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* CFG result cache: identical control-flow rebuilds clone the last
+ * graph instead of rescanning leaders and relinking edges.  The cached
+ * graph is never handed to callers, so later mutations of a returned
+ * CFG cannot corrupt the cache.  The signature records every opcode
+ * plus the branch/label operands that decide block boundaries and edges.
+ * ------------------------------------------------------------------ */
+
+typedef struct {
+    int op;
+    int b;
+    int64_t imm;
+    int nargs;
+    IRValue *args;
+} CfgSigEnt;
+
+static CfgSigEnt *g_cfg_sig;
+static size_t g_cfg_sig_len;
+static size_t g_cfg_sig_cap;
+static CFG g_cfg_cache;
+static size_t g_cfg_cache_blocks_cap;
+static int g_cfg_cache_lmap_alloc;
+static int g_cfg_cache_valid;
+
+#define cfg_is_cf_op(op)     ((op) == IR_LABEL || (op) == IR_BR || (op) == IR_CBR      || (op) == IR_BR_TABLE || (op) == IR_JMP_PTR || (op) == IR_RETURN      || (op) == IR_LADDR)
+
+static void cfg_sig_capture(const IRInstArray *insts) {
+    size_t n = insts->len;
+    if (n > g_cfg_sig_cap) {
+        size_t nc = g_cfg_sig_cap ? g_cfg_sig_cap * 2 : 64;
+        size_t old_cap = g_cfg_sig_cap;
+        while (nc < n) nc *= 2;
+        g_cfg_sig = xrealloc(g_cfg_sig, nc * sizeof(CfgSigEnt));
+        memset(g_cfg_sig + old_cap, 0, (nc - old_cap) * sizeof(CfgSigEnt));
+        g_cfg_sig_cap = nc;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const IRInst *in = &insts->data[i];
+        if (g_cfg_sig[i].args) {
+            free(g_cfg_sig[i].args);
+            g_cfg_sig[i].args = NULL;
+            g_cfg_sig[i].nargs = 0;
+        }
+        IROpcode iop = in->op;
+        if (cfg_is_cf_op(iop)) {
+            g_cfg_sig[i].op = (int)iop;
+            g_cfg_sig[i].b = in->b;
+            g_cfg_sig[i].imm = in->imm;
+            if (in->op == IR_BR_TABLE && in->call_nargs > 0 && in->call_args) {
+                g_cfg_sig[i].nargs = in->call_nargs;
+                g_cfg_sig[i].args = xmalloc((size_t)in->call_nargs * sizeof(IRValue));
+                memcpy(g_cfg_sig[i].args, in->call_args, (size_t)in->call_nargs * sizeof(IRValue));
+            }
+        } else {
+            g_cfg_sig[i].op = -1;
+        }
+    }
+    g_cfg_sig_len = n;
+}
+
+static int cfg_sig_equal(const IRInstArray *insts) {
+    if (!g_cfg_cache_valid || insts->len != g_cfg_sig_len) return 0;
+    for (size_t i = 0; i < insts->len; i++) {
+        const IRInst *in = &insts->data[i];
+        const CfgSigEnt *e = &g_cfg_sig[i];
+        IROpcode iop = in->op;
+        int op = cfg_is_cf_op(iop) ? (int)iop : -1;
+        if (e->op != op) return 0;
+        if (op >= 0) {
+            if (e->b != in->b || e->imm != in->imm) return 0;
+            if (in->op == IR_BR_TABLE) {
+                int nargs = (in->call_args && in->call_nargs > 0) ? in->call_nargs : 0;
+                if (e->nargs != nargs) return 0;
+                for (int k = 0; k < nargs; k++)
+                    if (e->args[k] != in->call_args[k]) return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static void cfg_clone_from_cache(CFG *g) {
+    cfg_init(g);
+    size_t n = g_cfg_cache.num;
+    size_t cap = 0;
+    g->blocks = cfg_pool_alloc_blocks(n ? n : 1, &cap);
+    g->cap = cap;
+    g->num = n;
+    g->entry = g_cfg_cache.entry;
+    for (size_t i = 0; i < n; i++) {
+        const CFGBlock *src = &g_cfg_cache.blocks[i];
+        CFGBlock *dst = &g->blocks[i];
+        *dst = *src;
+        dst->preds = dst->preds_buf;
+        dst->succs = dst->succs_buf;
+        if (src->num_preds <= 2) {
+            for (size_t k = 0; k < src->num_preds; k++)
+                dst->preds_buf[k] = src->preds[k];
+            dst->cap_preds = 2;
+        } else {
+            dst->preds = xmalloc(src->cap_preds * sizeof(int));
+            memcpy(dst->preds, src->preds, src->num_preds * sizeof(int));
+            dst->cap_preds = src->cap_preds;
+        }
+        if (src->num_succs <= 2) {
+            for (size_t k = 0; k < src->num_succs; k++)
+                dst->succs_buf[k] = src->succs[k];
+            dst->cap_succs = 2;
+        } else {
+            dst->succs = xmalloc(src->cap_succs * sizeof(int));
+            memcpy(dst->succs, src->succs, src->num_succs * sizeof(int));
+            dst->cap_succs = src->cap_succs;
+        }
+    }
+    if (g_cfg_cache.label_map && g_cfg_cache.label_map_cap > 0) {
+        g->label_map_cap = g_cfg_cache.label_map_cap;
+        g->label_map = cfg_pool_alloc_lmap((size_t)g->label_map_cap);
+        memcpy(g->label_map, g_cfg_cache.label_map, (size_t)g->label_map_cap * sizeof(int));
+    }
+}
+
+static void cfg_cache_store(const CFG *g) {
+    /* Reuse previous cache block/lmap buffers across misses to avoid churn. */
+    if (g_cfg_cache.blocks) {
+        for (size_t i = 0; i < g_cfg_cache.num; i++) {
+            if (g_cfg_cache.blocks[i].preds != g_cfg_cache.blocks[i].preds_buf)
+                free(g_cfg_cache.blocks[i].preds);
+            if (g_cfg_cache.blocks[i].succs != g_cfg_cache.blocks[i].succs_buf)
+                free(g_cfg_cache.blocks[i].succs);
+        }
+    }
+
+    size_t n = g->num;
+    size_t need = n ? n : 1;
+    if (need > g_cfg_cache_blocks_cap) {
+        size_t nc = g_cfg_cache_blocks_cap ? g_cfg_cache_blocks_cap * 2 : 64;
+        while (nc < need) nc *= 2;
+        g_cfg_cache.blocks = xrealloc(g_cfg_cache.blocks, nc * sizeof(CFGBlock));
+        g_cfg_cache_blocks_cap = nc;
+    }
+    g_cfg_cache.num = n;
+    g_cfg_cache.cap = g_cfg_cache_blocks_cap;
+    g_cfg_cache.entry = g->entry;
+    for (size_t i = 0; i < n; i++) {
+        const CFGBlock *src = &g->blocks[i];
+        CFGBlock *dst = &g_cfg_cache.blocks[i];
+        *dst = *src;
+        dst->preds = dst->preds_buf;
+        dst->succs = dst->succs_buf;
+        if (src->num_preds <= 2) {
+            for (size_t k = 0; k < src->num_preds; k++)
+                dst->preds_buf[k] = src->preds[k];
+            dst->cap_preds = 2;
+        } else {
+            dst->preds = xmalloc(src->cap_preds * sizeof(int));
+            memcpy(dst->preds, src->preds, src->num_preds * sizeof(int));
+            dst->cap_preds = src->cap_preds;
+        }
+        if (src->num_succs <= 2) {
+            for (size_t k = 0; k < src->num_succs; k++)
+                dst->succs_buf[k] = src->succs[k];
+            dst->cap_succs = 2;
+        } else {
+            dst->succs = xmalloc(src->cap_succs * sizeof(int));
+            memcpy(dst->succs, src->succs, src->num_succs * sizeof(int));
+            dst->cap_succs = src->cap_succs;
+        }
+    }
+    if (g->label_map && g->label_map_cap > 0) {
+        if (g->label_map_cap > g_cfg_cache_lmap_alloc) {
+            int nc = g_cfg_cache_lmap_alloc ? g_cfg_cache_lmap_alloc * 2 : 64;
+            while (nc < g->label_map_cap) nc *= 2;
+            g_cfg_cache.label_map = xrealloc(g_cfg_cache.label_map, (size_t)nc * sizeof(int));
+            g_cfg_cache_lmap_alloc = nc;
+        }
+        g_cfg_cache.label_map_cap = g->label_map_cap;
+        memcpy(g_cfg_cache.label_map, g->label_map, (size_t)g->label_map_cap * sizeof(int));
+    } else {
+        g_cfg_cache.label_map_cap = 0;
+    }
+    g_cfg_cache_valid = 1;
+}
+
+unsigned long g_cfg_analysis_gen = 1;
+
+unsigned long cfg_analysis_generation(void) {
+    return g_cfg_analysis_gen;
+}
+
+void cfg_build(CFG *g, const IRInstArray *insts) {
+    if (cfg_sig_equal(insts)) {
+        cfg_clone_from_cache(g);
+        g->cache_gen = g_cfg_analysis_gen;
+        return;
+    }
+    g_cfg_analysis_gen++;
+    cfg_build_uncached(g, insts);
+    cfg_sig_capture(insts);
+    cfg_cache_store(g);
+    g->cache_gen = g_cfg_analysis_gen;
 }

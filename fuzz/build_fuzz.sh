@@ -69,11 +69,15 @@ fi
 
 # 1. libfakecc.a: ASan + UBSan for the bugs, fuzzer coverage for feedback.
 #    -O1 keeps the fuzzer fast enough.
+# Pass CMAKE_C_FLAGS_RELWITHDEBINFO explicitly so CMake does not append -O2
+# after CORE_CFLAGS's -O1 (compiling fakecc_core with -O2 + ASan/UBSan/fuzzer
+# took ~30 min on macOS arm64 and tripped the 90-min weekly fuzz job timeout).
 cmake -S "$ROOT" -B "$BUILD" \
     "${GEN_ARGS[@]}" \
     -DCMAKE_C_COMPILER="$CLANG" \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DCMAKE_C_FLAGS="$CORE_CFLAGS" \
+    -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O1 -g -DNDEBUG" \
     >/dev/null
 cmake --build "$BUILD" --parallel "$JOBS" --target fakecc_core >/dev/null
 
