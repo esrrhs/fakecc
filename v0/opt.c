@@ -3645,6 +3645,110 @@ static int inline_count_params(const IRFunction *fn) {
     while ((size_t)n < fn->insts.len && fn->insts.data[n].op == IR_PARAM) n++;
     return n;
 }
+static IRValue fn_variadic_inline_va_alloca(const IRFunction *fn) {
+    if (!fn || !fn->is_variadic || fn->insts.len == 0 || fn->next_value_id <= 0)
+        return -1;
+    if (fn_has_nonlocal_cf(fn)) return -1;
+    int nv = fn->next_value_id;
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    for (int i = 0; i < nv; i++) udef[i] = -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->dst >= 0 && in->dst < nv && !(((in->op) >= IR_VADD && (in->op) <= IR_VSHL) || (in->op) == IR_VNARROW))
+            udef[in->dst] = (udef[in->dst] == -1) ? (int)i : -2;
+    }
+    IRValue alloca_v = -1;
+    int nstart = 0, narg = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op != IR_CALL || !in->call_name) continue;
+        if (runtime.strcmp(in->call_name, "va_copy") == 0
+            || runtime.strncmp(in->call_name, "__fcc_va_", 9) == 0) {
+            runtime.free(udef);
+            return -1;
+        }
+        int kind = 0;
+        if (runtime.strcmp(in->call_name, "va_start") == 0) kind = 1;
+        else if (runtime.strcmp(in->call_name, "va_arg") == 0) kind = 2;
+        else if (runtime.strcmp(in->call_name, "va_end") == 0) kind = 3;
+        else continue;
+        if (in->call_nargs < 1 || !in->call_args) { runtime.free(udef); return -1; }
+        IRValue ap = in->call_args[0];
+        if (ap < 0 || ap >= nv || udef[ap] < 0) { runtime.free(udef); return -1; }
+        const IRInst *ad = &fn->insts.data[udef[ap]];
+        if (ad->op != IR_ADDR || ad->a < 0 || ad->a >= nv) { runtime.free(udef); return -1; }
+        if (alloca_v < 0) alloca_v = ad->a;
+        else if (ad->a != alloca_v) { runtime.free(udef); return -1; }
+        if (kind == 1) nstart++;
+        if (kind == 2) {
+            narg++;
+            if (in->imm != 0 || in->dst < 0 || opt_val_is_ld(fn, in->dst)) {
+                runtime.free(udef);
+                return -1;
+            }
+            int w = in->width > 0 ? in->width : opt_val_width(fn, in->dst);
+            if (in->is_float) {
+                if (w != 8) { runtime.free(udef); return -1; }
+            } else {
+                if (w != 1 && w != 2 && w != 4 && w != 8) { runtime.free(udef); return -1; }
+            }
+        }
+    }
+    if (nstart < 1 || narg < 1 || alloca_v < 0 || udef[alloca_v] < 0
+        || fn->insts.data[udef[alloca_v]].op != IR_ALLOCA) {
+        runtime.free(udef);
+        return -1;
+    }
+    char *is_ap = xmalloc((size_t)nv);
+    runtime.memset(is_ap, 0, (size_t)nv);
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ADDR && in->a == alloca_v && in->dst >= 0 && in->dst < nv)
+            is_ap[in->dst] = 1;
+    }
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_ALLOCA && in->dst == alloca_v) continue;
+        if (in->op == IR_ADDR && in->a == alloca_v) continue;
+        if (in->dst == alloca_v) { runtime.free(is_ap); runtime.free(udef); return -1; }
+        if (in->op != IR_LABEL && in->op != IR_BR) {
+            if (in->a == alloca_v) { runtime.free(is_ap); runtime.free(udef); return -1; }
+            if (in->a >= 0 && in->a < nv && is_ap[in->a]) { runtime.free(is_ap); runtime.free(udef); return -1; }
+        }
+        if (in->op != IR_CBR && in->op != IR_LABEL && in->op != IR_BR) {
+            if (in->b == alloca_v) { runtime.free(is_ap); runtime.free(udef); return -1; }
+            if (in->b >= 0 && in->b < nv && is_ap[in->b]) { runtime.free(is_ap); runtime.free(udef); return -1; }
+        }
+        if ((in->op == IR_RETURN || in->op == IR_SELECT)
+            && (in->c == alloca_v || (in->c >= 0 && in->c < nv && is_ap[in->c]))) {
+            runtime.free(is_ap); runtime.free(udef); return -1;
+        }
+        if (in->op == IR_RETURN
+            && (in->d == alloca_v || (in->d >= 0 && in->d < nv && is_ap[in->d]))) {
+            runtime.free(is_ap); runtime.free(udef); return -1;
+        }
+        if (in->op == IR_CALL && in->call_callee >= 0
+            && (in->call_callee == alloca_v || (in->call_callee < nv && is_ap[in->call_callee]))) {
+            runtime.free(is_ap); runtime.free(udef); return -1;
+        }
+        int va_call = in->op == IR_CALL && in->call_name
+            && (runtime.strcmp(in->call_name, "va_start") == 0
+                || runtime.strcmp(in->call_name, "va_arg") == 0
+                || runtime.strcmp(in->call_name, "va_end") == 0);
+        if ((in->op == IR_CALL || in->op == IR_ASM) && in->call_args) {
+            for (int k = 0; k < in->call_nargs; k++) {
+                IRValue av = in->call_args[k];
+                if (av == alloca_v) { runtime.free(is_ap); runtime.free(udef); return -1; }
+                if (av >= 0 && av < nv && is_ap[av]) {
+                    if (!va_call || k != 0) { runtime.free(is_ap); runtime.free(udef); return -1; }
+                }
+            }
+        }
+    }
+    runtime.free(is_ap);
+    runtime.free(udef);
+    return alloca_v;
+}
 static int fn_is_inline_candidate(const IRFunction *fn, int *out_body_size) {
     if (!fn || !fn->name) return 0;
     if (fn->is_always_inline) {
@@ -3652,7 +3756,11 @@ static int fn_is_inline_candidate(const IRFunction *fn, int *out_body_size) {
         if (!opt_inline_enabled()) return 0;
         if (!fn->is_static && !fn->is_inline) return 0;
     }
-    if (fn->is_variadic || fn->is_naked || fn->is_noinline || fn->has_dyn_alloca
+    if (fn->is_variadic) {
+        if (!opt_inline_enabled() || fn_variadic_inline_va_alloca(fn) < 0)
+            return 0;
+    }
+    if (fn->is_naked || fn->is_noinline || fn->has_dyn_alloca
         || fn->needs_apply || fn->needs_apply_args || fn->is_weak
         || fn->ret_is_complex_ld || fn->ret_x87_bytes
         || fn->is_constructor || fn->is_destructor)
@@ -3735,11 +3843,35 @@ static int callsite_can_inline(const IRFunction *caller,
     if (call->op != IR_CALL || call->call_callee >= 0 || !call->call_name)
         return 0;
     if (runtime.strcmp(call->call_name, callee->name) != 0) return 0;
-    if (call->call_is_variadic || call->x87_pair || call->c >= 0 || call->d >= 0
+    if (call->x87_pair || call->c >= 0 || call->d >= 0
         || call->align16 != 0)
         return 0;
+    if (!callee->is_variadic && call->call_is_variadic)
+        return 0;
     int nparams = inline_count_params(callee);
-    if (call->call_nargs != nparams) return 0;
+    if (callee->is_variadic) {
+        int n_va = call->call_nargs - nparams;
+        if (n_va < 1 || n_va > 32) return 0;
+        for (int k = nparams; k < call->call_nargs; k++) {
+            if (call->call_arg_on_stack
+                && (call->call_arg_on_stack[k] & (16 | 64 | 32)))
+                return 0;
+            if (call->call_arg_nbytes && call->call_arg_nbytes[k] > 8)
+                return 0;
+            IRValue av = call->call_args[k];
+            if (av < 0 || av >= caller->next_value_id) return 0;
+            if (opt_val_is_ld(caller, av)) return 0;
+            int af = opt_val_float(caller, av);
+            int aw = opt_val_width(caller, av);
+            if (af) {
+                if (aw != 8) return 0;
+            } else {
+                if (aw != 1 && aw != 2 && aw != 4 && aw != 8) return 0;
+            }
+        }
+    } else {
+        if (call->call_nargs != nparams) return 0;
+    }
     for (int k = 0; k < nparams; k++) {
         if (call->call_arg_on_stack
             && (call->call_arg_on_stack[k] & (16 | 64 | 32)))
@@ -3836,9 +3968,97 @@ static void inline_one_callsite(IRFunction *caller, const IRFunction *callee,
                                   call.loc);
         opt_push_inst(&body, cp);
     }
+    IRValue va_orig_alloca = -1, va_buf = -1, va_idx = -1;
+    if (callee->is_variadic) {
+        va_orig_alloca = fn_variadic_inline_va_alloca(callee);
+        int n_va = call.call_nargs - nparams;
+        va_buf = caller->next_value_id++;
+        va_idx = caller->next_value_id++;
+        opt_set_value_meta(caller, va_buf, 8, 1, 0);
+        opt_set_value_meta(caller, va_idx, 8, 1, 0);
+        {
+            IRInst al_buf = opt_make_inst(
+                IR_ALLOCA, va_buf, -1, -1, 0, 8, 1, 0, call.loc);
+            al_buf.alloca_bytes = n_va * 8;
+            opt_push_inst(&hoisted_allocas, al_buf);
+            IRInst al_idx = opt_make_inst(
+                IR_ALLOCA, va_idx, -1, -1, 0, 8, 1, 0, call.loc);
+            opt_push_inst(&hoisted_allocas, al_idx);
+        }
+        IRValue va_base = caller->next_value_id++;
+        opt_set_value_meta(caller, va_base, 8, 1, 0);
+        opt_push_inst(&body, opt_make_inst(
+            IR_ADDR, va_base, va_buf, -1, 0, 8, 1, 0, call.loc));
+        for (int j = 0; j < n_va; j++) {
+            IRValue av = call.call_args[nparams + j];
+            int af = opt_val_float(caller, av);
+            int aw = opt_val_width(caller, av);
+            int au = opt_val_unsigned(caller, av);
+            IRValue slot_ptr = va_base;
+            if (j > 0) {
+                IRValue oc = caller->next_value_id++;
+                slot_ptr = caller->next_value_id++;
+                opt_set_value_meta(caller, oc, 8, 1, 0);
+                opt_set_value_meta(caller, slot_ptr, 8, 1, 0);
+                opt_push_inst(&body, opt_make_inst(
+                    IR_CONST, oc, -1, -1, (int64_t)j * 8, 8, 1, 0, call.loc));
+                opt_push_inst(&body, opt_make_inst(
+                    IR_ADD, slot_ptr, va_base, oc, 0, 8, 1, 0, call.loc));
+            }
+            opt_push_inst(&body, opt_make_inst(
+                IR_STORE_PTR, -1, slot_ptr, av, 0, aw, au, af, call.loc));
+        }
+    }
     for (size_t i = (size_t)nparams; i < callee->insts.len; i++) {
         IRInst in = callee->insts.data[i];
         if (in.op == IR_DBG_VALUE) continue;
+        if (va_orig_alloca >= 0) {
+            if (in.op == IR_ALLOCA && in.dst == va_orig_alloca) continue;
+            if (in.op == IR_ADDR && in.a == va_orig_alloca) continue;
+            if (in.op == IR_CALL && in.call_name) {
+                if (runtime.strcmp(in.call_name, "va_start") == 0) {
+                    IRValue c0 = caller->next_value_id++;
+                    opt_set_value_meta(caller, c0, 8, 1, 0);
+                    opt_push_inst(&body, opt_make_inst(
+                        IR_CONST, c0, -1, -1, 0, 8, 1, 0, in.loc));
+                    opt_push_inst(&body, opt_make_inst(
+                        IR_STORE, -1, va_idx, c0, 0, 8, 1, 0, in.loc));
+                    continue;
+                }
+                if (runtime.strcmp(in.call_name, "va_end") == 0) {
+                    continue;
+                }
+                if (runtime.strcmp(in.call_name, "va_arg") == 0) {
+                    IRValue dst = inline_map_val(vmap, ncv, in.dst);
+                    int w = in.width > 0 ? in.width : opt_val_width(callee, in.dst);
+                    IRValue cur_i = caller->next_value_id++;
+                    IRValue c8 = caller->next_value_id++;
+                    IRValue nxt_i = caller->next_value_id++;
+                    IRValue base = caller->next_value_id++;
+                    IRValue ptr = caller->next_value_id++;
+                    opt_set_value_meta(caller, cur_i, 8, 1, 0);
+                    opt_set_value_meta(caller, c8, 8, 1, 0);
+                    opt_set_value_meta(caller, nxt_i, 8, 1, 0);
+                    opt_set_value_meta(caller, base, 8, 1, 0);
+                    opt_set_value_meta(caller, ptr, 8, 1, 0);
+                    opt_push_inst(&body, opt_make_inst(
+                        IR_LOAD, cur_i, va_idx, -1, 0, 8, 1, 0, in.loc));
+                    opt_push_inst(&body, opt_make_inst(
+                        IR_CONST, c8, -1, -1, 8, 8, 1, 0, in.loc));
+                    opt_push_inst(&body, opt_make_inst(
+                        IR_ADD, nxt_i, cur_i, c8, 0, 8, 1, 0, in.loc));
+                    opt_push_inst(&body, opt_make_inst(
+                        IR_STORE, -1, va_idx, nxt_i, 0, 8, 1, 0, in.loc));
+                    opt_push_inst(&body, opt_make_inst(
+                        IR_ADDR, base, va_buf, -1, 0, 8, 1, 0, in.loc));
+                    opt_push_inst(&body, opt_make_inst(
+                        IR_ADD, ptr, base, cur_i, 0, 8, 1, 0, in.loc));
+                    opt_push_inst(&body, opt_make_inst(
+                        IR_LOAD_PTR, dst, ptr, -1, 0, w, in.is_unsigned, in.is_float, in.loc));
+                    continue;
+                }
+            }
+        }
         if (in.op == IR_ALLOCA) {
             in.dst = inline_map_val(vmap, ncv, in.dst);
             in.call_name = ((void*)0); in.call_args = ((void*)0);
@@ -4075,6 +4295,7 @@ static int opt_inline_module(IRModule *ir) {
             int caller_too_big =
                 fn_real_insts(caller) > (size_t)(g_opt_o2_mode ? 20000 : 1500);
             int caller_changed = 0;
+            int caller_va_inlined = 0;
             for (size_t ii = 0; ii < caller->insts.len; ii++) {
                 if (!caller_too_big
                     && fn_real_insts(caller) > (size_t)(g_opt_o2_mode ? 25000 : 2000))
@@ -4137,6 +4358,8 @@ static int opt_inline_module(IRModule *ir) {
                                          ii, &ret_mode))
                     continue;
                 size_t len_before = caller->insts.len;
+                if (ir->functions.data[target].is_variadic)
+                    caller_va_inlined = 1;
                 inline_one_callsite(caller, &ir->functions.data[target],
                                     ii, ret_mode);
                 caller_changed = 1;
@@ -4149,7 +4372,7 @@ static int opt_inline_module(IRModule *ir) {
             if (caller_changed) {
                 if (opt_split_wide_types_enabled())
                     opt_split_wide_ptr_loads(caller);
-                if (opt_sroa(caller))
+                if (opt_sroa(caller) || caller_va_inlined)
                     opt_mem2reg(caller, 0);
                 scalar_opt_o1(caller);
             }
@@ -22414,14 +22637,21 @@ static int opt_loop_full_unroll(IRFunction *fn) {
             if (limit <= start) continue;
             int64_t dist = limit - start;
             if (dist % step != 0) continue;
+            int simple_linear = (loops[li].size == 1)
+                || (loops[li].size == 2 && top_test
+                    && lb->num_preds == 1 && lb->preds[0] == header
+                    && lb->num_succs == 1 && lb->succs[0] == header);
             int64_t trip = dist / step;
-            if (trip < 1 || trip > 4) continue;
+            int64_t max_trip = simple_linear ? 8 : 4;
+            if (trip < 1 || trip > max_trip) continue;
             const IRInst *gterm = &fn->insts.data[pb->end - 1];
             size_t guard_i = pb->end - 1;
             int guard_rewritable = 0;
             if (top_test) {
                 guard_rewritable = 0;
-            } else if (gterm->op == IR_BR && (int)gterm->imm == hdr_lbl) {
+            } else if ((gterm->op == IR_BR && (int)gterm->imm == hdr_lbl)
+                       || (!fu_is_term(gterm->op) && pb->num_succs == 1
+                           && pb->succs[0] == header)) {
                 guard_rewritable = 0;
             } else if (gterm->op == IR_CBR && gterm->a >= 0 && gterm->a < nv
                        && udef[gterm->a] >= 0) {
@@ -22458,7 +22688,7 @@ static int opt_loop_full_unroll(IRFunction *fn) {
                 }
             }
             if (bad || body_real < 2 || body_real > 40) continue;
-            if ((int64_t)body_real * trip > 96) continue;
+            if ((int64_t)body_real * trip > (simple_linear ? 128 : 96)) continue;
             if (first_loop != hb->start) continue;
             int *loop_def_cnt = xmalloc((size_t)nv * sizeof(int));
             runtime.memset(loop_def_cnt, 0, (size_t)nv * sizeof(int));
@@ -22498,7 +22728,7 @@ static int opt_loop_full_unroll(IRFunction *fn) {
                 }
             }
             runtime.free(loop_def_cnt);
-            if (carried) continue;
+            if (carried && !simple_linear) continue;
             if (fu_used_outside(fn, &cfg, &dt, in_loop, inst_blk, iv, header))
                 continue;
             if (fu_used_outside(fn, &cfg, &dt, in_loop, inst_blk, cp->a, header))
@@ -22583,6 +22813,8 @@ static int opt_loop_full_unroll(IRFunction *fn) {
                 if (b >= 0 && in_loop[b]) {
                     if (!emitted_loop) {
                         emitted_loop = 1;
+                        IRValue *cur_v = xmalloc((size_t)nv * sizeof(IRValue));
+                        for (int v = 0; v < nv; v++) cur_v[v] = v;
                         for (int k = 0; k < trip; k++) {
                             IRValue *vmap = xmalloc((size_t)nv * sizeof(IRValue));
                             for (int v = 0; v < nv; v++) vmap[v] = v;
@@ -22590,6 +22822,7 @@ static int opt_loop_full_unroll(IRFunction *fn) {
                             IRValue ck = fn->next_value_id++;
                             opt_set_value_meta(fn, ck, iv_w, 0, 0);
                             vmap[iv] = ck;
+                            cur_v[iv] = ck;
                             for (int v = 0; v < nv; v++) {
                                 if (def_at[v] < 0) continue;
                                 IRValue nd = fn->next_value_id++;
@@ -22808,8 +23041,11 @@ static int opt_loop_full_unroll(IRFunction *fn) {
                                     }
                                     IRInst ci = fu_dup(orig);
                                     IRValue old_dst = ci.dst;
-                                    fu_apply_ops(&ci, vmap, nv);
-                                    if (old_dst >= 0 && old_dst < nv) ci.dst = vmap[old_dst];
+                                    fu_apply_ops(&ci, simple_linear ? cur_v : vmap, nv);
+                                    if (old_dst >= 0 && old_dst < nv) {
+                                        ci.dst = vmap[old_dst];
+                                        if (simple_linear) cur_v[old_dst] = vmap[old_dst];
+                                    }
                                     opt_push_inst(&out, ci);
                                 }
                                 if (!saw_term && blk->num_succs == 1) {
@@ -22829,6 +23065,7 @@ static int opt_loop_full_unroll(IRFunction *fn) {
                             }
                             runtime.free(vmap);
                         }
+                        runtime.free(cur_v);
                     }
                     opt_free_inst_aux(&fn->insts.data[ii]);
                     continue;
@@ -44627,7 +44864,6 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     for (size_t i = 0; i < ir->functions.len; i++) {
         IRFunction *fn = &ir->functions.data[i];
         opt_unpin_cgoto_scalars(fn);
-        opt_lower_scalar_va(fn);
         opt_mem2reg(fn, want_debug);
         scalar_opt_o1(fn);
         if (opt_split_wide_types_enabled() && opt_split_wide_ptr_loads(fn)) {
@@ -44644,6 +44880,13 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
     ipa_profile_module(ir);
     if (opt_inline_module(ir)) {
         ipa_profile_module(ir);
+    }
+    for (size_t i = 0; i < ir->functions.len; i++) {
+        IRFunction *fn = &ir->functions.data[i];
+        if (opt_lower_scalar_va(fn)) {
+            opt_mem2reg(fn, want_debug);
+            scalar_opt_o1(fn);
+        }
     }
     ipa_free_readonly();
     ipa_compute_readonly(ir);
@@ -44819,7 +45062,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
             if (opt_dist_gep(fn))
                 scalar_opt_o1(fn);
-            opt_local_mem(ir, fn);
+            if (opt_local_mem(ir, fn))
+                scalar_opt_o1(fn);
         }
         if (opt_fold_imm_static_load(ir, fn))
             scalar_opt_o1(fn);
