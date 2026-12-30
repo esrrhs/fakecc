@@ -50,6 +50,7 @@ except ImportError:
 DEFAULT_MAX_O0_GEOMEAN = 1.15
 DEFAULT_MAX_O1_GEOMEAN = 4.00
 DEFAULT_MAX_O2_GEOMEAN = 4.00
+DEFAULT_MAX_O3_GEOMEAN = 4.00
 DEFAULT_MAX_SELFHOST_O0 = 1.15
 
 
@@ -83,6 +84,8 @@ def parse_args(argv):
                    help="fail if microbench -O1 geomean ratio exceeds this")
     p.add_argument("--max-o2-geomean", type=float, default=0.0,
                    help="fail if microbench -O2 geomean ratio exceeds this")
+    p.add_argument("--max-o3-geomean", type=float, default=0.0,
+                   help="fail if microbench -O3 geomean ratio exceeds this")
     p.add_argument("--max-selfhost-o0", type=float, default=0.0,
                    help="fail if selfhost -O0 compiler ratio exceeds this")
     p.add_argument("--max-o0-case", type=float, default=0.0,
@@ -91,6 +94,8 @@ def parse_args(argv):
                    help="fail if any individual microbench -O1 ratio exceeds this")
     p.add_argument("--max-o2-case", type=float, default=0.0,
                    help="fail if any individual microbench -O2 ratio exceeds this")
+    p.add_argument("--max-o3-case", type=float, default=0.0,
+                   help="fail if any individual microbench -O3 ratio exceeds this")
     return p.parse_args(argv)
 
 
@@ -502,9 +507,10 @@ def main(argv):
     max_o0 = args.max_o0_geomean or (DEFAULT_MAX_O0_GEOMEAN if (args.gate and full_micro) else 0.0)
     max_o1 = args.max_o1_geomean or (DEFAULT_MAX_O1_GEOMEAN if (args.gate and full_micro) else 0.0)
     max_o2 = args.max_o2_geomean or (DEFAULT_MAX_O2_GEOMEAN if (args.gate and full_micro) else 0.0)
+    max_o3 = args.max_o3_geomean or (DEFAULT_MAX_O3_GEOMEAN if (args.gate and full_micro) else 0.0)
     max_sh = args.max_selfhost_o0 or (DEFAULT_MAX_SELFHOST_O0 if (args.gate and want_selfhost) else 0.0)
     # Per-case caps are opt-in only; --gate keeps its aggregate defaults.
-    case_caps = (("O0", args.max_o0_case), ("O1", args.max_o1_case), ("O2", args.max_o2_case))
+    case_caps = (("O0", args.max_o0_case), ("O1", args.max_o1_case), ("O2", args.max_o2_case), ("O3", args.max_o3_case))
 
     env = dict(os.environ)
     if not env.get("FAKECC_RT"):
@@ -540,6 +546,8 @@ def main(argv):
         gates.append("-O1 geomean <= %.2fx" % max_o1)
     if max_o2 > 0:
         gates.append("-O2 geomean <= %.2fx" % max_o2)
+    if max_o3 > 0:
+        gates.append("-O3 geomean <= %.2fx" % max_o3)
     if max_sh > 0:
         gates.append("selfhost -O0 <= %.2fx" % max_sh)
     for lvl, cap in case_caps:
@@ -553,7 +561,7 @@ def main(argv):
     rows = []
     selfhost_summary = None
     # Compare each fakecc optimization level with the matching GCC level.
-    levels = ("O0", "O1", "O2")
+    levels = ("O0", "O1", "O2", "O3")
 
     work = tempfile.mkdtemp(prefix="fakecc-bench-")
     try:
@@ -567,9 +575,11 @@ def main(argv):
                 ("fccO0", [args.fakecc, "-O0", src, "-o", os.path.join(work, name + ".fcc.O0")]),
                 ("fccO1", [args.fakecc, "-O1", src, "-o", os.path.join(work, name + ".fcc.O1")]),
                 ("fccO2", [args.fakecc, "-O2", src, "-o", os.path.join(work, name + ".fcc.O2")]),
+                ("fccO3", [args.fakecc, "-O3", src, "-o", os.path.join(work, name + ".fcc.O3")]),
                 ("gccO0", [args.gcc, "-std=gnu99", "-ffp-contract=off", "-O0", gcc_src, "-o", os.path.join(work, name + ".gcc.O0")]),
                 ("gccO1", [args.gcc, "-std=gnu99", "-ffp-contract=off", "-O1", gcc_src, "-o", os.path.join(work, name + ".gcc.O1")]),
                 ("gccO2", [args.gcc, "-std=gnu99", "-ffp-contract=off", "-O2", gcc_src, "-o", os.path.join(work, name + ".gcc.O2")]),
+                ("gccO3", [args.gcc, "-std=gnu99", "-ffp-contract=off", "-O3", gcc_src, "-o", os.path.join(work, name + ".gcc.O3")]),
             ]
             for key, cmd in builds:
                 dest = cmd[-1]
@@ -599,7 +609,7 @@ def main(argv):
             base = outputs["gccO0"]
             if any(outputs[k] != base for k in outputs):
                 print("MISMATCH %s" % name)
-                for k in ("fccO0", "fccO1", "fccO2", "gccO0", "gccO1", "gccO2"):
+                for k in ("fccO0", "fccO1", "fccO2", "fccO3", "gccO0", "gccO1", "gccO2", "gccO3"):
                     print("  %s: %s" % (k, outputs[k].decode("latin-1", "replace").strip()))
                 fail = 1
                 continue
@@ -657,9 +667,9 @@ def main(argv):
     if rows:
         print()
         print("--------------------------------------------------------------------------------")
-        print("%-8s %4s %10s %6s %10s %6s %6s %6s %10s %6s %10s %6s %8s %s"
+        print("%-8s %4s %10s %6s %10s %6s %6s %6s %10s %6s %10s %6s %10s %6s %8s %s"
               % ("bench", "reps", "fcc O0", "cv", "gcc O0", "cv", "O0x", "pair",
-                 "fcc O1", "O1x", "fcc O2", "O2x", "gcc O2", "note"))
+                 "fcc O1", "O1x", "fcc O2", "O2x", "fcc O3", "O3x", "gcc O2", "note"))
         print("--------------------------------------------------------------------------------")
         for row in rows:
             o0 = row["O0"]
@@ -670,21 +680,25 @@ def main(argv):
                 notes.extend("O1:" + n for n in o1["notes"])
             if row["O2"]["notes"]:
                 notes.extend("O2:" + n for n in row["O2"]["notes"])
-            print("%-8s %4d %8s ms %6s %8s ms %6s %5.2fx %5.2fx %8s ms %5.2fx %8s ms %5.2fx %7s ms %s"
+            if row["O3"]["notes"]:
+                notes.extend("O3:" + n for n in row["O3"]["notes"])
+            print("%-8s %4d %8s ms %6s %8s ms %6s %5.2fx %5.2fx %8s ms %5.2fx %8s ms %5.2fx %8s ms %5.2fx %7s ms %s"
                   % (row["name"], row["reps"],
                      fmt_ms(o0["fcc_med"]), "%.0f%%" % (100 * o0["fcc_cv"]),
                      fmt_ms(o0["gcc_med"]), "%.0f%%" % (100 * o0["gcc_cv"]),
                      o0["ratio"], o0["pair"],
                      fmt_ms(o1["fcc_med"]), o1["ratio"],
                      fmt_ms(row["O2"]["fcc_med"]), row["O2"]["ratio"],
+                     fmt_ms(row["O3"]["fcc_med"]), row["O3"]["ratio"],
                      fmt_ms(row["gccO2"]),
                      ",".join(notes)))
         print("--------------------------------------------------------------------------------")
         g0 = geomean([r["O0"]["ratio"] for r in rows])
         g1 = geomean([r["O1"]["ratio"] for r in rows])
         g2 = geomean([r["O2"]["ratio"] for r in rows])
+        g3 = geomean([r["O3"]["ratio"] for r in rows])
         gp = geomean([r["O0"]["pair"] for r in rows])
-        print("geometric mean of median-CPU ratios   -O0: %.2fx   -O1: %.2fx   -O2: %.2fx" % (g0, g1, g2))
+        print("geometric mean of median-CPU ratios   -O0: %.2fx   -O1: %.2fx   -O2: %.2fx   -O3: %.2fx" % (g0, g1, g2, g3))
         print("geometric mean of paired -O0 ratios   -O0: %.2fx" % gp)
         print("(>1 means fakecc's binary is slower; cv is sample stddev/mean)")
 
@@ -703,6 +717,8 @@ def main(argv):
         redline_fails.append("microbench -O1 geomean %.2fx > max %.2fx" % (g1, max_o1))
     if rows and max_o2 > 0 and g2 > max_o2:
         redline_fails.append("microbench -O2 geomean %.2fx > max %.2fx" % (g2, max_o2))
+    if rows and max_o3 > 0 and g3 > max_o3:
+        redline_fails.append("microbench -O3 geomean %.2fx > max %.2fx" % (g3, max_o3))
     if selfhost_summary is not None and max_sh > 0 and selfhost_summary["ratio"] > max_sh:
         redline_fails.append("selfhost -O0 ratio %.2fx > max %.2fx"
                              % (selfhost_summary["ratio"], max_sh))

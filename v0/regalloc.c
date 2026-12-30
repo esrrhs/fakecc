@@ -3229,7 +3229,7 @@ static int compute_spill_cost(int v, const LiveInfo *liv, const CFG *cfg,
                     int pt = l->use_points[i];
                     int ub = (pt >= 0 && (size_t)pt < fn->insts.len) ? inst_blk[pt] : blk;
                     if (ub != blk && block_freq[ub] > 10000) {
-                        cost *= 8;
+                        cost *= 2;
                         break;
                     }
                 }
@@ -3237,7 +3237,8 @@ static int compute_spill_cost(int v, const LiveInfo *liv, const CFG *cfg,
         }
         if (def_at && v >= 0 && v < fn->next_value_id && def_at[v] >= 0) {
             int dop = fn->insts.data[def_at[v]].op;
-            if (dop == IR_CONST && !fn->insts.data[def_at[v]].is_float)
+            if (dop == IR_CONST && !fn->insts.data[def_at[v]].is_float
+                && l->def_point == def_at[v])
                 cost = 1;
             else if (dop == IR_GADDR || dop == IR_GADDR_TLS || dop == IR_ADDR) {
                 int cross = 0;
@@ -3314,21 +3315,20 @@ static void greedy_color(const InterfGraph *g, const int *order,
         for (int v = 0; v < n; v++) { ndef[v] = 0; min_f[v] = 0x7fffffff; max_f[v] = -1; }
         for (size_t ii = 0; ii < fn->insts.len; ii++) {
             int d = fn->insts.data[ii].dst;
-            if (d < 0 || d >= n) continue;
-            if (fn->insts.data[ii].op != IR_COPY) {
-                ndef[d] = -1;
-            } else if (ndef[d] >= 0) {
-                ndef[d]++;
-                int f = (inst_blk && block_freq) ? block_freq[inst_blk[ii]] : 1;
-                if (f < min_f[d]) min_f[d] = f;
-                if (f > max_f[d]) max_f[d] = f;
-            }
+            if (d < 0 || d >= n || ir_op_vec_store(fn->insts.data[ii].op)) continue;
+            ndef[d]++;
+            int f = (inst_blk && block_freq) ? block_freq[inst_blk[ii]] : 1;
+            if (f < min_f[d]) min_f[d] = f;
+            if (f > max_f[d]) max_f[d] = f;
         }
         for (int v = 0; v < n; v++) {
             if ((ndef[v] == 2 || (ndef[v] >= 3 && max_f[v] > min_f[v]))
-                && spill_cost[v] >= 8) {
-                int64_t c = (int64_t)spill_cost[v] * 32;
-                spill_cost[v] = c > 0x3fffffff ? 0x3fffffff : (int)c;
+                && max_f[v] > 10000) {
+                int64_t base = (int64_t)spill_cost[v] + freq_weight(max_f[v]);
+                if (base >= 8) {
+                    int64_t c = base * 32;
+                    spill_cost[v] = c > 0x3fffffff ? 0x3fffffff : (int)c;
+                }
             }
         }
         runtime.free(ndef);

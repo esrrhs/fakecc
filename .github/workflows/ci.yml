@@ -1235,4 +1235,5 @@ jobs:
             --max-o1-geomean 1.20 \
             --max-o1-case 1.35 \
             --max-o2-case 1.35 \
+            --max-o3-case 1.35 \
             --max-selfhost-o0 1.15
