@@ -4391,6 +4391,55 @@ static void greedy_color(const InterfGraph *g, const int *order,
             }
         }
     }
+    if (ra_o1_mode && next_spill > 0 && fn) {
+        int *spilled = xmalloc((size_t)(n ? n : 1) * sizeof(int));
+        int nsp = 0;
+        for (int v = 0; v < n; v++) {
+            if (colors[v] != -2 || spill_slots[v] < 0) continue;
+            if (ra_pinned_alloca_skip && v < ra_pinned_alloca_nv
+                && ra_pinned_alloca_skip[v])
+                continue;
+            spilled[nsp++] = v;
+        }
+        for (int a = 0; a < nsp; a++) {
+            int best = a;
+            for (int b = a + 1; b < nsp; b++) {
+                if (spill_cost[spilled[b]] > spill_cost[spilled[best]])
+                    best = b;
+            }
+            if (best != a) {
+                int tmp = spilled[a];
+                spilled[a] = spilled[best];
+                spilled[best] = tmp;
+            }
+        }
+        int recovered = 0;
+        for (int a = 0; a < nsp; a++) {
+            int v = spilled[a];
+            uint32_t used = forbid_mask[v];
+            for (size_t j = 0; j < g->nodes[v].degree; j++) {
+                int w = g->nodes[v].neighbors[j];
+                if (colors[w] >= 0 && colors[w] < k)
+                    used |= (1u << colors[w]);
+            }
+            int c = k;
+            for (c = 0; c < k; c++)
+                if (!(used & (1u << c))) break;
+            if (c < k) {
+                colors[v] = c;
+                spill_slots[v] = -1;
+                recovered = 1;
+            }
+        }
+        runtime.free(spilled);
+        if (recovered) {
+            next_spill = 0;
+            for (int v = 0; v < n; v++) {
+                if (colors[v] != -2 || spill_slots[v] < 0) continue;
+                spill_slots[v] = next_spill++;
+            }
+        }
+    }
     for (int v = 0; v < n; v++) {
         if (colors[v] >= 0 && spill_slots[v] >= 0)
             spill_slots[v] = -1;
