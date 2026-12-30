@@ -369,6 +369,7 @@ enum IROpcode {
     IR_VCMPEQ,
     IR_VBANDN,
     IR_VUMULH,
+    IR_VSLIDE1,
     IR_VSRL,
     IR_VSHL,
     IR_VNARROW,
@@ -3005,6 +3006,17 @@ static void emit_vex_vec32_umulh(Buffer *b, int dd, int da, int db) {
     emit_byte(b, 0x02);
     emit_modrm(b, 3, dd & 7, t0 & 7);
     emit_byte(b, 0x55);
+}
+static void emit_vex_vec32_slide1(Buffer *b, int dd, int da, int db) {
+    int t0 = 14;
+    emit_vex3(b, (t0 >> 3) & 1, 0, (db >> 3) & 1, 3, 0, da, 1, 1);
+    emit_byte(b, 0x46);
+    emit_modrm(b, 3, t0 & 7, db & 7);
+    emit_byte(b, 0x21);
+    emit_vex3(b, (dd >> 3) & 1, 0, (t0 >> 3) & 1, 3, 0, db, 1, 1);
+    emit_byte(b, 0x0F);
+    emit_modrm(b, 3, dd & 7, t0 & 7);
+    emit_byte(b, 12);
 }
 static void emit_sse_load_spill(Buffer *b, int dst, int off) {
     int base = REG_RBP;
@@ -19237,6 +19249,8 @@ int sc;
         int vloop_sib_idx[16];
         int vloop_sib_scale[16];
         int vloop_sib_disp[16];
+        IRValue vloop_sib_bval[16];
+        IRValue vloop_sib_ival[16];
         int mac_hoist_active = 0;
         size_t mac_hoist_end = 0;
         IRValue mac_hoist_ptr = -1;
@@ -22858,6 +22872,7 @@ int add_r;
             case IR_VCMPEQ:
             case IR_VBANDN:
             case IR_VUMULH:
+            case IR_VSLIDE1:
             case IR_VSRL:
             case IR_VSHL: {
                 if (vloop_active && j < vloop_end && inst->width == vloop_vec_sz
@@ -22878,7 +22893,7 @@ int add_r;
                         if (!is_shift && vloop_slot[k] == sb) db = vloop_xmm[k];
                         if (vloop_slot[k] == sd) dd = vloop_xmm[k];
                     }
-                    if (dd < 0 && !is_shift && inst->op != IR_VUMULH
+                    if (dd < 0 && !is_shift && inst->op != IR_VUMULH && inst->op != IR_VSLIDE1
                         && (da >= 0 || db >= 0)) {
                         if (vloop_vec_sz == 32 && ((da >= 0 && db < 0)
                             || (da < 0 && db >= 0 && vec_op_is_commutative(inst->op)))) {
@@ -22970,7 +22985,7 @@ int add_r;
                         }
                         break;
                     }
-                    if (dd >= 0 && !is_shift && inst->op != IR_VUMULH
+                    if (dd >= 0 && !is_shift && inst->op != IR_VUMULH && inst->op != IR_VSLIDE1
                         && (da < 0 || db < 0)) {
                         if (vloop_vec_sz == 32 && ((da >= 0 && db < 0)
                             || (da < 0 && db >= 0 && vec_op_is_commutative(inst->op)))) {
@@ -23042,6 +23057,8 @@ int add_r;
                                     inst->op == IR_VSRL ? 2 : 6, dd, da, inst->c);
                             } else if (inst->op == IR_VUMULH) {
                                 emit_vex_vec32_umulh(&out->text, dd, da, db);
+                            } else if (inst->op == IR_VSLIDE1) {
+                                emit_vex_vec32_slide1(&out->text, dd, da, db);
                             } else {
                                 emit_vex_vec32_rrr(&out->text, inst->op, 4, dd, da, db);
                             }
@@ -23657,6 +23674,7 @@ int add_r;
                                     }
                                     if (!v_only || nuses == 0) continue;
                                     int breg = -1, ireg = -1, sc = 0, sdisp = 0;
+                                    IRValue bval = -1, ival = -1;
                                     const IRInst *add_in = ci;
                                     int inner_add_k = -1;
                                     {
@@ -23714,7 +23732,7 @@ int add_r;
                                                 int cr = gp_home_raw(ra, cand_idx);
                                                 if (br >= 0 && ir >= 0 && br != REG_RSP && ir != REG_RSP
                                                     && cr != ir) {
-                                                    breg = br; ireg = ir; sc = sh;
+                                                    breg = br; ireg = ir; sc = sh; bval = cand_base; ival = iv_v;
                                                 }
                                             }
                                         }
@@ -23724,7 +23742,7 @@ int add_r;
                                         int rb0 = gp_home_raw(ra, add_in->b);
                                         if (ra0 >= 0 && rb0 >= 0) {
                                             if (rb0 != REG_RSP && ra0 != REG_RSP) {
-                                                breg = ra0; ireg = rb0; sc = 0;
+                                                breg = ra0; ireg = rb0; sc = 0; bval = add_in->a; ival = add_in->b;
                                             }
                                         }
                                     }
@@ -23742,12 +23760,26 @@ int add_r;
                                             if (dr == breg || dr == ireg) { clob = 1; break; }
                                         }
                                     }
+                                    if (!clob && inner_add_k >= 0) {
+                                        int ad = gp_home_raw(ra, add_in->dst);
+                                        if (ad == breg || ad == ireg) {
+                                            for (size_t m = 0; m < fn->insts.len && !clob; m++) {
+                                                if (m == k || skip_body[m] || (fused_skip && fused_skip[m])) continue;
+                                                const IRInst *mu = &fn->insts.data[m];
+                                                if (mu->op == IR_DBG_VALUE) continue;
+                                                if (mu->a == add_in->dst || mu->b == add_in->dst || mu->c == add_in->dst)
+                                                    clob = 1;
+                                            }
+                                        }
+                                    }
                                     if (clob) continue;
                                     vloop_sib_val[vloop_nsib] = ci->dst;
                                     vloop_sib_base[vloop_nsib] = breg;
                                     vloop_sib_idx[vloop_nsib] = ireg;
                                     vloop_sib_scale[vloop_nsib] = sc;
                                     vloop_sib_disp[vloop_nsib] = sdisp;
+                                    vloop_sib_bval[vloop_nsib] = bval;
+                                    vloop_sib_ival[vloop_nsib] = ival;
                                     vloop_nsib++;
                                     skip_body[k] = 1;
                                     (void)inner_add_k;
@@ -23759,6 +23791,9 @@ int add_r;
                                     if ((pass == 0 ? (ci->op != IR_ADD) : (ci->op != IR_SHL && ci->op != IR_MUL))
                                         || ci->dst < 0) continue;
                                     int live = 0;
+                                    for (int sk = 0; sk < vloop_nsib && !live; sk++) {
+                                        if (vloop_sib_bval[sk] == ci->dst || vloop_sib_ival[sk] == ci->dst) live = 1;
+                                    }
                                     for (size_t m = 0; m < fn->insts.len && !live; m++) {
                                         if (m == k || skip_body[m] || (fused_skip && fused_skip[m])) continue;
                                         const IRInst *mi = &fn->insts.data[m];

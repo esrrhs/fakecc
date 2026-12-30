@@ -632,6 +632,7 @@ enum IROpcode {
     IR_VCMPEQ,
     IR_VBANDN,
     IR_VUMULH,
+    IR_VSLIDE1,
     IR_VSRL,
     IR_VSHL,
     IR_VNARROW,
