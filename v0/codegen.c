@@ -23869,6 +23869,11 @@ int add_r;
                         size_t pad_n = (16 - (pad_at & 15)) & 15;
                         if (pad_n > 0)
                             emit_x64_nops(&out->text, pad_n);
+                        if (align_pad_at) {
+                            align_pad_at[inst->imm] = pad_at;
+                            align_pad_len[inst->imm] = (int)pad_n;
+                            if (align_pad_align) align_pad_align[inst->imm] = 16;
+                        }
                     }
                     if (g_codegen_o1_mode
                         && ((x87_loop_hdr && x87_loop_hdr[inst->imm])

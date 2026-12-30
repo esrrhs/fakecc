@@ -44815,12 +44815,6 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
                 scalar_opt_o1(fn);
             scalar_opt_o1(fn);
         }
-        if (g_opt_o2_mode && has_loop && opt_loop_unroll_parity2(fn)) {
-            scalar_opt_o1(fn);
-            opt_local_mem(ir, fn);
-            opt_gvn(fn);
-            scalar_opt_o1(fn);
-        }
         if (g_opt_o2_mode && has_loop && opt_loop_full_unroll(fn)) {
             scalar_opt_o1(fn);
             if (opt_dist_gep(fn))
@@ -45199,6 +45193,16 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
         if (g_opt_o2_mode && has_loop && opt_loop_vectorize_red4(fn))
             do { scalar_opt_o1(fn); opt_scan_fn_ops((fn), &(fops)); } while (0);
+        if (g_opt_o2_mode && has_loop && opt_loop_unroll_parity2(fn)) {
+            scalar_opt_o1(fn);
+            opt_local_mem(ir, fn);
+            opt_gvn(fn);
+            do { scalar_opt_o1(fn); opt_scan_fn_ops((fn), &(fops)); } while (0);
+            if (fn_count_cbr(fn) >= 1 && opt_if_convert(fn, 1))
+                do { scalar_opt_o1(fn); opt_scan_fn_ops((fn), &(fops)); } while (0);
+            if (opt_reorder_blocks(fn))
+                do { scalar_opt_o1(fn); opt_scan_fn_ops((fn), &(fops)); } while (0);
+        }
         if (g_opt_o2_mode && opt_slp_i32x4(fn))
             do { scalar_opt_o1(fn); opt_scan_fn_ops((fn), &(fops)); } while (0);
         if (((((unsigned)(IR_DIV) < 64u) ? ((((fops)).lo >> (unsigned)(IR_DIV)) & 1ULL) : ((((fops)).hi >> ((unsigned)(IR_DIV) - 64u)) & 1ULL)) || (((unsigned)(IR_MOD) < 64u) ? ((((fops)).lo >> (unsigned)(IR_MOD)) & 1ULL) : ((((fops)).hi >> ((unsigned)(IR_MOD) - 64u)) & 1ULL))))

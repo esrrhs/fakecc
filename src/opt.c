@@ -48368,12 +48368,6 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
                 scalar_opt_o1(fn);
             scalar_opt_o1(fn);
         }
-        if (g_opt_o2_mode && has_loop && opt_loop_unroll_parity2(fn)) {
-            scalar_opt_o1(fn);
-            opt_local_mem(ir, fn);
-            opt_gvn(fn);
-            scalar_opt_o1(fn);
-        }
         /* Tiny constant trips (1..4), including early-exit byte compares,
          * are fully unrolled only at -O2.  Readonly literal bytes then fold
          * to immediates so the compare is `cmp $imm` rather than a counted
@@ -48809,6 +48803,19 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
         if (g_opt_o2_mode && has_loop && opt_loop_vectorize_red4(fn))
             OPT_SCALAR_O1(fn, fops);
+        /* Run multi-block parity 2x unrolling only after if-conversion and
+         * reduction vectorization so vectorizable diamond loops become 8-wide
+         * SIMD instead of being locked into step-2 scalar loops. */
+        if (g_opt_o2_mode && has_loop && opt_loop_unroll_parity2(fn)) {
+            scalar_opt_o1(fn);
+            opt_local_mem(ir, fn);
+            opt_gvn(fn);
+            OPT_SCALAR_O1(fn, fops);
+            if (fn_count_cbr(fn) >= 1 && opt_if_convert(fn, 1))
+                OPT_SCALAR_O1(fn, fops);
+            if (opt_reorder_blocks(fn))
+                OPT_SCALAR_O1(fn, fops);
+        }
         /* After inlining, IV, GEP distribution and if-conversion, pack
          * adjacent 4-int adds into a 16-byte IR_VADD (SSE paddd). */
         if (g_opt_o2_mode && opt_slp_i32x4(fn))

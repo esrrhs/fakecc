@@ -8416,12 +8416,13 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                 fake_un.u.un.operand = e->u.call.args.data[0];
                 return lower_expr(fn, st, &fake_un);
             }
-            if (strcmp(cn, "__builtin_crealf") == 0 || strcmp(cn, "__builtin_creal") == 0 ||
+            if ((strcmp(cn, "__builtin_crealf") == 0 || strcmp(cn, "__builtin_creal") == 0 ||
                 strcmp(cn, "__builtin_creall") == 0 ||
                 strcmp(cn, "crealf") == 0 || strcmp(cn, "creal") == 0 || strcmp(cn, "creall") == 0 ||
                 strcmp(cn, "__builtin_cimagf") == 0 || strcmp(cn, "__builtin_cimag") == 0 ||
                 strcmp(cn, "__builtin_cimagl") == 0 ||
-                strcmp(cn, "cimagf") == 0 || strcmp(cn, "cimag") == 0 || strcmp(cn, "cimagl") == 0) {
+                strcmp(cn, "cimagf") == 0 || strcmp(cn, "cimag") == 0 || strcmp(cn, "cimagl") == 0) &&
+                e->u.call.args.len > 0) {
                 int imag = strstr(cn, "cimag") != NULL;
                 Type cty = e->u.call.args.data[0]->type;
                 int total_sz = type_size(cty);
@@ -8775,7 +8776,7 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                     else if (strcmp(sname, "__atomic_xor_fetch") == 0) { op_nm = "xor"; opc = IR_BXOR; }
                     else if (strcmp(sname, "__atomic_fetch_nand") == 0) { op_nm = "nand"; fetch_old = 1; is_nand = 1; }
                     else if (strcmp(sname, "__atomic_nand_fetch") == 0) { op_nm = "nand"; is_nand = 1; }
-                    if (op_nm) {
+                    if (op_nm && e->u.call.args.len >= 2) {
                         IRValue delta = lower_expr(fn, st, e->u.call.args.data[1]);
                         IRValue mo = (e->u.call.args.len > 2)
                             ? lower_expr(fn, st, e->u.call.args.data[2])
@@ -9158,13 +9159,13 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
             fn->has_dyn_alloca = 1;
             return v;
         }
-        if (e->u.call.callee->kind == EX_VAR && strcmp(e->u.call.callee->u.var.name, "__builtin_stack_restore") == 0) {
+        if (e->u.call.callee->kind == EX_VAR && strcmp(e->u.call.callee->u.var.name, "__builtin_stack_restore") == 0 && e->u.call.args.len > 0) {
             IRValue ptr = lower_expr(fn, st, e->u.call.args.data[0]);
             emit_inst_w(fn, IR_STACK_RESTORE, -1, ptr, -1, 0, 8, 1, e->loc);
             fn->has_dyn_alloca = 1;
             return -1;
         }
-        if (e->u.call.callee->kind == EX_VAR && strcmp(e->u.call.callee->u.var.name, "__builtin_setjmp") == 0) {
+        if (e->u.call.callee->kind == EX_VAR && strcmp(e->u.call.callee->u.var.name, "__builtin_setjmp") == 0 && e->u.call.args.len > 0) {
             IRValue buf_ptr = lower_expr(fn, st, e->u.call.args.data[0]);
             IRValue ret_slot = emit_alloca(fn, 4, 4, 0, e->loc);
             IRValue addr_ret = emit_bin_w(fn, IR_ADDR, ret_slot, -1, 8, 1, e->loc);
@@ -9360,7 +9361,7 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
             set_value_type(fn, out, w, 1);
             return out;
         }
-        if (e->u.call.callee->kind == EX_VAR && strcmp(e->u.call.callee->u.var.name, "__builtin_longjmp") == 0) {
+        if (e->u.call.callee->kind == EX_VAR && strcmp(e->u.call.callee->u.var.name, "__builtin_longjmp") == 0 && e->u.call.args.len > 0) {
             IRValue buf_ptr = lower_expr(fn, st, e->u.call.args.data[0]);
             emit_inst_w(fn, IR_LONGJMP, -1, buf_ptr, -1, 0, 8, 1, e->loc);
             fn->has_dyn_alloca = 1;
