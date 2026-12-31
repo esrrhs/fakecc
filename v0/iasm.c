@@ -330,6 +330,7 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
 void emit_elf(const EmitModule *m, const char *path);
 void link_set_image_base(uint64_t base);
 uint64_t link_image_base(void);
+void link_set_export_dynamic(int enable);
 int link_kernel_multiboot(const char **obj_paths, size_t npaths,
                           const char *out_path);
 struct IAsmOperand {

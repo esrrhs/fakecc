@@ -330,6 +330,7 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
 void emit_elf(const EmitModule *m, const char *path);
 void link_set_image_base(uint64_t base);
 uint64_t link_image_base(void);
+void link_set_export_dynamic(int enable);
 int link_kernel_multiboot(const char **obj_paths, size_t npaths,
                           const char *out_path);
 DebugTypeTag ir_type_tag(int type_kind, int is_bool);
@@ -470,6 +471,10 @@ struct CommonEnt { const char *name; size_t align, size, off; };
 typedef struct CommonEnt CommonEnt;
 void link_set_image_base(uint64_t base) {
     g_image_base = base ? base : 0x400000ULL;
+}
+static int g_export_dynamic = 0;
+void link_set_export_dynamic(int enable) {
+    g_export_dynamic = enable ? 1 : 0;
 }
 uint64_t link_image_base(void) {
     return g_image_base;
@@ -1771,7 +1776,9 @@ Buffer finiarr;
         }
         tls_und_weak[t] = any && !strong;
     }
+    int export_dynamic = g_export_dynamic;
     int need_dynamic = is_shared
+        || (export_dynamic && num_needed_in > 0)
         || (num_ext > 0 || num_true_data_ext > 0 || num_abs_ext > 0
             || num_copy > 0 || num_tls_und > 0);
     char **needed = ((void*)0);
@@ -1863,32 +1870,56 @@ Buffer finiarr;
     struct {
         const char *name;
         size_t gsi;
+        uint8_t binding;
         uint8_t type;
         uint16_t shndx;
         size_t size;
     } *exports = ((void*)0);
     int num_exports = 0;
-    if (is_shared) {
+    if (is_shared || (export_dynamic && need_dynamic)) {
         for (size_t i = 0; i < n; i++) {
             EmitModule *m = mods[i];
             for (size_t j = 0; j < m->num_syms; j++) {
                 size_t gsi = mod_sym_base[i] + j;
                 const EmitSymbol *sym = &m->syms[j];
                 if (!sinfo[gsi].defined) continue;
-                if (sinfo[gsi].binding != 1) continue;
-                if (!sym->name || sym->type == 3) continue;
-                int dup = 0;
-                for (int e = 0; e < num_exports; e++) {
-                    if (runtime.strcmp(exports[e].name, sym->name) == 0) { dup = 1; break; }
+                if (sinfo[gsi].binding != 1
+                    && sinfo[gsi].binding != 2) continue;
+                if (!sym->name || !sym->name[0] || sym->type == 3) continue;
+                size_t win = find_export_gsi(mods, n, mod_sym_base, sinfo, sym->name);
+                if (win != gsi) continue;
+                uint16_t out_shndx = sym->shndx;
+                size_t out_size = sym->size;
+                if (out_shndx == 0xfff2) {
+                    out_shndx = 4;
+                    for (int ci = 0; ci < n_commons; ci++) {
+                        if (runtime.strcmp(commons[ci].name, sym->name) == 0) {
+                            out_size = commons[ci].size;
+                            break;
+                        }
+                    }
+                } else if (out_shndx == 6) {
+                    out_shndx = (tdata.len > 0) ? 6 : 5;
+                } else if (out_shndx != 1 && out_shndx != 2
+                           && out_shndx != 3 && out_shndx != 4
+                           && out_shndx != 5) {
+                    continue;
                 }
-                if (dup) continue;
+                uint8_t out_type = sym->type;
+                if (out_type == 0) {
+                    if (sym->shndx == 1) out_type = 2;
+                    else if (sym->shndx == 5 || sym->shndx == 6)
+                        out_type = 6;
+                    else out_type = 1;
+                }
                 exports = runtime.realloc(exports, ((size_t)num_exports + 1) * sizeof(*exports));
                 if (!exports) { runtime.fprintf(runtime.stderr, "fakecc: OOM\n"); runtime.exit(1); }
                 exports[num_exports].name = sym->name;
                 exports[num_exports].gsi = gsi;
-                exports[num_exports].type = sym->type ? sym->type : 2;
-                exports[num_exports].shndx = sym->shndx;
-                exports[num_exports].size = sym->size;
+                exports[num_exports].binding = sinfo[gsi].binding;
+                exports[num_exports].type = out_type;
+                exports[num_exports].shndx = out_shndx;
+                exports[num_exports].size = out_size;
                 num_exports++;
             }
         }
@@ -2052,17 +2083,17 @@ size_t mj;
         }
         for (int e = 0; e < num_exports; e++) {
             buf_u32(&dynsym, 0);
-            buf_u8(&dynsym, (uint8_t)((1 << 4) | (exports[e].type & 0xf)));
+            buf_u8(&dynsym, (uint8_t)((exports[e].binding << 4) | (exports[e].type & 0xf)));
             buf_u8(&dynsym, 0);
             buf_u16(&dynsym, exports[e].shndx);
             buf_u64(&dynsym, 0);
             buf_u64(&dynsym, exports[e].size);
         }
         size_t nsyms = 1 + (size_t)num_dynsym_ext;
-        size_t nbucket = (nsyms < 2) ? 1 : 3;
+        size_t nbucket = (nsyms < 2) ? 1 : (nsyms < 8 ? 3 : ((nsyms / 2) | 1));
         uint32_t *bucket = runtime.calloc(nbucket, sizeof(uint32_t));
         uint32_t *chain = runtime.calloc(nsyms, sizeof(uint32_t));
-        for (size_t i = 0; i < nsyms; i++) {
+        for (size_t i = 1; i < nsyms; i++) {
             const char *nm = "";
             if (i > 0) {
                 int idx = (int)(i - 1);
