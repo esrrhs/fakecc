@@ -14155,14 +14155,15 @@ static int opt_loop_unroll2(IRFunction *fn) {
     return total_changed;
 }
 
-/* Multi-block parity 2x loop unrolling (-O2/-O3):
+/* Multi-block parity 2x loop unrolling (-O1/-O2/-O3):
  * When a small counted loop with step +1 and an even constant trip count
  * branches on (iv & 1), unroll by 2 and substitute the constant parity
  * (init & 1) in copy 0 and ((init + 1) & 1) in copy 1.  Eliminates the
  * alternating parity branch, folds cross-branch updates, and halves loop
  * backedge overhead. */
 static int opt_loop_unroll_parity2(IRFunction *fn) {
-    if (!g_opt_o2_mode || !fn || fn->next_value_id <= 0 || fn->insts.len == 0
+    if (!opt_pass_flag_enabled(OPT_PF_TREE_LOOP_OPTIMIZE)
+        || !fn || fn->next_value_id <= 0 || fn->insts.len == 0
         || fn_has_nonlocal_cf(fn))
         return 0;
     if (fn->insts.len > 40000) return 0;
@@ -49067,7 +49068,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         /* Run multi-block parity 2x unrolling only after if-conversion and
          * reduction vectorization so vectorizable diamond loops become 8-wide
          * SIMD instead of being locked into step-2 scalar loops. */
-        if (g_opt_o2_mode && has_loop && opt_loop_unroll_parity2(fn)) {
+        if (has_loop && opt_loop_unroll_parity2(fn)) {
             scalar_opt_o1(fn);
             opt_local_mem(ir, fn);
             opt_gvn(fn);
