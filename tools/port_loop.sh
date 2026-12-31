@@ -112,7 +112,7 @@ record_state() { printf '%s\n' "$1" > "$STATE" 2>/dev/null || true; }
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 2
 
-PY=${PYTHON:-/Users/mingming/.workbuddy/binaries/python/versions/3.13.12/bin/python3}
+PY=${PYTHON:-python3}
 FAKECC="$ROOT/build-local/fakecc"
 
 # The suites are the reference point; a pass that does not match them is a
