@@ -25673,20 +25673,22 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         && (int)fn->insts.data[j1].imm == llbl
                         && fn->insts.data[j1].b != llbl
                         && j1 + 1 < fn->insts.len
-                        && fn->insts.data[j1 + 1].op == IR_LABEL
-                        && (int)fn->insts.data[j1 + 1].imm == fn->insts.data[j1].b) {
+                        && fn->insts.data[j1 + 1].op == IR_LABEL) {
                         int exit_lbl = fn->insts.data[j1].b;
+                        int exit_falls_next = ((int)fn->insts.data[j1 + 1].imm == exit_lbl);
+                        int exit_only_j1 = 1;
                         int cfg_ok = 1;
-                        /* Verify llbl is only targeted by j1, and exit_lbl only by j1. */
+                        /* Verify llbl is only targeted by j1; track whether exit_lbl is only targeted by j1. */
                         for (size_t k = 0; k < fn->insts.len && cfg_ok; k++) {
                             if (k == j1) continue;
                             const IRInst *ci = &fn->insts.data[k];
-                            if (ci->op == IR_BR && ((int)ci->imm == llbl || (int)ci->imm == exit_lbl))
-                                cfg_ok = 0;
-                            else if (ci->op == IR_CBR && ((int)ci->imm == llbl || ci->b == llbl
-                                     || (int)ci->imm == exit_lbl || ci->b == exit_lbl))
-                                cfg_ok = 0;
-                            else if (ci->op == IR_BR_TABLE || ci->op == IR_JMP_PTR)
+                            if (ci->op == IR_BR) {
+                                if ((int)ci->imm == llbl) cfg_ok = 0;
+                                if ((int)ci->imm == exit_lbl) exit_only_j1 = 0;
+                            } else if (ci->op == IR_CBR) {
+                                if ((int)ci->imm == llbl || ci->b == llbl) cfg_ok = 0;
+                                if ((int)ci->imm == exit_lbl || ci->b == exit_lbl) exit_only_j1 = 0;
+                            } else if (ci->op == IR_BR_TABLE || ci->op == IR_JMP_PTR)
                                 cfg_ok = 0;
                         }
                         int nvops = 0, nsl = 0, loop_vsz = 0;
@@ -25760,17 +25762,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                             if (!(vloop_used_xmm & (1u << xr)))
                                 avail_xmm[navail++] = xr;
                         }
+                        int sl_live_out[14];
+                        int any_live_out = 0;
                         if (cfg_ok && nvops >= 2 && nsl > 0 && nsl <= navail && loop_vsz > 0) {
-                            vloop_active = 1;
-                            vloop_vec_sz = loop_vsz;
-                            vloop_end = j1;
-                            vloop_nslots = nsl;
-                            vloop_nsib = 0;
                             for (int s = 0; s < nsl; s++) {
-                                vloop_slot[s] = sl[s];
-                                vloop_off[s] = sl_off[s];
-                                vloop_xmm[s] = avail_xmm[s];
-                                /* Skip exit writeback if the slot is never read outside the loop. */
                                 int live_out = 0;
                                 if (sl_w[s]) {
                                     for (size_t k = 0; k < fn->insts.len && !live_out; k++) {
@@ -25794,7 +25789,24 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                         }
                                     }
                                 }
-                                vloop_written[s] = live_out ? sl_w[s] : 0;
+                                sl_live_out[s] = live_out ? sl_w[s] : 0;
+                                if (sl_live_out[s]) any_live_out = 1;
+                            }
+                            if (!(exit_falls_next && exit_only_j1)
+                                && (any_live_out || (loop_vsz == 32 && fn_has_legacy_sse)))
+                                cfg_ok = 0;
+                        }
+                        if (cfg_ok && nvops >= 2 && nsl > 0 && nsl <= navail && loop_vsz > 0) {
+                            vloop_active = 1;
+                            vloop_vec_sz = loop_vsz;
+                            vloop_end = j1;
+                            vloop_nslots = nsl;
+                            vloop_nsib = 0;
+                            for (int s = 0; s < nsl; s++) {
+                                vloop_slot[s] = sl[s];
+                                vloop_off[s] = sl_off[s];
+                                vloop_xmm[s] = avail_xmm[s];
+                                vloop_written[s] = sl_live_out[s];
                                 if (sl_r_before_w[s]) {
                                     emit_lea_rbp(&out->text, REG_RAX, sl_off[s]);
                                     if (loop_vsz == 32 && is_splat4_before_loop(fn, ssa_def, j, sl[s], 32)) {
@@ -26080,7 +26092,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                                     prev_uncond = 1;
                                 break;
                             }
-                            int paln = (opt_get_level() >= 2 && prev_uncond) ? 32 : 16;
+                            int paln = prev_uncond ? 32 : 16;
                             if (jt_align_lbl && jt_align_lbl[inst->imm]
                                 && !(x87_loop_hdr && x87_loop_hdr[inst->imm]))
                                 paln = 4;
