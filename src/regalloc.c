@@ -2370,7 +2370,7 @@ static int compute_spill_cost(int v, const LiveInfo *liv, const CFG *cfg,
                     int pt = l->use_points[i];
                     int ub = (pt >= 0 && (size_t)pt < fn->insts.len) ? inst_blk[pt] : blk;
                     if (ub != blk && block_freq[ub] > BR_PROB_BASE) {
-                        cost *= 8;
+                        cost *= 2;
                         break;
                     }
                 }
@@ -2381,7 +2381,8 @@ static int compute_spill_cost(int v, const LiveInfo *liv, const CFG *cfg,
          * loop-carried values in registers over them. */
         if (def_at && v >= 0 && v < fn->next_value_id && def_at[v] >= 0) {
             int dop = fn->insts.data[def_at[v]].op;
-            if (dop == IR_CONST && !fn->insts.data[def_at[v]].is_float)
+            if (dop == IR_CONST && !fn->insts.data[def_at[v]].is_float
+                && l->def_point == def_at[v])
                 cost = 1;
             else if (dop == IR_GADDR || dop == IR_GADDR_TLS || dop == IR_ADDR) {
                 /* Sole in-block lea is cheap to remat.  A GADDR reused by a
@@ -2473,23 +2474,24 @@ static void greedy_color(const InterfGraph *g, const int *order,
         int *min_f = xmalloc((size_t)n * sizeof(int));
         int *max_f = xmalloc((size_t)n * sizeof(int));
         for (int v = 0; v < n; v++) { ndef[v] = 0; min_f[v] = 0x7fffffff; max_f[v] = -1; }
+        /* Boost loop-carried variables (defined outside a loop and updated
+         * inside it via IR_COPY or in-place ALU such as countdown IR_SUB). */
         for (size_t ii = 0; ii < fn->insts.len; ii++) {
             int d = fn->insts.data[ii].dst;
-            if (d < 0 || d >= n) continue;
-            if (fn->insts.data[ii].op != IR_COPY) {
-                ndef[d] = -1;
-            } else if (ndef[d] >= 0) {
-                ndef[d]++;
-                int f = (inst_blk && block_freq) ? block_freq[inst_blk[ii]] : 1;
-                if (f < min_f[d]) min_f[d] = f;
-                if (f > max_f[d]) max_f[d] = f;
-            }
+            if (d < 0 || d >= n || ir_op_vec_store(fn->insts.data[ii].op)) continue;
+            ndef[d]++;
+            int f = (inst_blk && block_freq) ? block_freq[inst_blk[ii]] : 1;
+            if (f < min_f[d]) min_f[d] = f;
+            if (f > max_f[d]) max_f[d] = f;
         }
         for (int v = 0; v < n; v++) {
             if ((ndef[v] == 2 || (ndef[v] >= 3 && max_f[v] > min_f[v]))
-                && spill_cost[v] >= 8) {
-                int64_t c = (int64_t)spill_cost[v] * 32;
-                spill_cost[v] = c > 0x3fffffff ? 0x3fffffff : (int)c;
+                && max_f[v] > BR_PROB_BASE) {
+                int64_t base = (int64_t)spill_cost[v] + freq_weight(max_f[v]);
+                if (base >= 8) {
+                    int64_t c = base * 32;
+                    spill_cost[v] = c > 0x3fffffff ? 0x3fffffff : (int)c;
+                }
             }
         }
         free(ndef);
@@ -3698,6 +3700,60 @@ static void greedy_color(const InterfGraph *g, const int *order,
             for (int v = 0; v < n; v++) {
                 if (colors[v] != -2) continue;
                 if (spill_slots[v] < 0) continue;
+                spill_slots[v] = next_spill++;
+            }
+        }
+    }
+    /* Third-chance coloring for -O1: the post-coloring recolor passes above
+     * (copy/2-addr coalescing, caller-saved preference, ABI prefs) move
+     * colored values between registers and can leave a register unused by
+     * every neighbor of a value that was spilled earlier.  Re-try spilled
+     * values, highest spill cost first, against the final coloring. */
+    if (ra_o1_mode && next_spill > 0 && fn) {
+        int *spilled = xmalloc((size_t)(n ? n : 1) * sizeof(int));
+        int nsp = 0;
+        for (int v = 0; v < n; v++) {
+            if (colors[v] != -2 || spill_slots[v] < 0) continue;
+            if (ra_pinned_alloca_skip && v < ra_pinned_alloca_nv
+                && ra_pinned_alloca_skip[v])
+                continue;
+            spilled[nsp++] = v;
+        }
+        for (int a = 0; a < nsp; a++) {
+            int best = a;
+            for (int b = a + 1; b < nsp; b++) {
+                if (spill_cost[spilled[b]] > spill_cost[spilled[best]])
+                    best = b;
+            }
+            if (best != a) {
+                int tmp = spilled[a];
+                spilled[a] = spilled[best];
+                spilled[best] = tmp;
+            }
+        }
+        int recovered = 0;
+        for (int a = 0; a < nsp; a++) {
+            int v = spilled[a];
+            uint32_t used = forbid_mask[v];
+            for (size_t j = 0; j < g->nodes[v].degree; j++) {
+                int w = g->nodes[v].neighbors[j];
+                if (colors[w] >= 0 && colors[w] < k)
+                    used |= (1u << colors[w]);
+            }
+            int c = k;
+            for (c = 0; c < k; c++)
+                if (!(used & (1u << c))) break;
+            if (c < k) {
+                colors[v] = c;
+                spill_slots[v] = -1;
+                recovered = 1;
+            }
+        }
+        free(spilled);
+        if (recovered) {
+            next_spill = 0;
+            for (int v = 0; v < n; v++) {
+                if (colors[v] != -2 || spill_slots[v] < 0) continue;
                 spill_slots[v] = next_spill++;
             }
         }

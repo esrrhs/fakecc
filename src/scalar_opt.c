@@ -1148,13 +1148,143 @@ static uint64_t scalar_possible_bits(const IRFunction *fn, const int *udef,
     }
 }
 
+/* Canonicalize unsigned wraparound comparisons against +1:
+ *   (x + 1) <u  x  ->  x == ~0u
+ *   (x + 1) >=u x  ->  x != ~0u
+ *   x >u (x + 1)   ->  x == ~0u
+ *   x <=u (x + 1)  ->  x != ~0u
+ * Lets downstream branch-probability / if-conversion see a rare equality
+ * against a constant instead of an opaque variable-vs-variable compare. */
+static int peephole_uwrap_cmp(IRFunction *fn, const ConstCache *cc, const int *udef) {
+    int nv = fn->next_value_id;
+    int any = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (!in->is_unsigned || in->is_float) continue;
+        if (in->op != IR_LT && in->op != IR_GE && in->op != IR_GT && in->op != IR_LE)
+            continue;
+        if (in->width != 1 && in->width != 2 && in->width != 4 && in->width != 8)
+            continue;
+        if (in->a < 0 || in->a >= nv || in->b < 0 || in->b >= nv) continue;
+        IRValue add_v = (in->op == IR_LT || in->op == IR_GE) ? in->a : in->b;
+        IRValue x = (in->op == IR_LT || in->op == IR_GE) ? in->b : in->a;
+        if (udef[add_v] < 0) continue;
+        const IRInst *da = &fn->insts.data[udef[add_v]];
+        if (da->op != IR_ADD || da->is_float || da->width != in->width) continue;
+        int ok = 0;
+        int f = 0; int64_t cv = 0;
+        if (da->a == x && da->b >= 0) { const_cache_lookup(cc, da->b, &f, &cv); if (f && cv == 1) ok = 1; }
+        else if (da->b == x && da->a >= 0) { const_cache_lookup(cc, da->a, &f, &cv); if (f && cv == 1) ok = 1; }
+        if (ok && val_safe_between(fn, udef, x, (size_t)udef[add_v], i)) {
+            any = 1;
+            break;
+        }
+    }
+    if (!any) return 0;
+
+    IRInstArray out = { NULL, 0, 0 };
+    out.cap = fn->insts.len + 16;
+    out.data = xmalloc(out.cap * sizeof(IRInst));
+    int changed = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        IRInst in = fn->insts.data[i];
+        int match = 0;
+        IRValue x = -1;
+        IROpcode new_op = IR_EQ;
+        if (in.is_unsigned && !in.is_float
+            && (in.op == IR_LT || in.op == IR_GE || in.op == IR_GT || in.op == IR_LE)
+            && (in.width == 1 || in.width == 2 || in.width == 4 || in.width == 8)
+            && in.a >= 0 && in.a < nv && in.b >= 0 && in.b < nv) {
+            IRValue add_v = (in.op == IR_LT || in.op == IR_GE) ? in.a : in.b;
+            x = (in.op == IR_LT || in.op == IR_GE) ? in.b : in.a;
+            if (udef[add_v] >= 0) {
+                const IRInst *da = &fn->insts.data[udef[add_v]];
+                if (da->op == IR_ADD && !da->is_float && da->width == in.width) {
+                    int f = 0; int64_t cv = 0;
+                    if (da->a == x && da->b >= 0) { const_cache_lookup(cc, da->b, &f, &cv); if (f && cv == 1) match = 1; }
+                    else if (da->b == x && da->a >= 0) { const_cache_lookup(cc, da->a, &f, &cv); if (f && cv == 1) match = 1; }
+                    if (match && !val_safe_between(fn, udef, x, (size_t)udef[add_v], i))
+                        match = 0;
+                    new_op = (in.op == IR_LT || in.op == IR_GT) ? IR_EQ : IR_NE;
+                }
+            }
+        }
+        if (match) {
+            int w = in.width;
+            int64_t umax = (w == 8) ? (int64_t)(~(uint64_t)0) : (int64_t)((1ULL << (w * 8)) - 1ULL);
+            IRValue c_max = fn->next_value_id++;
+            if (fn->value_meta_cap > 0) {
+                if (c_max >= fn->value_meta_cap) {
+                    int nc = fn->value_meta_cap * 2;
+                    while (nc <= c_max) nc *= 2;
+                    if (fn->value_width) {
+                        fn->value_width = xrealloc(fn->value_width, (size_t)nc * sizeof(int));
+                        memset(fn->value_width + fn->value_meta_cap, 0, (size_t)(nc - fn->value_meta_cap) * sizeof(int));
+                    }
+                    if (fn->value_is_unsigned) {
+                        fn->value_is_unsigned = xrealloc(fn->value_is_unsigned, (size_t)nc * sizeof(int));
+                        memset(fn->value_is_unsigned + fn->value_meta_cap, 0, (size_t)(nc - fn->value_meta_cap) * sizeof(int));
+                    }
+                    if (fn->value_is_float) {
+                        fn->value_is_float = xrealloc(fn->value_is_float, (size_t)nc * sizeof(int));
+                        memset(fn->value_is_float + fn->value_meta_cap, 0, (size_t)(nc - fn->value_meta_cap) * sizeof(int));
+                    }
+                    fn->value_meta_cap = nc;
+                }
+                if (fn->value_width) fn->value_width[c_max] = w;
+                if (fn->value_is_unsigned) fn->value_is_unsigned[c_max] = 1;
+                if (fn->value_is_float) fn->value_is_float[c_max] = 0;
+            }
+            IRInst ci;
+            memset(&ci, 0, sizeof(ci));
+            ci.op = IR_CONST;
+            ci.dst = c_max;
+            ci.a = -1; ci.b = -1; ci.c = -1; ci.d = -1; ci.call_callee = -1;
+            ci.imm = umax;
+            ci.width = w;
+            ci.is_unsigned = 1;
+            ci.loc = in.loc;
+            if (out.len + 2 > out.cap) {
+                out.cap = out.cap * 2;
+                out.data = xrealloc(out.data, out.cap * sizeof(IRInst));
+            }
+            out.data[out.len++] = ci;
+            in.op = new_op;
+            in.a = x;
+            in.b = c_max;
+            out.data[out.len++] = in;
+            changed = 1;
+            continue;
+        }
+        if (out.len >= out.cap) {
+            out.cap = out.cap * 2;
+            out.data = xrealloc(out.data, out.cap * sizeof(IRInst));
+        }
+        out.data[out.len++] = in;
+    }
+    if (changed) {
+        free(fn->insts.data);
+        fn->insts = out;
+    } else {
+        free(out.data);
+    }
+    return changed;
+}
+
 int scalar_peephole(IRFunction *fn) {
     int changed = 0;
     ConstCache cc;
     const_cache_build(&cc, fn);
     int *udef = peephole_o1_mode ? build_unique_def_map(fn) : NULL;
-    if (peephole_o1_mode && udef)
+    if (peephole_o1_mode && udef) {
+        if (peephole_uwrap_cmp(fn, &cc, udef)) {
+            changed = 1;
+            const_cache_invalidate();
+            const_cache_build(&cc, fn);
+            udef = build_unique_def_map(fn);
+        }
         changed |= peephole_select_diff(fn, &cc, udef);
+    }
     if (peephole_o1_mode) {
         /* Fold (-0.0) - C into the constant with its sign bit flipped.
          * Float negation is lowered as subtraction from -0.0, so a negated
@@ -2903,6 +3033,10 @@ static int scalar_kill_shadowed_copies(IRFunction *fn) {
                         && u->b == d)
                         used = 1;
                     if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == d)
+                        used = 1;
+                    if (u->op == IR_RETURN && u->d == d)
+                        used = 1;
+                    if ((cp_op_vec_store(u->op) || u->op == IR_VNARROW) && u->dst == d)
                         used = 1;
                     if (u->op == IR_CALL || u->op == IR_ASM) {
                         if (u->op == IR_CALL && u->call_callee == d) used = 1;
