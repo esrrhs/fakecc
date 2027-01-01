@@ -373,8 +373,10 @@ enum IROpcode {
     IR_VSLIDE1,
     IR_VSRL,
     IR_VSHL,
+    IR_VZERO,
     IR_VDAXPY,
     IR_VNARROW,
+    IR_VDDOT2,
     IR_SITOFP,
     IR_FPTOSI,
     IR_FPEXT,
@@ -22750,6 +22752,74 @@ int add_r;
                     else
                         emit_store_via_ptr(&out->text, ptr_r, val_r, inst->width);
                 }
+                break;
+            }
+            case IR_VZERO: {
+                int pd = gp_home(ra, inst->dst);
+                if (pd < 0 || pd == REG_RSP || pd == REG_RBP) {
+                    ensure_reg(&out->text, inst->dst, REG_RAX, ra);
+                    pd = REG_RAX;
+                }
+                if (!(j > 0 && fn->insts.data[j - 1].op == IR_VZERO)) {
+                    emit_byte(&out->text, 0x66);
+                    emit_rex_wrb(&out->text, 0, 15, 15);
+                    emit_byte(&out->text, 0x0F);
+                    emit_byte(&out->text, 0xEF);
+                    emit_modrm(&out->text, 3, 15, 15);
+                }
+                emit_rex_wrb(&out->text, 0, 15, pd);
+                emit_byte(&out->text, 0x0F);
+                emit_byte(&out->text, 0x11);
+                emit_modrm_disp(&out->text, 15, pd, (int)inst->imm);
+                rcp_clobber_xmm(15);
+                break;
+            }
+            case IR_VDDOT2: {
+                int pa = gp_home(ra, inst->a);
+                if (pa < 0 || pa == REG_RSP || pa == REG_RBP) {
+                    ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                    pa = REG_RAX;
+                }
+                int pb = gp_home(ra, inst->b);
+                if (pb < 0 || pb == REG_RSP || pb == REG_RBP) {
+                    int tmp = (pa == REG_RCX) ? REG_RDX : REG_RCX;
+                    ensure_reg(&out->text, inst->b, tmp, ra);
+                    pb = tmp;
+                }
+                int xd = (ra_xmm && inst->dst >= 0 && inst->dst < ra_xmm->num_values) ? ra_xmm->reg[inst->dst] : -1;
+                emit_vec_load_xmm(&out->text, 14, pa, 16);
+                emit_vec_load_xmm(&out->text, 15, pb, 16);
+                emit_byte(&out->text, 0x66);
+                emit_rex_wrb(&out->text, 0, 14, 15);
+                emit_byte(&out->text, 0x0F);
+                emit_byte(&out->text, 0x59);
+                emit_modrm(&out->text, 3, 14, 15);
+                emit_byte(&out->text, 0x66);
+                emit_rex_wrb(&out->text, 0, 15, 14);
+                emit_byte(&out->text, 0x0F);
+                emit_byte(&out->text, 0x28);
+                emit_modrm(&out->text, 3, 15, 14);
+                emit_byte(&out->text, 0x66);
+                emit_rex_wrb(&out->text, 0, 15, 15);
+                emit_byte(&out->text, 0x0F);
+                emit_byte(&out->text, 0x15);
+                emit_modrm(&out->text, 3, 15, 15);
+                emit_byte(&out->text, 0xF2);
+                emit_rex_wrb(&out->text, 0, 14, 15);
+                emit_byte(&out->text, 0x0F);
+                emit_byte(&out->text, 0x58);
+                emit_modrm(&out->text, 3, 14, 15);
+                if (xd >= 0) {
+                    emit_byte(&out->text, 0xF2);
+                    emit_rex_wrb(&out->text, 0, xd, 14);
+                    emit_byte(&out->text, 0x0F);
+                    emit_byte(&out->text, 0x10);
+                    emit_modrm(&out->text, 3, xd, 14);
+                } else {
+                    spill_if_needed_xmm(&out->text, inst->dst, 14, ra_xmm, gp_spill_area);
+                }
+                rcp_clobber_xmm(14);
+                rcp_clobber_xmm(15);
                 break;
             }
             case IR_VDAXPY: {

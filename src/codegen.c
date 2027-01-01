@@ -24856,6 +24856,87 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 break;
             }
 
+            case IR_VZERO: {
+                /* *(dst + imm)[0..15] = 0 (16-byte SSE2 zero store, register-only) */
+                int pd = gp_home(ra, inst->dst);
+                if (pd < 0 || pd == REG_RSP || pd == REG_RBP) {
+                    ensure_reg(&out->text, inst->dst, REG_RAX, ra);
+                    pd = REG_RAX;
+                }
+                if (!(j > 0 && fn->insts.data[j - 1].op == IR_VZERO)) {
+                    /* pxor %xmm15, %xmm15 */
+                    emit_byte(&out->text, 0x66);
+                    emit_rex_wrb(&out->text, 0, XMM_SCRATCH1, XMM_SCRATCH1);
+                    emit_byte(&out->text, 0x0F);
+                    emit_byte(&out->text, 0xEF);
+                    emit_modrm(&out->text, 3, XMM_SCRATCH1, XMM_SCRATCH1);
+                }
+                /* movups %xmm15, disp(%pd) */
+                emit_rex_wrb(&out->text, 0, XMM_SCRATCH1, pd);
+                emit_byte(&out->text, 0x0F);
+                emit_byte(&out->text, 0x11);
+                emit_modrm_disp(&out->text, XMM_SCRATCH1, pd, (int)inst->imm);
+                rcp_clobber_xmm(XMM_SCRATCH1);
+                break;
+            }
+
+            case IR_VDDOT2: {
+                /* dst = a[0]*b[0] + a[1]*b[1] (16-byte SSE2 f64, register-only) */
+                int pa = gp_home(ra, inst->a);
+                if (pa < 0 || pa == REG_RSP || pa == REG_RBP) {
+                    ensure_reg(&out->text, inst->a, REG_RAX, ra);
+                    pa = REG_RAX;
+                }
+                int pb = gp_home(ra, inst->b);
+                if (pb < 0 || pb == REG_RSP || pb == REG_RBP) {
+                    int tmp = (pa == REG_RCX) ? REG_RDX : REG_RCX;
+                    ensure_reg(&out->text, inst->b, tmp, ra);
+                    pb = tmp;
+                }
+                int xd = (ra_xmm && inst->dst >= 0 && inst->dst < ra_xmm->num_values) ? ra_xmm->reg[inst->dst] : -1;
+                /* movupd (%pa), XMM_SCRATCH0 */
+                emit_vec_load_xmm(&out->text, XMM_SCRATCH0, pa, 16);
+                /* movupd (%pb), XMM_SCRATCH1 */
+                emit_vec_load_xmm(&out->text, XMM_SCRATCH1, pb, 16);
+                /* mulpd XMM_SCRATCH1, XMM_SCRATCH0 */
+                emit_byte(&out->text, 0x66);
+                emit_rex_wrb(&out->text, 0, XMM_SCRATCH0, XMM_SCRATCH1);
+                emit_byte(&out->text, 0x0F);
+                emit_byte(&out->text, 0x59);
+                emit_modrm(&out->text, 3, XMM_SCRATCH0, XMM_SCRATCH1);
+                /* movapd XMM_SCRATCH0, XMM_SCRATCH1 */
+                emit_byte(&out->text, 0x66);
+                emit_rex_wrb(&out->text, 0, XMM_SCRATCH1, XMM_SCRATCH0);
+                emit_byte(&out->text, 0x0F);
+                emit_byte(&out->text, 0x28);
+                emit_modrm(&out->text, 3, XMM_SCRATCH1, XMM_SCRATCH0);
+                /* unpckhpd XMM_SCRATCH1, XMM_SCRATCH1 */
+                emit_byte(&out->text, 0x66);
+                emit_rex_wrb(&out->text, 0, XMM_SCRATCH1, XMM_SCRATCH1);
+                emit_byte(&out->text, 0x0F);
+                emit_byte(&out->text, 0x15);
+                emit_modrm(&out->text, 3, XMM_SCRATCH1, XMM_SCRATCH1);
+                /* addsd XMM_SCRATCH1, XMM_SCRATCH0 */
+                emit_byte(&out->text, 0xF2);
+                emit_rex_wrb(&out->text, 0, XMM_SCRATCH0, XMM_SCRATCH1);
+                emit_byte(&out->text, 0x0F);
+                emit_byte(&out->text, 0x58);
+                emit_modrm(&out->text, 3, XMM_SCRATCH0, XMM_SCRATCH1);
+                if (xd >= 0) {
+                    /* movsd XMM_SCRATCH0, %xd */
+                    emit_byte(&out->text, 0xF2);
+                    emit_rex_wrb(&out->text, 0, xd, XMM_SCRATCH0);
+                    emit_byte(&out->text, 0x0F);
+                    emit_byte(&out->text, 0x10);
+                    emit_modrm(&out->text, 3, xd, XMM_SCRATCH0);
+                } else {
+                    spill_if_needed_xmm(&out->text, inst->dst, XMM_SCRATCH0, ra_xmm, gp_spill_area);
+                }
+                rcp_clobber_xmm(XMM_SCRATCH0);
+                rcp_clobber_xmm(XMM_SCRATCH1);
+                break;
+            }
+
             case IR_VDAXPY: {
                 /* dst[0..1] += splat(b) * a[0..1] (16-byte SSE2 f64, register-only) */
                 int pd = gp_home(ra, inst->dst);
