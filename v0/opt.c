@@ -32200,6 +32200,8 @@ static int opt_pure_call_cse(const IRModule *ir, IRFunction *fn) {
             IRInst *b = &fn->insts.data[j];
             if (!o1_call_is_pure_cse(ir, b)) continue;
             if (b->dst < 0 || b->dst >= nv || def_cnt[b->dst] != 1) continue;
+            if (a->b >= 0 || a->c >= 0 || a->d >= 0) continue;
+            if (b->b >= 0 || b->c >= 0 || b->d >= 0) continue;
             if (runtime.strcmp(a->call_name, b->call_name) != 0) continue;
             if (a->call_nargs != b->call_nargs) continue;
             int args_eq = 1;
