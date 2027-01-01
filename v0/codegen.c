@@ -15606,7 +15606,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             const IRInst *st = &fn->insts.data[uj];
             if (skip_body[uj] || fused_skip[uj]) continue;
             if (st->op != IR_STORE_PTR && st->op != IR_STORE) continue;
-            if (st->width != 1 && st->width != 2) continue;
+            if (st->width != 1 && st->width != 2 && st->width != 4) continue;
             if (st->b < 0 || st->b >= nvals_f || raw_uses[st->b] != 1)
                 continue;
             IRValue cur = st->b;
@@ -20184,7 +20184,58 @@ int add_r;
                     spill_if_needed(&out->text, hi->dst,
                                     hi_dr >= 0 ? hi_dr : REG_RDX, ra);
                 } else {
-                    isel_arith(&out->text, inst, fn, ssa_def, ra, alloca_off, dr, 1, 0);
+                    int did_bmul = 0;
+                    int width = inst->width > 0 ? inst->width : 4;
+                    int64_t mc = 0;
+                    IRValue bv = -1;
+                    if (width == 4) {
+                        if (ssa_const_imm(fn, ssa_def, inst->b, &mc)) bv = inst->a;
+                        else if (ssa_const_imm(fn, ssa_def, inst->a, &mc)) bv = inst->b;
+                    }
+                    if (bv >= 0 && mc >= 0 && mc <= 0x7fffffffLL && ssa_def[bv] >= 0) {
+                        const IRInst *bi = &fn->insts.data[ssa_def[bv]];
+                        int is01 = 0;
+                        if (bi->op == IR_EQ || bi->op == IR_NE || bi->op == IR_LT
+                            || bi->op == IR_LE || bi->op == IR_GT || bi->op == IR_GE) {
+                            is01 = 1;
+                        } else if (bi->op == IR_BAND) {
+                            int64_t bm = 0;
+                            if ((ssa_const_imm(fn, ssa_def, bi->b, &bm) && bm == 1)
+                                || (ssa_const_imm(fn, ssa_def, bi->a, &bm) && bm == 1))
+                                is01 = 1;
+                        } else if (bi->op == IR_SHR) {
+                            int64_t sh = 0;
+                            if (ssa_const_imm(fn, ssa_def, bi->b, &sh) && sh == 7
+                                && bi->a >= 0 && ssa_def[bi->a] >= 0) {
+                                const IRInst *xi = &fn->insts.data[ssa_def[bi->a]];
+                                if (xi->width == 1 || (xi->op == IR_ZEXT && xi->imm == 1))
+                                    is01 = 1;
+                                else if (xi->op == IR_BXOR || xi->op == IR_BOR || xi->op == IR_BAND) {
+                                    int ok_a = (xi->a >= 0 && ssa_def[xi->a] >= 0
+                                                && (fn->insts.data[ssa_def[xi->a]].width == 1
+                                                    || (fn->insts.data[ssa_def[xi->a]].op == IR_ZEXT
+                                                        && fn->insts.data[ssa_def[xi->a]].imm == 1)));
+                                    int ok_b = (xi->b >= 0 && ssa_def[xi->b] >= 0
+                                                && (fn->insts.data[ssa_def[xi->b]].width == 1
+                                                    || (fn->insts.data[ssa_def[xi->b]].op == IR_ZEXT
+                                                        && fn->insts.data[ssa_def[xi->b]].imm == 1)));
+                                    if (ok_a && ok_b) is01 = 1;
+                                }
+                            }
+                        }
+                        if (is01) {
+                            int dreg = dr >= 0 ? dr : REG_RAX;
+                            ensure_reg(&out->text, bv, dreg, ra);
+                            emit_rex_if(&out->text, 0, 0, 0, dreg);
+                            emit_byte(&out->text, 0xF7);
+                            emit_modrm(&out->text, 3, 3, dreg);
+                            emit_arith_imm_w(&out->text, 4, dreg, (int32_t)mc, 4);
+                            spill_if_needed(&out->text, inst->dst, dreg, ra);
+                            did_bmul = 1;
+                        }
+                    }
+                    if (!did_bmul)
+                        isel_arith(&out->text, inst, fn, ssa_def, ra, alloca_off, dr, 1, 0);
                 }
                 break;
             case IR_UMULH:
@@ -21095,13 +21146,14 @@ int add_r;
                     break;
                 }
                 int already = mask_nop[j];
-                if (!already && (src_w == 1 || src_w == 2) && inst->a >= 0
-                    && inst->a < fn->next_value_id) {
+                if (!already && (src_w == 1 || src_w == 2
+                                 || (src_w == 4 && inst->op == IR_ZEXT))
+                    && inst->a >= 0 && inst->a < fn->next_value_id) {
                     if (ssa_def[inst->a] >= 0 && value_unique_def(fn, inst->a)) {
                         const IRInst *ld = &fn->insts.data[ssa_def[inst->a]];
                         if ((ld->op == IR_LOAD_PTR || ld->op == IR_LOAD)
                             && ld->width == src_w
-                            && ((inst->op == IR_ZEXT && ld->is_unsigned)
+                            && ((inst->op == IR_ZEXT && (src_w == 4 || ld->is_unsigned))
                                 || (inst->op == IR_SEXT && !ld->is_unsigned)))
                             already = 1;
                     } else {
