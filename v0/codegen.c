@@ -8961,7 +8961,11 @@ static void collect_callee_saved(const RAResult *ra, const IRFunction *fn,
                     continue;
                 if (in->dst >= 0 && in->dst < ra->num_values)
                     emitted[in->dst] = 1;
-                if (((in->op) == IR_ADDO || (in->op) == IR_SUBO || (in->op) == IR_MULO) && in->c >= 0
+                if (in->op == IR_CALL) {
+                    if (in->b >= 0 && in->b < ra->num_values) emitted[in->b] = 1;
+                    if (in->c >= 0 && in->c < ra->num_values) emitted[in->c] = 1;
+                    if (in->d >= 0 && in->d < ra->num_values) emitted[in->d] = 1;
+                } else if (((in->op) == IR_ADDO || (in->op) == IR_SUBO || (in->op) == IR_MULO) && in->c >= 0
                     && in->c < ra->num_values)
                     emitted[in->c] = 1;
                 if (carry_hi_at && carry_hi_at[j] >= 0) {
@@ -10514,9 +10518,13 @@ static void x64_plan_shrink_wrap_separate(X64SepSWPlan *sp,
                 if (!hit && in->op != IR_BR && in->op != IR_CBR && in->b >= 0)
                     do { int _v = (in->b); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
                 if (!hit && (in->op == IR_RETURN || in->op == IR_SELECT
+                             || in->op == IR_CALL
                              || ((in->op) == IR_ADDO || (in->op) == IR_SUBO || (in->op) == IR_MULO)) && in->c >= 0)
                     do { int _v = (in->c); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
-                if (!hit && in->op == IR_RETURN && in->d >= 0) do { int _v = (in->d); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
+                if (!hit && (in->op == IR_RETURN || in->op == IR_CALL) && in->d >= 0)
+                    do { int _v = (in->d); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
+                if (!hit && in->op == IR_CALL && in->call_callee >= 0)
+                    do { int _v = (in->call_callee); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
                 if (!hit && in->op == IR_CALL && in->call_args) {
                     for (int ak = 0; ak < in->call_nargs && !hit; ak++)
                         do { int _v = (in->call_args[ak]); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
