@@ -15436,18 +15436,26 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                      * the fused compare at the branch reads it. */
                     if ((gi->op == IR_COPY || gi->op == IR_CONST) && gi->dst >= 0) {
                         int dh = gp_home(ra, gi->dst);
-                        if (dh >= 0 && (dh == gp_home(ra, w->a)
-                                        || dh == gp_home(ra, w->b))) {
-                            cmp_gap_ok = 0;
-                            break;
+                        if (dh >= 0) {
+                            int src_h = (gi->op == IR_COPY) ? gp_home(ra, gi->a) : -1;
+                            if (dh != src_h
+                                && (dh == gp_home(ra, w->a)
+                                    || dh == gp_home(ra, w->b))) {
+                                cmp_gap_ok = 0;
+                                break;
+                            }
                         }
                         if (ra && ra->spill_slot && gi->dst < ra->num_values
                             && ra->spill_slot[gi->dst] >= 0) {
                             int ds = ra->spill_slot[gi->dst];
-                            if ((w->a >= 0 && w->a < ra->num_values
-                                 && ra->spill_slot[w->a] == ds)
-                                || (w->b >= 0 && w->b < ra->num_values
-                                    && ra->spill_slot[w->b] == ds)) {
+                            int src_s = (gi->op == IR_COPY && gi->a >= 0
+                                         && gi->a < ra->num_values)
+                                        ? ra->spill_slot[gi->a] : -1;
+                            if (ds != src_s
+                                && ((w->a >= 0 && w->a < ra->num_values
+                                     && ra->spill_slot[w->a] == ds)
+                                    || (w->b >= 0 && w->b < ra->num_values
+                                        && ra->spill_slot[w->b] == ds))) {
                                 cmp_gap_ok = 0;
                                 break;
                             }
@@ -20437,6 +20445,8 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                         if (mid->dst < 0 || mid->dst >= nvals_f) continue;
                         int dh = gp_home(ra, mid->dst);
                         if (dh < 0) continue;
+                        if (mid->op == IR_COPY && dh == gp_home(ra, mid->a))
+                            continue;
                         if (!a_ok && ah >= 0 && dh == ah) a_clear = 0;
                         if (!b_ok && bh >= 0 && dh == bh) b_clear = 0;
                     }

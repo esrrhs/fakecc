@@ -3015,9 +3015,33 @@ static int opt_inline_module(IRModule *ir) {
                 int allow_early = opt_pass_flag_enabled(OPT_PF_EARLY_INLINING);
                 int allow_once = opt_pass_flag_enabled(OPT_PF_INLINE_FUNCTIONS_CALLED_ONCE);
                 int ok_size = 0;
+                int is_small_leaf = 0;
+                if (g_opt_o2_mode && allow_early && sz > 60 && sz <= 100 && cc > 16) {
+                    const IRFunction *cal = &ir->functions.data[target];
+                    int leaf_ok = 1;
+                    for (size_t ki = 0; ki < cal->insts.len && leaf_ok; ki++) {
+                        IROpcode op = cal->insts.data[ki].op;
+                        if (op == IR_CALL || op == IR_BR_TABLE) {
+                            leaf_ok = 0;
+                            break;
+                        }
+                        if (op == IR_BR || op == IR_CBR) {
+                            for (size_t kj = 0; kj < ki; kj++) {
+                                if (cal->insts.data[kj].op == IR_LABEL
+                                    && (cal->insts.data[kj].imm == cal->insts.data[ki].imm
+                                        || (op == IR_CBR && cal->insts.data[kj].imm == cal->insts.data[ki].b))) {
+                                    leaf_ok = 0;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    is_small_leaf = leaf_ok;
+                }
                 if (g_opt_o2_mode) {
                     if (allow_early) {
                         ok_size = (sz <= 60)
+                                  || is_small_leaf
                                   || (sz <= 240 && cc <= 16)
                                   || (sz <= 500 && cc <= 8 && caller_sz <= 1200)
                                   || (sz <= 800 && cc <= 4 && caller_sz <= 600)
@@ -3073,6 +3097,11 @@ static int opt_inline_module(IRModule *ir) {
                 if (opt_sroa(caller) || caller_va_inlined)
                     opt_mem2reg(caller, 0);
                 scalar_opt_o1(caller);
+                /* Refresh candidate size after inlining into this function so
+                 * later callers in the same round see its actual post-inline
+                 * size instead of the stale pre-round count. */
+                if (g_opt_o2_mode)
+                    is_cand[fi] = (char)fn_is_inline_candidate(caller, &cand_size[fi]);
             }
         }
         if (!any_inlined) break;
@@ -37581,7 +37610,7 @@ static int opt_gcse_lm(const IRModule *ir, IRFunction *fn, int allow_multidef_pt
                 mem_decompose_ptr(fn, udef, is_const, cval, in->a, &k);
             }
             if (k.base_v >= 0 && (k.base_v >= nv || (!allow_multidef_ptr && def_cnt[k.base_v] != 1))) continue;
-            if (k.idx_v >= 0 && (k.idx_v >= nv || def_cnt[k.idx_v] != 1)) continue;
+            if (k.idx_v >= 0 && (k.idx_v >= nv || (!allow_multidef_ptr && def_cnt[k.idx_v] != 1))) continue;
             k.tbaa_mask = ipa_tbaa_class(w, isf);
             gcse_lm_find_or_add(cands, &ncands, ir, &pta, &k, w, isf ? 1 : 0,
                                 in->is_unsigned, in->a, in->op, 1);
@@ -37633,7 +37662,7 @@ static int opt_gcse_lm(const IRModule *ir, IRFunction *fn, int allow_multidef_pt
                 && !opt_op_vec_store(in->op) && in->op != IR_DBG_VALUE) {
                 for (int c = 0; c < ncands; c++) {
                     if (cands[c].ptr_ssa == in->dst || cands[c].key.base_v == in->dst
-                        || cands[c].key.ptr_v == in->dst) {
+                        || cands[c].key.ptr_v == in->dst || cands[c].key.idx_v == in->dst) {
                         kill[b] |= (1ULL << c);
                         gen[b] &= ~(1ULL << c);
                     }
@@ -37817,7 +37846,7 @@ static int opt_gcse_lm(const IRModule *ir, IRFunction *fn, int allow_multidef_pt
                 for (int c = 0; c < ncands; c++) {
                     if (!(cur & (1ULL << c))) continue;
                     if (cands[c].ptr_ssa == in->dst || cands[c].key.base_v == in->dst
-                        || cands[c].key.ptr_v == in->dst)
+                        || cands[c].key.ptr_v == in->dst || cands[c].key.idx_v == in->dst)
                         cur &= ~(1ULL << c);
                 }
             }
