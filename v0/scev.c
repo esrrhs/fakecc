@@ -2707,6 +2707,19 @@ static void scev_insert_insts(IRFunction *fn, size_t at,
     runtime.memcpy(&fn->insts.data[at], src, n * sizeof(IRInst));
     fn->insts.len += n;
 }
+static int scev_has_nonconst_addrec_base(const ScevExpr *e, int depth) {
+    if (!e || depth > 16) return 0;
+    if (e->kind == SCEV_ADD_REC) {
+        if (e->a && e->a->kind != SCEV_CONST) return 1;
+        return scev_has_nonconst_addrec_base(e->b, depth + 1);
+    }
+    if (e->kind == SCEV_BINOP || e->kind == SCEV_LAST_ITER)
+        return scev_has_nonconst_addrec_base(e->a, depth + 1)
+            || scev_has_nonconst_addrec_base(e->b, depth + 1);
+    if (e->kind == SCEV_UNOP)
+        return scev_has_nonconst_addrec_base(e->a, depth + 1);
+    return 0;
+}
 int scev_cprop(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || scev_fn_has_nonlocal_cf(fn))
@@ -3010,6 +3023,31 @@ int scev_cprop(IRFunction *fn) {
             esc_vals[n_rep] = v;
             esc_exprs[n_rep] = ex;
             n_rep++;
+        }
+        int loop_pure = 1;
+        for (size_t b = 0; b < cfg.num && loop_pure; b++) {
+            if (!inl[b]) continue;
+            for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++) {
+                if (!scev_inst_safe_to_delete_loop(&fn->insts.data[i])) {
+                    loop_pure = 0;
+                    break;
+                }
+            }
+        }
+        int loop_eliminable = (loop_pure && n_rep == n_esc && header > 0
+            && cfg.blocks[header].start < cfg.blocks[header].end
+            && fn->insts.data[cfg.blocks[header].start].op == IR_LABEL
+            && cfg.blocks[exit_dst].label >= 0);
+        if (!loop_eliminable && !niter.is_const && n_rep > 0) {
+            int keep = 0;
+            for (int r = 0; r < n_rep; r++) {
+                if (!scev_has_nonconst_addrec_base(esc_exprs[r], 0)) {
+                    esc_vals[keep] = esc_vals[r];
+                    esc_exprs[keep] = esc_exprs[r];
+                    keep++;
+                }
+            }
+            n_rep = keep;
         }
         if (n_rep > 0) {
             ScevEmitBuf eb;

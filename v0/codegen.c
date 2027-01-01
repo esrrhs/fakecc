@@ -5644,6 +5644,22 @@ static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
         emit_load_spill(b, dst_reg, spill_offset(ra->spill_slot[v]));
     }
 }
+static int ra_is_pure_spill_slot(const RAResult *ra, int v, int *out_off) {
+    if (!ra || v < 0 || v >= ra->num_values) return 0;
+    if (v == g_rax_holder) return 0;
+    if (v == trunc_fwd_v && trunc_fwd_reg >= 0) return 0;
+    if (param_arrival_reg(v) >= 0) return 0;
+    if (ra->reg[v] >= 0 && ra->reg[v] < 16) return 0;
+    if (ra->remat && ra->remat[v]) {
+        if (ra->remat[v] == 3) { *out_off = (int)ra->remat_imm[v]; return 1; }
+        return 0;
+    }
+    if (ra->spill_slot[v] >= 0) {
+        *out_off = spill_offset(ra->spill_slot[v]);
+        return 1;
+    }
+    return 0;
+}
 static void spill_if_needed(Buffer *b, int v, int src_reg, const RAResult *ra) {
     if (!ra || v < 0 || v >= ra->num_values) {
         old_store(b, v, src_reg);
@@ -22940,25 +22956,77 @@ int add_r;
                     ensure_reg(&out->text, inst->a, tmp, ra);
                     ps = tmp;
                 }
-                ensure_reg_xmm(&out->text, inst->b, 14, ra_xmm, gp_spill_area);
-                emit_byte(&out->text, 0x66);
-                emit_rex_wrb(&out->text, 0, 14, 14);
-                emit_byte(&out->text, 0x0F);
-                emit_byte(&out->text, 0x14);
-                emit_modrm(&out->text, 3, 14, 14);
-                emit_vec_load_xmm(&out->text, 15, ps, 16);
-                emit_byte(&out->text, 0x66);
-                emit_rex_wrb(&out->text, 0, 15, 14);
-                emit_byte(&out->text, 0x0F);
-                emit_byte(&out->text, 0x59);
-                emit_modrm(&out->text, 3, 15, 14);
-                emit_vec_load_xmm(&out->text, 14, pd, 16);
-                emit_byte(&out->text, 0x66);
-                emit_rex_wrb(&out->text, 0, 14, 15);
-                emit_byte(&out->text, 0x0F);
-                emit_byte(&out->text, 0x58);
-                emit_modrm(&out->text, 3, 14, 15);
-                emit_vec_store_xmm(&out->text, pd, 14, 16);
+                int nchunks = (inst->width >= 32) ? (inst->width / 16) : 1;
+                int xsplat = -1;
+                if (nchunks > 1) {
+                    char used_x[16];
+                    runtime.memset(used_x, 0, sizeof(used_x));
+                    used_x[14] = 1;
+                    used_x[15] = 1;
+                    if (ra_xmm) {
+                        for (int vx = 0; vx < ra_xmm->num_values; vx++) {
+                            int xr = ra_xmm->reg[vx];
+                            if (xr >= 0 && xr < 16) used_x[xr] = 1;
+                        }
+                    }
+                    for (int xr = 0; xr < 14; xr++) {
+                        if (!used_x[xr]) { xsplat = xr; break; }
+                    }
+                }
+                if (xsplat >= 0) {
+                    ensure_reg_xmm(&out->text, inst->b, xsplat, ra_xmm, gp_spill_area);
+                    emit_byte(&out->text, 0x66);
+                    emit_rex_wrb(&out->text, 0, xsplat, xsplat);
+                    emit_byte(&out->text, 0x0F);
+                    emit_byte(&out->text, 0x14);
+                    emit_modrm(&out->text, 3, xsplat, xsplat);
+                    for (int ci = 0; ci < nchunks; ci++) {
+                        int off = ci * 16;
+                        if (off == 0) emit_vec_load_xmm(&out->text, 15, ps, 16);
+                        else emit_movups_load_disp(&out->text, 15, ps, off);
+                        emit_byte(&out->text, 0x66);
+                        emit_rex_wrb(&out->text, 0, 15, xsplat);
+                        emit_byte(&out->text, 0x0F);
+                        emit_byte(&out->text, 0x59);
+                        emit_modrm(&out->text, 3, 15, xsplat);
+                        if (off == 0) emit_vec_load_xmm(&out->text, 14, pd, 16);
+                        else emit_movups_load_disp(&out->text, 14, pd, off);
+                        emit_byte(&out->text, 0x66);
+                        emit_rex_wrb(&out->text, 0, 14, 15);
+                        emit_byte(&out->text, 0x0F);
+                        emit_byte(&out->text, 0x58);
+                        emit_modrm(&out->text, 3, 14, 15);
+                        if (off == 0) emit_vec_store_xmm(&out->text, pd, 14, 16);
+                        else emit_movups_store_disp(&out->text, pd, 14, off);
+                    }
+                    rcp_clobber_xmm(xsplat);
+                } else {
+                    for (int ci = 0; ci < nchunks; ci++) {
+                        int off = ci * 16;
+                        ensure_reg_xmm(&out->text, inst->b, 14, ra_xmm, gp_spill_area);
+                        emit_byte(&out->text, 0x66);
+                        emit_rex_wrb(&out->text, 0, 14, 14);
+                        emit_byte(&out->text, 0x0F);
+                        emit_byte(&out->text, 0x14);
+                        emit_modrm(&out->text, 3, 14, 14);
+                        if (off == 0) emit_vec_load_xmm(&out->text, 15, ps, 16);
+                        else emit_movups_load_disp(&out->text, 15, ps, off);
+                        emit_byte(&out->text, 0x66);
+                        emit_rex_wrb(&out->text, 0, 15, 14);
+                        emit_byte(&out->text, 0x0F);
+                        emit_byte(&out->text, 0x59);
+                        emit_modrm(&out->text, 3, 15, 14);
+                        if (off == 0) emit_vec_load_xmm(&out->text, 14, pd, 16);
+                        else emit_movups_load_disp(&out->text, 14, pd, off);
+                        emit_byte(&out->text, 0x66);
+                        emit_rex_wrb(&out->text, 0, 14, 15);
+                        emit_byte(&out->text, 0x0F);
+                        emit_byte(&out->text, 0x58);
+                        emit_modrm(&out->text, 3, 14, 15);
+                        if (off == 0) emit_vec_store_xmm(&out->text, pd, 14, 16);
+                        else emit_movups_store_disp(&out->text, pd, 14, off);
+                    }
+                }
                 rcp_clobber_xmm(14);
                 rcp_clobber_xmm(15);
                 break;
@@ -24466,6 +24534,17 @@ int add_r;
                     } else if (!cfb && fused_cmp_mem[j] == 2) {
                         a_rm = 1;
                         a_rm_off = fused_cmp_mem_off[j];
+                    } else if (!cfb && !a_mem && (cwidth == 4 || cwidth == 8)) {
+                        int sp_off = 0;
+                        if (store_val_reg(ra, cmp->a) >= 0
+                            && ra_is_pure_spill_slot(ra, cmp->b, &sp_off)) {
+                            b_mem = 1;
+                            b_off = sp_off;
+                        } else if (store_val_reg(ra, cmp->b) >= 0
+                                   && ra_is_pure_spill_slot(ra, cmp->a, &sp_off)) {
+                            a_rm = 1;
+                            a_rm_off = sp_off;
+                        }
                     }
                     {
                         uint8_t reuse = 0;

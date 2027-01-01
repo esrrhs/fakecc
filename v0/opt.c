@@ -17379,7 +17379,7 @@ static int opt_loop_vectorize_f64_daxpy(IRFunction *fn) {
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
     const TargetDesc *tgt = target_current();
     if (!tgt || tgt->arch != TARGET_ARCH_X86_64) return 0;
-    int vsz = 16;
+    int vsz = 32;
     CFG cfg;
     cfg_build(&cfg, &fn->insts);
     size_t nb = cfg.num;
@@ -17576,14 +17576,14 @@ static int opt_loop_vectorize_f64_daxpy(IRFunction *fn) {
         int pre_has_cbr = (plast->op == IR_CBR && ((int)plast->imm == llbl || plast->b == llbl));
         if (!pre_has_br && !pre_has_cbr && (size_t)pre + 1 != bi) continue;
         int guard_lbl = fn->next_label_id++;
+        int chk_sd_lbl = fn->next_label_id++;
+        int chk_sd2_lbl = fn->next_label_id++;
+        int chk_sp_lbl = (scale_ptr >= 0) ? (fn->next_label_id++) : -1;
+        int chk_sp2_lbl = (scale_ptr >= 0) ? (fn->next_label_id++) : -1;
         int vpre_lbl = fn->next_label_id++;
         int vloop_lbl = fn->next_label_id++;
         int vpost_lbl = fn->next_label_id++;
         SourceLoc loc = fn->insts.data[blk->start].loc;
-        IRValue splat_slot = fn->next_value_id++;
-        opt_set_value_meta(fn, splat_slot, 8, 0, 0);
-        IRValue tmp_slot = fn->next_value_id++;
-        opt_set_value_meta(fn, tmp_slot, 8, 0, 0);
         IRInstArray guard;
         guard.data = ((void*)0); guard.len = 0; guard.cap = 0;
         opt_push_inst(&guard, opt_make_inst(IR_LABEL, -1, -1, -1, guard_lbl, 0, 0, 0, loc));
@@ -17597,48 +17597,44 @@ static int opt_loop_vectorize_f64_daxpy(IRFunction *fn) {
         IRValue ok_len = fn->next_value_id++;
         opt_set_value_meta(fn, ok_len, 4, 0, 0);
         opt_push_inst(&guard, opt_make_inst(IR_GE, ok_len, nbytes, c_vsz, 0, 8, 1, 0, loc));
+        opt_push_inst(&guard, opt_make_inst(IR_CBR, -1, ok_len, llbl, chk_sd_lbl, 0, 0, 0, loc));
+        int after_sd_lbl = (scale_ptr >= 0) ? chk_sp_lbl : vpre_lbl;
+        opt_push_inst(&guard, opt_make_inst(IR_LABEL, -1, -1, -1, chk_sd_lbl, 0, 0, 0, loc));
         IRValue dst_end = fn->next_value_id++;
         opt_set_value_meta(fn, dst_end, 8, 1, 0);
         opt_push_inst(&guard, opt_make_inst(IR_ADD, dst_end, phi_dst, nbytes, 0, 8, 1, 0, loc));
+        IRValue na1 = fn->next_value_id++;
+        opt_set_value_meta(fn, na1, 4, 0, 0);
+        opt_push_inst(&guard, opt_make_inst(IR_LE, na1, dst_end, phi_src, 0, 8, 1, 0, loc));
+        opt_push_inst(&guard, opt_make_inst(IR_CBR, -1, na1, chk_sd2_lbl, after_sd_lbl, 0, 0, 0, loc));
+        opt_push_inst(&guard, opt_make_inst(IR_LABEL, -1, -1, -1, chk_sd2_lbl, 0, 0, 0, loc));
         IRValue src_end = cmp_is_src ? end_ptr : (fn->next_value_id++);
         if (!cmp_is_src) {
             opt_set_value_meta(fn, src_end, 8, 1, 0);
             opt_push_inst(&guard, opt_make_inst(IR_ADD, src_end, phi_src, nbytes, 0, 8, 1, 0, loc));
         }
-        IRValue na1 = fn->next_value_id++;
-        opt_set_value_meta(fn, na1, 4, 0, 0);
-        opt_push_inst(&guard, opt_make_inst(IR_LE, na1, dst_end, phi_src, 0, 8, 1, 0, loc));
         IRValue na2 = fn->next_value_id++;
         opt_set_value_meta(fn, na2, 4, 0, 0);
         opt_push_inst(&guard, opt_make_inst(IR_LE, na2, src_end, phi_dst, 0, 8, 1, 0, loc));
-        IRValue na_sd = fn->next_value_id++;
-        opt_set_value_meta(fn, na_sd, 4, 0, 0);
-        opt_push_inst(&guard, opt_make_inst(IR_BOR, na_sd, na1, na2, 0, 4, 0, 0, loc));
-        IRValue ok_all = fn->next_value_id++;
-        opt_set_value_meta(fn, ok_all, 4, 0, 0);
-        opt_push_inst(&guard, opt_make_inst(IR_BAND, ok_all, ok_len, na_sd, 0, 4, 0, 0, loc));
+        opt_push_inst(&guard, opt_make_inst(IR_CBR, -1, na2, llbl, after_sd_lbl, 0, 0, 0, loc));
         if (scale_ptr >= 0) {
+            opt_push_inst(&guard, opt_make_inst(IR_LABEL, -1, -1, -1, chk_sp_lbl, 0, 0, 0, loc));
+            IRValue nd1 = fn->next_value_id++;
+            opt_set_value_meta(fn, nd1, 4, 0, 0);
+            opt_push_inst(&guard, opt_make_inst(IR_LE, nd1, dst_end, scale_ptr, 0, 8, 1, 0, loc));
+            opt_push_inst(&guard, opt_make_inst(IR_CBR, -1, nd1, chk_sp2_lbl, vpre_lbl, 0, 0, 0, loc));
+            opt_push_inst(&guard, opt_make_inst(IR_LABEL, -1, -1, -1, chk_sp2_lbl, 0, 0, 0, loc));
             IRValue c8 = fn->next_value_id++;
             opt_set_value_meta(fn, c8, 8, 1, 0);
             opt_push_inst(&guard, opt_make_inst(IR_CONST, c8, -1, -1, 8, 8, 1, 0, loc));
             IRValue sp_end = fn->next_value_id++;
             opt_set_value_meta(fn, sp_end, 8, 1, 0);
             opt_push_inst(&guard, opt_make_inst(IR_ADD, sp_end, scale_ptr, c8, 0, 8, 1, 0, loc));
-            IRValue nd1 = fn->next_value_id++;
-            opt_set_value_meta(fn, nd1, 4, 0, 0);
-            opt_push_inst(&guard, opt_make_inst(IR_LE, nd1, dst_end, scale_ptr, 0, 8, 1, 0, loc));
             IRValue nd2 = fn->next_value_id++;
             opt_set_value_meta(fn, nd2, 4, 0, 0);
             opt_push_inst(&guard, opt_make_inst(IR_LE, nd2, sp_end, phi_dst, 0, 8, 1, 0, loc));
-            IRValue na_d = fn->next_value_id++;
-            opt_set_value_meta(fn, na_d, 4, 0, 0);
-            opt_push_inst(&guard, opt_make_inst(IR_BOR, na_d, nd1, nd2, 0, 4, 0, 0, loc));
-            IRValue ok2 = fn->next_value_id++;
-            opt_set_value_meta(fn, ok2, 4, 0, 0);
-            opt_push_inst(&guard, opt_make_inst(IR_BAND, ok2, ok_all, na_d, 0, 4, 0, 0, loc));
-            ok_all = ok2;
+            opt_push_inst(&guard, opt_make_inst(IR_CBR, -1, nd2, llbl, vpre_lbl, 0, 0, 0, loc));
         }
-        opt_push_inst(&guard, opt_make_inst(IR_CBR, -1, ok_all, llbl, vpre_lbl, 0, 0, 0, loc));
         opt_push_inst(&guard, opt_make_inst(IR_LABEL, -1, -1, -1, vpre_lbl, 0, 0, 0, loc));
         IRValue sc_val = scale_v;
         if (scale_kind == 2) {
@@ -18314,6 +18310,7 @@ static int opt_loop_vectorize_f64_dot(IRFunction *fn) {
             if (ld_is_phi[0] != pp && ld_is_phi[1] != pp) { bad = 1; break; }
         }
         if (bad) { runtime.free(def_in_blk); continue; }
+        int k_used_out = 0;
         for (size_t ii = 0; ii < fn->insts.len && !bad; ii++) {
             if (ii >= blk->start && ii < blk->end) continue;
             const IRInst *in = &fn->insts.data[ii];
@@ -18322,6 +18319,7 @@ static int opt_loop_vectorize_f64_dot(IRFunction *fn) {
             for (int q = 0; q < 4; q++) {
                 IRValue v = uvs[q];
                 if (v >= 0 && v < nv && def_in_blk[v]) {
+                    if (v == phi_k) k_used_out = 1;
                     int is_ok = (v == phi_k || v == phi_sum);
                     for (int pp = 0; pp < nptr_phis; pp++)
                         if (v == phis[ptr_pis[pp]]) is_ok = 1;
@@ -18332,6 +18330,7 @@ static int opt_loop_vectorize_f64_dot(IRFunction *fn) {
                 for (int q = 0; q < in->call_nargs; q++) {
                     IRValue v = in->call_args[q];
                     if (v >= 0 && v < nv && def_in_blk[v]) {
+                        if (v == phi_k) k_used_out = 1;
                         int is_ok = (v == phi_k || v == phi_sum);
                         for (int pp = 0; pp < nptr_phis; pp++)
                             if (v == phis[ptr_pis[pp]]) is_ok = 1;
@@ -18348,35 +18347,42 @@ static int opt_loop_vectorize_f64_dot(IRFunction *fn) {
         int pre_has_br = (plast->op == IR_BR && (int)plast->imm == llbl);
         int pre_has_cbr = (plast->op == IR_CBR && ((int)plast->imm == llbl || plast->b == llbl));
         if (!pre_has_br && !pre_has_cbr && (size_t)pre + 1 != bi) continue;
+        int k_is_zero = 0;
+        for (size_t ii = pb->end; ii-- > pb->start; ) {
+            const IRInst *pi = &fn->insts.data[ii];
+            if (pi->dst != phi_k) continue;
+            if (pi->op == IR_CONST && !pi->is_float && pi->imm == 0) k_is_zero = 1;
+            else if (pi->op == IR_COPY && pi->a >= 0 && pi->a < nv
+                     && is_const[pi->a] && cval[pi->a] == 0) k_is_zero = 1;
+            break;
+        }
         int kw = cmp->width;
         int kuns = cmp->is_unsigned ? 1 : 0;
         int guard_lbl = fn->next_label_id++;
         int vpre_lbl = fn->next_label_id++;
         int vloop_lbl = fn->next_label_id++;
         int vpost_lbl = fn->next_label_id++;
+        int vtail_lbl = k_used_out ? -1 : (fn->next_label_id++);
         SourceLoc loc = fn->insts.data[blk->start].loc;
         IRInstArray guard;
         guard.data = ((void*)0); guard.len = 0; guard.cap = 0;
         opt_push_inst(&guard, opt_make_inst(IR_LABEL, -1, -1, -1, guard_lbl, 0, 0, 0, loc));
-        IRValue rem_it = fn->next_value_id++;
+        IRValue rem_it = limit;
+        if (!k_is_zero) {
+            rem_it = fn->next_value_id++;
+            opt_set_value_meta(fn, rem_it, kw, kuns, 0);
+            opt_push_inst(&guard, opt_make_inst(IR_SUB, rem_it, limit, phi_k, 0, kw, kuns, 0, loc));
+        }
         IRValue c2 = fn->next_value_id++;
         IRValue ok_len = fn->next_value_id++;
-        opt_set_value_meta(fn, rem_it, kw, kuns, 0);
         opt_set_value_meta(fn, c2, kw, kuns, 0);
         opt_set_value_meta(fn, ok_len, 4, 0, 0);
-        opt_push_inst(&guard, opt_make_inst(IR_SUB, rem_it, limit, phi_k, 0, kw, kuns, 0, loc));
         opt_push_inst(&guard, opt_make_inst(IR_CONST, c2, -1, -1, 2, kw, kuns, 0, loc));
         opt_push_inst(&guard, opt_make_inst(IR_GE, ok_len, rem_it, c2, 0, kw, kuns, 0, loc));
         opt_push_inst(&guard, opt_make_inst(IR_CBR, -1, ok_len, llbl, vpre_lbl, 0, 0, 0, loc));
         opt_push_inst(&guard, opt_make_inst(IR_LABEL, -1, -1, -1, vpre_lbl, 0, 0, 0, loc));
-        IRValue c1 = fn->next_value_id++;
-        IRValue vlimit = fn->next_value_id++;
         IRValue c16 = fn->next_value_id++;
-        opt_set_value_meta(fn, c1, kw, kuns, 0);
-        opt_set_value_meta(fn, vlimit, kw, kuns, 0);
         opt_set_value_meta(fn, c16, 8, 1, 0);
-        opt_push_inst(&guard, opt_make_inst(IR_CONST, c1, -1, -1, 1, kw, kuns, 0, loc));
-        opt_push_inst(&guard, opt_make_inst(IR_SUB, vlimit, limit, c1, 0, kw, kuns, 0, loc));
         opt_push_inst(&guard, opt_make_inst(IR_CONST, c16, -1, -1, 16, 8, 1, 0, loc));
         IRValue vp[2] = { -1, -1 };
         IRValue vstep[2] = { c16, c16 };
@@ -18388,15 +18394,6 @@ static int opt_loop_vectorize_f64_dot(IRFunction *fn) {
                 vp[m] = phis[ptr_pis[ld_is_phi[m]]];
             } else if (ld_stride[m] >= 0) {
                 strided_side = m;
-                if (k_ext < 0) {
-                    if (kw == 4) {
-                        k_ext = fn->next_value_id++;
-                        opt_set_value_meta(fn, k_ext, 8, kuns, 0);
-                        opt_push_inst(&guard, opt_make_inst(kuns ? IR_ZEXT : IR_SEXT, k_ext, phi_k, -1, 4, 8, kuns, 0, loc));
-                    } else {
-                        k_ext = phi_k;
-                    }
-                }
                 int sw = opt_val_width(fn, ld_stride[m]);
                 int suns = opt_val_unsigned(fn, ld_stride[m]);
                 IRValue st_ext = ld_stride[m];
@@ -18418,10 +18415,22 @@ static int opt_loop_vectorize_f64_dot(IRFunction *fn) {
                 opt_push_inst(&guard, opt_make_inst(IR_CONST, c1_s, -1, -1, 1, 8, 1, 0, loc));
                 opt_push_inst(&guard, opt_make_inst(IR_SHL, step2, stride_bytes_v, c1_s, 0, 8, 0, 0, loc));
                 vstep[m] = step2;
-                IRValue k_mul = fn->next_value_id++;
-                opt_set_value_meta(fn, k_mul, 8, 0, 0);
-                opt_push_inst(&guard, opt_make_inst(IR_MUL, k_mul, k_ext, st_ext, 0, 8, 0, 0, loc));
-                IRValue elem_idx = k_mul;
+                IRValue elem_idx = -1;
+                if (!k_is_zero) {
+                    if (k_ext < 0) {
+                        if (kw == 4) {
+                            k_ext = fn->next_value_id++;
+                            opt_set_value_meta(fn, k_ext, 8, kuns, 0);
+                            opt_push_inst(&guard, opt_make_inst(kuns ? IR_ZEXT : IR_SEXT, k_ext, phi_k, -1, 4, 8, kuns, 0, loc));
+                        } else {
+                            k_ext = phi_k;
+                        }
+                    }
+                    IRValue k_mul = fn->next_value_id++;
+                    opt_set_value_meta(fn, k_mul, 8, 0, 0);
+                    opt_push_inst(&guard, opt_make_inst(IR_MUL, k_mul, k_ext, st_ext, 0, 8, 0, 0, loc));
+                    elem_idx = k_mul;
+                }
                 if (ld_off[m] >= 0) {
                     int ow = opt_val_width(fn, ld_off[m]);
                     int ouns = opt_val_unsigned(fn, ld_off[m]);
@@ -18431,16 +18440,24 @@ static int opt_loop_vectorize_f64_dot(IRFunction *fn) {
                         opt_set_value_meta(fn, off_ext, 8, ouns, 0);
                         opt_push_inst(&guard, opt_make_inst(ouns ? IR_ZEXT : IR_SEXT, off_ext, ld_off[m], -1, ow, 8, ouns, 0, loc));
                     }
-                    elem_idx = fn->next_value_id++;
-                    opt_set_value_meta(fn, elem_idx, 8, 0, 0);
-                    opt_push_inst(&guard, opt_make_inst(IR_ADD, elem_idx, k_mul, off_ext, 0, 8, 0, 0, loc));
+                    if (elem_idx >= 0) {
+                        IRValue s_idx = fn->next_value_id++;
+                        opt_set_value_meta(fn, s_idx, 8, 0, 0);
+                        opt_push_inst(&guard, opt_make_inst(IR_ADD, s_idx, elem_idx, off_ext, 0, 8, 0, 0, loc));
+                        elem_idx = s_idx;
+                    } else {
+                        elem_idx = off_ext;
+                    }
                 }
-                IRValue elem_bytes = fn->next_value_id++;
-                IRValue p_init = fn->next_value_id++;
-                opt_set_value_meta(fn, elem_bytes, 8, 0, 0);
-                opt_set_value_meta(fn, p_init, 8, 1, 0);
-                opt_push_inst(&guard, opt_make_inst(IR_SHL, elem_bytes, elem_idx, c3_s, 0, 8, 0, 0, loc));
-                opt_push_inst(&guard, opt_make_inst(IR_ADD, p_init, ld_base[m], elem_bytes, 0, 8, 1, 0, loc));
+                IRValue p_init = ld_base[m];
+                if (elem_idx >= 0) {
+                    IRValue elem_bytes = fn->next_value_id++;
+                    p_init = fn->next_value_id++;
+                    opt_set_value_meta(fn, elem_bytes, 8, 0, 0);
+                    opt_set_value_meta(fn, p_init, 8, 1, 0);
+                    opt_push_inst(&guard, opt_make_inst(IR_SHL, elem_bytes, elem_idx, c3_s, 0, 8, 0, 0, loc));
+                    opt_push_inst(&guard, opt_make_inst(IR_ADD, p_init, ld_base[m], elem_bytes, 0, 8, 1, 0, loc));
+                }
                 if (ld_disp[m] != 0) {
                     IRValue cd = fn->next_value_id++;
                     IRValue p_init2 = fn->next_value_id++;
@@ -18454,26 +18471,29 @@ static int opt_loop_vectorize_f64_dot(IRFunction *fn) {
                 opt_set_value_meta(fn, vp[m], 8, 1, 0);
                 opt_push_inst(&guard, opt_make_inst(IR_COPY, vp[m], p_init, -1, 0, 8, 1, 0, loc));
             } else {
-                if (k_bytes < 0) {
-                    if (k_ext < 0) {
-                        if (kw == 4) {
-                            k_ext = fn->next_value_id++;
-                            opt_set_value_meta(fn, k_ext, 8, kuns, 0);
-                            opt_push_inst(&guard, opt_make_inst(kuns ? IR_ZEXT : IR_SEXT, k_ext, phi_k, -1, 4, 8, kuns, 0, loc));
-                        } else {
-                            k_ext = phi_k;
+                IRValue p_init = ld_base[m];
+                if (!k_is_zero) {
+                    if (k_bytes < 0) {
+                        if (k_ext < 0) {
+                            if (kw == 4) {
+                                k_ext = fn->next_value_id++;
+                                opt_set_value_meta(fn, k_ext, 8, kuns, 0);
+                                opt_push_inst(&guard, opt_make_inst(kuns ? IR_ZEXT : IR_SEXT, k_ext, phi_k, -1, 4, 8, kuns, 0, loc));
+                            } else {
+                                k_ext = phi_k;
+                            }
                         }
+                        IRValue c3 = fn->next_value_id++;
+                        k_bytes = fn->next_value_id++;
+                        opt_set_value_meta(fn, c3, 8, 1, 0);
+                        opt_set_value_meta(fn, k_bytes, 8, 1, 0);
+                        opt_push_inst(&guard, opt_make_inst(IR_CONST, c3, -1, -1, 3, 8, 1, 0, loc));
+                        opt_push_inst(&guard, opt_make_inst(IR_SHL, k_bytes, k_ext, c3, 0, 8, 1, 0, loc));
                     }
-                    IRValue c3 = fn->next_value_id++;
-                    k_bytes = fn->next_value_id++;
-                    opt_set_value_meta(fn, c3, 8, 1, 0);
-                    opt_set_value_meta(fn, k_bytes, 8, 1, 0);
-                    opt_push_inst(&guard, opt_make_inst(IR_CONST, c3, -1, -1, 3, 8, 1, 0, loc));
-                    opt_push_inst(&guard, opt_make_inst(IR_SHL, k_bytes, k_ext, c3, 0, 8, 1, 0, loc));
+                    p_init = fn->next_value_id++;
+                    opt_set_value_meta(fn, p_init, 8, 1, 0);
+                    opt_push_inst(&guard, opt_make_inst(IR_ADD, p_init, ld_base[m], k_bytes, 0, 8, 1, 0, loc));
                 }
-                IRValue p_init = fn->next_value_id++;
-                opt_set_value_meta(fn, p_init, 8, 1, 0);
-                opt_push_inst(&guard, opt_make_inst(IR_ADD, p_init, ld_base[m], k_bytes, 0, 8, 1, 0, loc));
                 if (ld_disp[m] != 0) {
                     IRValue cd = fn->next_value_id++;
                     IRValue p_init2 = fn->next_value_id++;
@@ -18488,19 +18508,39 @@ static int opt_loop_vectorize_f64_dot(IRFunction *fn) {
                 opt_push_inst(&guard, opt_make_inst(IR_COPY, vp[m], p_init, -1, 0, 8, 1, 0, loc));
             }
         }
+        int cont_side = (strided_side == 0) ? 1 : 0;
+        IRValue rem_ext = rem_it;
+        if (kw < 8) {
+            rem_ext = fn->next_value_id++;
+            opt_set_value_meta(fn, rem_ext, 8, 1, 0);
+            opt_push_inst(&guard, opt_make_inst(IR_ZEXT, rem_ext, rem_it, -1, kw, 8, 1, 0, loc));
+        }
+        IRValue c_m2 = fn->next_value_id++;
+        IRValue n_even = fn->next_value_id++;
+        IRValue c3_e = fn->next_value_id++;
+        IRValue n_bytes = fn->next_value_id++;
+        IRValue v_end = fn->next_value_id++;
+        opt_set_value_meta(fn, c_m2, 8, 1, 0);
+        opt_set_value_meta(fn, n_even, 8, 1, 0);
+        opt_set_value_meta(fn, c3_e, 8, 1, 0);
+        opt_set_value_meta(fn, n_bytes, 8, 1, 0);
+        opt_set_value_meta(fn, v_end, 8, 1, 0);
+        opt_push_inst(&guard, opt_make_inst(IR_CONST, c_m2, -1, -1, ~(int64_t)1, 8, 1, 0, loc));
+        opt_push_inst(&guard, opt_make_inst(IR_BAND, n_even, rem_ext, c_m2, 0, 8, 1, 0, loc));
+        opt_push_inst(&guard, opt_make_inst(IR_CONST, c3_e, -1, -1, 3, 8, 1, 0, loc));
+        opt_push_inst(&guard, opt_make_inst(IR_SHL, n_bytes, n_even, c3_e, 0, 8, 1, 0, loc));
+        opt_push_inst(&guard, opt_make_inst(IR_ADD, v_end, vp[cont_side], n_bytes, 0, 8, 1, 0, loc));
         opt_push_inst(&guard, opt_make_inst(IR_BR, -1, -1, -1, vloop_lbl, 0, 0, 0, loc));
         opt_push_inst(&guard, opt_make_inst(IR_LABEL, -1, -1, -1, vloop_lbl, 0, 0, 0, loc));
         IRValue vd = fn->next_value_id++;
         IRValue sum2 = fn->next_value_id++;
         IRValue vp0_nx = fn->next_value_id++;
         IRValue vp1_nx = fn->next_value_id++;
-        IRValue k2 = fn->next_value_id++;
         IRValue vcond = fn->next_value_id++;
         opt_set_value_meta(fn, vd, 8, 0, 1);
         opt_set_value_meta(fn, sum2, 8, 0, 1);
         opt_set_value_meta(fn, vp0_nx, 8, 1, 0);
         opt_set_value_meta(fn, vp1_nx, 8, 1, 0);
-        opt_set_value_meta(fn, k2, kw, kuns, 0);
         opt_set_value_meta(fn, vcond, 4, 0, 0);
         IRInst dot_in = opt_make_inst(IR_VDDOT2, vd,
                                       strided_side == 0 ? vp[1] : vp[0],
@@ -18514,15 +18554,31 @@ static int opt_loop_vectorize_f64_dot(IRFunction *fn) {
         opt_push_inst(&guard, opt_make_inst(IR_COPY, vp[0], vp0_nx, -1, 0, 8, 1, 0, loc));
         opt_push_inst(&guard, opt_make_inst(IR_ADD, vp1_nx, vp[1], vstep[1], 0, 8, 1, 0, loc));
         opt_push_inst(&guard, opt_make_inst(IR_COPY, vp[1], vp1_nx, -1, 0, 8, 1, 0, loc));
-        opt_push_inst(&guard, opt_make_inst(IR_ADD, k2, phi_k, c2, 0, kw, kuns, 0, loc));
-        opt_push_inst(&guard, opt_make_inst(IR_COPY, phi_k, k2, -1, 0, kw, kuns, 0, loc));
-        opt_push_inst(&guard, opt_make_inst(IR_LT, vcond, k2, vlimit, 0, kw, kuns, 0, loc));
+        IRValue cont_nx = (cont_side == 0) ? vp0_nx : vp1_nx;
+        opt_push_inst(&guard, opt_make_inst(IR_NE, vcond, cont_nx, v_end, 0, 8, 1, 0, loc));
         opt_push_inst(&guard, opt_make_inst(IR_CBR, -1, vcond, vpost_lbl, vloop_lbl, 0, 0, 0, loc));
         opt_push_inst(&guard, opt_make_inst(IR_LABEL, -1, -1, -1, vpost_lbl, 0, 0, 0, loc));
-        IRValue rcond = fn->next_value_id++;
-        opt_set_value_meta(fn, rcond, 4, 0, 0);
-        opt_push_inst(&guard, opt_make_inst(IR_LT, rcond, phi_k, limit, 0, kw, kuns, 0, loc));
-        opt_push_inst(&guard, opt_make_inst(IR_CBR, -1, rcond, exit_lbl, llbl, 0, 0, 0, loc));
+        IRValue c1_r = fn->next_value_id++;
+        IRValue is_odd = fn->next_value_id++;
+        opt_set_value_meta(fn, c1_r, kw, kuns, 0);
+        opt_set_value_meta(fn, is_odd, kw, kuns, 0);
+        opt_push_inst(&guard, opt_make_inst(IR_CONST, c1_r, -1, -1, 1, kw, kuns, 0, loc));
+        opt_push_inst(&guard, opt_make_inst(IR_BAND, is_odd, rem_it, c1_r, 0, kw, kuns, 0, loc));
+        if (k_used_out) {
+            IRValue k_done = fn->next_value_id++;
+            opt_set_value_meta(fn, k_done, kw, kuns, 0);
+            opt_push_inst(&guard, opt_make_inst(IR_SUB, k_done, limit, is_odd, 0, kw, kuns, 0, loc));
+            opt_push_inst(&guard, opt_make_inst(IR_COPY, phi_k, k_done, -1, 0, kw, kuns, 0, loc));
+            opt_push_inst(&guard, opt_make_inst(IR_CBR, -1, is_odd, exit_lbl, llbl, 0, 0, 0, loc));
+        } else {
+            opt_push_inst(&guard, opt_make_inst(IR_CBR, -1, is_odd, exit_lbl, vtail_lbl, 0, 0, 0, loc));
+            opt_push_inst(&guard, opt_make_inst(IR_LABEL, -1, -1, -1, vtail_lbl, 0, 0, 0, loc));
+            IRValue k_tail = fn->next_value_id++;
+            opt_set_value_meta(fn, k_tail, kw, kuns, 0);
+            opt_push_inst(&guard, opt_make_inst(IR_SUB, k_tail, limit, c1_r, 0, kw, kuns, 0, loc));
+            opt_push_inst(&guard, opt_make_inst(IR_COPY, phi_k, k_tail, -1, 0, kw, kuns, 0, loc));
+            opt_push_inst(&guard, opt_make_inst(IR_BR, -1, -1, -1, llbl, 0, 0, 0, loc));
+        }
         IRInstArray out;
         out.cap = fn->insts.len + guard.len + 16;
         out.len = 0;
@@ -47450,7 +47506,12 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
                 scalar_opt_o1(fn);
         }
         if (g_opt_o2_mode && has_loop) {
-            for (int vd = 0; vd < 8 && opt_loop_vectorize_f64_daxpy(fn); vd++)
+            int did_daxpy = 0;
+            for (int vd = 0; vd < 8 && opt_loop_vectorize_f64_daxpy(fn); vd++) {
+                scalar_opt_o1(fn);
+                did_daxpy = 1;
+            }
+            if (did_daxpy && opt_licm(ir, fn))
                 scalar_opt_o1(fn);
         }
         if (has_loop && opt_branch_count_reg_enabled()) {

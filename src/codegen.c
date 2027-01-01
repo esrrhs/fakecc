@@ -4956,6 +4956,23 @@ static void ensure_reg(Buffer *b, int v, int dst_reg, const RAResult *ra) {
     /* else remat-only with no recipe: leave dst; caller must remat. */
 }
 
+static int ra_is_pure_spill_slot(const RAResult *ra, int v, int *out_off) {
+    if (!ra || v < 0 || v >= ra->num_values) return 0;
+    if (v == g_rax_holder) return 0;
+    if (v == trunc_fwd_v && trunc_fwd_reg >= 0) return 0;
+    if (param_arrival_reg(v) >= 0) return 0;
+    if (ra->reg[v] >= 0 && ra->reg[v] < 16) return 0;
+    if (ra->remat && ra->remat[v]) {
+        if (ra->remat[v] == 3) { *out_off = (int)ra->remat_imm[v]; return 1; }
+        return 0;
+    }
+    if (ra->spill_slot[v] >= 0) {
+        *out_off = spill_offset(ra->spill_slot[v]);
+        return 1;
+    }
+    return 0;
+}
+
 /* Store to value v's spill slot if v is spilled (no-op if in register). */
 static void spill_if_needed(Buffer *b, int v, int src_reg, const RAResult *ra) {
     if (!ra || v < 0 || v >= ra->num_values) {
@@ -25056,7 +25073,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
 
             case IR_VDAXPY: {
-                /* dst[0..1] += splat(b) * a[0..1] (16-byte SSE2 f64, register-only) */
+                /* dst[0..k-1] += splat(b) * a[0..k-1] (SSE2 f64, 16 or 32 bytes, register-only) */
                 int pd = gp_home(ra, inst->dst);
                 if (pd < 0 || pd == REG_RSP || pd == REG_RBP) {
                     ensure_reg(&out->text, inst->dst, REG_RAX, ra);
@@ -25068,31 +25085,83 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     ensure_reg(&out->text, inst->a, tmp, ra);
                     ps = tmp;
                 }
-                ensure_reg_xmm(&out->text, inst->b, XMM_SCRATCH0, ra_xmm, gp_spill_area);
-                /* unpcklpd XMM_SCRATCH0, XMM_SCRATCH0 */
-                emit_byte(&out->text, 0x66);
-                emit_rex_wrb(&out->text, 0, XMM_SCRATCH0, XMM_SCRATCH0);
-                emit_byte(&out->text, 0x0F);
-                emit_byte(&out->text, 0x14);
-                emit_modrm(&out->text, 3, XMM_SCRATCH0, XMM_SCRATCH0);
-                /* movupd (%ps), XMM_SCRATCH1 */
-                emit_vec_load_xmm(&out->text, XMM_SCRATCH1, ps, 16);
-                /* mulpd XMM_SCRATCH0, XMM_SCRATCH1 */
-                emit_byte(&out->text, 0x66);
-                emit_rex_wrb(&out->text, 0, XMM_SCRATCH1, XMM_SCRATCH0);
-                emit_byte(&out->text, 0x0F);
-                emit_byte(&out->text, 0x59);
-                emit_modrm(&out->text, 3, XMM_SCRATCH1, XMM_SCRATCH0);
-                /* movupd (%pd), XMM_SCRATCH0 */
-                emit_vec_load_xmm(&out->text, XMM_SCRATCH0, pd, 16);
-                /* addpd XMM_SCRATCH1, XMM_SCRATCH0 */
-                emit_byte(&out->text, 0x66);
-                emit_rex_wrb(&out->text, 0, XMM_SCRATCH0, XMM_SCRATCH1);
-                emit_byte(&out->text, 0x0F);
-                emit_byte(&out->text, 0x58);
-                emit_modrm(&out->text, 3, XMM_SCRATCH0, XMM_SCRATCH1);
-                /* movupd XMM_SCRATCH0, (%pd) */
-                emit_vec_store_xmm(&out->text, pd, XMM_SCRATCH0, 16);
+                int nchunks = (inst->width >= 32) ? (inst->width / 16) : 1;
+                int xsplat = -1;
+                if (nchunks > 1) {
+                    char used_x[16];
+                    memset(used_x, 0, sizeof(used_x));
+                    used_x[XMM_SCRATCH0] = 1;
+                    used_x[XMM_SCRATCH1] = 1;
+                    if (ra_xmm) {
+                        for (int vx = 0; vx < ra_xmm->num_values; vx++) {
+                            int xr = ra_xmm->reg[vx];
+                            if (xr >= 0 && xr < 16) used_x[xr] = 1;
+                        }
+                    }
+                    for (int xr = 0; xr < 14; xr++) {
+                        if (!used_x[xr]) { xsplat = xr; break; }
+                    }
+                }
+                if (xsplat >= 0) {
+                    ensure_reg_xmm(&out->text, inst->b, xsplat, ra_xmm, gp_spill_area);
+                    /* unpcklpd xsplat, xsplat */
+                    emit_byte(&out->text, 0x66);
+                    emit_rex_wrb(&out->text, 0, xsplat, xsplat);
+                    emit_byte(&out->text, 0x0F);
+                    emit_byte(&out->text, 0x14);
+                    emit_modrm(&out->text, 3, xsplat, xsplat);
+                    for (int ci = 0; ci < nchunks; ci++) {
+                        int off = ci * 16;
+                        if (off == 0) emit_vec_load_xmm(&out->text, XMM_SCRATCH1, ps, 16);
+                        else emit_movups_load_disp(&out->text, XMM_SCRATCH1, ps, off);
+                        /* mulpd xsplat, XMM_SCRATCH1 */
+                        emit_byte(&out->text, 0x66);
+                        emit_rex_wrb(&out->text, 0, XMM_SCRATCH1, xsplat);
+                        emit_byte(&out->text, 0x0F);
+                        emit_byte(&out->text, 0x59);
+                        emit_modrm(&out->text, 3, XMM_SCRATCH1, xsplat);
+                        if (off == 0) emit_vec_load_xmm(&out->text, XMM_SCRATCH0, pd, 16);
+                        else emit_movups_load_disp(&out->text, XMM_SCRATCH0, pd, off);
+                        /* addpd XMM_SCRATCH1, XMM_SCRATCH0 */
+                        emit_byte(&out->text, 0x66);
+                        emit_rex_wrb(&out->text, 0, XMM_SCRATCH0, XMM_SCRATCH1);
+                        emit_byte(&out->text, 0x0F);
+                        emit_byte(&out->text, 0x58);
+                        emit_modrm(&out->text, 3, XMM_SCRATCH0, XMM_SCRATCH1);
+                        if (off == 0) emit_vec_store_xmm(&out->text, pd, XMM_SCRATCH0, 16);
+                        else emit_movups_store_disp(&out->text, pd, XMM_SCRATCH0, off);
+                    }
+                    rcp_clobber_xmm(xsplat);
+                } else {
+                    for (int ci = 0; ci < nchunks; ci++) {
+                        int off = ci * 16;
+                        ensure_reg_xmm(&out->text, inst->b, XMM_SCRATCH0, ra_xmm, gp_spill_area);
+                        /* unpcklpd XMM_SCRATCH0, XMM_SCRATCH0 */
+                        emit_byte(&out->text, 0x66);
+                        emit_rex_wrb(&out->text, 0, XMM_SCRATCH0, XMM_SCRATCH0);
+                        emit_byte(&out->text, 0x0F);
+                        emit_byte(&out->text, 0x14);
+                        emit_modrm(&out->text, 3, XMM_SCRATCH0, XMM_SCRATCH0);
+                        if (off == 0) emit_vec_load_xmm(&out->text, XMM_SCRATCH1, ps, 16);
+                        else emit_movups_load_disp(&out->text, XMM_SCRATCH1, ps, off);
+                        /* mulpd XMM_SCRATCH0, XMM_SCRATCH1 */
+                        emit_byte(&out->text, 0x66);
+                        emit_rex_wrb(&out->text, 0, XMM_SCRATCH1, XMM_SCRATCH0);
+                        emit_byte(&out->text, 0x0F);
+                        emit_byte(&out->text, 0x59);
+                        emit_modrm(&out->text, 3, XMM_SCRATCH1, XMM_SCRATCH0);
+                        if (off == 0) emit_vec_load_xmm(&out->text, XMM_SCRATCH0, pd, 16);
+                        else emit_movups_load_disp(&out->text, XMM_SCRATCH0, pd, off);
+                        /* addpd XMM_SCRATCH1, XMM_SCRATCH0 */
+                        emit_byte(&out->text, 0x66);
+                        emit_rex_wrb(&out->text, 0, XMM_SCRATCH0, XMM_SCRATCH1);
+                        emit_byte(&out->text, 0x0F);
+                        emit_byte(&out->text, 0x58);
+                        emit_modrm(&out->text, 3, XMM_SCRATCH0, XMM_SCRATCH1);
+                        if (off == 0) emit_vec_store_xmm(&out->text, pd, XMM_SCRATCH0, 16);
+                        else emit_movups_store_disp(&out->text, pd, XMM_SCRATCH0, off);
+                    }
+                }
                 rcp_clobber_xmm(XMM_SCRATCH0);
                 rcp_clobber_xmm(XMM_SCRATCH1);
                 break;
@@ -26721,6 +26790,17 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     } else if (!cfb && fused_cmp_mem[j] == 2) {
                         a_rm = 1;
                         a_rm_off = fused_cmp_mem_off[j];
+                    } else if (!cfb && !a_mem && (cwidth == 4 || cwidth == 8)) {
+                        int sp_off = 0;
+                        if (store_val_reg(ra, cmp->a) >= 0
+                            && ra_is_pure_spill_slot(ra, cmp->b, &sp_off)) {
+                            b_mem = 1;
+                            b_off = sp_off;
+                        } else if (store_val_reg(ra, cmp->b) >= 0
+                                   && ra_is_pure_spill_slot(ra, cmp->a, &sp_off)) {
+                            a_rm = 1;
+                            a_rm_off = sp_off;
+                        }
                     }
                     /* -fcompare-elim / -fbranch-count-reg: check live ALU flags
                      * before reloading operands so a reused flag skips ensure_reg. */
