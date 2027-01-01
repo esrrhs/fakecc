@@ -10313,7 +10313,7 @@ static void x64_plan_shrink_wrap(X64SWPlan *pl, const IRFunction *fn,
                     continue;
                 }
             }
-            if ((in->op == IR_RETURN || in->op == IR_SELECT) && in->c >= 0) {
+            if ((in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2) && in->c >= 0) {
                 if (x64_sw_val_needs_prolog(fn, ra, ra_xmm, alloca_off, ld_off,
                                             val_param_idx, pl, in->c, 0)) {
                     need[b] = 1;
@@ -10533,7 +10533,7 @@ static void x64_plan_shrink_wrap_separate(X64SepSWPlan *sp,
                 if (!hit && in->op != IR_BR && in->a >= 0) do { int _v = (in->a); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
                 if (!hit && in->op != IR_BR && in->op != IR_CBR && in->b >= 0)
                     do { int _v = (in->b); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
-                if (!hit && (in->op == IR_RETURN || in->op == IR_SELECT
+                if (!hit && (in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2
                              || ((in->op) == IR_ADDO || (in->op) == IR_SUBO || (in->op) == IR_MULO)) && in->c >= 0)
                     do { int _v = (in->c); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
                 if (!hit && in->op == IR_RETURN && in->d >= 0) do { int _v = (in->d); if (_v >= 0 && _v < ra->num_values && !value_is_float_class(fn, _v) && ra->reg[_v] == hw) hit = 1; } while (0);
@@ -11883,7 +11883,7 @@ static void mark_inst_uses_needed(const IRInst *inst, char *needed,
     mark_reg(needed, uses, nv, inst->a);
     if (inst->op != IR_CBR && inst->op != IR_CALL && inst->op != IR_ASM)
         mark_reg(needed, uses, nv, inst->b);
-    if (inst->op == IR_SELECT)
+    if (inst->op == IR_SELECT || inst->op == IR_VDDOT2)
         mark_reg(needed, uses, nv, inst->c);
     if (inst->op == IR_CALL || inst->op == IR_ASM) {
         if (inst->op == IR_CALL && inst->call_callee >= 0)
@@ -22840,35 +22840,89 @@ int add_r;
                 }
                 int xd = (ra_xmm && inst->dst >= 0 && inst->dst < ra_xmm->num_values) ? ra_xmm->reg[inst->dst] : -1;
                 emit_vec_load_xmm(&out->text, 14, pa, 16);
-                emit_vec_load_xmm(&out->text, 15, pb, 16);
+                if (inst->c >= 0) {
+                    int pc = gp_home(ra, inst->c);
+                    if (pc < 0 || pc == REG_RSP || pc == REG_RBP) {
+                        int tmp = REG_RDX;
+                        if (tmp == pa || tmp == pb) tmp = REG_RCX;
+                        if (tmp == pa || tmp == pb) tmp = REG_RAX;
+                        ensure_reg(&out->text, inst->c, tmp, ra);
+                        pc = tmp;
+                    }
+                    emit_byte(&out->text, 0xF2);
+                    emit_rex_if(&out->text, 0, 15, 0, pb);
+                    emit_byte(&out->text, 0x0F);
+                    emit_byte(&out->text, 0x10);
+                    emit_modrm_disp(&out->text, 15, pb, 0);
+                    emit_byte(&out->text, 0x66);
+                    emit_rex_if(&out->text, 0, 15, pc, pb);
+                    emit_byte(&out->text, 0x0F);
+                    emit_byte(&out->text, 0x16);
+                    emit_modrm_sib_disp(&out->text, 15, pb, pc, 0, 0);
+                } else {
+                    emit_vec_load_xmm(&out->text, 15, pb, 16);
+                }
                 emit_byte(&out->text, 0x66);
                 emit_rex_wrb(&out->text, 0, 14, 15);
                 emit_byte(&out->text, 0x0F);
                 emit_byte(&out->text, 0x59);
                 emit_modrm(&out->text, 3, 14, 15);
-                emit_byte(&out->text, 0x66);
-                emit_rex_wrb(&out->text, 0, 15, 14);
-                emit_byte(&out->text, 0x0F);
-                emit_byte(&out->text, 0x28);
-                emit_modrm(&out->text, 3, 15, 14);
-                emit_byte(&out->text, 0x66);
-                emit_rex_wrb(&out->text, 0, 15, 15);
-                emit_byte(&out->text, 0x0F);
-                emit_byte(&out->text, 0x15);
-                emit_modrm(&out->text, 3, 15, 15);
-                emit_byte(&out->text, 0xF2);
-                emit_rex_wrb(&out->text, 0, 14, 15);
-                emit_byte(&out->text, 0x0F);
-                emit_byte(&out->text, 0x58);
-                emit_modrm(&out->text, 3, 14, 15);
-                if (xd >= 0) {
-                    emit_byte(&out->text, 0xF2);
-                    emit_rex_wrb(&out->text, 0, xd, 14);
+                int fused_fadd = 0;
+                if (j + 1 < fn->insts.len && raw_uses && inst->dst >= 0 && raw_uses[inst->dst] == 1) {
+                    const IRInst *ni = &fn->insts.data[j + 1];
+                    if (ni->op == IR_FADD && ni->width == 8
+                        && (ni->a == inst->dst || ni->b == inst->dst)
+                        && ni->a != ni->b && ra_xmm) {
+                        IRValue acc_v = (ni->a == inst->dst) ? ni->b : ni->a;
+                        int xa = (acc_v >= 0 && acc_v < ra_xmm->num_values) ? ra_xmm->reg[acc_v] : -1;
+                        int xnd = (ni->dst >= 0 && ni->dst < ra_xmm->num_values) ? ra_xmm->reg[ni->dst] : -1;
+                        if (xa >= 0 && xnd == xa) {
+                            emit_byte(&out->text, 0xF2);
+                            emit_rex_wrb(&out->text, 0, xa, 14);
+                            emit_byte(&out->text, 0x0F);
+                            emit_byte(&out->text, 0x58);
+                            emit_modrm(&out->text, 3, xa, 14);
+                            emit_byte(&out->text, 0x66);
+                            emit_rex_wrb(&out->text, 0, 14, 14);
+                            emit_byte(&out->text, 0x0F);
+                            emit_byte(&out->text, 0x15);
+                            emit_modrm(&out->text, 3, 14, 14);
+                            emit_byte(&out->text, 0xF2);
+                            emit_rex_wrb(&out->text, 0, xa, 14);
+                            emit_byte(&out->text, 0x0F);
+                            emit_byte(&out->text, 0x58);
+                            emit_modrm(&out->text, 3, xa, 14);
+                            rcp_clobber_xmm(xa);
+                            fused_fadd = 1;
+                            j++;
+                        }
+                    }
+                }
+                if (!fused_fadd) {
+                    emit_byte(&out->text, 0x66);
+                    emit_rex_wrb(&out->text, 0, 15, 14);
                     emit_byte(&out->text, 0x0F);
-                    emit_byte(&out->text, 0x10);
-                    emit_modrm(&out->text, 3, xd, 14);
-                } else {
-                    spill_if_needed_xmm(&out->text, inst->dst, 14, ra_xmm, gp_spill_area);
+                    emit_byte(&out->text, 0x28);
+                    emit_modrm(&out->text, 3, 15, 14);
+                    emit_byte(&out->text, 0x66);
+                    emit_rex_wrb(&out->text, 0, 15, 15);
+                    emit_byte(&out->text, 0x0F);
+                    emit_byte(&out->text, 0x15);
+                    emit_modrm(&out->text, 3, 15, 15);
+                    emit_byte(&out->text, 0xF2);
+                    emit_rex_wrb(&out->text, 0, 14, 15);
+                    emit_byte(&out->text, 0x0F);
+                    emit_byte(&out->text, 0x58);
+                    emit_modrm(&out->text, 3, 14, 15);
+                    if (xd >= 0) {
+                        emit_byte(&out->text, 0xF2);
+                        emit_rex_wrb(&out->text, 0, xd, 14);
+                        emit_byte(&out->text, 0x0F);
+                        emit_byte(&out->text, 0x10);
+                        emit_modrm(&out->text, 3, xd, 14);
+                    } else {
+                        spill_if_needed_xmm(&out->text, inst->dst, 14, ra_xmm, gp_spill_area);
+                    }
                 }
                 rcp_clobber_xmm(14);
                 rcp_clobber_xmm(15);

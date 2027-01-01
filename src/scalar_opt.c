@@ -476,7 +476,7 @@ static void mark_used_int_consts(IRFunction *fn) {
         mark_int_const_use(fn, defi, nv, in->a);
         if (in->op != IR_CBR && in->op != IR_CALL)
             mark_int_const_use(fn, defi, nv, in->b);
-        if (in->op == IR_RETURN || in->op == IR_SELECT)
+        if (in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2)
             mark_int_const_use(fn, defi, nv, in->c);
         if (in->op == IR_RETURN)
             mark_int_const_use(fn, defi, nv, in->d);
@@ -612,7 +612,7 @@ static int scalar_dce_o1(IRFunction *fn) {
         if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
             && in->b >= 0 && in->b < nv)
             uses_buf[nuses++] = in->b;
-        if (in->op == IR_RETURN || in->op == IR_SELECT) {
+        if (in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2) {
             if (in->c >= 0 && in->c < nv) uses_buf[nuses++] = in->c;
             if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
                 uses_buf[nuses++] = in->d;
@@ -748,7 +748,7 @@ int scalar_dce(IRFunction *fn) {
             used[inst->dst] = 1;
         /* An IR_RETURN's c and d are the third/fourth wide-HFA eightbytes;
          * mark them used so the loads that produce them survive. */
-        if (inst->op == IR_RETURN || inst->op == IR_SELECT) {
+        if (inst->op == IR_RETURN || inst->op == IR_SELECT || inst->op == IR_VDDOT2) {
             if (inst->c >= 0 && inst->c < fn->next_value_id) used[inst->c] = 1;
             if (inst->op == IR_RETURN && inst->d >= 0 && inst->d < fn->next_value_id)
                 used[inst->d] = 1;
@@ -2093,7 +2093,7 @@ static int cp_replace_inst_uses(IRInst *inst, IRValue from, IRValue to) {
         inst->dst = to;
         ch = 1;
     }
-    if (inst->op == IR_RETURN || inst->op == IR_SELECT) {
+    if (inst->op == IR_RETURN || inst->op == IR_SELECT || inst->op == IR_VDDOT2) {
         if (inst->c == from) { inst->c = to; ch = 1; }
         if (inst->op == IR_RETURN && inst->d == from) { inst->d = to; ch = 1; }
     }
@@ -2263,7 +2263,7 @@ int scalar_copyprop(IRFunction *fn) {
                 in->dst = rep[in->dst];
                 changed = 1;
             }
-            if (in->op == IR_RETURN || in->op == IR_SELECT) {
+            if (in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2) {
                 if (in->c >= 0 && in->c < nv && rep[in->c] >= 0) { in->c = rep[in->c]; changed = 1; }
                 if (in->op == IR_RETURN && in->d >= 0 && in->d < nv && rep[in->d] >= 0) { in->d = rep[in->d]; changed = 1; }
             }
@@ -2803,9 +2803,9 @@ void scalar_renumber(IRFunction *fn) {
         if (inst->a >= max_vid) max_vid = inst->a + 1;
         if (inst->op != IR_CBR && inst->b >= max_vid) max_vid = inst->b + 1;
         if ((inst->op == IR_CALL || inst->op == IR_RETURN
-             || inst->op == IR_SELECT || ir_op_with_overflow(inst->op)) && inst->c >= 0) {
+             || inst->op == IR_SELECT || inst->op == IR_VDDOT2 || ir_op_with_overflow(inst->op)) && inst->c >= 0) {
             if (inst->c >= max_vid) max_vid = inst->c + 1;
-            if (inst->op != IR_SELECT && inst->d >= max_vid) max_vid = inst->d + 1;
+            if (inst->op != IR_SELECT && inst->op != IR_VDDOT2 && inst->d >= max_vid) max_vid = inst->d + 1;
         }
         if (inst->op == IR_CALL || inst->op == IR_ASM) {
             if (inst->call_callee >= max_vid) max_vid = inst->call_callee + 1;
@@ -2847,10 +2847,10 @@ void scalar_renumber(IRFunction *fn) {
         /* IR_CALL's c/d are wide-HFA result eightbytes (defs); IR_RETURN's
          * c/d are the matching uses.  Both must be kept in the compaction. */
         if (inst->op == IR_CALL || inst->op == IR_RETURN
-            || inst->op == IR_SELECT || ir_op_with_overflow(inst->op)) {
+            || inst->op == IR_SELECT || inst->op == IR_VDDOT2 || ir_op_with_overflow(inst->op)) {
             if (inst->c >= 0 && inst->c < max_vid && map[inst->c] == -1)
                 map[inst->c] = next++;
-            if (inst->op != IR_SELECT && inst->d >= 0 && inst->d < max_vid && map[inst->d] == -1)
+            if (inst->op != IR_SELECT && inst->op != IR_VDDOT2 && inst->d >= 0 && inst->d < max_vid && map[inst->d] == -1)
                 map[inst->d] = next++;
         }
         if (inst->op == IR_CALL || inst->op == IR_ASM) {
@@ -2898,9 +2898,9 @@ void scalar_renumber(IRFunction *fn) {
          * defines them.  Leaving them on pre-compaction ids made them alias
          * unrelated values, which then shared a register. */
         if (inst->op == IR_RETURN || inst->op == IR_CALL
-            || inst->op == IR_SELECT || ir_op_with_overflow(inst->op)) {
+            || inst->op == IR_SELECT || inst->op == IR_VDDOT2 || ir_op_with_overflow(inst->op)) {
             if (inst->c >= 0 && inst->c < max_vid) inst->c = map[inst->c];
-            if (inst->op != IR_SELECT && inst->d >= 0 && inst->d < max_vid) inst->d = map[inst->d];
+            if (inst->op != IR_SELECT && inst->op != IR_VDDOT2 && inst->d >= 0 && inst->d < max_vid) inst->d = map[inst->d];
         }
         if (inst->op == IR_CALL || inst->op == IR_ASM) {
             if (inst->op == IR_CALL && inst->call_callee >= 0
@@ -3032,7 +3032,7 @@ static int scalar_kill_shadowed_copies(IRFunction *fn) {
                     if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
                         && u->b == d)
                         used = 1;
-                    if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == d)
+                    if ((u->op == IR_SELECT || u->op == IR_RETURN || u->op == IR_VDDOT2) && u->c == d)
                         used = 1;
                     if (u->op == IR_RETURN && u->d == d)
                         used = 1;

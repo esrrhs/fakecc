@@ -1574,7 +1574,7 @@ static void mark_used_int_consts(IRFunction *fn) {
         do { IRValue _mv = (in->a); if (_mv >= 0 && _mv < (nv)) { int _mdi = (defi)[_mv]; if (_mdi >= 0) (fn)->insts.data[_mdi].alloca_bytes = 1; } } while (0);
         if (in->op != IR_CBR && in->op != IR_CALL)
             do { IRValue _mv = (in->b); if (_mv >= 0 && _mv < (nv)) { int _mdi = (defi)[_mv]; if (_mdi >= 0) (fn)->insts.data[_mdi].alloca_bytes = 1; } } while (0);
-        if (in->op == IR_RETURN || in->op == IR_SELECT)
+        if (in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2)
             do { IRValue _mv = (in->c); if (_mv >= 0 && _mv < (nv)) { int _mdi = (defi)[_mv]; if (_mdi >= 0) (fn)->insts.data[_mdi].alloca_bytes = 1; } } while (0);
         if (in->op == IR_RETURN)
             do { IRValue _mv = (in->d); if (_mv >= 0 && _mv < (nv)) { int _mdi = (defi)[_mv]; if (_mdi >= 0) (fn)->insts.data[_mdi].alloca_bytes = 1; } } while (0);
@@ -1696,7 +1696,7 @@ static int scalar_dce_o1(IRFunction *fn) {
         if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
             && in->b >= 0 && in->b < nv)
             uses_buf[nuses++] = in->b;
-        if (in->op == IR_RETURN || in->op == IR_SELECT) {
+        if (in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2) {
             if (in->c >= 0 && in->c < nv) uses_buf[nuses++] = in->c;
             if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
                 uses_buf[nuses++] = in->d;
@@ -1811,7 +1811,7 @@ int scalar_dce(IRFunction *fn) {
         if (((inst->op >= IR_VADD && inst->op <= IR_VDAXPY))
             && inst->dst >= 0 && inst->dst < fn->next_value_id)
             used[inst->dst] = 1;
-        if (inst->op == IR_RETURN || inst->op == IR_SELECT) {
+        if (inst->op == IR_RETURN || inst->op == IR_SELECT || inst->op == IR_VDDOT2) {
             if (inst->c >= 0 && inst->c < fn->next_value_id) used[inst->c] = 1;
             if (inst->op == IR_RETURN && inst->d >= 0 && inst->d < fn->next_value_id)
                 used[inst->d] = 1;
@@ -3075,7 +3075,7 @@ static int cp_replace_inst_uses(IRInst *inst, IRValue from, IRValue to) {
         inst->dst = to;
         ch = 1;
     }
-    if (inst->op == IR_RETURN || inst->op == IR_SELECT) {
+    if (inst->op == IR_RETURN || inst->op == IR_SELECT || inst->op == IR_VDDOT2) {
         if (inst->c == from) { inst->c = to; ch = 1; }
         if (inst->op == IR_RETURN && inst->d == from) { inst->d = to; ch = 1; }
     }
@@ -3227,7 +3227,7 @@ int scalar_copyprop(IRFunction *fn) {
                 in->dst = rep[in->dst];
                 changed = 1;
             }
-            if (in->op == IR_RETURN || in->op == IR_SELECT) {
+            if (in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2) {
                 if (in->c >= 0 && in->c < nv && rep[in->c] >= 0) { in->c = rep[in->c]; changed = 1; }
                 if (in->op == IR_RETURN && in->d >= 0 && in->d < nv && rep[in->d] >= 0) { in->d = rep[in->d]; changed = 1; }
             }
@@ -3705,9 +3705,9 @@ void scalar_renumber(IRFunction *fn) {
         if (inst->a >= max_vid) max_vid = inst->a + 1;
         if (inst->op != IR_CBR && inst->b >= max_vid) max_vid = inst->b + 1;
         if ((inst->op == IR_CALL || inst->op == IR_RETURN
-             || inst->op == IR_SELECT || ((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO)) && inst->c >= 0) {
+             || inst->op == IR_SELECT || inst->op == IR_VDDOT2 || ((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO)) && inst->c >= 0) {
             if (inst->c >= max_vid) max_vid = inst->c + 1;
-            if (inst->op != IR_SELECT && inst->d >= max_vid) max_vid = inst->d + 1;
+            if (inst->op != IR_SELECT && inst->op != IR_VDDOT2 && inst->d >= max_vid) max_vid = inst->d + 1;
         }
         if (inst->op == IR_CALL || inst->op == IR_ASM) {
             if (inst->call_callee >= max_vid) max_vid = inst->call_callee + 1;
@@ -3740,10 +3740,10 @@ void scalar_renumber(IRFunction *fn) {
         if (inst->op != IR_CBR && inst->b >= 0 && inst->b < max_vid && map[inst->b] == -1)
             map[inst->b] = next++;
         if (inst->op == IR_CALL || inst->op == IR_RETURN
-            || inst->op == IR_SELECT || ((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO)) {
+            || inst->op == IR_SELECT || inst->op == IR_VDDOT2 || ((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO)) {
             if (inst->c >= 0 && inst->c < max_vid && map[inst->c] == -1)
                 map[inst->c] = next++;
-            if (inst->op != IR_SELECT && inst->d >= 0 && inst->d < max_vid && map[inst->d] == -1)
+            if (inst->op != IR_SELECT && inst->op != IR_VDDOT2 && inst->d >= 0 && inst->d < max_vid && map[inst->d] == -1)
                 map[inst->d] = next++;
         }
         if (inst->op == IR_CALL || inst->op == IR_ASM) {
@@ -3780,9 +3780,9 @@ void scalar_renumber(IRFunction *fn) {
         if (inst->a >= 0 && inst->a < max_vid) inst->a = map[inst->a];
         if (inst->op != IR_CBR && inst->b >= 0 && inst->b < max_vid) inst->b = map[inst->b];
         if (inst->op == IR_RETURN || inst->op == IR_CALL
-            || inst->op == IR_SELECT || ((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO)) {
+            || inst->op == IR_SELECT || inst->op == IR_VDDOT2 || ((inst->op) == IR_ADDO || (inst->op) == IR_SUBO || (inst->op) == IR_MULO)) {
             if (inst->c >= 0 && inst->c < max_vid) inst->c = map[inst->c];
-            if (inst->op != IR_SELECT && inst->d >= 0 && inst->d < max_vid) inst->d = map[inst->d];
+            if (inst->op != IR_SELECT && inst->op != IR_VDDOT2 && inst->d >= 0 && inst->d < max_vid) inst->d = map[inst->d];
         }
         if (inst->op == IR_CALL || inst->op == IR_ASM) {
             if (inst->op == IR_CALL && inst->call_callee >= 0
@@ -3887,7 +3887,7 @@ static int scalar_kill_shadowed_copies(IRFunction *fn) {
                     if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
                         && u->b == d)
                         used = 1;
-                    if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == d)
+                    if ((u->op == IR_SELECT || u->op == IR_RETURN || u->op == IR_VDDOT2) && u->c == d)
                         used = 1;
                     if (u->op == IR_RETURN && u->d == d)
                         used = 1;

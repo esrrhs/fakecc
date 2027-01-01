@@ -1805,7 +1805,7 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
             if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
                 && in->b >= 0 && in->b < nv && !b_ok)
                 cand[in->b] = 0;
-            if (in->op == IR_RETURN || in->op == IR_SELECT) {
+            if (in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2) {
                 if (in->c >= 0 && in->c < nv) cand[in->c] = 0;
                 if (in->op == IR_RETURN && in->d >= 0 && in->d < nv) cand[in->d] = 0;
             }
@@ -1886,7 +1886,7 @@ static void ra_set_pinned_alloca_skip(const IRFunction *fn) {
                 if (in->a >= 0 && in->a < nv && !a_ok) g_cand[in->a] = 0;
                 if (in->op != IR_CBR && in->b >= 0 && in->b < nv && !b_ok)
                     g_cand[in->b] = 0;
-                if (in->op == IR_RETURN || in->op == IR_SELECT) {
+                if (in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2) {
                     if (in->c >= 0 && in->c < nv) g_cand[in->c] = 0;
                     if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
                         g_cand[in->d] = 0;
@@ -2281,7 +2281,7 @@ static LiveInfo *compute_liveness(const IRFunction *fn) {
         if (inst->a >= 0 && inst->a < nv) liv_add_use(&liv[inst->a], (int)i);
         if (inst->op != IR_CBR && inst->op != IR_CALL &&
             inst->b >= 0 && inst->b < nv) liv_add_use(&liv[inst->b], (int)i);
-        if (inst->op == IR_RETURN || inst->op == IR_SELECT) {
+        if (inst->op == IR_RETURN || inst->op == IR_SELECT || inst->op == IR_VDDOT2) {
             if (inst->c >= 0 && inst->c < nv) liv_add_use(&liv[inst->c], (int)i);
             if (inst->op == IR_RETURN && inst->d >= 0 && inst->d < nv)
                 liv_add_use(&liv[inst->d], (int)i);
@@ -2470,7 +2470,7 @@ static void compute_use_def(const IRFunction *fn, const CFG *cfg,
                 if (!bs_test(&def_b[bi], inst->b))
                     bs_set(&use_b[bi], inst->b);
             }
-            if (inst->op == IR_RETURN || inst->op == IR_SELECT) {
+            if (inst->op == IR_RETURN || inst->op == IR_SELECT || inst->op == IR_VDDOT2) {
                 if (inst->c >= 0 && inst->c < use_b[bi].nv &&
                     !bs_test(&def_b[bi], inst->c))
                     bs_set(&use_b[bi], inst->c);
@@ -2686,7 +2686,7 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
                         else if (u->op != IR_CBR && u->op != IR_CALL
                                  && u->op != IR_ASM && u->b == ad->dst)
                             only_call = 0;
-                        else if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                        else if ((u->op == IR_RETURN || u->op == IR_SELECT || u->op == IR_VDDOT2)
                                  && u->c == ad->dst)
                             only_call = 0;
                     }
@@ -2803,7 +2803,7 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
             if (ir_op_vec_store(inst->op) && inst->dst >= 0 && inst->dst < nv
                 && value_in_class(fn, inst->dst, float_class, cls->exclude_16byte_ld))
                 bs_set(&live, inst->dst);
-            if (inst->op == IR_RETURN || inst->op == IR_SELECT) {
+            if (inst->op == IR_RETURN || inst->op == IR_SELECT || inst->op == IR_VDDOT2) {
                 if (inst->c >= 0 && inst->c < nv &&
                     value_in_class(fn, inst->c, float_class, cls->exclude_16byte_ld))
                     bs_set(&live, inst->c);
@@ -3005,7 +3005,7 @@ static void build_interf_graph_cfg(const IRFunction *fn, const CFG *cfg,
             if (ir_op_vec_store(inst->op) && inst->dst >= 0 && inst->dst < nv
                 && value_in_class(fn, inst->dst, float_class, cls->exclude_16byte_ld))
                 bs_set(&live, inst->dst);
-            if (inst->op == IR_RETURN || inst->op == IR_SELECT) {
+            if (inst->op == IR_RETURN || inst->op == IR_SELECT || inst->op == IR_VDDOT2) {
                 if (inst->c >= 0 && inst->c < nv &&
                     value_in_class(fn, inst->c, float_class, cls->exclude_16byte_ld))
                     bs_set(&live, inst->c);
@@ -3419,7 +3419,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 gep_cand[in->b] = 0;
             if (ir_op_vec_store(in->op) && in->dst >= 0 && in->dst < n)
                 gep_cand[in->dst] = 0;
-            if (in->op == IR_RETURN || in->op == IR_SELECT) {
+            if (in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2) {
                 if (in->c >= 0 && in->c < n) gep_cand[in->c] = 0;
                 if (in->op == IR_RETURN && in->d >= 0 && in->d < n) gep_cand[in->d] = 0;
             }
@@ -4092,7 +4092,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 if (uinst->op != IR_CBR && uinst->op != IR_CALL
                     && uinst->op != IR_ASM && uinst->b == u)
                     hit = 1;
-                if ((uinst->op == IR_SELECT || uinst->op == IR_RETURN)
+                if ((uinst->op == IR_SELECT || uinst->op == IR_RETURN || uinst->op == IR_VDDOT2)
                     && uinst->c == u)
                     hit = 1;
                 if (!hit) continue;
@@ -4326,7 +4326,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
                 else if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
                          && u->b == ad->dst)
                     only_call = 0;
-                else if ((u->op == IR_RETURN || u->op == IR_SELECT)
+                else if ((u->op == IR_RETURN || u->op == IR_SELECT || u->op == IR_VDDOT2)
                          && u->c == ad->dst)
                     only_call = 0;
             }
@@ -4364,7 +4364,7 @@ static void greedy_color(const InterfGraph *g, const int *order,
             if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
                 && in->b >= 0 && in->b < n)
                 live_id[in->b] = 1;
-            if ((in->op == IR_SELECT || in->op == IR_RETURN) && in->c >= 0
+            if ((in->op == IR_SELECT || in->op == IR_RETURN || in->op == IR_VDDOT2) && in->c >= 0
                 && in->c < n)
                 live_id[in->c] = 1;
             if (in->op == IR_CALL || in->op == IR_ASM) {
