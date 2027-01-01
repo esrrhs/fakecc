@@ -26738,7 +26738,68 @@ static int eq_val_match(IRValue v1, int hc1, int64_t c1,
 /* General jump-threading for equality/inequality tests whose outcome is already
  * determined by a predecessor's EQ/NE branch (including through SUB(x,y)==0 and
  * width-preserving ZEXT/SEXT/COPY chains or single-pred copy trampolines). */
+/* Bypassing mb skips every instruction in [mb->start, mb->end - 1); this is
+ * sound only if no value defined in mb (including multi-def phi copies) is
+ * used outside mb. */
+static int eq_mb_has_external_use(const IRFunction *fn, const CFGBlock *mb,
+                                  int nv, char *mb_def) {
+    int has_def = 0;
+    for (size_t ii = mb->start; ii + 1 < mb->end; ii++) {
+        const IRInst *in = &fn->insts.data[ii];
+        if (in->op == IR_LABEL || in->op == IR_DBG_VALUE) continue;
+        if (in->dst >= 0 && in->dst < nv) {
+            mb_def[in->dst] = 1;
+            has_def = 1;
+        }
+    }
+    if (!has_def) return 0;
+    int used_out = 0;
+    for (size_t ii = 0; ii < fn->insts.len && !used_out; ii++) {
+        if (ii >= mb->start && ii < mb->end) continue;
+        const IRInst *in = &fn->insts.data[ii];
+        if (in->op == IR_LABEL || in->op == IR_BR || in->op == IR_DBG_VALUE
+            || in->op == IR_CONST || in->op == IR_ALLOCA || in->op == IR_PARAM
+            || in->op == IR_GADDR || in->op == IR_GADDR_TLS || in->op == IR_FADDR
+            || in->op == IR_LADDR || in->op == IR_FRAME_ADDR
+            || in->op == IR_RETURN_ADDR || in->op == IR_STACK_SAVE)
+            continue;
+        if (in->op != IR_ADDR && in->op != IR_LOAD && in->op != IR_STORE
+            && in->a >= 0 && in->a < nv && mb_def[in->a])
+            used_out = 1;
+        if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
+            && in->op != IR_BR_TABLE
+            && in->b >= 0 && in->b < nv && mb_def[in->b])
+            used_out = 1;
+        if (opt_op_vec_store(in->op) && in->dst >= 0 && in->dst < nv
+            && mb_def[in->dst])
+            used_out = 1;
+        if ((in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VNARROW
+             || in->op == IR_LOAD_PTR || in->op == IR_STORE_PTR)
+            && in->c >= 0 && in->c < nv && mb_def[in->c])
+            used_out = 1;
+        if ((in->op == IR_RETURN || in->op == IR_VNARROW)
+            && in->d >= 0 && in->d < nv && mb_def[in->d])
+            used_out = 1;
+        if (in->op == IR_CALL || in->op == IR_ASM || in->op == IR_VNARROW) {
+            if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv
+                && mb_def[in->call_callee])
+                used_out = 1;
+            for (int k = 0; k < in->call_nargs && !used_out; k++) {
+                IRValue v = in->call_args ? in->call_args[k] : -1;
+                if (v >= 0 && v < nv && mb_def[v]) used_out = 1;
+            }
+        }
+    }
+    for (size_t ii = mb->start; ii + 1 < mb->end; ii++) {
+        const IRInst *in = &fn->insts.data[ii];
+        if (in->op == IR_LABEL || in->op == IR_DBG_VALUE) continue;
+        if (in->dst >= 0 && in->dst < nv) mb_def[in->dst] = 0;
+    }
+    return used_out;
+}
+
 static int opt_thread_known_eq_ne(IRFunction *fn) {
+    if (!opt_pass_flag_enabled(OPT_PF_THREAD_JUMPS)) return 0;
     if (!fn || fn->next_value_id <= 0 || fn->insts.len == 0
         || fn_has_nonlocal_cf(fn))
         return 0;
@@ -26754,6 +26815,8 @@ static int opt_thread_known_eq_ne(IRFunction *fn) {
         char *is_const = xmalloc((size_t)nv);
         int64_t *cval = xmalloc((size_t)nv * sizeof(int64_t));
         opt_build_def_counts(fn, def_cnt, udef, is_const, cval);
+        char *mb_def = xmalloc((size_t)nv);
+        memset(mb_def, 0, (size_t)nv);
 
         int did_one = 0;
         for (size_t mi = 0; mi < nb && !did_one; mi++) {
@@ -26906,6 +26969,7 @@ static int opt_thread_known_eq_ne(IRFunction *fn) {
                            || (eq_val_match(pa, p_hca, p_ca, qb, q_hcb, q_cb, w_use)
                                && eq_val_match(pb_v, p_hcb, p_cb, qa, q_hca, q_ca, w_use));
                 if (!matched) continue;
+                if (eq_mb_has_external_use(fn, mb, nv, mb_def)) break;
 
                 int edge_eq = (scmp->op == IR_EQ) ? on_true : on_false;
                 int mb_cond_true = is_eq ? edge_eq : !edge_eq;
@@ -26924,7 +26988,7 @@ static int opt_thread_known_eq_ne(IRFunction *fn) {
                 }
             }
         }
-        free(def_cnt); free(udef); free(is_const); free(cval);
+        free(mb_def); free(def_cnt); free(udef); free(is_const); free(cval);
         cfg_free(&cfg);
         if (!did_one) break;
     }
