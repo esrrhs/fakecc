@@ -136,6 +136,8 @@ static void usage(void) {
             "  -f elf64        NASM-syntax .asm → ET_REL (boot.asm mixed bits)\n"
             "  (default)       link builtin runtime/ (freestanding; no DT_NEEDED)\n"
             "  -shared         produce a shared library (.so, or a DLL on Windows)\n"
+            "  -rdynamic, --export-dynamic\n"
+            "                  export defined global symbols in dynamic ELF executables\n"
             "  -g              emit DWARF debug info (line numbers, variables);\n"
             "                  independent of -O, never changes generated code\n"
             "  -O0             keep locals in memory (skip SSA promotion)\n"
@@ -864,6 +866,7 @@ int main(int argc, char **argv) {
     int compile_only = 0;
     int nasm_fmt = -1; /* -1 unset, 0=bin, 1=elf64 */
     int is_shared = 0;
+    int export_dynamic = 0;
     int nodefaultlibs = 0;
     int nostdlib = 0;
     int kernel_multiboot = 0;
@@ -951,6 +954,9 @@ int main(int argc, char **argv) {
             nasm_fmt = (argv[i][2] == 'b') ? 0 : 1;
         } else if (strcmp(argv[i], "-shared") == 0) {
             is_shared = 1;
+        } else if (strcmp(argv[i], "-rdynamic") == 0
+                   || strcmp(argv[i], "--export-dynamic") == 0) {
+            export_dynamic = 1;
         } else if (strcmp(argv[i], "-nodefaultlibs") == 0) {
             nodefaultlibs = 1;
         } else if (strcmp(argv[i], "-finstrument-functions") == 0) {
@@ -1291,8 +1297,14 @@ int main(int argc, char **argv) {
                     opt += len;
                     if (*opt == ',') opt++;
                 } else {
-                    /* Skip unknown linker options silently (gcc-like). */
                     const char *end = strchr(opt, ',');
+                    size_t len = end ? (size_t)(end - opt) : strlen(opt);
+                    if ((len == 16 && strncmp(opt, "--export-dynamic", 16) == 0)
+                        || (len == 15 && strncmp(opt, "-export-dynamic", 15) == 0)
+                        || (len == 2 && strncmp(opt, "-E", 2) == 0)) {
+                        export_dynamic = 1;
+                    }
+                    /* Skip unknown linker options silently (gcc-like). */
                     if (end) opt = end + 1;
                     else break;
                 }
@@ -1847,6 +1859,7 @@ int main(int argc, char **argv) {
         free(temps);
         free(kpaths);
     } else {
+        link_set_export_dynamic(export_dynamic);
         emit_link(mod_ptrs, (size_t)nmods, output_path,
                   (const char **)needed, (size_t)num_needed,
                   nodefaultlibs || nostdlib,

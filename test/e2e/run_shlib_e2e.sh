@@ -608,4 +608,96 @@ if [ -x "$TMP/p" ]; then
     if [ "$got" = "0" ]; then pass "SysV :0 bitfield ABI vs gcc .so"; else fail "SysV :0 bitfield ABI vs gcc .so (exit $got)"; fi
 fi
 
+
+# 13) -rdynamic / -Wl,--export-dynamic: dlopen-loaded GCC .so calls back into
+#     host executable's non-static global functions and global variables
+#     (.text / .data / .bss / .rodata), including under -nostdlib -lc -lm -ldl -lpthread.
+cat > "$TMP/rdyn_plugin.c" <<'EOF'
+extern int host_counter;
+extern int host_bss_val;
+extern const char host_tag[];
+extern int host_add(int a, int b);
+
+int plugin_entry(int x) {
+    int prev = host_counter;
+    host_counter = prev + 10;
+    host_bss_val += 4;
+    int tag_ok = (host_tag[0] == 'f' && host_tag[5] == 'c') ? 1 : 0;
+    return host_add(prev, x) + host_counter + host_bss_val + tag_ok;
+}
+EOF
+gcc -shared -fPIC -o "$TMP/librdyn_plugin.so" "$TMP/rdyn_plugin.c" \
+    || { fail "gcc -shared rdyn_plugin.so"; }
+
+cat > "$TMP/rdyn_host.c" <<'EOF'
+package main;
+extern void *dlopen(const char *file, int mode);
+extern void *dlsym(void *handle, const char *name);
+extern int dlclose(void *handle);
+extern char *dlerror(void);
+extern int printf(const char *fmt, ...);
+
+static int host_private_var = 99;
+int host_counter = 5;
+int host_bss_val;
+const char host_tag[] = "fakecc";
+
+int host_add(int a, int b) {
+    return a + b;
+}
+
+typedef int (*entry_fn)(int);
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 10;
+    if (host_private_var != 99) return 19;
+    /* RTLD_NOW = 2 on Linux glibc; RTLD_DEFAULT = (void *)0. */
+    void *h = dlopen(argv[1], 2);
+    if (!h) {
+        printf("dlopen failed: %s\n", dlerror());
+        return 11;
+    }
+    entry_fn fn = (entry_fn)dlsym(h, "plugin_entry");
+    if (!fn) {
+        printf("dlsym failed: %s\n", dlerror());
+        return 12;
+    }
+    /* prev=5, host_counter->15, host_bss_val->4, host_add(5,3)=8, tag_ok=1 => 28 */
+    int r = fn(3);
+    if (r != 28) return 13;
+    if (host_counter != 15) return 14;
+    if (host_bss_val != 4) return 16;
+    /* Also verify dlsym(RTLD_DEFAULT, ...) resolves host symbols directly. */
+    int *p_counter = (int *)dlsym((void *)0, "host_counter");
+    if (!p_counter || *p_counter != 15) return 15;
+    dlclose(h);
+    return 0;
+}
+EOF
+
+for rdflag in "-rdynamic" "--export-dynamic" "-Wl,--export-dynamic" "-Wl,-E"; do
+    rm -f "$TMP/rdyn_host"
+    timeout "$CC_TIMEOUT" "$FAKECC" $CC_EXTRA "$rdflag" "$TMP/rdyn_host.c" \
+        -nostdlib -lc -lm -ldl -lpthread -o "$TMP/rdyn_host" 2>"$TMP/err" \
+        || { fail "$rdflag host compile: $(head -1 "$TMP/err")"; continue; }
+    if [ -x "$TMP/rdyn_host" ]; then
+        if LANG=C readelf --dyn-syms -W "$TMP/rdyn_host" 2>/dev/null | grep -q ' host_add$' \
+           && LANG=C readelf --dyn-syms -W "$TMP/rdyn_host" 2>/dev/null | grep -q ' host_counter$' \
+           && LANG=C readelf --dyn-syms -W "$TMP/rdyn_host" 2>/dev/null | grep -q ' host_bss_val$' \
+           && LANG=C readelf --dyn-syms -W "$TMP/rdyn_host" 2>/dev/null | grep -q ' host_tag$' \
+           && ! LANG=C readelf --dyn-syms -W "$TMP/rdyn_host" 2>/dev/null | grep -q ' host_private_var$'; then
+            pass "$rdflag exports non-static globals in .dynsym"
+        else
+            fail "$rdflag unexpected .dynsym: $(LANG=C readelf --dyn-syms -W "$TMP/rdyn_host" 2>/dev/null | head -30)"
+        fi
+        got=0
+        timeout "$RUN_TIMEOUT" "$TMP/rdyn_host" "$TMP/librdyn_plugin.so" 2>"$TMP/err" || got=$?
+        if [ "$got" = "0" ]; then
+            pass "$rdflag dlopen GCC .so callback (-nostdlib -lc -lm -ldl -lpthread)"
+        else
+            fail "$rdflag dlopen callback run (exit $got: $(head -1 "$TMP/err"))"
+        fi
+    fi
+done
+
 exit $FAIL

@@ -40,6 +40,12 @@ void link_set_image_base(uint64_t base) {
     g_image_base = base ? base : ELF_BASE_DEFAULT;
 }
 
+static int g_export_dynamic = 0;
+
+void link_set_export_dynamic(int enable) {
+    g_export_dynamic = enable ? 1 : 0;
+}
+
 uint64_t link_image_base(void) {
     return g_image_base;
 }
@@ -1608,9 +1614,13 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
         tls_und_weak[t] = any && !strong;
     }
 
-    /* Dynamic link when something is truly undefined, or when producing a
-     * shared library (ET_DYN always needs .dynamic / .dynsym for exports). */
+    int export_dynamic = g_export_dynamic;
+
+    /* Dynamic link when something is truly undefined, when producing a
+     * shared library (ET_DYN always needs .dynamic / .dynsym for exports),
+     * or when -rdynamic is combined with explicit DT_NEEDED libraries. */
     int need_dynamic = is_shared
+        || (export_dynamic && num_needed_in > 0)
         || (num_ext > 0 || num_true_data_ext > 0 || num_abs_ext > 0
             || num_copy > 0 || num_tls_und > 0);
 
@@ -1714,37 +1724,63 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
         if (base[0]) soname = xstrdup(base);
     }
 
-    /* Symbols defined in this link unit that a shared object must export. */
+    /* Symbols defined in this link unit that a shared object (or an
+     * executable linked with -rdynamic / --export-dynamic) must export. */
     struct {
         const char *name;
         size_t gsi;
+        uint8_t binding;
         uint8_t type;
         uint16_t shndx;
         size_t size;
     } *exports = NULL;
     int num_exports = 0;
-    if (is_shared) {
+    if (is_shared || (export_dynamic && need_dynamic)) {
         for (size_t i = 0; i < n; i++) {
             EmitModule *m = mods[i];
             for (size_t j = 0; j < m->num_syms; j++) {
                 size_t gsi = mod_sym_base[i] + j;
                 const EmitSymbol *sym = &m->syms[j];
                 if (!sinfo[gsi].defined) continue;
-                if (sinfo[gsi].binding != STB_GLOBAL) continue;
-                if (!sym->name || sym->type == STT_SECTION) continue;
-                /* Dedup by name (first definition wins). */
-                int dup = 0;
-                for (int e = 0; e < num_exports; e++) {
-                    if (strcmp(exports[e].name, sym->name) == 0) { dup = 1; break; }
+                if (sinfo[gsi].binding != STB_GLOBAL
+                    && sinfo[gsi].binding != STB_WEAK) continue;
+                if (!sym->name || !sym->name[0] || sym->type == STT_SECTION) continue;
+                /* Export only the winning definition across all modules (also
+                 * deduplicates by name in O(1)). */
+                size_t win = find_export_gsi(mods, n, mod_sym_base, sinfo, sym->name);
+                if (win != gsi) continue;
+                uint16_t out_shndx = sym->shndx;
+                size_t out_size = sym->size;
+                if (out_shndx == SHN_COMMON) {
+                    out_shndx = SECT_BSS;
+                    for (int ci = 0; ci < n_commons; ci++) {
+                        if (strcmp(commons[ci].name, sym->name) == 0) {
+                            out_size = commons[ci].size;
+                            break;
+                        }
+                    }
+                } else if (out_shndx == SECT_TBSS) {
+                    out_shndx = (tdata.len > 0) ? 6 : 5;
+                } else if (out_shndx != SECT_TEXT && out_shndx != SECT_RODATA
+                           && out_shndx != SECT_DATA && out_shndx != SECT_BSS
+                           && out_shndx != SECT_TDATA) {
+                    continue;
                 }
-                if (dup) continue;
+                uint8_t out_type = sym->type;
+                if (out_type == 0) {
+                    if (sym->shndx == SECT_TEXT) out_type = STT_FUNC;
+                    else if (sym->shndx == SECT_TDATA || sym->shndx == SECT_TBSS)
+                        out_type = STT_TLS;
+                    else out_type = STT_OBJECT;
+                }
                 exports = realloc(exports, ((size_t)num_exports + 1) * sizeof(*exports));
                 if (!exports) { fprintf(stderr, "fakecc: OOM\n"); exit(1); }
                 exports[num_exports].name = sym->name;
                 exports[num_exports].gsi = gsi;
-                exports[num_exports].type = sym->type ? sym->type : STT_FUNC;
-                exports[num_exports].shndx = sym->shndx;
-                exports[num_exports].size = sym->size;
+                exports[num_exports].binding = sinfo[gsi].binding;
+                exports[num_exports].type = out_type;
+                exports[num_exports].shndx = out_shndx;
+                exports[num_exports].size = out_size;
                 num_exports++;
             }
         }
@@ -1925,17 +1961,17 @@ void emit_link(EmitModule **mods, size_t n, const char *path,
         }
         for (int e = 0; e < num_exports; e++) {
             buf_u32(&dynsym, 0); /* st_name patched below */
-            buf_u8(&dynsym, (uint8_t)((STB_GLOBAL << 4) | (exports[e].type & 0xf)));
+            buf_u8(&dynsym, (uint8_t)((exports[e].binding << 4) | (exports[e].type & 0xf)));
             buf_u8(&dynsym, 0);
             buf_u16(&dynsym, exports[e].shndx);
             buf_u64(&dynsym, 0); /* st_value patched after layout */
             buf_u64(&dynsym, exports[e].size);
         }
         size_t nsyms = 1 + (size_t)num_dynsym_ext;
-        size_t nbucket = (nsyms < 2) ? 1 : 3;
+        size_t nbucket = (nsyms < 2) ? 1 : (nsyms < 8 ? 3 : ((nsyms / 2) | 1));
         uint32_t *bucket = calloc(nbucket, sizeof(uint32_t));
         uint32_t *chain = calloc(nsyms, sizeof(uint32_t));
-        for (size_t i = 0; i < nsyms; i++) {
+        for (size_t i = 1; i < nsyms; i++) {
             const char *nm = "";
             if (i > 0) {
                 int idx = (int)(i - 1);

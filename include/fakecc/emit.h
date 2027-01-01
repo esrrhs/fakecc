@@ -492,6 +492,7 @@ void emit_elf(const EmitModule *m, const char *path);
  * Also set via -T user/user.ld (ldscript_configure_link). */
 void link_set_image_base(uint64_t base);
 uint64_t link_image_base(void);
+void link_set_export_dynamic(int enable);
 
 /* fakeos S1+S2: dual-segment higher-half layout + Multiboot ELF32 image
  * (boot/linker.ld / ldfake semantics).  obj_paths are ELF64 ET_REL .o files. */
