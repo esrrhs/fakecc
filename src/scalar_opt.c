@@ -1593,12 +1593,87 @@ int scalar_peephole(IRFunction *fn) {
                         inst->op = IR_COPY; inst->b = -1; changed = 1;
                     }
                 }
-            } else if (inst->op == IR_BOR) {
+            } else if (inst->op == IR_BOR || inst->op == IR_BXOR) {
                 if (lf && lv == 0) { inst->op = IR_COPY; inst->a = inst->b; inst->b = -1; changed = 1; }
                 else if (rf && rv == 0) { inst->op = IR_COPY; inst->b = -1; changed = 1; }
-            } else if (inst->op == IR_BXOR) {
-                if (lf && lv == 0) { inst->op = IR_COPY; inst->a = inst->b; inst->b = -1; changed = 1; }
-                else if (rf && rv == 0) { inst->op = IR_COPY; inst->b = -1; changed = 1; }
+                else if (peephole_o1_mode && udef && (inst->width == 4 || inst->width == 8)
+                         && inst->a >= 0 && inst->a < fn->next_value_id
+                         && inst->b >= 0 && inst->b < fn->next_value_id) {
+                    /* Rotate recognition: (x << k) | (x >>u (W-k)) and
+                     * (x << k) ^ (x >>u (W-k)) -> IR_ROL(x, k) (disjoint bit
+                     * ranges, so BOR and BXOR are identical). */
+                    int w = inst->width;
+                    int bits = w * 8;
+                    IRValue sa = inst->a, sb = inst->b;
+                    int da_i = udef[sa], db_i = udef[sb];
+                    for (int hop = 0; hop < 3 && da_i >= 0; hop++) {
+                        const IRInst *t = &fn->insts.data[da_i];
+                        if (t->op == IR_COPY && t->a >= 0 && t->a < fn->next_value_id
+                            && val_safe_between(fn, udef, t->a, (size_t)da_i, i)) {
+                            sa = t->a; da_i = udef[sa]; continue;
+                        }
+                        break;
+                    }
+                    for (int hop = 0; hop < 3 && db_i >= 0; hop++) {
+                        const IRInst *t = &fn->insts.data[db_i];
+                        if (t->op == IR_COPY && t->a >= 0 && t->a < fn->next_value_id
+                            && val_safe_between(fn, udef, t->a, (size_t)db_i, i)) {
+                            sb = t->a; db_i = udef[sb]; continue;
+                        }
+                        break;
+                    }
+                    if (da_i >= 0 && db_i >= 0) {
+                        const IRInst *da = &fn->insts.data[da_i];
+                        const IRInst *db = &fn->insts.data[db_i];
+                        const IRInst *shl_i = NULL, *shr_i = NULL;
+                        int shl_pos = -1;
+                        if (da->op == IR_SHL && db->op == IR_SHR) {
+                            shl_i = da; shl_pos = da_i; shr_i = db;
+                        } else if (db->op == IR_SHL && da->op == IR_SHR) {
+                            shl_i = db; shl_pos = db_i; shr_i = da;
+                        }
+                        if (shl_i && shr_i && !shl_i->is_float && !shr_i->is_float
+                            && shr_i->is_unsigned
+                            && shl_i->width == w && shr_i->width == w
+                            && shl_i->a >= 0 && shr_i->a >= 0) {
+                            int lf2 = 0, rf2 = 0;
+                            int64_t kl = 0, kr = 0;
+                            const_cache_lookup(&cc, shl_i->b, &lf2, &kl);
+                            const_cache_lookup(&cc, shr_i->b, &rf2, &kr);
+                            if (lf2 && rf2 && kl > 0 && kl < bits && kr == bits - kl) {
+                                IRValue xa = shl_i->a, xb = shr_i->a;
+                                int xai = shl_pos;
+                                for (int hop = 0; hop < 3 && xa >= 0 && xa < fn->next_value_id
+                                     && udef[xa] >= 0; hop++) {
+                                    const IRInst *t = &fn->insts.data[udef[xa]];
+                                    if (t->op == IR_COPY && t->a >= 0 && t->a < fn->next_value_id
+                                        && val_safe_between(fn, udef, t->a, (size_t)udef[xa], i)) {
+                                        xai = udef[xa]; xa = t->a; continue;
+                                    }
+                                    break;
+                                }
+                                for (int hop = 0; hop < 3 && xb >= 0 && xb < fn->next_value_id
+                                     && udef[xb] >= 0; hop++) {
+                                    const IRInst *t = &fn->insts.data[udef[xb]];
+                                    if (t->op == IR_COPY && t->a >= 0 && t->a < fn->next_value_id
+                                        && val_safe_between(fn, udef, t->a, (size_t)udef[xb], i)) {
+                                        xb = t->a; continue;
+                                    }
+                                    break;
+                                }
+                                if (xa == xb && xa >= 0 && xa < fn->next_value_id
+                                    && val_safe_between(fn, udef, xa, (size_t)xai, i)
+                                    && val_safe_between(fn, udef, shl_i->b, (size_t)shl_pos, i)) {
+                                    inst->op = IR_ROL;
+                                    inst->a = xa;
+                                    inst->b = shl_i->b;
+                                    inst->is_unsigned = 1;
+                                    changed = 1;
+                                }
+                            }
+                        }
+                    }
+                }
             } else if (peephole_o1_mode && (inst->op == IR_SHL || inst->op == IR_SHR)) {
                 if (rf && rv == 0) { inst->op = IR_COPY; inst->b = -1; changed = 1; }
                 else if (inst->op == IR_SHR && rf && udef && rv > 0

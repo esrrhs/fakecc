@@ -4477,6 +4477,13 @@ static size_t emit_arith_rm_rip(Buffer *b, uint8_t op, int dst, int width) {
 }
 static void emit_arith_r_via_ptr(Buffer *b, uint8_t op, int ptr, int src,
                                  int width) {
+    if (width == 1) {
+        int need_rex = (src >= 4 && src <= 7) || src >= 8 || ptr >= 8;
+        if (need_rex) emit_rex_wrb(b, 0, src, ptr);
+        emit_byte(b, (uint8_t)(op & ~1));
+        emit_modrm_indirect(b, src, ptr);
+        return;
+    }
     emit_rex_if(b, alu_w64(width), src, 0, ptr);
     emit_byte(b, op);
     emit_modrm_indirect(b, src, ptr);
@@ -17323,11 +17330,12 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             if (ld->op != IR_LOAD_PTR || st->op != IR_STORE_PTR) continue;
             if (ld->is_volatile || st->is_volatile) continue;
             if (ld->a < 0 || ld->a != st->a) continue;
-            if (ld->width != st->width || (ld->width != 4 && ld->width != 8)) continue;
+            if (ld->width != st->width || (ld->width != 1 && ld->width != 4 && ld->width != 8)) continue;
             if (value_is_float_class(fn, ld->dst) || value_is_ld(fn, ld->dst)) continue;
             if (ld->dst < 0 || ld->dst >= nvals_f || raw_uses[ld->dst] != 1) continue;
             if (al->dst < 0 || al->dst >= nvals_f || raw_uses[al->dst] != 1) continue;
-            if (al->is_float || al->width != ld->width || st->b != al->dst) continue;
+            if (al->is_float || st->b != al->dst) continue;
+            if (ld->width == 1 ? (al->width < 1) : (al->width != ld->width)) continue;
             if (carry_hi_at[uj + 1] >= 0 || alu_mem_side[uj + 1] != 0) continue;
             if (mem_rmw[uj + 2] != 0) continue;
             uint8_t op = 0;
@@ -17463,15 +17471,26 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 continue;
             const IRInst *st = &fn->insts.data[si];
             if (st->op != IR_STORE_PTR || st->is_volatile) continue;
-            if (st->width != 4 && st->width != 8) continue;
+            if (st->width != 1 && st->width != 4 && st->width != 8) continue;
             if (value_is_float_class(fn, st->b) || value_is_ld(fn, st->b)) continue;
             if (st->b < 0 || st->b >= nvals_f || raw_uses[st->b] != 1) continue;
             if (!value_unique_def(fn, st->b)) continue;
             int ai = ssa_def[st->b];
+            int trunc_i = -1;
+            if (st->width == 1 && ai >= 1 && ai < (int)si && !skip_body[ai] && !fused_skip[ai]
+                && fn->insts.data[ai].op == IR_TRUNC && !fn->insts.data[ai].is_float
+                && fn->insts.data[ai].width == 1) {
+                IRValue tv = fn->insts.data[ai].a;
+                if (tv >= 0 && tv < nvals_f && raw_uses[tv] == 1
+                    && value_unique_def(fn, tv) && ssa_def[tv] >= 1) {
+                    trunc_i = ai;
+                    ai = ssa_def[tv];
+                }
+            }
             if (ai < 1 || ai >= (int)si || skip_body[ai] || fused_skip[ai]) continue;
             if (carry_hi_at[ai] >= 0 || alu_mem_side[ai] != 0) continue;
             const IRInst *al = &fn->insts.data[ai];
-            if (al->is_float || al->width != st->width) continue;
+            if (al->is_float || (st->width == 1 ? (al->width < 1) : (al->width != st->width))) continue;
             uint8_t op = 0;
             if (al->op == IR_ADD) op = 0x01;
             else if (al->op == IR_SUB) op = 0x29;
@@ -17480,6 +17499,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             else if (al->op == IR_BXOR) op = 0x31;
             else continue;
             int li = -1;
+            int ext_i = -1;
             IRValue other = -1;
             for (int side = 0; side < 2; side++) {
                 if (al->op == IR_SUB && side == 1) continue;
@@ -17488,6 +17508,19 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                 if (lv < 0 || lv >= nvals_f || raw_uses[lv] != 1) continue;
                 if (!value_unique_def(fn, lv)) continue;
                 int cand_li = ssa_def[lv];
+                int cand_ext = -1;
+                if (st->width == 1 && cand_li >= 0 && cand_li < ai
+                    && !skip_body[cand_li] && !fused_skip[cand_li]
+                    && (fn->insts.data[cand_li].op == IR_ZEXT || fn->insts.data[cand_li].op == IR_SEXT)
+                    && !fn->insts.data[cand_li].is_float
+                    && fn->insts.data[cand_li].imm == 1) {
+                    IRValue ev = fn->insts.data[cand_li].a;
+                    if (ev >= 0 && ev < nvals_f && raw_uses[ev] == 1
+                        && value_unique_def(fn, ev) && ssa_def[ev] >= 0) {
+                        cand_ext = cand_li;
+                        cand_li = ssa_def[ev];
+                    }
+                }
                 if (cand_li < 0 || cand_li >= ai || skip_body[cand_li] || fused_skip[cand_li])
                     continue;
                 const IRInst *cand_ld = &fn->insts.data[cand_li];
@@ -17497,6 +17530,7 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     continue;
                 if (ov < 0 || ov >= nvals_f || ov == lv) continue;
                 li = cand_li;
+                ext_i = cand_ext;
                 other = ov;
                 break;
             }
@@ -17507,6 +17541,10 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             }
             int ohome = gp_home(ra, other);
             if (ohome < 0 || ohome == REG_RSP) continue;
+            if (ssa_def[other] >= 0 && mask_nop[ssa_def[other]]) {
+                IRValue oa = fn->insts.data[ssa_def[other]].a;
+                if (oa < 0 || gp_home(ra, oa) != ohome) continue;
+            }
             const IRInst *ld = &fn->insts.data[li];
             IRValue base1 = ld->a, base2 = st->a;
             int64_t disp1 = 0, disp2 = 0;
@@ -17597,9 +17635,36 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             ptr_rmw_val[si] = other;
             fused_skip[li] = 1;
             fused_skip[ai] = 1;
+            if (ext_i >= 0) fused_skip[ext_i] = 1;
+            if (trunc_i >= 0) fused_skip[trunc_i] = 1;
             if (ld->a != st->a && ld->a >= 0 && ld->a < nvals_f
-                && raw_uses[ld->a] == 1 && ssa_def[ld->a] >= 0)
+                && raw_uses[ld->a] == 1 && ssa_def[ld->a] >= 0) {
                 fused_skip[ssa_def[ld->a]] = 1;
+            } else if (ld->a == st->a && st->a >= 0 && st->a < nvals_f
+                       && raw_uses[st->a] == 2 && ssa_def[st->a] >= 0
+                       && ssa_def[st->a] < (int)si && (int)si - ssa_def[st->a] <= 16) {
+                IRValue ab = -1, aidx = -1; int asc = 0, adisp = 0;
+                int ak = classify_ptr_addr(fn, ssa_def, alloca_off, st->a,
+                                           &ab, &aidx, &asc, &adisp);
+                if (ak == AF_SIB && aidx < 0 && ab >= 0) {
+                    int ab_r = gp_home(ra, ab);
+                    if (ab_r >= 0 && ab_r != REG_RAX && ab_r != REG_RCX && ab_r != REG_RDX) {
+                        int ok_a = 1;
+                        for (int gi = ssa_def[st->a] + 1; gi < (int)si && ok_a; gi++) {
+                            if (skip_body[gi] || fused_skip[gi]) continue;
+                            const IRInst *g = &fn->insts.data[gi];
+                            if (g->op == IR_LABEL || g->op == IR_BR || g->op == IR_CBR
+                                || g->op == IR_BR_TABLE || g->op == IR_CALL || g->op == IR_ASM
+                                || g->op == IR_RETURN) {
+                                ok_a = 0; break;
+                            }
+                            if (g->dst >= 0 && (g->dst == ab || gp_home(ra, g->dst) == ab_r))
+                                ok_a = 0;
+                        }
+                        if (ok_a) fused_skip[ssa_def[st->a]] = 1;
+                    }
+                }
+            }
         }
         for (size_t uj = 0; uj + 1 < fn->insts.len; uj++) {
             if (skip_body[uj] || fused_skip[uj]) continue;
