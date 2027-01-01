@@ -9593,6 +9593,13 @@ struct AcrClobCtx {
     int obj_w;
     int def_idx;
 };typedef struct AcrClobCtx AcrClobCtx;
+struct AcrCommit {
+    size_t ci;
+    int nret;
+    int nload;
+    int load_idx[64];
+    unsigned char load_part[64];
+};typedef struct AcrCommit AcrCommit;
 static int acr_inst_clobbers(void *vctx, int idx) {
     AcrClobCtx *c = vctx;
     const IRInst *in = &c->fn->insts.data[idx];
@@ -9730,6 +9737,8 @@ static int opt_forward_agg_call_ret(const IRModule *ir, IRFunction *fn,
         }
     }
     int changed = 0;
+    AcrCommit *commits = ((void*)0);
+    size_t ncommits = 0, cap_commits = 0;
     for (size_t ci = 0; ci < fn->insts.len; ci++) {
         IRInst *call = &fn->insts.data[ci];
         if (!acr_is_slot_call(call)) continue;
@@ -9799,10 +9808,26 @@ static int opt_forward_agg_call_ret(const IRModule *ir, IRFunction *fn,
                 all_ok = 0;
         }
         if (!all_ok) continue;
+        if (ncommits == cap_commits) {
+            cap_commits = cap_commits ? cap_commits * 2 : 8;
+            commits = xrealloc(commits, cap_commits * sizeof(AcrCommit));
+        }
+        AcrCommit *cm = &commits[ncommits++];
+        cm->ci = ci;
+        cm->nret = nret;
+        cm->nload = nload;
+        for (int t = 0; t < nload; t++) {
+            cm->load_idx[t] = load_idx[t];
+            cm->load_part[t] = (unsigned char)load_part[t];
+        }
+    }
+    for (size_t k = 0; k < ncommits; k++) {
+        const AcrCommit *cm = &commits[k];
+        IRInst *call = &fn->insts.data[cm->ci];
         IRValue lo = fn->next_value_id++;
         IRValue hi = -1;
         opt_set_value_meta(fn, lo, 8, 1, 0);
-        if (nret == 2) {
+        if (cm->nret == 2) {
             hi = fn->next_value_id++;
             opt_set_value_meta(fn, hi, 8, 1, 0);
         }
@@ -9810,15 +9835,16 @@ static int opt_forward_agg_call_ret(const IRModule *ir, IRFunction *fn,
         call->b = hi;
         call->a = -1;
         call->imm = 0;
-        for (int t = 0; t < nload; t++) {
-            IRInst *ld = &fn->insts.data[load_idx[t]];
+        for (int t = 0; t < cm->nload; t++) {
+            IRInst *ld = &fn->insts.data[cm->load_idx[t]];
             ld->op = IR_COPY;
-            ld->a = load_part[t] ? hi : lo;
+            ld->a = cm->load_part[t] ? hi : lo;
             ld->b = -1;
             ld->imm = 0;
         }
         changed = 1;
     }
+    runtime.free(commits);
     runtime.free(inst_blk);
     runtime.free(def_cnt); runtime.free(udef); runtime.free(is_const); runtime.free(cval);
     runtime.free(alloca_of); runtime.free(alloca_bytes);
