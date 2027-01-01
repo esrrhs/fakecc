@@ -211,6 +211,7 @@ void a64_fadd(A64Asm *a, int rd, int rn, int rm, int is_double);
 void a64_fsub(A64Asm *a, int rd, int rn, int rm, int is_double);
 void a64_fmul(A64Asm *a, int rd, int rn, int rm, int is_double);
 void a64_fdiv(A64Asm *a, int rd, int rn, int rm, int is_double);
+void a64_fsqrt(A64Asm *a, int rd, int rn, int is_double);
 void a64_fcmp(A64Asm *a, int rn, int rm, int is_double);
 void a64_scvtf(A64Asm *a, int rd, int rn, int from64);
 void a64_fcvtzs(A64Asm *a, int rd, int rn, int to64);
@@ -834,6 +835,10 @@ void a64_fmul(A64Asm *a, int rd, int rn, int rm, int is_double) {
 }
 void a64_fdiv(A64Asm *a, int rd, int rn, int rm, int is_double) {
     fp_op(a, 0x1E601800u, 0x1E201800u, rd, rn, rm, is_double);
+}
+void a64_fsqrt(A64Asm *a, int rd, int rn, int is_double) {
+    uint32_t w = (is_double ? 0x1E61C000u : 0x1E21C000u) | (((rn) & 31) << 5) | ((rd) & 31);
+    a64_word(a, w);
 }
 void a64_fcmp(A64Asm *a, int rn, int rm, int is_double) {
     fp_op(a, 0x1E602000u, 0x1E202000u, 0, rn, rm, is_double);

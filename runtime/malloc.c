@@ -224,7 +224,7 @@ __attribute__((noinline)) static void __fakecc_free_slow(void *p) {
     if (__fakecc_asan_active) __asan_poison_memory_region(p, c->size);
     if (c->size <= 256) {
         size_t idx = (c->size >> 4) - 1;
-        if (fastbin_count[idx] < 64) {
+        if (fastbin_count[idx] < 1024) {
             c->state = 2;
             c->user_size = 0;
             c->next_free = fastbins[idx];
@@ -258,7 +258,7 @@ void free(void *p) {
         if (c->state == 0 && sz <= 256) {
             size_t idx = (sz >> 4) - 1;
             size_t cnt = fastbin_count[idx];
-            if (cnt < 64) {
+            if (cnt < 1024) {
                 c->state = 2;
                 c->next_free = fastbins[idx];
                 fastbins[idx] = c;

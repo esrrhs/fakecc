@@ -235,6 +235,7 @@ void a64_fadd(A64Asm *a, int rd, int rn, int rm, int is_double);
 void a64_fsub(A64Asm *a, int rd, int rn, int rm, int is_double);
 void a64_fmul(A64Asm *a, int rd, int rn, int rm, int is_double);
 void a64_fdiv(A64Asm *a, int rd, int rn, int rm, int is_double);
+void a64_fsqrt(A64Asm *a, int rd, int rn, int is_double);
 void a64_fcmp(A64Asm *a, int rn, int rm, int is_double);
 void a64_scvtf(A64Asm *a, int rd, int rn, int from64);  /* int -> float */
 void a64_fcvtzs(A64Asm *a, int rd, int rn, int to64);   /* float -> int */

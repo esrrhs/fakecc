@@ -206,6 +206,10 @@ else()
     set(CROSS_TARGET "arm64-macos")
 endif()
 
+add_test(NAME e2e_regress_o0_o3
+         COMMAND bash ${CMAKE_SOURCE_DIR}/test/e2e/run_regress_o0_o3.sh $<TARGET_FILE:fakecc>
+         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
 foreach(lvl O0 O1)
     add_test(NAME e2e_${lvl}
              COMMAND bash ${CMAKE_SOURCE_DIR}/test/e2e/run_e2e.sh $<TARGET_FILE:fakecc> -${lvl}

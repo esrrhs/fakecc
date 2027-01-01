@@ -1427,6 +1427,7 @@ void a64_fadd(A64Asm *a, int rd, int rn, int rm, int is_double);
 void a64_fsub(A64Asm *a, int rd, int rn, int rm, int is_double);
 void a64_fmul(A64Asm *a, int rd, int rn, int rm, int is_double);
 void a64_fdiv(A64Asm *a, int rd, int rn, int rm, int is_double);
+void a64_fsqrt(A64Asm *a, int rd, int rn, int is_double);
 void a64_fcmp(A64Asm *a, int rn, int rm, int is_double);
 void a64_scvtf(A64Asm *a, int rd, int rn, int from64);
 void a64_fcvtzs(A64Asm *a, int rd, int rn, int to64);
@@ -4807,6 +4808,13 @@ static void emit_call(C64 *c, const IRInst *s) {
         return;
     }
     if (s->call_name && emit_pac_builtin(c, s)) {
+        return;
+    }
+    if (s->call_name && runtime.strcmp(s->call_name, "__builtin_sqrt") == 0
+        && s->call_nargs >= 1) {
+        int src_fp = load_fp(c, s->call_args[0], -1);
+        a64_fsqrt(c->as, src_fp, src_fp, 1);
+        if (s->dst >= 0) commit_fp(c, s->dst, src_fp);
         return;
     }
     if (s->call_name && runtime.strcmp(s->call_name, "__builtin_apply_args") == 0) {

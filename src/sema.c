@@ -2459,6 +2459,18 @@ static Type check_expr_inner(Expr *e) {
             RETURN_TYPE(type_clone(e->type));
         }
         if (e->u.call.callee->kind == EX_VAR
+            && strcmp(e->u.call.callee->u.var.name, "__builtin_sqrt") == 0) {
+            if (e->u.call.args.len != 1) {
+                die_at(e->loc.file, e->loc.line, e->loc.col,
+                       "__builtin_sqrt takes exactly 1 argument");
+                RETURN_TYPE(type_make_void());
+            }
+            Type at = check_expr_inner(e->u.call.args.data[0]);
+            type_free(&at);
+            set_type(e, type_make_float(8));
+            RETURN_TYPE(type_clone(e->type));
+        }
+        if (e->u.call.callee->kind == EX_VAR
             && strncmp(e->u.call.callee->u.var.name, "__sync_", 7) == 0) {
             const char *sname = e->u.call.callee->u.var.name;
             if (strcmp(sname, "__sync_synchronize") == 0) {

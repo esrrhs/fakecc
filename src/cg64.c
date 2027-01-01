@@ -3547,6 +3547,13 @@ static void emit_call(C64 *c, const IRInst *s) {
     if (s->call_name && emit_pac_builtin(c, s)) {
         return;
     }
+    if (s->call_name && strcmp(s->call_name, "__builtin_sqrt") == 0
+        && s->call_nargs >= 1) {
+        int src_fp = load_fp(c, s->call_args[0], -1);
+        a64_fsqrt(c->as, src_fp, src_fp, 1);
+        if (s->dst >= 0) commit_fp(c, s->dst, src_fp);
+        return;
+    }
     if (s->call_name && strcmp(s->call_name, "__builtin_apply_args") == 0) {
         /* The block was filled by the prologue; hand back its address. */
         int d = dst_reg(c, s->dst);

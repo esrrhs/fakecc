@@ -830,6 +830,8 @@ const StructDef *pkg_find_struct(const Package *pkg, const char *name);
 const EnumDef *pkg_find_enum(const Package *pkg, const char *name);
 const EnumConstant *pkg_find_enum_const(const Package *pkg, const char *name);
 void pkg_clone_struct_into(StructRegistry *dst, const StructDef *src);
+void pkg_clone_struct_from_pkg(StructRegistry *dst, const Package *pkg,
+                               const StructDef *src);
 void pkg_import_typedef(TranslationUnit *tu, const char *name, const Type *src,
                         const Package *pkg);
 const char *pkg_suggest_export(const PkgContext *ctx, const char *name);
@@ -1326,7 +1328,7 @@ static const Type *resolve_pkg_typedef(Parser *p, const char *pkg_name,
             for (size_t f = 0; f < pkg->nfiles && !sd; f++)
                 sd = struct_registry_find_c(&pkg->files[f].structs, t->tag);
         }
-        if (sd) pkg_clone_struct_into(&p->tu->structs, sd);
+        if (sd) pkg_clone_struct_from_pkg(&p->tu->structs, pkg, sd);
     } else if (t->kind == TY_PTR && t->pointee && t->pointee->kind == TY_STRUCT
                && t->pointee->tag) {
         const StructDef *sd = pkg_find_struct(pkg, t->pointee->tag);
@@ -1335,7 +1337,7 @@ static const Type *resolve_pkg_typedef(Parser *p, const char *pkg_name,
                 sd = struct_registry_find_c(&pkg->files[f].structs,
                                            t->pointee->tag);
         }
-        if (sd) pkg_clone_struct_into(&p->tu->structs, sd);
+        if (sd) pkg_clone_struct_from_pkg(&p->tu->structs, pkg, sd);
     }
     return t;
 }
@@ -1822,7 +1824,7 @@ static int parse_qualified_agg(Parser *p, int want_union, Type *out) {
         *out = type_make_void();
         return 1;
     }
-    pkg_clone_struct_into(&p->tu->structs, sd);
+    pkg_clone_struct_from_pkg(&p->tu->structs, pkg, sd);
     {
         StructDef *local = struct_registry_find(&p->tu->structs, tag);
         *out = type_make_struct(tag, local ? local->size : sd->size);

@@ -250,6 +250,16 @@ static int predict_cbr_true_prob(const IRFunction *fn, const CFG *cfg,
     if (cond >= 0 && cond < fn->next_value_id && udef[cond] >= 0)
         cmp = &fn->insts.data[udef[cond]];
 
+    /* Bare pointer truthiness (e.g. if (!p) / if (p) lowered directly to
+     * IR_CBR(p, non_null, null)): treat non-NULL as likely (PROB_POINTER). */
+    if (cond >= 0 && cond < fn->next_value_id
+        && (!cmp || (cmp->op != IR_EQ && cmp->op != IR_NE && cmp->op != IR_LT
+                     && cmp->op != IR_LE && cmp->op != IR_GT && cmp->op != IR_GE))
+        && looks_like_pointer(fn, udef, cond)) {
+        combined = any ? ds_combine(combined, PROB_POINTER) : PROB_POINTER;
+        any = 1;
+    }
+
     if (cmp && !cmp->is_float) {
         int ca = (cmp->a >= 0 && cmp->a < fn->next_value_id && is_const[cmp->a]);
         int cb = (cmp->b >= 0 && cmp->b < fn->next_value_id && is_const[cmp->b]);
