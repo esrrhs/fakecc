@@ -1049,6 +1049,7 @@ enum IROpcode {
     IR_VSLIDE1,
     IR_VSRL,
     IR_VSHL,
+    IR_VDAXPY,
     IR_VNARROW,
     IR_SITOFP,
     IR_FPTOSI,

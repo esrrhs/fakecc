@@ -93,6 +93,7 @@ enum IROpcode {
     IR_VSLIDE1,
     IR_VSRL,
     IR_VSHL,
+    IR_VDAXPY,
     IR_VNARROW,
     IR_SITOFP,
     IR_FPTOSI,
@@ -1310,7 +1311,7 @@ static int inst_has_side_effect(const IRInst *inst) {
            op == IR_BR || op == IR_CBR || op == IR_BR_TABLE ||
            op == IR_JMP_PTR || op == IR_LABEL ||
            op == IR_ALLOCA || op == IR_CALL || op == IR_ASM || op == IR_PARAM ||
-           (op >= IR_VADD && op <= IR_VSHL);
+           (op >= IR_VADD && op <= IR_VDAXPY);
 }
 int scalar_constfold(IRFunction *fn) {
     int changed = 0;
@@ -1645,7 +1646,7 @@ static int scalar_dce_o1(IRFunction *fn) {
     int edge_cnt = 0;
     for (size_t i = 0; i < ni; i++) {
         const IRInst *in = &fn->insts.data[i];
-        int is_vec = ((in->op >= IR_VADD && in->op <= IR_VSHL));
+        int is_vec = ((in->op >= IR_VADD && in->op <= IR_VDAXPY));
         if (in->dst >= 0 && in->dst < nv && !is_vec) {
             def_inst[edge_cnt] = (int)i;
             def_next[edge_cnt] = def_head[in->dst];
@@ -1698,7 +1699,7 @@ static int scalar_dce_o1(IRFunction *fn) {
             if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
                 uses_buf[nuses++] = in->d;
         }
-        if (((in->op >= IR_VADD && in->op <= IR_VSHL))
+        if (((in->op >= IR_VADD && in->op <= IR_VDAXPY))
             && in->dst >= 0 && in->dst < nv)
             uses_buf[nuses++] = in->dst;
         if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv)
@@ -1805,7 +1806,7 @@ int scalar_dce(IRFunction *fn) {
         if (inst->a >= 0 && inst->a < fn->next_value_id) used[inst->a] = 1;
         if (inst->op != IR_CBR && inst->op != IR_CALL &&
             inst->b >= 0 && inst->b < fn->next_value_id) used[inst->b] = 1;
-        if (((inst->op >= IR_VADD && inst->op <= IR_VSHL))
+        if (((inst->op >= IR_VADD && inst->op <= IR_VDAXPY))
             && inst->dst >= 0 && inst->dst < fn->next_value_id)
             used[inst->dst] = 1;
         if (inst->op == IR_RETURN || inst->op == IR_SELECT) {
@@ -1869,7 +1870,7 @@ static int *build_unique_def_map(const IRFunction *fn) {
     runtime.memset(m, -1, (size_t)need * sizeof(int));
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *in = &fn->insts.data[i];
-        int is_vec_st = ((in->op >= IR_VADD && in->op <= IR_VSHL));
+        int is_vec_st = ((in->op >= IR_VADD && in->op <= IR_VDAXPY));
         if (in->dst >= 0 && in->dst < nv && !is_vec_st)
             m[in->dst] = (m[in->dst] == -1) ? (int)i : -2;
         if (in->op == IR_CALL) {
@@ -3040,7 +3041,7 @@ static int scalar_strength_reduce(IRFunction *fn) {
     return changed;
 }
 static int cp_op_vec_store(IROpcode op) {
-    return (op >= IR_VADD && op <= IR_VSHL);
+    return (op >= IR_VADD && op <= IR_VDAXPY);
 }
 static int cp_meta_compat(const IRFunction *fn, IRValue d, IRValue s) {
     if (d < 0 || s < 0) return 0;

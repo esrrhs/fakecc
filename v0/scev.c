@@ -93,6 +93,7 @@ enum IROpcode {
     IR_VSLIDE1,
     IR_VSRL,
     IR_VSHL,
+    IR_VDAXPY,
     IR_VNARROW,
     IR_SITOFP,
     IR_FPTOSI,
@@ -1251,7 +1252,7 @@ static IRInst scev_make_inst(IROpcode op, IRValue dst, IRValue a, IRValue b,
     return in;
 }
 static int scev_op_vec_store(IROpcode op) {
-    return (op >= IR_VADD && op <= IR_VSHL)
+    return (op >= IR_VADD && op <= IR_VDAXPY)
         || op == IR_VNARROW;
 }
 static int scev_inst_uses_val(const IRInst *in, IRValue v) {

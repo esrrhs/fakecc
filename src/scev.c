@@ -116,7 +116,7 @@ static IRInst scev_make_inst(IROpcode op, IRValue dst, IRValue a, IRValue b,
 }
 
 static int scev_op_vec_store(IROpcode op) {
-    return (op >= IR_VADD && op <= IR_VSHL)
+    return (op >= IR_VADD && op <= IR_VDAXPY)
         || op == IR_VNARROW;
 }
 

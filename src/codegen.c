@@ -13799,7 +13799,7 @@ static void codegen_mark_inst_roots(char *needed, int *uses,
             mark_reg(needed, uses, nv, inst->call_args[k]);
         return;
     }
-    if (inst->op >= IR_VADD && inst->op <= IR_VSHL) {
+    if (inst->op >= IR_VADD && inst->op <= IR_VDAXPY) {
         mark_reg(needed, uses, nv, inst->dst);
         mark_reg(needed, uses, nv, inst->a);
         mark_reg(needed, uses, nv, inst->b);
@@ -24853,6 +24853,49 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
                     else
                         emit_store_via_ptr(&out->text, ptr_r, val_r, inst->width);
                 }
+                break;
+            }
+
+            case IR_VDAXPY: {
+                /* dst[0..1] += splat(b) * a[0..1] (16-byte SSE2 f64, register-only) */
+                int pd = gp_home(ra, inst->dst);
+                if (pd < 0 || pd == REG_RSP || pd == REG_RBP) {
+                    ensure_reg(&out->text, inst->dst, REG_RAX, ra);
+                    pd = REG_RAX;
+                }
+                int ps = gp_home(ra, inst->a);
+                if (ps < 0 || ps == REG_RSP || ps == REG_RBP) {
+                    int tmp = (pd == REG_RCX) ? REG_RDX : REG_RCX;
+                    ensure_reg(&out->text, inst->a, tmp, ra);
+                    ps = tmp;
+                }
+                ensure_reg_xmm(&out->text, inst->b, XMM_SCRATCH0, ra_xmm, gp_spill_area);
+                /* unpcklpd XMM_SCRATCH0, XMM_SCRATCH0 */
+                emit_byte(&out->text, 0x66);
+                emit_rex_wrb(&out->text, 0, XMM_SCRATCH0, XMM_SCRATCH0);
+                emit_byte(&out->text, 0x0F);
+                emit_byte(&out->text, 0x14);
+                emit_modrm(&out->text, 3, XMM_SCRATCH0, XMM_SCRATCH0);
+                /* movupd (%ps), XMM_SCRATCH1 */
+                emit_vec_load_xmm(&out->text, XMM_SCRATCH1, ps, 16);
+                /* mulpd XMM_SCRATCH0, XMM_SCRATCH1 */
+                emit_byte(&out->text, 0x66);
+                emit_rex_wrb(&out->text, 0, XMM_SCRATCH1, XMM_SCRATCH0);
+                emit_byte(&out->text, 0x0F);
+                emit_byte(&out->text, 0x59);
+                emit_modrm(&out->text, 3, XMM_SCRATCH1, XMM_SCRATCH0);
+                /* movupd (%pd), XMM_SCRATCH0 */
+                emit_vec_load_xmm(&out->text, XMM_SCRATCH0, pd, 16);
+                /* addpd XMM_SCRATCH1, XMM_SCRATCH0 */
+                emit_byte(&out->text, 0x66);
+                emit_rex_wrb(&out->text, 0, XMM_SCRATCH0, XMM_SCRATCH1);
+                emit_byte(&out->text, 0x0F);
+                emit_byte(&out->text, 0x58);
+                emit_modrm(&out->text, 3, XMM_SCRATCH0, XMM_SCRATCH1);
+                /* movupd XMM_SCRATCH0, (%pd) */
+                emit_vec_store_xmm(&out->text, pd, XMM_SCRATCH0, 16);
+                rcp_clobber_xmm(XMM_SCRATCH0);
+                rcp_clobber_xmm(XMM_SCRATCH1);
                 break;
             }
 

@@ -60,6 +60,7 @@ typedef enum {
     IR_VSLIDE1,     /* *dst = [a[vlen-1], b[0], ..., b[vlen-2]] (AVX2 8xi32) */
     IR_VSRL,        /* *dst = *a >> c (logical right shift by imm c) */
     IR_VSHL,        /* *dst = *a << c (left shift by imm c) */
+    IR_VDAXPY,      /* *dst += splat(b) * *a (16-byte SSE2 f64, b is scalar f64) */
     /* x86-64 narrow mixed signedness loop kernel.  This is a memory
      * operation, not an SSA definition: dst is the byte output, a/b are
      * signed-byte/signed-short inputs, c/d are the byte/word inputs, and
