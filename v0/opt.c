@@ -16742,12 +16742,18 @@ static int opt_loop_vectorize_store4(IRFunction *fn) {
         if (bad || nstores != 1) { runtime.free(is_vload); runtime.free(addr_skip); runtime.free(def_in_blk); continue; }
         RtAliasGrp rt_grps[8];
         int n_rt_grps = 0;
+        int has_same_base_overlap = 0;
         for (int li = 0; li < nvloads && !bad; li++) {
             const VecPtrAffine *laf = &vload_af[li];
             if (laf->base_v == saf.base_v) {
-                if (laf->disp == saf.disp) continue;
-                if (laf->disp > saf.disp && vload_inst[li] < store_idx)
+                if (laf->disp == saf.disp) {
+                    has_same_base_overlap = 1;
                     continue;
+                }
+                if (laf->disp > saf.disp && vload_inst[li] < store_idx) {
+                    has_same_base_overlap = 1;
+                    continue;
+                }
                 if (limit_is_const) {
                     int64_t diff = laf->disp > saf.disp ? (laf->disp - saf.disp)
                                                         : (saf.disp - laf->disp);
@@ -17046,8 +17052,54 @@ static int opt_loop_vectorize_store4(IRFunction *fn) {
                 }
             }
         }
+        int phi_i_used_outside = 0;
+        {
+            int exit_bi = cfg_find_label(&cfg, exit_lbl);
+            if (exit_bi < 0) {
+                phi_i_used_outside = 1;
+            } else {
+                char *vis = xmalloc(nb ? nb : 1);
+                int *q = xmalloc((nb ? nb : 1) * sizeof(int));
+                runtime.memset(vis, 0, nb ? nb : 1);
+                size_t qh = 0, qt = 0;
+                vis[exit_bi] = 1;
+                q[qt++] = exit_bi;
+                while (qh < qt && !phi_i_used_outside) {
+                    int cb = q[qh++];
+                    const CFGBlock *cblk = &cfg.blocks[cb];
+                    int killed = 0;
+                    for (size_t ii = cblk->start; ii < cblk->end; ii++) {
+                        const IRInst *u = &fn->insts.data[ii];
+                        if (u->op == IR_DBG_VALUE) continue;
+                        if (u->a == phi_i || u->b == phi_i || u->c == phi_i) {
+                            phi_i_used_outside = 1; break;
+                        }
+                        if (u->call_args) {
+                            for (int k = 0; k < u->call_nargs; k++)
+                                if (u->call_args[k] == phi_i) { phi_i_used_outside = 1; break; }
+                            if (phi_i_used_outside) break;
+                        }
+                        if (u->dst == phi_i) { killed = 1; break; }
+                    }
+                    if (!killed && !phi_i_used_outside) {
+                        for (size_t si = 0; si < cblk->num_succs; si++) {
+                            int sb = cblk->succs[si];
+                            if (sb >= 0 && (size_t)sb < nb && !vis[sb]) {
+                                vis[sb] = 1;
+                                q[qt++] = sb;
+                            }
+                        }
+                    }
+                }
+                runtime.free(q);
+                runtime.free(vis);
+            }
+        }
+        int use_overlap_vtail = (limit_is_const && rem > 0 && trip >= vlen
+                                 && !has_rec && !uses_vi && !uses_inext
+                                 && !has_same_base_overlap && !phi_i_used_outside);
         int need_fb = (n_rt_grps > 0 || !limit_is_const);
-        int need_vexit = (!limit_is_const || rem > 0 || has_rec);
+        int need_vexit = (!limit_is_const || (!use_overlap_vtail && rem > 0) || has_rec);
         int rem_lbl = need_vexit ? fn->next_label_id++ : exit_lbl;
         int fb_lbl = need_fb ? fn->next_label_id++ : -1;
         int vcheck_lbl = (!limit_is_const) ? fn->next_label_id++ : -1;
@@ -17112,7 +17164,9 @@ static int opt_loop_vectorize_store4(IRFunction *fn) {
                 }
                 opt_push_inst(&out, opt_make_inst(IR_CONST, cstep, -1, -1, vlen, 4, 1, 0, loc));
                 if (limit_is_const && rem != 0)
-                    opt_push_inst(&out, opt_make_inst(IR_CONST, vlim, -1, -1, vlimit_val, 4, cmp->is_unsigned ? 1 : 0, 0, loc));
+                    opt_push_inst(&out, opt_make_inst(IR_CONST, vlim, -1, -1,
+                                                      use_overlap_vtail ? (limit_val - vlen) : vlimit_val,
+                                                      4, cmp->is_unsigned ? 1 : 0, 0, loc));
                 {
                     IRValue csplat[8];
                     if (uses_vi) {
@@ -17327,6 +17381,8 @@ static int opt_loop_vectorize_store4(IRFunction *fn) {
                 int is_bo = 0;
                 for (int k = 0; k < nbody; k++) if (body_ops[k] == (int)ii) { is_bo = 1; break; }
                 if (is_bo || addr_skip[ii] || (has_rec && ii == rec_cp)) continue;
+                if (use_overlap_vtail && ((int)ii == inc_idx || (int)ii == cmp_idx || ii == phi_cp))
+                    continue;
                 IRInst in = fn->insts.data[ii];
                 if ((int)ii == inc_idx) {
                     in.a = (inc->a == phi_i) ? phi_i : cstep;
@@ -17337,6 +17393,25 @@ static int opt_loop_vectorize_store4(IRFunction *fn) {
                 continue;
             }
             if (ii == blk->end - 1) {
+                if (use_overlap_vtail) {
+                    int isu = cmp->is_unsigned ? 1 : 0;
+                    IRValue i_inc = fn->next_value_id++;
+                    IRValue gt = fn->next_value_id++;
+                    IRValue i_clamped = fn->next_value_id++;
+                    opt_set_value_meta(fn, i_inc, 4, isu, 0);
+                    opt_set_value_meta(fn, gt, 4, 0, 0);
+                    opt_set_value_meta(fn, i_clamped, 4, isu, 0);
+                    opt_push_inst(&out, opt_make_inst(IR_ADD, i_inc, phi_i, cstep, 0, 4, isu, 0, inc->loc));
+                    opt_push_inst(&out, opt_make_inst(IR_LT, gt, vlim, i_inc, 0, 4, isu, 0, inc->loc));
+                    IRInst sel = opt_make_inst(IR_SELECT, i_clamped, vlim, i_inc, 0, 4, isu, 0, inc->loc);
+                    sel.c = gt;
+                    opt_push_inst(&out, sel);
+                    IRInst cont = *cmp;
+                    cont.a = phi_i;
+                    cont.b = vlim;
+                    opt_push_inst(&out, cont);
+                    opt_push_inst(&out, opt_make_inst(IR_COPY, phi_i, i_clamped, -1, 0, 4, isu, 0, inc->loc));
+                }
                 IRInst br_end = fn->insts.data[ii];
                 br_end.b = rem_lbl;
                 opt_push_inst(&out, br_end);
@@ -17354,7 +17429,7 @@ static int opt_loop_vectorize_store4(IRFunction *fn) {
                     opt_set_value_meta(fn, hrem, 4, 0, 0);
                     opt_push_inst(&out, opt_make_inst(IR_LT, hrem, phi_i, limit, 0, 4, cmp->is_unsigned ? 1 : 0, 0, loc));
                     opt_push_inst(&out, opt_make_inst(IR_CBR, -1, hrem, exit_lbl, fb_lbl, 0, 0, 0, loc));
-                } else if (rem > 0 || has_rec) {
+                } else if ((!use_overlap_vtail && rem > 0) || has_rec) {
                     opt_push_inst(&out, opt_make_inst(IR_LABEL, -1, -1, -1, rem_lbl, 0, 0, 0, loc));
                     if (has_rec) {
                         IRValue lp = fn->next_value_id++, rv = fn->next_value_id++;

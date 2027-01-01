@@ -3743,6 +3743,46 @@ static void greedy_color(const InterfGraph *g, const int *order,
             int c = k;
             for (c = 0; c < k; c++)
                 if (!(used & (1u << c))) break;
+            if (c == k) {
+                /* 1-step neighbor recoloring: if every neighbor of v with
+                 * color 'cand' can move to another free color, free 'cand'
+                 * for v to eliminate the spill. */
+                for (int cand = 0; cand < k && c == k; cand++) {
+                    if (forbid_mask[v] & (1u << cand)) continue;
+                    int nbrs[4], new_c[4], nn = 0, too_many = 0;
+                    for (size_t j = 0; j < g->nodes[v].degree; j++) {
+                        int w = g->nodes[v].neighbors[j];
+                        if (colors[w] == cand) {
+                            if (nn >= 4) { too_many = 1; break; }
+                            nbrs[nn++] = w;
+                        }
+                    }
+                    if (too_many || nn == 0) continue;
+                    int all_ok = 1;
+                    for (int m = 0; m < nn; m++) {
+                        int w = nbrs[m];
+                        uint32_t wu = forbid_mask[w] | (1u << cand);
+                        for (size_t j = 0; j < g->nodes[w].degree; j++) {
+                            int u = g->nodes[w].neighbors[j];
+                            int cu = colors[u];
+                            for (int p = 0; p < m; p++)
+                                if (nbrs[p] == u) { cu = new_c[p]; break; }
+                            if (cu >= 0 && cu < k)
+                                wu |= (1u << cu);
+                        }
+                        int wc = -1;
+                        for (int tc = 0; tc < k; tc++)
+                            if (!(wu & (1u << tc))) { wc = tc; break; }
+                        if (wc < 0) { all_ok = 0; break; }
+                        new_c[m] = wc;
+                    }
+                    if (all_ok) {
+                        for (int m = 0; m < nn; m++)
+                            colors[nbrs[m]] = new_c[m];
+                        c = cand;
+                    }
+                }
+            }
             if (c < k) {
                 colors[v] = c;
                 spill_slots[v] = -1;
