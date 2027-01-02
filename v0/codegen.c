@@ -13913,6 +13913,150 @@ static void emit_ir_asm(Buffer *text, EmitModule *out, const IRFunction *fn,
     runtime.free(ops);
     runtime.free(out_addr);
 }
+struct VecLinearAddr {
+    IRValue v[16];
+    int64_t coef[16];
+    int n;
+    uint64_t off;
+    int bad;
+    int budget;
+};typedef struct VecLinearAddr VecLinearAddr;
+static void vec_linear_addr(const IRFunction *fn, const int *defs,
+                            const unsigned char *multi, IRValue v,
+                            int64_t scale, int depth, VecLinearAddr *out) {
+    if (out->bad) return;
+    if (v < 0 || v >= fn->next_value_id || --out->budget < 0) {
+        out->bad = 1;
+        return;
+    }
+    if (depth < 16 && !multi[v] && defs[v] >= 0) {
+        const IRInst *in = &fn->insts.data[defs[v]];
+        if (in->width == 8 && !in->is_float) {
+            if (in->op == IR_CONST) {
+                out->off += (uint64_t)scale * (uint64_t)in->imm;
+                return;
+            }
+            if (in->op == IR_COPY) {
+                vec_linear_addr(fn, defs, multi, in->a, scale, depth + 1, out);
+                return;
+            }
+            if (in->op == IR_ADD || in->op == IR_SUB) {
+                vec_linear_addr(fn, defs, multi, in->a, scale, depth + 1, out);
+                vec_linear_addr(fn, defs, multi, in->b,
+                                in->op == IR_SUB ? -scale : scale, depth + 1, out);
+                return;
+            }
+            if (in->op == IR_MUL || in->op == IR_SHL) {
+                for (int side = 0; side < (in->op == IR_MUL ? 2 : 1); side++) {
+                    IRValue cv = side == 0 ? in->b : in->a;
+                    IRValue xv = side == 0 ? in->a : in->b;
+                    if (cv >= 0 && cv < fn->next_value_id && !multi[cv]
+                        && defs[cv] >= 0) {
+                        const IRInst *c = &fn->insts.data[defs[cv]];
+                        if (c->op == IR_CONST && !c->is_float) {
+                            int64_t f = c->imm;
+                            if (in->op == IR_SHL) {
+                                if (f < 0 || f > 6) continue;
+                                f = (int64_t)1 << f;
+                            }
+                            if (f >= -128 && f <= 128 && scale >= -4096 && scale <= 4096) {
+                                vec_linear_addr(fn, defs, multi, xv, scale * f,
+                                                depth + 1, out);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (int i = 0; i < out->n; i++) {
+        if (out->v[i] == v) {
+            out->coef[i] += scale;
+            return;
+        }
+    }
+    if (out->n >= 16) {
+        out->bad = 1;
+        return;
+    }
+    out->v[out->n] = v;
+    out->coef[out->n++] = scale;
+}
+static int vec_addr_const_delta(const IRFunction *fn, const int *defs,
+                                const unsigned char *multi, IRValue a, IRValue b,
+                                int64_t *delta) {
+VecLinearAddr x;
+VecLinearAddr y;
+    runtime.memset(&x, 0, sizeof(x));
+    runtime.memset(&y, 0, sizeof(y));
+    x.budget = y.budget = 128;
+    vec_linear_addr(fn, defs, multi, a, 1, 0, &x);
+    vec_linear_addr(fn, defs, multi, b, 1, 0, &y);
+    if (x.bad || y.bad) return 0;
+    for (int i = 0; i < y.n; i++) {
+        int j = 0;
+        for (; j < x.n; j++)
+            if (x.v[j] == y.v[i]) break;
+        if (j < x.n) x.coef[j] -= y.coef[i];
+        else if (y.coef[i] != 0) return 0;
+    }
+    for (int i = 0; i < x.n; i++)
+        if (x.coef[i] != 0) return 0;
+    uint64_t d = x.off - y.off;
+    if (d > 0x3fffffffULL && (uint64_t)0 - d > 0x3fffffffULL) return 0;
+    *delta = d <= 0x3fffffffULL ? (int64_t)d : -(int64_t)((uint64_t)0 - d);
+    return 1;
+}
+static int vec_linear_addr_stable(const IRFunction *fn, const int *defs,
+                                  const unsigned char *multi, IRValue v,
+                                  size_t hdr, size_t end, size_t at,
+                                  int depth, int *budget) {
+    if (--*budget < 0) return 0;
+    if (v < 0 || v >= fn->next_value_id) return 0;
+    if (multi[v] || defs[v] < 0) return 1;
+    const IRInst *in = &fn->insts.data[defs[v]];
+    if (depth >= 16 || in->width != 8 || in->is_float) return 1;
+    if (in->op != IR_ADD && in->op != IR_SUB && in->op != IR_COPY
+        && in->op != IR_MUL && in->op != IR_SHL) return 1;
+    size_t def = (size_t)defs[v];
+    int inside = def > hdr && def < end;
+    if (inside && def > at) return 0;
+    VecLinearAddr x;
+    runtime.memset(&x, 0, sizeof(x));
+    x.budget = 128;
+    vec_linear_addr(fn, defs, multi, v, 1, 0, &x);
+    if (x.bad) return 0;
+    for (size_t m = hdr + 1; m < end; m++) {
+        const IRInst *mi = &fn->insts.data[m];
+        int relevant = !inside || (m > def && m <= at);
+        if (!relevant) continue;
+        for (int z = 0; z < x.n; z++) {
+            if ((mi->dst == x.v[z]
+                 && !(mi->op >= IR_VADD && mi->op <= IR_VSHL)
+                 && mi->op != IR_VZERO && mi->op != IR_VDAXPY && mi->op != IR_VNARROW)
+                || (((mi->op) == IR_ADDO || (mi->op) == IR_SUBO || (mi->op) == IR_MULO) && mi->c == x.v[z]))
+                return 0;
+        }
+    }
+    if (x.n == 0) return 1;
+    if (in->op == IR_ADD || in->op == IR_SUB) {
+        return vec_linear_addr_stable(fn, defs, multi, in->a, hdr, end, at, depth + 1, budget)
+            && vec_linear_addr_stable(fn, defs, multi, in->b, hdr, end, at, depth + 1, budget);
+    }
+    if (in->op == IR_COPY) {
+        return vec_linear_addr_stable(fn, defs, multi, in->a, hdr, end, at, depth + 1, budget);
+    }
+    if (in->a >= 0 && in->a < fn->next_value_id) {
+        if (!vec_linear_addr_stable(fn, defs, multi, in->a, hdr, end, at, depth + 1, budget))
+            return 0;
+    }
+    if (in->op == IR_MUL && in->b >= 0 && in->b < fn->next_value_id) {
+        if (!vec_linear_addr_stable(fn, defs, multi, in->b, hdr, end, at, depth + 1, budget))
+            return 0;
+    }
+    return 1;
+}
 void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
     if (target_current()->arch == TARGET_ARCH_ARM64) {
         codegen64(ir, out, want_debug);
@@ -13932,6 +14076,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
         size_t off;
         size_t al = g->align > 0 ? (size_t)g->align : 8;
         if (al < 1) al = 1;
+        if (opt_get_level() >= 2 && !g->is_tls && !g->is_readonly
+            && g->size >= 64 && al < 32)
+            al = 32;
         if (g->is_tls) {
             if (g->init_bytes) {
                 shndx = 5;
@@ -24084,6 +24231,7 @@ int add_r;
                                 }
                             }
                             if (loop_vsz == 32 && skip_body && !sw_plan.active) {
+                                unsigned char *vloop_multi = ((void*)0);
                                 for (size_t k = j + 1; k < j1 && vloop_nsib < 16; k++) {
                                     if (skip_body[k] || (fused_skip && fused_skip[k])) continue;
                                     const IRInst *ci = &fn->insts.data[k];
@@ -24181,6 +24329,89 @@ int add_r;
                                             }
                                         }
                                     }
+                                    if (opt_get_level() >= 2 && ci->width == 8 && !ci->is_float
+                                        && (breg < 0 || ireg < 0) && vloop_nsib > 0) {
+                                        if (!vloop_multi) {
+                                            vloop_multi = xmalloc((size_t)fn->next_value_id);
+                                            unsigned char *vs = xmalloc((size_t)fn->next_value_id);
+                                            runtime.memset(vloop_multi, 0, (size_t)fn->next_value_id);
+                                            runtime.memset(vs, 0, (size_t)fn->next_value_id);
+                                            for (size_t m = 0; m < fn->insts.len; m++) {
+                                                const IRInst *di = &fn->insts.data[m];
+                                                if ((di->op >= IR_VADD && di->op <= IR_VSHL)
+                                                    || di->op == IR_VZERO || di->op == IR_VDAXPY
+                                                    || di->op == IR_VNARROW) continue;
+                                                if (di->dst >= 0 && di->dst < fn->next_value_id) {
+                                                    if (vs[di->dst]) vloop_multi[di->dst] = 1;
+                                                    vs[di->dst] = 1;
+                                                }
+                                                if (((di->op) == IR_ADDO || (di->op) == IR_SUBO || (di->op) == IR_MULO) && di->c >= 0
+                                                    && di->c < fn->next_value_id)
+                                                    vloop_multi[di->c] = 1;
+                                                if (di->op == IR_CALL) {
+                                                    IRValue extra[2] = { di->c, di->d };
+                                                    for (int e = 0; e < 2; e++)
+                                                        if (extra[e] >= 0 && extra[e] < fn->next_value_id)
+                                                            vloop_multi[extra[e]] = 1;
+                                                }
+                                            }
+                                            runtime.free(vs);
+                                        }
+                                        int budget = 64;
+                                        if (vec_linear_addr_stable(fn, ssa_def, vloop_multi, ci->dst,
+                                                                   j, j1, k, 0, &budget)) {
+                                            for (int sk = 0; sk < vloop_nsib; sk++) {
+                                                int64_t delta = 0;
+                                                IRValue prev = vloop_sib_val[sk];
+                                                if (prev < 0 || prev >= fn->next_value_id
+                                                    || vloop_multi[prev] || ssa_def[prev] < 0) continue;
+                                                size_t pk = (size_t)ssa_def[prev];
+                                                if (pk <= j || pk >= k) continue;
+                                                if (!vec_addr_const_delta(fn, ssa_def, vloop_multi,
+                                                                          ci->dst, prev, &delta)) continue;
+                                                int64_t total = (int64_t)vloop_sib_disp[sk] + delta;
+                                                if (!imm_fits_i32(total)) continue;
+                                                int pb = vloop_sib_base[sk], pi = vloop_sib_idx[sk];
+                                                int changed = 0;
+                                                budget = 64;
+                                                if (!vec_linear_addr_stable(fn, ssa_def, vloop_multi, prev,
+                                                                            j, j1, pk, 0, &budget))
+                                                    continue;
+                                                VecLinearAddr lx;
+                                                runtime.memset(&lx, 0, sizeof(lx));
+                                                lx.budget = 128;
+                                                vec_linear_addr(fn, ssa_def, vloop_multi, prev, 1, 0, &lx);
+                                                if (lx.bad) continue;
+                                                for (size_t m = pk + 1; m <= last_use && !changed; m++) {
+                                                    const IRInst *mi = &fn->insts.data[m];
+                                                    if (mi->op == IR_CALL || mi->op == IR_ASM) {
+                                                        changed = 1; break;
+                                                    }
+                                                    if ((mi->op >= IR_VADD && mi->op <= IR_VSHL)
+                                                        || mi->op == IR_VZERO || mi->op == IR_VDAXPY
+                                                        || mi->op == IR_VNARROW) continue;
+                                                    IRValue written[2] = { mi->dst,
+                                                        ((mi->op) == IR_ADDO || (mi->op) == IR_SUBO || (mi->op) == IR_MULO) ? mi->c : -1 };
+                                                    for (int e = 0; e < 2; e++) {
+                                                        IRValue wv = written[e];
+                                                        if (wv < 0 || wv >= fn->next_value_id) continue;
+                                                        int dr = gp_home_raw(ra, wv);
+                                                        if (dr == pb || dr == pi) changed = 1;
+                                                        if (m <= k)
+                                                            for (int z = 0; z < lx.n; z++)
+                                                                if (wv == lx.v[z]) changed = 1;
+                                                    }
+                                                }
+                                                if (changed) continue;
+                                                breg = pb; ireg = pi;
+                                                sc = vloop_sib_scale[sk];
+                                                sdisp = (int)total;
+                                                bval = vloop_sib_bval[sk];
+                                                ival = vloop_sib_ival[sk];
+                                                break;
+                                            }
+                                        }
+                                    }
                                     if (breg < 0 || ireg < 0) continue;
                                     if (breg == REG_RAX || breg == REG_RCX || breg == REG_RDX
                                         || ireg == REG_RAX || ireg == REG_RCX || ireg == REG_RDX)
@@ -24219,6 +24450,7 @@ int add_r;
                                     skip_body[k] = 1;
                                     (void)inner_add_k;
                                 }
+                                runtime.free(vloop_multi);
                                 for (int pass = 0; pass < 2; pass++)
                                 for (size_t k = j + 1; k < j1; k++) {
                                     if (skip_body[k] || (fused_skip && fused_skip[k])) continue;
