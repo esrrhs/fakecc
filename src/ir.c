@@ -10484,7 +10484,7 @@ static IRValue lower_expr(IRFunction *fn, IRSymTable *st, const Expr *e) {
                 || strcmp(cname, "__paciasp") == 0 || strcmp(cname, "__pacia") == 0
                 || strcmp(cname, "__autda") == 0 || strcmp(cname, "__retab") == 0) {
                 inst.call_name = xstrdup(cname);
-            } else if (strcmp(cname, "__builtin_ctzll") == 0) {
+            } else if (strcmp(cname, "__builtin_ctzll") == 0 || strcmp(cname, "__builtin_sqrt") == 0) {
                 /* ctz intrinsic — codegen emits a `bsf` + fixup. */
                 inst.call_name = xstrdup(cname);
             } else if (strncmp(cname, "__builtin_", 10) == 0) {
@@ -12564,9 +12564,11 @@ static void lower_stmt(IRFunction *fn, IRSymTable *st, const Stmt *s,
             emit_inst_w(fn, IR_STORE_PTR, -1, slot_addr, cur_sp, 0, 8, 1, s->loc);
             fn->has_dyn_alloca = 1;
         }
+        size_t mark = st->len;
         for (size_t i = 0; i < s->u.block.len; i++) {
             lower_stmt(fn, st, &s->u.block.data[i], cur_fd);
         }
+        st->len = mark;
         if (vla_saved_slot >= 0) {
             IRValue slot_addr = emit_bin_w(fn, IR_ADDR, vla_saved_slot, -1, 8, 1, s->loc);
             IRValue saved_sp = new_value(fn);

@@ -20,7 +20,9 @@ fi
 
 GEN_ANN_SRC="${SCRIPT_DIR}/../genann.c"
 TEST_SRC="${SCRIPT_DIR}/test_genann.c"
-OUTPUT="${SCRIPT_DIR}/test_genann.bin"
+SAFE_OPT="${OPT#-}"
+OUTPUT="${SCRIPT_DIR}/test_genann.${SAFE_OPT}.$$.bin"
+trap 'rm -f "${OUTPUT}"' EXIT
 
 # genann links against -lc -lm (rand/exp/tanh come from the system libc).
 if ! "${FAKECC}" "${OPT}" "${GEN_ANN_SRC}" "${TEST_SRC}" -o "${OUTPUT}" -lc -lm; then

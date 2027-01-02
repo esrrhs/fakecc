@@ -775,6 +775,10 @@ void a64_fmul(A64Asm *a, int rd, int rn, int rm, int is_double) {
 void a64_fdiv(A64Asm *a, int rd, int rn, int rm, int is_double) {
     fp_op(a, 0x1E601800u, 0x1E201800u, rd, rn, rm, is_double);
 }
+void a64_fsqrt(A64Asm *a, int rd, int rn, int is_double) {
+    uint32_t w = (is_double ? 0x1E61C000u : 0x1E21C000u) | RN(rn) | RD(rd);
+    a64_word(a, w);
+}
 void a64_fcmp(A64Asm *a, int rn, int rm, int is_double) {
     fp_op(a, 0x1E602000u, 0x1E202000u, 0, rn, rm, is_double);
 }

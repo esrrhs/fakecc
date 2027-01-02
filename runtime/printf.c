@@ -105,6 +105,23 @@ static int conv_lc(char *body, unsigned int wc) {
  * The scaling runs in long double so all 17 digits a double can carry survive
  * it. */
 static int decimal_digits(long double a, char *digits, int *exp10) {
+    /* Fast path for exact positive integers in [1, 10^18): avoids x87 scaling loops. */
+    if (a >= 1.0L && a < 1.0e18L) {
+        unsigned long long iv = (unsigned long long)a;
+        if ((long double)iv == a) {
+            char tmp[24];
+            int n = 0;
+            while (iv > 0) {
+                tmp[n] = (char)('0' + (int)(iv % 10));
+                iv = iv / 10;
+                n = n + 1;
+            }
+            for (int i = 0; i < n; i++)
+                digits[i] = tmp[n - 1 - i];
+            *exp10 = 0;
+            return n;
+        }
+    }
     int e = 0;
     /* Only powers of ten that a double holds exactly appear here: this file is
      * compiled by fakecc itself during the bootstrap, and a literal that has

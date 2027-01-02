@@ -792,6 +792,8 @@ jobs:
               CC_TIMEOUT=300 bash test/compile/gcc_compile/run_compile.sh "$CC" -O1
               bash test/app_ports/run_all.sh "$CC" -O0
               bash test/app_ports/run_all.sh "$CC" -O1
+              bash test/app_ports/run_all.sh "$CC" -O2
+              bash test/app_ports/run_all.sh "$CC" -O3
               ;;
             *)
               echo "unknown suite: $SUITE" >&2
@@ -1077,6 +1079,8 @@ jobs:
               CC_TIMEOUT=300 bash test/compile/gcc_compile/run_compile.sh v0/fakecc-1 -O1
               bash test/app_ports/run_all.sh v0/fakecc-1 -O0
               bash test/app_ports/run_all.sh v0/fakecc-1 -O1
+              bash test/app_ports/run_all.sh v0/fakecc-1 -O2
+              bash test/app_ports/run_all.sh v0/fakecc-1 -O3
               ;;
             *)
               echo "unknown suite: $SUITE" >&2
@@ -1186,6 +1190,8 @@ jobs:
               CC_TIMEOUT=300 bash test/compile/gcc_compile/run_compile.sh v0/fakecc-1 -O1
               bash test/app_ports/run_all.sh v0/fakecc-1 -O0
               bash test/app_ports/run_all.sh v0/fakecc-1 -O1
+              bash test/app_ports/run_all.sh v0/fakecc-1 -O2
+              bash test/app_ports/run_all.sh v0/fakecc-1 -O3
               ;;
             *)
               echo "unknown suite: $SUITE" >&2
@@ -1237,3 +1243,14 @@ jobs:
             --max-o2-case 1.35 \
             --max-o3-case 1.35 \
             --max-selfhost-o0 1.15
+
+      - name: Run app_ports benchmarks with red-line gate
+        run: |
+          python3 test/app_ports/bench_all.py \
+            --fakecc ./build/fakecc \
+            --gcc "$(command -v gcc)" \
+            --min-time 0.3 \
+            --min-reps 3 \
+            --max-reps 10 \
+            --max-case 1.35 \
+            --gate

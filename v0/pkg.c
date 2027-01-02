@@ -826,6 +826,8 @@ const StructDef *pkg_find_struct(const Package *pkg, const char *name);
 const EnumDef *pkg_find_enum(const Package *pkg, const char *name);
 const EnumConstant *pkg_find_enum_const(const Package *pkg, const char *name);
 void pkg_clone_struct_into(StructRegistry *dst, const StructDef *src);
+void pkg_clone_struct_from_pkg(StructRegistry *dst, const Package *pkg,
+                               const StructDef *src);
 void pkg_import_typedef(TranslationUnit *tu, const char *name, const Type *src,
                         const Package *pkg);
 const char *pkg_suggest_export(const PkgContext *ctx, const char *name);
@@ -1058,6 +1060,41 @@ void pkg_clone_struct_into(StructRegistry *dst, const StructDef *src) {
         sd->canonical_type->width = sd->size;
     }
 }
+static const StructDef *pkg_lookup_struct_any(const Package *pkg, const char *tag) {
+    if (!pkg || !tag) return ((void*)0);
+    const StructDef *sd = pkg_find_struct(pkg, tag);
+    if (sd) return sd;
+    for (size_t f = 0; f < pkg->nfiles; f++) {
+        sd = struct_registry_find_c(&pkg->files[f].structs, tag);
+        if (sd) return sd;
+    }
+    return ((void*)0);
+}
+static void pkg_clone_type_structs(StructRegistry *dst, const Package *pkg, const Type *ty) {
+    while (ty) {
+        if (ty->kind == TY_PTR) {
+            ty = ty->pointee;
+        } else if (ty->kind == TY_ARRAY) {
+            ty = ty->elem_type;
+        } else {
+            break;
+        }
+    }
+    if (!ty || ty->kind != TY_STRUCT || !ty->tag) return;
+    if (struct_registry_find(dst, ty->tag)) return;
+    const StructDef *nested = pkg_lookup_struct_any(pkg, ty->tag);
+    if (nested) pkg_clone_struct_from_pkg(dst, pkg, nested);
+}
+void pkg_clone_struct_from_pkg(StructRegistry *dst, const Package *pkg,
+                               const StructDef *src) {
+    if (!src || fakecc_had_error()) return;
+    int existed = struct_registry_find(dst, src->tag) != ((void*)0);
+    pkg_clone_struct_into(dst, src);
+    if (existed || !pkg || fakecc_had_error()) return;
+    for (int i = 0; i < src->num_members; i++) {
+        pkg_clone_type_structs(dst, pkg, &src->members[i].type);
+    }
+}
 void pkg_import_typedef(TranslationUnit *tu, const char *name, const Type *src,
                         const Package *pkg) {
     const Type *exist = typedef_registry_find(&tu->typedefs, name);
@@ -1068,14 +1105,14 @@ void pkg_import_typedef(TranslationUnit *tu, const char *name, const Type *src,
         if (!sd)
             sd = struct_registry_find_c(&tu->structs, t.tag);
         if (sd)
-            pkg_clone_struct_into(&tu->structs, sd);
+            pkg_clone_struct_from_pkg(&tu->structs, pkg, sd);
         StructDef *local = struct_registry_find(&tu->structs, t.tag);
         if (local) t.width = local->size;
     } else if (t.kind == TY_PTR && t.pointee && t.pointee->kind == TY_STRUCT
                && t.pointee->tag) {
         const StructDef *sd = pkg_find_struct(pkg, t.pointee->tag);
         if (sd)
-            pkg_clone_struct_into(&tu->structs, sd);
+            pkg_clone_struct_from_pkg(&tu->structs, pkg, sd);
     }
     typedef_registry_add(&tu->typedefs, name, t);
 }

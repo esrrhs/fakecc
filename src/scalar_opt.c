@@ -186,7 +186,7 @@ static int inst_has_side_effect(const IRInst *inst) {
            op == IR_BR || op == IR_CBR || op == IR_BR_TABLE ||
            op == IR_JMP_PTR || op == IR_LABEL ||
            op == IR_ALLOCA || op == IR_CALL || op == IR_ASM || op == IR_PARAM ||
-           (op >= IR_VADD && op <= IR_VSHL);
+           (op >= IR_VADD && op <= IR_VDAXPY);
 }
 
 /* ================================================================== */
@@ -476,7 +476,7 @@ static void mark_used_int_consts(IRFunction *fn) {
         mark_int_const_use(fn, defi, nv, in->a);
         if (in->op != IR_CBR && in->op != IR_CALL)
             mark_int_const_use(fn, defi, nv, in->b);
-        if (in->op == IR_RETURN || in->op == IR_SELECT)
+        if (in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2)
             mark_int_const_use(fn, defi, nv, in->c);
         if (in->op == IR_RETURN)
             mark_int_const_use(fn, defi, nv, in->d);
@@ -559,7 +559,7 @@ static int scalar_dce_o1(IRFunction *fn) {
 
     for (size_t i = 0; i < ni; i++) {
         const IRInst *in = &fn->insts.data[i];
-        int is_vec = ((in->op >= IR_VADD && in->op <= IR_VSHL));
+        int is_vec = ((in->op >= IR_VADD && in->op <= IR_VDAXPY));
         if (in->dst >= 0 && in->dst < nv && !is_vec) {
             def_inst[edge_cnt] = (int)i;
             def_next[edge_cnt] = def_head[in->dst];
@@ -612,12 +612,12 @@ static int scalar_dce_o1(IRFunction *fn) {
         if (in->op != IR_CBR && in->op != IR_CALL && in->op != IR_ASM
             && in->b >= 0 && in->b < nv)
             uses_buf[nuses++] = in->b;
-        if (in->op == IR_RETURN || in->op == IR_SELECT) {
+        if (in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2) {
             if (in->c >= 0 && in->c < nv) uses_buf[nuses++] = in->c;
             if (in->op == IR_RETURN && in->d >= 0 && in->d < nv)
                 uses_buf[nuses++] = in->d;
         }
-        if (((in->op >= IR_VADD && in->op <= IR_VSHL))
+        if (((in->op >= IR_VADD && in->op <= IR_VDAXPY))
             && in->dst >= 0 && in->dst < nv)
             uses_buf[nuses++] = in->dst;
         if (in->op == IR_CALL && in->call_callee >= 0 && in->call_callee < nv)
@@ -743,12 +743,12 @@ int scalar_dce(IRFunction *fn) {
         if (inst->op != IR_CBR && inst->op != IR_CALL &&
             inst->b >= 0 && inst->b < fn->next_value_id) used[inst->b] = 1;
         /* Vector SIMD ops store through `dst` — keep the address alive. */
-        if (((inst->op >= IR_VADD && inst->op <= IR_VSHL))
+        if (((inst->op >= IR_VADD && inst->op <= IR_VDAXPY))
             && inst->dst >= 0 && inst->dst < fn->next_value_id)
             used[inst->dst] = 1;
         /* An IR_RETURN's c and d are the third/fourth wide-HFA eightbytes;
          * mark them used so the loads that produce them survive. */
-        if (inst->op == IR_RETURN || inst->op == IR_SELECT) {
+        if (inst->op == IR_RETURN || inst->op == IR_SELECT || inst->op == IR_VDDOT2) {
             if (inst->c >= 0 && inst->c < fn->next_value_id) used[inst->c] = 1;
             if (inst->op == IR_RETURN && inst->d >= 0 && inst->d < fn->next_value_id)
                 used[inst->d] = 1;
@@ -821,7 +821,7 @@ static int *build_unique_def_map(const IRFunction *fn) {
     memset(m, -1, (size_t)need * sizeof(int));
     for (size_t i = 0; i < fn->insts.len; i++) {
         const IRInst *in = &fn->insts.data[i];
-        int is_vec_st = ((in->op >= IR_VADD && in->op <= IR_VSHL));
+        int is_vec_st = ((in->op >= IR_VADD && in->op <= IR_VDAXPY));
         if (in->dst >= 0 && in->dst < nv && !is_vec_st)
             m[in->dst] = (m[in->dst] == -1) ? (int)i : -2;
         if (in->op == IR_CALL) {
@@ -1593,12 +1593,87 @@ int scalar_peephole(IRFunction *fn) {
                         inst->op = IR_COPY; inst->b = -1; changed = 1;
                     }
                 }
-            } else if (inst->op == IR_BOR) {
+            } else if (inst->op == IR_BOR || inst->op == IR_BXOR) {
                 if (lf && lv == 0) { inst->op = IR_COPY; inst->a = inst->b; inst->b = -1; changed = 1; }
                 else if (rf && rv == 0) { inst->op = IR_COPY; inst->b = -1; changed = 1; }
-            } else if (inst->op == IR_BXOR) {
-                if (lf && lv == 0) { inst->op = IR_COPY; inst->a = inst->b; inst->b = -1; changed = 1; }
-                else if (rf && rv == 0) { inst->op = IR_COPY; inst->b = -1; changed = 1; }
+                else if (peephole_o1_mode && udef && (inst->width == 4 || inst->width == 8)
+                         && inst->a >= 0 && inst->a < fn->next_value_id
+                         && inst->b >= 0 && inst->b < fn->next_value_id) {
+                    /* Rotate recognition: (x << k) | (x >>u (W-k)) and
+                     * (x << k) ^ (x >>u (W-k)) -> IR_ROL(x, k) (disjoint bit
+                     * ranges, so BOR and BXOR are identical). */
+                    int w = inst->width;
+                    int bits = w * 8;
+                    IRValue sa = inst->a, sb = inst->b;
+                    int da_i = udef[sa], db_i = udef[sb];
+                    for (int hop = 0; hop < 3 && da_i >= 0; hop++) {
+                        const IRInst *t = &fn->insts.data[da_i];
+                        if (t->op == IR_COPY && t->a >= 0 && t->a < fn->next_value_id
+                            && val_safe_between(fn, udef, t->a, (size_t)da_i, i)) {
+                            sa = t->a; da_i = udef[sa]; continue;
+                        }
+                        break;
+                    }
+                    for (int hop = 0; hop < 3 && db_i >= 0; hop++) {
+                        const IRInst *t = &fn->insts.data[db_i];
+                        if (t->op == IR_COPY && t->a >= 0 && t->a < fn->next_value_id
+                            && val_safe_between(fn, udef, t->a, (size_t)db_i, i)) {
+                            sb = t->a; db_i = udef[sb]; continue;
+                        }
+                        break;
+                    }
+                    if (da_i >= 0 && db_i >= 0) {
+                        const IRInst *da = &fn->insts.data[da_i];
+                        const IRInst *db = &fn->insts.data[db_i];
+                        const IRInst *shl_i = NULL, *shr_i = NULL;
+                        int shl_pos = -1;
+                        if (da->op == IR_SHL && db->op == IR_SHR) {
+                            shl_i = da; shl_pos = da_i; shr_i = db;
+                        } else if (db->op == IR_SHL && da->op == IR_SHR) {
+                            shl_i = db; shl_pos = db_i; shr_i = da;
+                        }
+                        if (shl_i && shr_i && !shl_i->is_float && !shr_i->is_float
+                            && shr_i->is_unsigned
+                            && shl_i->width == w && shr_i->width == w
+                            && shl_i->a >= 0 && shr_i->a >= 0) {
+                            int lf2 = 0, rf2 = 0;
+                            int64_t kl = 0, kr = 0;
+                            const_cache_lookup(&cc, shl_i->b, &lf2, &kl);
+                            const_cache_lookup(&cc, shr_i->b, &rf2, &kr);
+                            if (lf2 && rf2 && kl > 0 && kl < bits && kr == bits - kl) {
+                                IRValue xa = shl_i->a, xb = shr_i->a;
+                                int xai = shl_pos;
+                                for (int hop = 0; hop < 3 && xa >= 0 && xa < fn->next_value_id
+                                     && udef[xa] >= 0; hop++) {
+                                    const IRInst *t = &fn->insts.data[udef[xa]];
+                                    if (t->op == IR_COPY && t->a >= 0 && t->a < fn->next_value_id
+                                        && val_safe_between(fn, udef, t->a, (size_t)udef[xa], i)) {
+                                        xai = udef[xa]; xa = t->a; continue;
+                                    }
+                                    break;
+                                }
+                                for (int hop = 0; hop < 3 && xb >= 0 && xb < fn->next_value_id
+                                     && udef[xb] >= 0; hop++) {
+                                    const IRInst *t = &fn->insts.data[udef[xb]];
+                                    if (t->op == IR_COPY && t->a >= 0 && t->a < fn->next_value_id
+                                        && val_safe_between(fn, udef, t->a, (size_t)udef[xb], i)) {
+                                        xb = t->a; continue;
+                                    }
+                                    break;
+                                }
+                                if (xa == xb && xa >= 0 && xa < fn->next_value_id
+                                    && val_safe_between(fn, udef, xa, (size_t)xai, i)
+                                    && val_safe_between(fn, udef, shl_i->b, (size_t)shl_pos, i)) {
+                                    inst->op = IR_ROL;
+                                    inst->a = xa;
+                                    inst->b = shl_i->b;
+                                    inst->is_unsigned = 1;
+                                    changed = 1;
+                                }
+                            }
+                        }
+                    }
+                }
             } else if (peephole_o1_mode && (inst->op == IR_SHL || inst->op == IR_SHR)) {
                 if (rf && rv == 0) { inst->op = IR_COPY; inst->b = -1; changed = 1; }
                 else if (inst->op == IR_SHR && rf && udef && rv > 0
@@ -2059,7 +2134,7 @@ static int scalar_strength_reduce(IRFunction *fn) {
 /* ================================================================== */
 
 static int cp_op_vec_store(IROpcode op) {
-    return (op >= IR_VADD && op <= IR_VSHL);
+    return (op >= IR_VADD && op <= IR_VDAXPY);
 }
 
 static int cp_meta_compat(const IRFunction *fn, IRValue d, IRValue s) {
@@ -2093,7 +2168,7 @@ static int cp_replace_inst_uses(IRInst *inst, IRValue from, IRValue to) {
         inst->dst = to;
         ch = 1;
     }
-    if (inst->op == IR_RETURN || inst->op == IR_SELECT) {
+    if (inst->op == IR_RETURN || inst->op == IR_SELECT || inst->op == IR_VDDOT2) {
         if (inst->c == from) { inst->c = to; ch = 1; }
         if (inst->op == IR_RETURN && inst->d == from) { inst->d = to; ch = 1; }
     }
@@ -2263,7 +2338,7 @@ int scalar_copyprop(IRFunction *fn) {
                 in->dst = rep[in->dst];
                 changed = 1;
             }
-            if (in->op == IR_RETURN || in->op == IR_SELECT) {
+            if (in->op == IR_RETURN || in->op == IR_SELECT || in->op == IR_VDDOT2) {
                 if (in->c >= 0 && in->c < nv && rep[in->c] >= 0) { in->c = rep[in->c]; changed = 1; }
                 if (in->op == IR_RETURN && in->d >= 0 && in->d < nv && rep[in->d] >= 0) { in->d = rep[in->d]; changed = 1; }
             }
@@ -2803,9 +2878,9 @@ void scalar_renumber(IRFunction *fn) {
         if (inst->a >= max_vid) max_vid = inst->a + 1;
         if (inst->op != IR_CBR && inst->b >= max_vid) max_vid = inst->b + 1;
         if ((inst->op == IR_CALL || inst->op == IR_RETURN
-             || inst->op == IR_SELECT || ir_op_with_overflow(inst->op)) && inst->c >= 0) {
+             || inst->op == IR_SELECT || inst->op == IR_VDDOT2 || ir_op_with_overflow(inst->op)) && inst->c >= 0) {
             if (inst->c >= max_vid) max_vid = inst->c + 1;
-            if (inst->op != IR_SELECT && inst->d >= max_vid) max_vid = inst->d + 1;
+            if (inst->op != IR_SELECT && inst->op != IR_VDDOT2 && inst->d >= max_vid) max_vid = inst->d + 1;
         }
         if (inst->op == IR_CALL || inst->op == IR_ASM) {
             if (inst->call_callee >= max_vid) max_vid = inst->call_callee + 1;
@@ -2847,10 +2922,10 @@ void scalar_renumber(IRFunction *fn) {
         /* IR_CALL's c/d are wide-HFA result eightbytes (defs); IR_RETURN's
          * c/d are the matching uses.  Both must be kept in the compaction. */
         if (inst->op == IR_CALL || inst->op == IR_RETURN
-            || inst->op == IR_SELECT || ir_op_with_overflow(inst->op)) {
+            || inst->op == IR_SELECT || inst->op == IR_VDDOT2 || ir_op_with_overflow(inst->op)) {
             if (inst->c >= 0 && inst->c < max_vid && map[inst->c] == -1)
                 map[inst->c] = next++;
-            if (inst->op != IR_SELECT && inst->d >= 0 && inst->d < max_vid && map[inst->d] == -1)
+            if (inst->op != IR_SELECT && inst->op != IR_VDDOT2 && inst->d >= 0 && inst->d < max_vid && map[inst->d] == -1)
                 map[inst->d] = next++;
         }
         if (inst->op == IR_CALL || inst->op == IR_ASM) {
@@ -2898,9 +2973,9 @@ void scalar_renumber(IRFunction *fn) {
          * defines them.  Leaving them on pre-compaction ids made them alias
          * unrelated values, which then shared a register. */
         if (inst->op == IR_RETURN || inst->op == IR_CALL
-            || inst->op == IR_SELECT || ir_op_with_overflow(inst->op)) {
+            || inst->op == IR_SELECT || inst->op == IR_VDDOT2 || ir_op_with_overflow(inst->op)) {
             if (inst->c >= 0 && inst->c < max_vid) inst->c = map[inst->c];
-            if (inst->op != IR_SELECT && inst->d >= 0 && inst->d < max_vid) inst->d = map[inst->d];
+            if (inst->op != IR_SELECT && inst->op != IR_VDDOT2 && inst->d >= 0 && inst->d < max_vid) inst->d = map[inst->d];
         }
         if (inst->op == IR_CALL || inst->op == IR_ASM) {
             if (inst->op == IR_CALL && inst->call_callee >= 0
@@ -3032,7 +3107,7 @@ static int scalar_kill_shadowed_copies(IRFunction *fn) {
                     if (u->op != IR_CBR && u->op != IR_CALL && u->op != IR_ASM
                         && u->b == d)
                         used = 1;
-                    if ((u->op == IR_SELECT || u->op == IR_RETURN) && u->c == d)
+                    if ((u->op == IR_SELECT || u->op == IR_RETURN || u->op == IR_VDDOT2) && u->c == d)
                         used = 1;
                     if (u->op == IR_RETURN && u->d == d)
                         used = 1;

@@ -116,7 +116,7 @@ static IRInst scev_make_inst(IROpcode op, IRValue dst, IRValue a, IRValue b,
 }
 
 static int scev_op_vec_store(IROpcode op) {
-    return (op >= IR_VADD && op <= IR_VSHL)
+    return (op >= IR_VADD && op <= IR_VDAXPY)
         || op == IR_VNARROW;
 }
 
@@ -1757,6 +1757,20 @@ static void scev_insert_insts(IRFunction *fn, size_t at,
     fn->insts.len += n;
 }
 
+static int scev_has_nonconst_addrec_base(const ScevExpr *e, int depth) {
+    if (!e || depth > 16) return 0;
+    if (e->kind == SCEV_ADD_REC) {
+        if (e->a && e->a->kind != SCEV_CONST) return 1;
+        return scev_has_nonconst_addrec_base(e->b, depth + 1);
+    }
+    if (e->kind == SCEV_BINOP || e->kind == SCEV_LAST_ITER)
+        return scev_has_nonconst_addrec_base(e->a, depth + 1)
+            || scev_has_nonconst_addrec_base(e->b, depth + 1);
+    if (e->kind == SCEV_UNOP)
+        return scev_has_nonconst_addrec_base(e->a, depth + 1);
+    return 0;
+}
+
 int scev_cprop(IRFunction *fn) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len < 6 || scev_fn_has_nonlocal_cf(fn))
@@ -2092,6 +2106,37 @@ int scev_cprop(IRFunction *fn) {
             n_rep++;
         }
 
+        /* For non-eliminable loops with non-constant trip counts, rewriting
+         * an escaping recurrence whose base is a non-constant runtime value
+         * (e.g. a pointer IV w_init + n*8) forces the base to stay live
+         * across the loop (causing spills) and adds exit-path recomputation
+         * without enabling loop deletion or countdown conversion. */
+        int loop_pure = 1;
+        for (size_t b = 0; b < cfg.num && loop_pure; b++) {
+            if (!inl[b]) continue;
+            for (size_t i = cfg.blocks[b].start; i < cfg.blocks[b].end; i++) {
+                if (!scev_inst_safe_to_delete_loop(&fn->insts.data[i])) {
+                    loop_pure = 0;
+                    break;
+                }
+            }
+        }
+        int loop_eliminable = (loop_pure && n_rep == n_esc && header > 0
+            && cfg.blocks[header].start < cfg.blocks[header].end
+            && fn->insts.data[cfg.blocks[header].start].op == IR_LABEL
+            && cfg.blocks[exit_dst].label >= 0);
+        if (!loop_eliminable && !niter.is_const && n_rep > 0) {
+            int keep = 0;
+            for (int r = 0; r < n_rep; r++) {
+                if (!scev_has_nonconst_addrec_base(esc_exprs[r], 0)) {
+                    esc_vals[keep] = esc_vals[r];
+                    esc_exprs[keep] = esc_exprs[r];
+                    keep++;
+                }
+            }
+            n_rep = keep;
+        }
+
         /* ---- Phase A: Final-value replacement for escaping values ---- */
         if (n_rep > 0) {
             ScevEmitBuf eb;
@@ -2109,11 +2154,91 @@ int scev_cprop(IRFunction *fn) {
             }
 
             if (cfg.blocks[exit_dst].num_preds == 1) {
+                size_t ins = cfg.blocks[exit_dst].start;
+                if (ins < fn->insts.len && fn->insts.data[ins].op == IR_LABEL)
+                    ins++;
+
                 char *need_copy = xmalloc((size_t)n_rep);
-                for (int r = 0; r < n_rep; r++)
+                char *redef_in = xmalloc(cfg.num);
+                int *bfs = xmalloc(cfg.num * sizeof(int));
+                for (int r = 0; r < n_rep; r++) {
+                    IRValue old_v = esc_vals[r];
+                    IRValue new_v = closed_vals[r];
                     need_copy[r] = (char)scev_val_used_outside_dom(&ctx,
-                                                                   esc_vals[r],
+                                                                   old_v,
                                                                    exit_dst);
+                    /* Find every block dominated by exit_dst whose entry can be
+                     * reached from a redefinition of old_v inside dom(exit_dst)
+                     * (e.g. an epilogue loop backedge reusing the same phi
+                     * value, or a merge after a conditional redef).  We must
+                     * not replace uses of old_v in those blocks; instead we
+                     * emit old_v = COPY closed_vals[r] at ins. */
+                    memset(redef_in, 0, cfg.num);
+                    size_t qh = 0, qt = 0;
+                    for (size_t b = 0; b < cfg.num; b++) {
+                        if (!domtree_dominates(&dt, exit_dst, (int)b)) continue;
+                        size_t bs = (b == (size_t)exit_dst) ? ins : cfg.blocks[b].start;
+                        size_t be = cfg.blocks[b].end;
+                        int defs_here = 0;
+                        for (size_t i = bs; i < be; i++) {
+                            if (scev_inst_defines_val(&fn->insts.data[i], old_v)) {
+                                defs_here = 1;
+                                break;
+                            }
+                        }
+                        if (!defs_here) continue;
+                        const CFGBlock *cb = &cfg.blocks[b];
+                        for (size_t s = 0; s < cb->num_succs; s++) {
+                            int nx = cb->succs[s];
+                            if (nx >= 0 && (size_t)nx < cfg.num && nx != exit_dst
+                                && domtree_dominates(&dt, exit_dst, nx)
+                                && !redef_in[nx]) {
+                                redef_in[nx] = 1;
+                                bfs[qt++] = nx;
+                            }
+                        }
+                    }
+                    while (qh < qt) {
+                        int cur = bfs[qh++];
+                        const CFGBlock *cb = &cfg.blocks[cur];
+                        for (size_t s = 0; s < cb->num_succs; s++) {
+                            int nx = cb->succs[s];
+                            if (nx >= 0 && (size_t)nx < cfg.num && nx != exit_dst
+                                && domtree_dominates(&dt, exit_dst, nx)
+                                && !redef_in[nx]) {
+                                redef_in[nx] = 1;
+                                bfs[qt++] = nx;
+                            }
+                        }
+                    }
+                    for (size_t b = 0; b < cfg.num; b++) {
+                        if (!domtree_dominates(&dt, exit_dst, (int)b)) continue;
+                        size_t bs = cfg.blocks[b].start;
+                        size_t be = cfg.blocks[b].end;
+                        if (redef_in[b]) {
+                            if (!need_copy[r]) {
+                                for (size_t i = bs; i < be; i++) {
+                                    const IRInst *in = &fn->insts.data[i];
+                                    if (scev_inst_uses_val(in, old_v)) {
+                                        need_copy[r] = 1;
+                                        break;
+                                    }
+                                    if (scev_inst_defines_val(in, old_v)) break;
+                                }
+                            }
+                            continue;
+                        }
+                        for (size_t i = bs; i < be; i++) {
+                            if (b == (size_t)exit_dst && i < ins) continue;
+                            IRInst *in = &fn->insts.data[i];
+                            scev_replace_use(in, old_v, new_v);
+                            if (scev_inst_defines_val(in, old_v)) break;
+                        }
+                    }
+                }
+                free(bfs);
+                free(redef_in);
+
                 for (int r = 0; r < n_rep; r++) {
                     if (need_copy[r]) {
                         int rw = scev_val_width(fn, esc_vals[r]);
@@ -2125,28 +2250,7 @@ int scev_cprop(IRFunction *fn) {
                     }
                 }
 
-                size_t ins = cfg.blocks[exit_dst].start;
-                if (ins < fn->insts.len && fn->insts.data[ins].op == IR_LABEL)
-                    ins++;
-                size_t n_ins = eb.len;
-
-                for (int r = 0; r < n_rep; r++) {
-                    IRValue old_v = esc_vals[r];
-                    IRValue new_v = closed_vals[r];
-                    for (size_t b = 0; b < cfg.num; b++) {
-                        if (!domtree_dominates(&dt, exit_dst, (int)b)) continue;
-                        size_t bs = cfg.blocks[b].start;
-                        size_t be = cfg.blocks[b].end;
-                        for (size_t i = bs; i < be; i++) {
-                            if (b == (size_t)exit_dst && i < ins) continue;
-                            IRInst *in = &fn->insts.data[i];
-                            scev_replace_use(in, old_v, new_v);
-                            if (scev_inst_defines_val(in, old_v)) break;
-                        }
-                    }
-                }
-
-                scev_insert_insts(fn, ins, eb.data, n_ins);
+                scev_insert_insts(fn, ins, eb.data, eb.len);
                 free(need_copy);
                 changed = 1;
             } else {

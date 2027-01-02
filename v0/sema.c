@@ -833,6 +833,8 @@ const StructDef *pkg_find_struct(const Package *pkg, const char *name);
 const EnumDef *pkg_find_enum(const Package *pkg, const char *name);
 const EnumConstant *pkg_find_enum_const(const Package *pkg, const char *name);
 void pkg_clone_struct_into(StructRegistry *dst, const StructDef *src);
+void pkg_clone_struct_from_pkg(StructRegistry *dst, const Package *pkg,
+                               const StructDef *src);
 void pkg_import_typedef(TranslationUnit *tu, const char *name, const Type *src,
                         const Package *pkg);
 const char *pkg_suggest_export(const PkgContext *ctx, const char *name);
@@ -3000,6 +3002,18 @@ Type p2;
             Type at = check_expr_inner(e->u.call.args.data[0]);
             type_free(&at);
             set_type(e, type_make_int(4, 0));
+            do { g_check_expr_depth--; return (type_clone(e->type)); } while(0);
+        }
+        if (e->u.call.callee->kind == EX_VAR
+            && runtime.strcmp(e->u.call.callee->u.var.name, "__builtin_sqrt") == 0) {
+            if (e->u.call.args.len != 1) {
+                die_at(e->loc.file, e->loc.line, e->loc.col,
+                       "__builtin_sqrt takes exactly 1 argument");
+                do { g_check_expr_depth--; return (type_make_void()); } while(0);
+            }
+            Type at = check_expr_inner(e->u.call.args.data[0]);
+            type_free(&at);
+            set_type(e, type_make_float(8));
             do { g_check_expr_depth--; return (type_clone(e->type)); } while(0);
         }
         if (e->u.call.callee->kind == EX_VAR

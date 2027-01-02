@@ -93,7 +93,10 @@ enum IROpcode {
     IR_VSLIDE1,
     IR_VSRL,
     IR_VSHL,
+    IR_VZERO,
+    IR_VDAXPY,
     IR_VNARROW,
+    IR_VDDOT2,
     IR_SITOFP,
     IR_FPTOSI,
     IR_FPEXT,
@@ -10564,7 +10567,7 @@ IRValue hi;
                 || runtime.strcmp(cname, "__paciasp") == 0 || runtime.strcmp(cname, "__pacia") == 0
                 || runtime.strcmp(cname, "__autda") == 0 || runtime.strcmp(cname, "__retab") == 0) {
                 inst.call_name = xstrdup(cname);
-            } else if (runtime.strcmp(cname, "__builtin_ctzll") == 0) {
+            } else if (runtime.strcmp(cname, "__builtin_ctzll") == 0 || runtime.strcmp(cname, "__builtin_sqrt") == 0) {
                 inst.call_name = xstrdup(cname);
             } else if (runtime.strncmp(cname, "__builtin_", 10) == 0) {
                 if (runtime.strstr(cname, "__builtin_clz") || runtime.strstr(cname, "__builtin_ctz")
@@ -12427,9 +12430,11 @@ static void lower_stmt(IRFunction *fn, IRSymTable *st, const Stmt *s,
             emit_inst_w(fn, IR_STORE_PTR, -1, slot_addr, cur_sp, 0, 8, 1, s->loc);
             fn->has_dyn_alloca = 1;
         }
+        size_t mark = st->len;
         for (size_t i = 0; i < s->u.block.len; i++) {
             lower_stmt(fn, st, &s->u.block.data[i], cur_fd);
         }
+        st->len = mark;
         if (vla_saved_slot >= 0) {
             IRValue slot_addr = emit_bin_w(fn, IR_ADDR, vla_saved_slot, -1, 8, 1, s->loc);
             IRValue saved_sp = new_value(fn);

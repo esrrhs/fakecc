@@ -1049,7 +1049,10 @@ enum IROpcode {
     IR_VSLIDE1,
     IR_VSRL,
     IR_VSHL,
+    IR_VZERO,
+    IR_VDAXPY,
     IR_VNARROW,
+    IR_VDDOT2,
     IR_SITOFP,
     IR_FPTOSI,
     IR_FPEXT,
@@ -1621,6 +1624,8 @@ const StructDef *pkg_find_struct(const Package *pkg, const char *name);
 const EnumDef *pkg_find_enum(const Package *pkg, const char *name);
 const EnumConstant *pkg_find_enum_const(const Package *pkg, const char *name);
 void pkg_clone_struct_into(StructRegistry *dst, const StructDef *src);
+void pkg_clone_struct_from_pkg(StructRegistry *dst, const Package *pkg,
+                               const StructDef *src);
 void pkg_import_typedef(TranslationUnit *tu, const char *name, const Type *src,
                         const Package *pkg);
 const char *pkg_suggest_export(const PkgContext *ctx, const char *name);

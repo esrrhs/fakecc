@@ -231,6 +231,11 @@ const EnumConstant *pkg_find_enum_const(const Package *pkg, const char *name);
  * Dies if `dst` already has a differently-shaped struct with that tag. */
 void pkg_clone_struct_into(StructRegistry *dst, const StructDef *src);
 
+/* Clone a StructDef and recursively clone any nested struct member types
+ * defined in `pkg` into `dst`. */
+void pkg_clone_struct_from_pkg(StructRegistry *dst, const Package *pkg,
+                               const StructDef *src);
+
 /* Clone a typedef (and any referenced struct) into `tu`. Idempotent if the
  * local typedef already matches; dies on conflicting redefinition. */
 void pkg_import_typedef(TranslationUnit *tu, const char *name, const Type *src,

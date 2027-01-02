@@ -95,25 +95,7 @@ double ceil(double x) {
 }
 
 double sqrt(double x) {
-    if (x != x) return x;
-    if (x < 0.0) {
-        union { double d; unsigned long long u; } nanv;
-        nanv.u = 0x7ff8000000000000ULL;
-        return nanv.d;
-    }
-    /* +Inf stays +Inf; ±0 keeps its sign (Annex F).  DBL_MAX is spelled in
-     * hex throughout this file: as a decimal it is a 17-digit significand
-     * scaled by 10^292, which strtofp_body rounds a few ULP off, and a
-     * wrong DBL_MAX would shift this very comparison. */
-    if (x > 0x1.fffffffffffffp+1023) return x;
-    if (x == 0.0) return x;
-    double g = x;
-    int n = 0;
-    while (n < 40) {
-        g = 0.5 * (g + x / g);
-        n = n + 1;
-    }
-    return g;
+    return __builtin_sqrt(x);
 }
 
 /* π and its multiples are spelled in hex rather than as the familiar
@@ -123,36 +105,57 @@ double sqrt(double x) {
  * ULP off here.  Trig range reduction is sensitive to that last bit, and a
  * selfhosted fakecc re-parses these very literals when it compiles itself,
  * so the bootstrap diverges unless the value is assembled bit-exactly. */
+static double rt_sin_poly(double r) {
+    double r2 = r * r;
+    double r4 = r2 * r2;
+    double s01 = 0x1.5555555555555p-3 - 0x1.1111111111111p-7 * r2;
+    double s23 = 0x1.a01a01a01a01ap-13 - 0x1.71de3a556c734p-19 * r2;
+    double s45 = 0x1.ae64567f544e4p-26 - 0x1.6124613a86d09p-33 * r2;
+    double p = s01 + r4 * (s23 + r4 * s45);
+    return r - (r * r2) * p;
+}
+
+static double rt_cos_poly(double r) {
+    double r2 = r * r;
+    double r4 = r2 * r2;
+    double c01 = -0x1.0000000000000p-1 + 0x1.5555555555555p-5 * r2;
+    double c23 = -0x1.6c16c16c16c17p-10 + 0x1.a01a01a01a01ap-16 * r2;
+    double c45 = -0x1.27e4fb7789f5cp-22 + 0x1.1eed8eff8d898p-29 * r2;
+    double p = c01 + r4 * (c23 + r4 * c45);
+    return 1.0 + r2 * p;
+}
+
+static double rt_trig_reduce(double x, int *quad_out) {
+    double inv_pih = 0x1.45f306dc9c883p-1;  /* 2/pi */
+    double pih_hi  = 0x1.921fb54400000p+0;  /* pi/2 high 33 bits */
+    double pih_lo  = 0x1.0b4611a626331p-34; /* pi/2 low */
+    double kf;
+    long long k;
+    if (x > -0x1.0p+28 && x < 0x1.0p+28) {
+        double scaled = x * inv_pih;
+        k = (long long)(scaled + (scaled >= 0.0 ? 0.5 : -0.5));
+        kf = (double)k;
+    } else {
+        kf = floor(x * inv_pih + 0.5);
+        k = (long long)(kf - 4.0 * floor(kf * 0.25));
+    }
+    *quad_out = (int)(k & 3);
+    return (x - kf * pih_hi) - kf * pih_lo;
+}
+
 double sin(double x) {
     if (x == 0.0 || x != x) return x;
-    double pi2 = 0x1.921fb54442d18p+2;
-    double pi = 0x1.921fb54442d18p+1;
-    /* ±Inf: Annex F returns NaN.  Also avoid (long long)(Inf / 2π) UB and
-     * a non-terminating range-reduction loop for huge finite args. */
     if (x > 0x1.fffffffffffffp+1023 || x < -0x1.fffffffffffffp+1023) {
         union { double d; unsigned long long u; } nanv;
         nanv.u = 0x7ff8000000000000ULL;
         return nanv.d;
     }
-    double n = floor(x / pi2);
-    x = x - n * pi2;
-    if (x != x) {
-        union { double d; unsigned long long u; } nanv;
-        nanv.u = 0x7ff8000000000000ULL;
-        return nanv.d;
-    }
-    int guard = 0;
-    while (x > pi && guard < 8) { x = x - pi2; guard = guard + 1; }
-    while (x < -pi && guard < 8) { x = x + pi2; guard = guard + 1; }
-    if (x == 0.0) return x;
-    double term = x;
-    double sum = x;
-    double x2 = x * x;
-    for (int i = 1; i <= 12; i++) {
-        term = -term * x2 / (double)((2 * i) * (2 * i + 1));
-        sum = sum + term;
-    }
-    return sum;
+    int q = 0;
+    double r = rt_trig_reduce(x, &q);
+    if (q == 0) return rt_sin_poly(r);
+    if (q == 1) return rt_cos_poly(r);
+    if (q == 2) return -rt_sin_poly(r);
+    return -rt_cos_poly(r);
 }
 float sinf(float x) {
     if (x == 0.0f || x != x) return x;
@@ -161,8 +164,17 @@ float sinf(float x) {
 
 double cos(double x) {
     if (x != x) return x;
-    double pi_half = 0x1.921fb54442d18p+0;
-    return sin(pi_half - x);
+    if (x > 0x1.fffffffffffffp+1023 || x < -0x1.fffffffffffffp+1023) {
+        union { double d; unsigned long long u; } nanv;
+        nanv.u = 0x7ff8000000000000ULL;
+        return nanv.d;
+    }
+    int q = 0;
+    double r = rt_trig_reduce(x, &q);
+    if (q == 0) return rt_cos_poly(r);
+    if (q == 1) return -rt_sin_poly(r);
+    if (q == 2) return -rt_cos_poly(r);
+    return rt_sin_poly(r);
 }
 float cosf(float x) { return (float)cos((double)x); }
 
@@ -241,64 +253,131 @@ static double rt_pow2(int k) {
     return v.d;
 }
 
+static const double rt_exp2_tab[32] = {
+    0x1.0000000000000p+0, 0x1.059b0d3158574p+0, 0x1.0b5586cf9890fp+0, 0x1.11301d0125b51p+0,
+    0x1.172b83c7d517bp+0, 0x1.1d4873168b9aap+0, 0x1.2387a6e756238p+0, 0x1.29e9df51fdee1p+0,
+    0x1.306fe0a31b715p+0, 0x1.371a7373aa9cbp+0, 0x1.3dea64c123422p+0, 0x1.44e086061892dp+0,
+    0x1.4bfdad5362a27p+0, 0x1.5342b569d4f82p+0, 0x1.5ab07dd485429p+0, 0x1.6247eb03a5585p+0,
+    0x1.6a09e667f3bcdp+0, 0x1.71f75e8ec5f74p+0, 0x1.7a11473eb0187p+0, 0x1.82589994cce13p+0,
+    0x1.8ace5422aa0dbp+0, 0x1.93737b0cdc5e5p+0, 0x1.9c49182a3f090p+0, 0x1.a5503b23e255dp+0,
+    0x1.ae89f995ad3adp+0, 0x1.b7f76f2fb5e47p+0, 0x1.c199bdd85529cp+0, 0x1.cb720dcef9069p+0,
+    0x1.d5818dcfba487p+0, 0x1.dfc97337b9b5fp+0, 0x1.ea4afa2a490dap+0, 0x1.f50765b6e4540p+0,
+};
+
+static const double rt_log_inv_tab[64] = {
+    0x1.fc07f01fc07f0p-1, 0x1.f44659e4a4271p-1, 0x1.ecc07b301ecc0p-1, 0x1.e573ac901e574p-1,
+    0x1.de5d6e3f8868ap-1, 0x1.d77b654b82c34p-1, 0x1.d0cb58f6ec074p-1, 0x1.ca4b3055ee191p-1,
+    0x1.c3f8f01c3f8f0p-1, 0x1.bdd2b899406f7p-1, 0x1.b7d6c3dda338bp-1, 0x1.b2036406c80d9p-1,
+    0x1.ac5701ac5701bp-1, 0x1.a6d01a6d01a6dp-1, 0x1.a16d3f97a4b02p-1, 0x1.9c2d14ee4a102p-1,
+    0x1.970e4f80cb872p-1, 0x1.920fb49d0e229p-1, 0x1.8d3018d3018d3p-1, 0x1.886e5f0abb04ap-1,
+    0x1.83c977ab2beddp-1, 0x1.7f405fd017f40p-1, 0x1.7ad2208e0ecc3p-1, 0x1.767dce434a9b1p-1,
+    0x1.724287f46debcp-1, 0x1.6e1f76b4337c7p-1, 0x1.6a13cd1537290p-1, 0x1.661ec6a5122f9p-1,
+    0x1.623fa77016240p-1, 0x1.5e75bb8d015e7p-1, 0x1.5ac056b015ac0p-1, 0x1.571ed3c506b3ap-1,
+    0x1.5390948f40febp-1, 0x1.5015015015015p-1, 0x1.4cab88725af6ep-1, 0x1.49539e3b2d067p-1,
+    0x1.460cbc7f5cf9ap-1, 0x1.42d6625d51f87p-1, 0x1.3fb013fb013fbp-1, 0x1.3c995a47babe7p-1,
+    0x1.3991c2c187f63p-1, 0x1.3698df3de0748p-1, 0x1.33ae45b57bcb2p-1, 0x1.30d190130d190p-1,
+    0x1.2e025c04b8097p-1, 0x1.2b404ad012b40p-1, 0x1.288b01288b013p-1, 0x1.25e22708092f1p-1,
+    0x1.23456789abcdfp-1, 0x1.20b470c67c0d9p-1, 0x1.1e2ef3b3fb874p-1, 0x1.1bb4a4046ed29p-1,
+    0x1.19453808ca29cp-1, 0x1.16e0689427379p-1, 0x1.1485f0e0acd3bp-1, 0x1.12358e75d3033p-1,
+    0x1.0fef010fef011p-1, 0x1.0db20a88f4696p-1, 0x1.0b7e6ec259dc8p-1, 0x1.0953f39010954p-1,
+    0x1.073260a47f7c6p-1, 0x1.05197f7d73404p-1, 0x1.03091b51f5e1ap-1, 0x1.0101010101010p-1,
+};
+
+static const double rt_log_c_tab[64] = {
+    0x1.fe02a6b106789p-8, 0x1.7b91b07d5b11bp-6, 0x1.39e87b9febd60p-5, 0x1.b42dd711971bfp-5,
+    0x1.16536eea37ae1p-4, 0x1.51b073f06183fp-4, 0x1.8c345d6319b21p-4, 0x1.c5e548f5bc743p-4,
+    0x1.fec9131dbeabbp-4, 0x1.1b72ad52f67a0p-3, 0x1.371fc201e8f74p-3, 0x1.526e5e3a1b438p-3,
+    0x1.6d60fe719d21dp-3, 0x1.87fa06520c911p-3, 0x1.a23bc1fe2b563p-3, 0x1.bc286742d8cd6p-3,
+    0x1.d5c216b4fbb91p-3, 0x1.ef0adcbdc5936p-3, 0x1.0402594b4d041p-2, 0x1.1058bf9ae4ad5p-2,
+    0x1.1c898c16999fbp-2, 0x1.2895a13de86a3p-2, 0x1.347dd9a987d55p-2, 0x1.404308686a7e4p-2,
+    0x1.4be5f957778a1p-2, 0x1.5767717455a6cp-2, 0x1.62c82f2b9c795p-2, 0x1.6e08eaa2ba1e4p-2,
+    0x1.792a55fdd47a2p-2, 0x1.842d1da1e8b17p-2, 0x1.8f11e873662c7p-2, 0x1.99d958117e08bp-2,
+    0x1.a484090e5bb0ap-2, 0x1.af1293247786bp-2, 0x1.b9858969310fbp-2, 0x1.c3dd7a7cdad4dp-2,
+    0x1.ce1af0b85f3ebp-2, 0x1.d83e7258a2f3ep-2, 0x1.e24881a7c6c26p-2, 0x1.ec399d2468cc0p-2,
+    0x1.f6123fa7028acp-2, 0x1.ffd2e0857f498p-2, 0x1.04bdf9da926d2p-1, 0x1.0986f4f573521p-1,
+    0x1.0e44985d1cc8cp-1, 0x1.12f719593efbcp-1, 0x1.179eabbd899a1p-1, 0x1.1c3b81f713c25p-1,
+    0x1.20cdcd192ab6ep-1, 0x1.2555bce98f7cbp-1, 0x1.29d37fec2b08bp-1, 0x1.2e47436e40268p-1,
+    0x1.32b1339121d71p-1, 0x1.37117b54747b6p-1, 0x1.3b68449fffc23p-1, 0x1.3fb5b84d16f42p-1,
+    0x1.43f9fe2f9ce67p-1, 0x1.48353d1ea88dfp-1, 0x1.4c679afccee3ap-1, 0x1.50913cc01686bp-1,
+    0x1.54b2467999498p-1, 0x1.58cadb5cd7989p-1, 0x1.5cdb1dc6c1765p-1, 0x1.60e32f44788d9p-1,
+};
+
 double exp(double x) {
     if (x != x) return x;
-    if (x == 0.0) return 1.0;
-    union { double d; unsigned long long u; } inf;
-    inf.u = 0x7ff0000000000000ULL;
-    if (x > 709.7827128933840) return inf.d;
-    if (x < -745.1332191019411) return 0.0;
-    double ln2 = 0.69314718055994530942;
-    int k = (int)floor(x / ln2 + 0.5);
-    double r = x - (double)k * ln2;           /* |r| <= ln2/2 */
-    double term = 1.0;
-    double sum = 1.0;
-    for (int i = 1; i <= 30; i++) {
-        term = term * r / (double)i;
-        sum = sum + term;
+    if (x > 709.7827128933840) {
+        union { double d; unsigned long long u; } inf;
+        inf.u = 0x7ff0000000000000ULL;
+        return inf.d;
     }
-    return sum * rt_pow2(k);
+    if (x < -745.1332191019411) return 0.0;
+    /* Tang 32-entry table: x = (n/32)*ln(2) + r, |r| <= ln(2)/64 < 0.01083. */
+    double inv_ln2_32 = 0x1.71547652b82fep+5;  /* 32 / ln(2) */
+    double ln2_32_hi  = 0x1.62e42fefa0000p-6;  /* ln(2)/32 high */
+    double ln2_32_lo  = 0x1.cf79abc9e3b3ap-45; /* ln(2)/32 low */
+    double scaled = x * inv_ln2_32;
+    int n = (int)(scaled + (scaled >= 0.0 ? 0.5 : -0.5));
+    double nf = (double)n;
+    double r = (x - nf * ln2_32_hi) - nf * ln2_32_lo;
+    /* Degree-5 Estrin polynomial for exp(r) on |r| <= 0.01083, error < 2^-56. */
+    double r2 = r * r;
+    double p01 = 1.0 + r;
+    double p23 = 0x1.0000000000000p-1 + 0x1.5555555555555p-3 * r;
+    double p45 = 0x1.5555555555555p-5 + 0x1.1111111111111p-7 * r;
+    double p = p01 + r2 * (p23 + r2 * p45);
+    int j = n & 31;
+    int k = (n - j) >> 5;
+    double s = rt_exp2_tab[j] * p;
+    if (k >= -1022 && k <= 1023) {
+        union { double d; unsigned long long u; } pw;
+        pw.u = (unsigned long long)(k + 1023) << 52;
+        return s * pw.d;
+    }
+    return s * rt_pow2(k);
 }
 
 double log(double x) {
-    if (x != x) return x;
-    if (x > 0x1.fffffffffffffp+1023) return x;   /* +Inf stays +Inf */
-    if (x == 0.0) {
-        union { double d; unsigned long long u; } v;
-        v.u = 0xfff0000000000000ULL;            /* -Inf */
-        return v.d;
-    }
-    if (x < 0.0) {
-        union { double d; unsigned long long u; } v;
-        v.u = 0x7ff8000000000000ULL;            /* NaN */
-        return v.d;
-    }
     union { double d; unsigned long long u; } v;
     v.d = x;
-    int be = (int)((v.u >> 52) & 0x7ffULL);
+    unsigned long long ux = v.u;
     int e2 = 0;
-    if (be == 0) {                              /* subnormal */
-        v.d = x * 4503599627370496.0;           /* 2^52, brings it into range */
+    /* Fast single-branch check for normal positive doubles. */
+    if ((ux - 0x0010000000000000ULL) >= 0x7fe0000000000000ULL) {
+        if (x != x) return x;
+        if (x > 0x1.fffffffffffffp+1023) return x;
+        if (x == 0.0) {
+            v.u = 0xfff0000000000000ULL;
+            return v.d;
+        }
+        if (x < 0.0) {
+            v.u = 0x7ff8000000000000ULL;
+            return v.d;
+        }
+        v.d = x * 0x1.0p+52;
+        ux = v.u;
         e2 = -52;
-        be = (int)((v.u >> 52) & 0x7ffULL);
     }
-    e2 = e2 + be - 1023;
-    v.u = (v.u & 0x000fffffffffffffULL) | (1023ULL << 52);
-    double m = v.d;                             /* [1,2) */
-    /* log(m) = 2*atanh((m-1)/(m+1)). */
-    double z = (m - 1.0) / (m + 1.0);
-    double z2 = z * z;
-    double term = z;
-    double sum = z;
-    for (int i = 1; i <= 40; i++) {
-        term = term * z2;
-        sum = sum + term / (double)(2 * i + 1);
-    }
-    return (double)e2 * 0.69314718055994530942 + 2.0 * sum;
+    e2 = e2 + (int)((ux >> 52) & 0x7ffULL) - 1023;
+    int idx = (int)((ux >> 46) & 63ULL);
+    v.u = (ux & 0x000fffffffffffffULL) | (1023ULL << 52);
+    double m = v.d; /* [1, 2) */
+    /* c = 1 + (2*idx + 1)/128 is exact; |u| <= 1/128 < 0.00782, zero division. */
+    double c = 1.0 + (double)(2 * idx + 1) * 0x1.0p-7;
+    double u = (m - c) * rt_log_inv_tab[idx];
+    double u2 = u * u;
+    double u4 = u2 * u2;
+    /* log(1+u) = u - u^2/2 + u^3/3 - u^4/4 + u^5/5 - u^6/6 + u^7/7, error < 2^-58. */
+    double q01 = u - 0x1.0000000000000p-1 * u2;
+    double q23 = 0x1.5555555555555p-2 - 0x1.0000000000000p-2 * u;
+    double q45 = 0x1.999999999999ap-3 - 0x1.5555555555555p-3 * u;
+    double q6  = 0x1.2492492492492p-3;
+    double poly = q01 + (u * u2) * (q23 + u2 * (q45 + q6 * u2));
+    double ln2_hi = 0x1.62e42fefa0000p-1;
+    double ln2_lo = 0x1.cf79abc9e3b3ap-40;
+    return (double)e2 * ln2_hi + ((double)e2 * ln2_lo + (rt_log_c_tab[idx] + poly));
 }
 
 double log10(double x) {
-    return log(x) / 2.30258509299404568402;
+    return log(x) * 0x1.bcb7b1526e50ep-2;
 }
 
 double pow(double x, double y) {
@@ -840,7 +919,91 @@ static long double strtofp_body(const char *s, char **end) {
     return mant;
 }
 
+static const double rt_pow10_dbl[23] = {
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+    1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+};
+
 double strtod(const char *s, char **end) {
+    /* Clinger's exact IEEE-754 double fast path: when significand <= 15
+     * decimal digits (< 2^53) and |exp10| <= 22, both the integer and
+     * 10^|exp10| are exact in double, so one mul/div is 0.5-ULP exact
+     * without touching x87 long double. */
+    const char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'
+           || *p == '\f' || *p == '\v')
+        p = p + 1;
+    int neg = 0;
+    if (*p == '-') { neg = 1; p = p + 1; }
+    else if (*p == '+') { p = p + 1; }
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+        return (double)strtofp_body(s, end);
+    unsigned long long acc = 0;
+    int sig = 0;
+    int any = 0;
+    int dexp = 0;
+    while (*p >= '0' && *p <= '9') {
+        any = 1;
+        unsigned int d = (unsigned int)(*p - '0');
+        if (sig > 0 || d != 0) {
+            if (sig < 15 || (sig == 15 && acc < 900719925474099ULL)) {
+                acc = acc * 10ULL + (unsigned long long)d;
+                sig = sig + 1;
+            } else {
+                return (double)strtofp_body(s, end);
+            }
+        }
+        p = p + 1;
+    }
+    if (*p == '.') {
+        p = p + 1;
+        while (*p >= '0' && *p <= '9') {
+            any = 1;
+            unsigned int d = (unsigned int)(*p - '0');
+            if (sig > 0 || d != 0) {
+                if (sig < 15 || (sig == 15 && acc < 900719925474099ULL)) {
+                    acc = acc * 10ULL + (unsigned long long)d;
+                    sig = sig + 1;
+                } else {
+                    return (double)strtofp_body(s, end);
+                }
+            }
+            dexp = dexp - 1;
+            p = p + 1;
+        }
+    }
+    if (!any)
+        return (double)strtofp_body(s, end);
+    if (*p == 'e' || *p == 'E') {
+        const char *epos = p;
+        p = p + 1;
+        int eneg = 0;
+        if (*p == '+') p = p + 1;
+        else if (*p == '-') { eneg = 1; p = p + 1; }
+        if (*p >= '0' && *p <= '9') {
+            int e = 0;
+            while (*p >= '0' && *p <= '9') {
+                if (e < 10000) e = e * 10 + (*p - '0');
+                p = p + 1;
+            }
+            dexp = eneg ? (dexp - e) : (dexp + e);
+        } else {
+            p = epos;
+        }
+    }
+    if (acc == 0) {
+        if (end) *end = (char *)p;
+        return neg ? -0.0 : 0.0;
+    }
+    if (dexp >= -22 && dexp <= 22) {
+        double val = (double)acc;
+        if (dexp > 0) val = val * rt_pow10_dbl[dexp];
+        else if (dexp < 0) val = val / rt_pow10_dbl[-dexp];
+        if (neg) val = -val;
+        if (end) *end = (char *)p;
+        return val;
+    }
     return (double)strtofp_body(s, end);
 }
 

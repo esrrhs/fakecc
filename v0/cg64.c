@@ -373,7 +373,10 @@ enum IROpcode {
     IR_VSLIDE1,
     IR_VSRL,
     IR_VSHL,
+    IR_VZERO,
+    IR_VDAXPY,
     IR_VNARROW,
+    IR_VDDOT2,
     IR_SITOFP,
     IR_FPTOSI,
     IR_FPEXT,
@@ -1427,6 +1430,7 @@ void a64_fadd(A64Asm *a, int rd, int rn, int rm, int is_double);
 void a64_fsub(A64Asm *a, int rd, int rn, int rm, int is_double);
 void a64_fmul(A64Asm *a, int rd, int rn, int rm, int is_double);
 void a64_fdiv(A64Asm *a, int rd, int rn, int rm, int is_double);
+void a64_fsqrt(A64Asm *a, int rd, int rn, int is_double);
 void a64_fcmp(A64Asm *a, int rn, int rm, int is_double);
 void a64_scvtf(A64Asm *a, int rd, int rn, int from64);
 void a64_fcvtzs(A64Asm *a, int rd, int rn, int to64);
@@ -4809,6 +4813,13 @@ static void emit_call(C64 *c, const IRInst *s) {
     if (s->call_name && emit_pac_builtin(c, s)) {
         return;
     }
+    if (s->call_name && runtime.strcmp(s->call_name, "__builtin_sqrt") == 0
+        && s->call_nargs >= 1) {
+        int src_fp = load_fp(c, s->call_args[0], -1);
+        a64_fsqrt(c->as, src_fp, src_fp, 1);
+        if (s->dst >= 0) commit_fp(c, s->dst, src_fp);
+        return;
+    }
     if (s->call_name && runtime.strcmp(s->call_name, "__builtin_apply_args") == 0) {
         int d = dst_reg(c, s->dst);
         emit_fp_addr(c, d, c->apply_args_off);
@@ -6366,6 +6377,7 @@ static void a64_plan_shrink_wrap(A64SWPlan *pl, C64 *c, const IRFunction *fn,
     }
     DomTree dt;
     domtree_build_idom(&dt, &pl->cfg);
+    int *sw_uses = c64_count_uses(fn);
     char *need = xmalloc((size_t)nblocks);
     char *has_ret = xmalloc((size_t)nblocks);
     runtime.memset(need, 0, (size_t)nblocks);
@@ -6400,7 +6412,9 @@ static void a64_plan_shrink_wrap(A64SWPlan *pl, C64 *c, const IRFunction *fn,
                                      || in->op == IR_LE || in->op == IR_GT || in->op == IR_GE)
                                     && j + 1 < pl->cfg.blocks[b].end
                                     && fn->insts.data[j + 1].op == IR_CBR
-                                    && fn->insts.data[j + 1].a == in->dst);
+                                    && fn->insts.data[j + 1].a == in->dst
+                                    && !in->is_float && in->dst < nv
+                                    && sw_uses[in->dst] == 1);
                 int skip_const_dst = is_fused_cmp || (in->op == IR_CONST && !in->is_float
                     && !scalar_fp_val(c, in->dst) && is_remat_int(c, in->dst));
                 if (!skip_const_dst
@@ -6570,6 +6584,7 @@ static void a64_plan_shrink_wrap(A64SWPlan *pl, C64 *c, const IRFunction *fn,
         if (!clob) break;
     }
     runtime.free(need);
+    runtime.free(sw_uses);
     runtime.free(has_ret);
     runtime.free(val_written);
     runtime.free(val_aliased);
