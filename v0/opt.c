@@ -14726,7 +14726,7 @@ static int opt_loop_unroll2(IRFunction *fn) {
                 int ok = 1;
                 for (size_t ii = blk_phi_pos[v] + 1; ii < body_end; ii++) {
                     const IRInst *u = &fn->insts.data[ii];
-                    if (u->a == v || u->b == v) { ok = 0; break; }
+                    if (u->a == v || u->b == v || u->c == v || u->d == v) { ok = 0; break; }
                 }
                 if (ok) fwd_phi[v] = 1;
             }
@@ -14918,6 +14918,9 @@ static int opt_loop_unroll2(IRFunction *fn) {
                     IRValue orig_dst = ci.dst;
                     if (ci.op != IR_ADDR && ci.a >= 0 && ci.a < nv) ci.a = vmap[ci.a];
                     if (ci.b >= 0 && ci.b < nv) ci.b = vmap[ci.b];
+                    if (!((ci.op) == IR_ADDO || (ci.op) == IR_SUBO || (ci.op) == IR_MULO) && ci.c >= 0 && ci.c < nv)
+                        ci.c = vmap[ci.c];
+                    if (ci.d >= 0 && ci.d < nv) ci.d = vmap[ci.d];
                     if (is_fwd_copy && copy_k + 1 < factor) {
                         phi_after0[orig_dst] = ci.a;
                         continue;
