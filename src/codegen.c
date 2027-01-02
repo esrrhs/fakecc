@@ -8800,7 +8800,11 @@ static void collect_callee_saved(const RAResult *ra, const IRFunction *fn,
                     continue;
                 if (in->dst >= 0 && in->dst < ra->num_values)
                     emitted[in->dst] = 1;
-                if (ir_op_with_overflow(in->op) && in->c >= 0
+                if (in->op == IR_CALL) {
+                    if (in->b >= 0 && in->b < ra->num_values) emitted[in->b] = 1;
+                    if (in->c >= 0 && in->c < ra->num_values) emitted[in->c] = 1;
+                    if (in->d >= 0 && in->d < ra->num_values) emitted[in->d] = 1;
+                } else if (ir_op_with_overflow(in->op) && in->c >= 0
                     && in->c < ra->num_values)
                     emitted[in->c] = 1;
                 if (carry_hi_at && carry_hi_at[j] >= 0) {
@@ -10683,9 +10687,13 @@ static void x64_plan_shrink_wrap_separate(X64SepSWPlan *sp,
                 if (!hit && in->op != IR_BR && in->op != IR_CBR && in->b >= 0)
                     X64_SEP_CHK(in->b);
                 if (!hit && (in->op == IR_RETURN || in->op == IR_SELECT
+                             || in->op == IR_CALL
                              || ir_op_with_overflow(in->op)) && in->c >= 0)
                     X64_SEP_CHK(in->c);
-                if (!hit && in->op == IR_RETURN && in->d >= 0) X64_SEP_CHK(in->d);
+                if (!hit && (in->op == IR_RETURN || in->op == IR_CALL) && in->d >= 0)
+                    X64_SEP_CHK(in->d);
+                if (!hit && in->op == IR_CALL && in->call_callee >= 0)
+                    X64_SEP_CHK(in->call_callee);
                 if (!hit && in->op == IR_CALL && in->call_args) {
                     for (int ak = 0; ak < in->call_nargs && !hit; ak++)
                         X64_SEP_CHK(in->call_args[ak]);
