@@ -3003,7 +3003,8 @@ static int opt_inline_module(IRModule *ir) {
                 if (caller_too_big && !always && !(sz <= 24 && !caller_huge))
                     continue;
                 int has_brt = 0;
-                if (sz > 200 && sz <= 380 && cc <= 2) {
+                int max_brt_sz = g_opt_o2_mode ? 640 : 380;
+                if (sz > 200 && sz <= max_brt_sz && cc <= 2) {
                     const IRFunction *cal = &ir->functions.data[target];
                     for (size_t ki = 0; ki < cal->insts.len; ki++) {
                         if (cal->insts.data[ki].op == IR_BR_TABLE) {
@@ -3045,7 +3046,7 @@ static int opt_inline_module(IRModule *ir) {
                                   || (sz <= 240 && cc <= 16)
                                   || (sz <= 500 && cc <= 8 && caller_sz <= 1200)
                                   || (sz <= 800 && cc <= 4 && caller_sz <= 600)
-                                  || (sz <= 1200 && cc <= 2 && has_brt && caller_sz <= 1200);
+                                  || (sz <= 640 && cc <= 2 && has_brt && caller_sz <= 1200);
                     }
                     if (!ok_size && allow_once && cc == 1 && sz <= 4000
                         && !(caller_sz > 400 && sz > 400))
@@ -11469,7 +11470,7 @@ static int opt_licm_pure_call(IRModule *ir, IRFunction *fn) {
 }
 
 
-static int opt_iv_sr(IRFunction *fn) {
+static int opt_iv_sr(IRFunction *fn, int var_stride_only) {
     int nv = fn->next_value_id;
     if (nv <= 0 || fn->insts.len == 0 || fn_has_nonlocal_cf(fn)) return 0;
     {
@@ -11561,6 +11562,7 @@ static int opt_iv_sr(IRFunction *fn) {
             else            { pre = p; n_pre++; }
         }
         if (n_pre != 1 || n_latch != 1 || pre < 0 || latch < 0 || (latch == h && !g_opt_o2_mode)) continue;
+        int only_var_stride = var_stride_only || (latch == h);
         if (cfg.blocks[pre].num_succs > 2) continue;
         if (cfg.blocks[latch].end <= cfg.blocks[latch].start) continue;
         {
@@ -11676,7 +11678,7 @@ static int opt_iv_sr(IRFunction *fn) {
             /* Look for MUL(SEXT(phi), stride) with non-SIB stride (or SHL >= 4) inside L.
              * Sign-extension does not step by a constant across unsigned wrap,
              * so this form stays signed-only.  The 32-bit form below is fine. */
-            for (size_t bi = 0; bi < nb && !found && !ad->is_unsigned; bi++) {
+            for (size_t bi = 0; bi < nb && !found && !only_var_stride && !ad->is_unsigned; bi++) {
                 if (!in_loop[bi]) continue;
                 for (size_t mi = cfg.blocks[bi].start; mi < cfg.blocks[bi].end; mi++) {
                     const IRInst *m = &fn->insts.data[mi];
@@ -11725,7 +11727,7 @@ static int opt_iv_sr(IRFunction *fn) {
             /* 32-bit phi*K (K not a shift).  A parallel IV that adds K*step
              * replaces the multiply.  `i * 31 + 7` in a counted loop is the
              * shape this catches. */
-            if (!found) {
+            if (!found && !only_var_stride) {
                 for (size_t bi = 0; bi < nb && !found; bi++) {
                     if (!in_loop[bi]) continue;
                     for (size_t mi = cfg.blocks[bi].start; mi < cfg.blocks[bi].end; mi++) {
@@ -11826,7 +11828,7 @@ static int opt_iv_sr(IRFunction *fn) {
             }
             /* (iv + bias) % M, iv increases by a positive step smaller than M.
              * One compare and a conditional subtract replace the magic div. */
-            if (!found && step > 0 && step < 4096) {
+            if (!found && !only_var_stride && step > 0 && step < 4096) {
                 for (size_t bi = 0; bi < nb && !found; bi++) {
                     if (!in_loop[bi]) continue;
                     for (size_t mi = cfg.blocks[bi].start; mi < cfg.blocks[bi].end; mi++) {
@@ -32263,12 +32265,13 @@ static int opt_phiopt(IRFunction *fn) {
             }
         }
         if (t_copy == (size_t)-1 || f_copy == (size_t)-1) continue;
-        /* EQ(a,b): both arms collapse to b (cmp RHS).  NE(a,b):
-         * (a!=b)?a:b → a ; (a!=b)?b:a → b. */
+        /* EQ(a,b): when a==b both arms are equal, so (a==b)?a:b -> b and
+         * (a==b)?b:a -> a — i.e. always f_val.  NE(a,b): (a!=b)?a:b -> a;
+         * (a!=b)?b:a -> b — i.e. always t_val. */
         IRValue keep = -1;
         if (cmp->op == IR_EQ) {
             if ((t_val == a && f_val == b) || (t_val == b && f_val == a))
-                keep = b;
+                keep = f_val;
         } else { /* IR_NE */
             if (t_val == a && f_val == b) keep = a;
             else if (t_val == b && f_val == a) keep = b;
@@ -32329,11 +32332,13 @@ static int opt_phiopt(IRFunction *fn) {
             }
             IRValue keep = -1;
             if (cmp->op == IR_EQ) {
-                if (ta == ca && tb == cb) keep = sel->b; /* false arm */
-                else if (ta == cb && tb == ca) keep = sel->a;
+                /* (ca==cb)?ca:cb -> cb and (ca==cb)?cb:ca -> ca: always sel->b (false arm). */
+                if ((ta == ca && tb == cb) || (ta == cb && tb == ca))
+                    keep = sel->b;
             } else { /* NE */
-                if (ta == ca && tb == cb) keep = sel->a; /* true arm */
-                else if (ta == cb && tb == ca) keep = sel->b;
+                /* (ca!=cb)?ca:cb -> ca and (ca!=cb)?cb:ca -> cb: always sel->a (true arm). */
+                if ((ta == ca && tb == cb) || (ta == cb && tb == ca))
+                    keep = sel->a;
             }
             if (keep < 0) continue;
             sel->op = IR_COPY;
@@ -50839,9 +50844,21 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
             ch = 1;
         }
-        if (has_loop && fops.ncbr >= 1 && opt_if_convert(fn, 1)) {
-            OPT_SCALAR_O1(fn, fops);
-            ch = 1;
+        if (has_loop && fops.ncbr >= 1) {
+            if (OPT_HAS_BIT(fops)) {
+                for (int bccp = 0; bccp < 4 && OPT_HAS_BIT(fops) && opt_bit_ccp(fn); bccp++) {
+                    OPT_SCALAR_O1(fn, fops);
+                    ch = 1;
+                }
+                if (OPT_HAS_BIT(fops) && opt_bit_cbr_range(fn)) {
+                    OPT_SCALAR_O1(fn, fops);
+                    ch = 1;
+                }
+            }
+            if (fops.ncbr >= 1 && opt_if_convert(fn, 1)) {
+                OPT_SCALAR_O1(fn, fops);
+                ch = 1;
+            }
         }
         if (has_loop && opt_licm_pure_call(ir, fn)) {
             opt_gvn(fn);
@@ -50871,7 +50888,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
          * (init loops plus the hot loop); keep going until they are gone. */
         if (!g_opt_o2_mode && has_loop && opt_ivopts_enabled() && OPT_HAS_OP(fops, IR_MUL)) {
             int sr_did = 0;
-            for (int sr = 0; sr < 12 && opt_iv_sr(fn); sr++) {
+            for (int sr = 0; sr < 12 && opt_iv_sr(fn, 0); sr++) {
                 OPT_SCALAR_O1(fn, fops);
                 sr_did = 1;
             }
@@ -50931,8 +50948,13 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             if (opt_local_mem(ir, fn))
                 scalar_opt_o1(fn);
         }
-        if (g_opt_o2_mode && has_loop && opt_loop_vectorize_red4(fn)) {
-            scalar_opt_o1(fn);
+        if (g_opt_o2_mode && has_loop) {
+            if (OPT_HAS_OP(fops, IR_SELECT)) {
+                for (int sf = 0; sf < 4 && OPT_HAS_OP(fops, IR_SELECT) && opt_select_factor_binop(fn); sf++)
+                    OPT_SCALAR_O1(fn, fops);
+            }
+            if (opt_loop_vectorize_red4(fn))
+                scalar_opt_o1(fn);
         }
 
         if (g_opt_o2_mode && has_loop) {
@@ -50968,7 +50990,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
             scalar_opt_o1(fn);
         if (g_opt_o2_mode && has_loop && opt_ivopts_enabled() && OPT_HAS_OP(fops, IR_MUL)) {
             int sr_did = 0;
-            for (int sr = 0; sr < 12 && opt_iv_sr(fn); sr++) {
+            for (int sr = 0; sr < 12 && opt_iv_sr(fn, 1); sr++) {
                 OPT_SCALAR_O1(fn, fops);
                 sr_did = 1;
             }
@@ -51285,7 +51307,7 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         }
         if (g_opt_o2_mode && has_loop && opt_ivopts_enabled()) {
             int sr_did = 0;
-            for (int sr = 0; sr < 12 && opt_iv_sr(fn); sr++) {
+            for (int sr = 0; sr < 12 && opt_iv_sr(fn, 0); sr++) {
                 scalar_opt_o1(fn);
                 sr_did = 1;
             }
