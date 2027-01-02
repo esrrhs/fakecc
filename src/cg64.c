@@ -5379,6 +5379,7 @@ static void a64_plan_shrink_wrap(A64SWPlan *pl, C64 *c, const IRFunction *fn,
     DomTree dt;
     domtree_build_idom(&dt, &pl->cfg);
 
+    int *sw_uses = c64_count_uses(fn);
     char *need = xmalloc((size_t)nblocks);
     char *has_ret = xmalloc((size_t)nblocks);
     memset(need, 0, (size_t)nblocks);
@@ -5414,7 +5415,12 @@ static void a64_plan_shrink_wrap(A64SWPlan *pl, C64 *c, const IRFunction *fn,
                                      || in->op == IR_LE || in->op == IR_GT || in->op == IR_GE)
                                     && j + 1 < pl->cfg.blocks[b].end
                                     && fn->insts.data[j + 1].op == IR_CBR
-                                    && fn->insts.data[j + 1].a == in->dst);
+                                    && fn->insts.data[j + 1].a == in->dst
+                                    /* Only a single-use integer comparison can
+                                     * disappear into the branch.  Otherwise its
+                                     * result must be stored in our own frame. */
+                                    && !in->is_float && in->dst < nv
+                                    && sw_uses[in->dst] == 1);
                 int skip_const_dst = is_fused_cmp || (in->op == IR_CONST && !in->is_float
                     && !scalar_fp_val(c, in->dst) && is_remat_int(c, in->dst));
                 if (!skip_const_dst
@@ -5590,6 +5596,7 @@ static void a64_plan_shrink_wrap(A64SWPlan *pl, C64 *c, const IRFunction *fn,
     }
 
     free(need);
+    free(sw_uses);
     free(has_ret);
     free(val_written);
     free(val_aliased);

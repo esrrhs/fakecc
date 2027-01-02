@@ -10207,6 +10207,537 @@ static int x64_sw_val_needs_prolog(const IRFunction *fn, const RAResult *ra,
     return 0;
 }
 
+/* Emit a pre-prologue fast path for simple switch cases that return a
+ * parameter-derived scalar load.  When an enclosing recursive function has
+ * a large frame, base cases can then return without building that frame. */
+typedef struct EFVal {
+    int kind;       /* 0 = unknown, 1 = parameter/load chain, 2 = constant */
+    int param;
+    int loads;
+    int off[3];
+    int width;
+    int fp;
+    int uns;
+    int64_t c;
+} EFVal;
+
+typedef struct EFUndo {
+    int id;
+    EFVal old;
+} EFUndo;
+
+typedef struct EFCtx {
+    const IRFunction *fn;
+    EFVal *v;
+    int *defs;
+    EFUndo undo[128];
+    int nundo;
+    int tracking;
+} EFCtx;
+
+static uint64_t ef_mask(int w) {
+    if (w == 8) return ~0ULL;
+    if (w == 4 || w == 2 || w == 1) return (1ULL << (w * 8)) - 1;
+    return 0;
+}
+
+static int ef_valid(const EFCtx *c, int v) {
+    return v >= 0 && v < c->fn->next_value_id;
+}
+
+static void ef_set(EFCtx *c, int id, EFVal x) {
+    if (!ef_valid(c, id)) return;
+    if (c->tracking && c->nundo < 128) {
+        c->undo[c->nundo].id = id;
+        c->undo[c->nundo].old = c->v[id];
+        c->nundo++;
+    }
+    c->v[id] = x;
+}
+
+static EFVal ef_get(const EFCtx *c, int id) {
+    EFVal z;
+    memset(&z, 0, sizeof(z));
+    return ef_valid(c, id) ? c->v[id] : z;
+}
+
+static size_t ef_label(const IRFunction *fn, int64_t label) {
+    for (size_t i = 0; i < fn->insts.len; i++)
+        if (fn->insts.data[i].op == IR_LABEL && fn->insts.data[i].imm == label)
+            return i;
+    return fn->insts.len;
+}
+
+/* Interpret the small set of read-only operations supported by the fast path. */
+static int ef_step(EFCtx *c, const IRInst *in) {
+    const IRFunction *fn = c->fn;
+    EFVal r;
+    memset(&r, 0, sizeof(r));
+    if (in->op == IR_PARAM || in->op == IR_LABEL || in->op == IR_DBG_VALUE)
+        return 1;
+    if (!ef_valid(c, in->dst) || c->defs[in->dst] != 1 || in->is_volatile)
+        return 0;
+    if (in->op == IR_CONST) {
+        if (in->width != 1 && in->width != 2 && in->width != 4 && in->width != 8)
+            return 0;
+        r.kind = 2;
+        r.width = in->width;
+        r.fp = in->is_float || value_is_float_class(fn, in->dst);
+        r.c = r.fp ? in->float_imm : in->imm;
+    } else if (in->op == IR_COPY) {
+        r = ef_get(c, in->a);
+        if (!ef_valid(c, in->a)) return 0;
+        int aw = fn->value_width && in->a < fn->value_meta_cap ? fn->value_width[in->a] : 0;
+        if (aw != in->width || value_is_float_class(fn, in->a) != value_is_float_class(fn, in->dst))
+            memset(&r, 0, sizeof(r));
+    } else if (in->op == IR_ADD || in->op == IR_SUB || in->op == IR_BAND) {
+        if (in->is_float) return 0;
+        EFVal a = ef_get(c, in->a), b = ef_get(c, in->b);
+        if (a.kind == 2 && b.kind != 2 && in->op != IR_SUB) {
+            EFVal t = a; a = b; b = t;
+        }
+        if (a.kind == 1 && b.kind == 2 && !a.fp && !b.fp
+            && in->op != IR_BAND && in->width == 8 && a.width == 8
+            && b.c >= -2147483647LL && b.c <= 2147483647LL) {
+            int64_t no = (int64_t)a.off[a.loads] + (in->op == IR_ADD ? b.c : -b.c);
+            if (no >= -2147483647LL && no <= 2147483647LL) {
+                r = a;
+                r.off[a.loads] = (int)no;
+            }
+        }
+        /* Other arithmetic is allowed only as part of dispatch computation;
+         * the dispatcher decoder below reads those definitions directly. */
+    } else if (in->op == IR_LOAD_PTR) {
+        EFVal a = ef_get(c, in->a);
+        if (in->imm != 0 || a.kind != 1 || a.fp || a.width != 8 || a.loads >= 2)
+            return 0;
+        if (in->width != 1 && in->width != 2 && in->width != 4 && in->width != 8)
+            return 0;
+        if (value_is_ld(fn, in->dst) || value_vec_bytes(fn, in->dst)) return 0;
+        r = a;
+        r.loads++;
+        r.off[r.loads] = 0;
+        r.width = in->width;
+        r.fp = value_is_float_class(fn, in->dst);
+        r.uns = in->is_unsigned;
+        if (r.fp && in->width != 4 && in->width != 8) return 0;
+    } else if (in->op == IR_EQ || in->op == IR_NE || in->op == IR_LT
+               || in->op == IR_LE || in->op == IR_GT || in->op == IR_GE) {
+        if (in->is_float) return 0;
+    } else {
+        return 0;
+    }
+    ef_set(c, in->dst, r);
+    return 1;
+}
+
+static const IRInst *ef_def(const EFCtx *c, int v) {
+    if (!ef_valid(c, v) || c->defs[v] != 1) return NULL;
+    for (size_t i = 0; i < c->fn->insts.len; i++) {
+        const IRInst *in = &c->fn->insts.data[i];
+        if (in->dst == v && in->op != IR_STORE && in->op != IR_STORE_PTR
+            && !(in->op >= IR_VADD && in->op <= IR_VNARROW))
+            return in;
+    }
+    return NULL;
+}
+
+typedef struct EFIndex {
+    EFVal disc;
+    int transform; /* 0 none, 1 and, 2 subtract */
+    int64_t operand;
+    int width;
+} EFIndex;
+
+static int ef_index(const EFCtx *c, int idx, EFIndex *out) {
+    memset(out, 0, sizeof(*out));
+    for (int hop = 0; hop < 4; hop++) {
+        EFVal v = ef_get(c, idx);
+        if (v.kind == 1) {
+            if (v.fp || (v.width != 4 && v.width != 8)) return 0;
+            if (v.loads > 0 && v.off[v.loads] != 0) return 0;
+            if (v.loads == 0 && v.off[0] != 0) return 0;
+            if (out->transform && out->width != v.width) return 0;
+            out->disc = v;
+            out->width = v.width;
+            return 1;
+        }
+        const IRInst *d = ef_def(c, idx);
+        if (!d || d->is_float || out->transform) return 0;
+        if (d->op == IR_COPY) {
+            EFVal a = ef_get(c, d->a);
+            if (a.kind != 1 || a.width != d->width) return 0;
+            idx = d->a;
+            continue;
+        }
+        int x = d->a, y = d->b;
+        EFVal cy = ef_get(c, y), cx = ef_get(c, x);
+        if (cy.kind != 2 && cx.kind == 2 && d->op == IR_BAND) {
+            int t = x; x = y; y = t;
+            cy = cx;
+        }
+        if (cy.kind != 2 || cy.fp) return 0;
+        if (d->op == IR_BAND) {
+            out->transform = 1;
+        } else if (d->op == IR_SUB) {
+            out->transform = 2;
+        } else if (d->op == IR_ADD && cy.c != (-2147483647LL - 1)) {
+            out->transform = 2;
+            cy.c = -cy.c;
+        } else {
+            return 0;
+        }
+        if (cy.c < -2147483647LL || cy.c > 2147483647LL) return 0;
+        out->operand = cy.c;
+        out->width = d->width;
+        idx = x;
+        /* The transformed result itself is not represented as a chain. */
+        EFVal base = ef_get(c, idx);
+        if (base.kind != 1) return 0;
+    }
+    return 0;
+}
+
+static void ef_rex(Buffer *b, int w, int r, int rm) {
+    if (w || r >= 8 || rm >= 8) emit_rex_wrb(b, w, r, rm);
+}
+
+static void ef_mem(Buffer *b, int reg, int base, int off) {
+    int mod = (off == 0 && (base & 7) != 5) ? 0
+            : (off >= -128 && off <= 127) ? 1 : 2;
+    emit_byte(b, (uint8_t)((mod << 6) | ((reg & 7) << 3) | (base & 7)));
+    if ((base & 7) == 4) emit_byte(b, 0x24);
+    if (mod == 1) emit_byte(b, (uint8_t)(off & 255));
+    else if (mod == 2) emit_int32(b, off);
+}
+
+static void ef_alu_imm(Buffer *b, int ext, int reg, int32_t imm, int width) {
+    ef_rex(b, width == 8, 0, reg);
+    if (imm >= -128 && imm <= 127) {
+        emit_byte(b, 0x83);
+        emit_byte(b, (uint8_t)(0xC0 | (ext << 3) | (reg & 7)));
+        emit_byte(b, (uint8_t)(imm & 255));
+    } else {
+        emit_byte(b, 0x81);
+        emit_byte(b, (uint8_t)(0xC0 | (ext << 3) | (reg & 7)));
+        emit_int32(b, imm);
+    }
+}
+
+static void ef_move(Buffer *b, int dst, int src, int width) {
+    ef_rex(b, width == 8, src, dst);
+    emit_byte(b, 0x89);
+    emit_byte(b, (uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7)));
+}
+
+static void ef_load(Buffer *b, int dst, int base, int off, int width,
+                    int fp, int uns) {
+    if (fp) {
+        emit_byte(b, width == 4 ? 0xF3 : 0xF2);
+        if (base >= 8) emit_byte(b, 0x41);
+        emit_byte(b, 0x0F);
+        emit_byte(b, 0x10);
+        ef_mem(b, 0, base, off);
+        return;
+    }
+    ef_rex(b, width == 8 || (!uns && width < 4), dst, base);
+    if (width == 8 || width == 4) {
+        emit_byte(b, 0x8B);
+    } else {
+        emit_byte(b, 0x0F);
+        emit_byte(b, width == 1 ? (uns ? 0xB6 : 0xBE) : (uns ? 0xB7 : 0xBF));
+    }
+    ef_mem(b, dst, base, off);
+}
+
+static void ef_chain(Buffer *b, const EFVal *v, int preg, int final_reg) {
+    if (v->loads == 0) {
+        ef_move(b, final_reg, preg, v->width);
+        return;
+    }
+    int base = preg;
+    for (int l = 0; l < v->loads; l++) {
+        int last = l + 1 == v->loads;
+        if (!last) {
+            ef_load(b, 10, base, v->off[l], 8, 0, 1);
+            base = 10;
+        } else if (v->fp) {
+            ef_load(b, 0, base, v->off[l], v->width, 1, 1);
+        } else {
+            ef_load(b, final_reg, base, v->off[l], v->width, 0, v->uns);
+        }
+    }
+}
+
+typedef struct EFCase {
+    int index;
+    EFVal value;
+} EFCase;
+
+/* Branches from the pre-prologue fast path into existing IR labels. */
+typedef struct EFLinks {
+    int enabled;
+    int n;
+    size_t off[2];
+    int label[2];
+} EFLinks;
+static EFLinks g_ef_links;
+
+static void x64_emit_switch_early_returns(Buffer *b, const IRFunction *fn,
+                                         int nparams, const int *arrive_reg,
+                                         const int *arrive_is_xmm,
+                                         const int *param_home_off) {
+    if (!fn || opt_get_level() < 2 || nparams <= 0 || fn->next_value_id <= 0) return;
+    if (target_current()->os != TOS_LINUX) return;
+    if (fn->is_naked || fn->is_variadic || fn->needs_apply || fn->needs_apply_args
+        || fn->has_dyn_alloca || fn->ret_is_struct || fn->ret_is_bool
+        || fn->ret_is_complex_ld || fn->ret_x87_bytes || fn->ret_reg_n > 1
+        || fn->is_cold_attr || fn->ipa_cold || !opt_shrink_wrap_enabled())
+        return;
+    if (fn->ret_width != 1 && fn->ret_width != 2 && fn->ret_width != 4 && fn->ret_width != 8)
+        return;
+
+    int has_table = 0, recursive = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_BR_TABLE) has_table = 1;
+        if (in->op == IR_CALL && in->call_name && fn->name
+            && strcmp(in->call_name, fn->name) == 0)
+            recursive = 1;
+        if (in->op == IR_ASM || in->op == IR_LADDR || in->op == IR_JMP_PTR
+            || in->op == IR_LONGJMP || in->op == IR_FRAME_ADDR)
+            return;
+    }
+    if (!has_table || !recursive) return;
+
+    int nv = fn->next_value_id;
+    EFCtx *c = (EFCtx *)xmalloc(sizeof(EFCtx));
+    memset(c, 0, sizeof(*c));
+    c->fn = fn;
+    c->v = (EFVal *)xmalloc((size_t)nv * sizeof(EFVal));
+    c->defs = (int *)xmalloc((size_t)nv * sizeof(int));
+    memset(c->v, 0, (size_t)nv * sizeof(EFVal));
+    memset(c->defs, 0, (size_t)nv * sizeof(int));
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (ef_valid(c, in->dst) && in->op != IR_STORE && in->op != IR_STORE_PTR
+            && !(in->op >= IR_VADD && in->op <= IR_VNARROW))
+            c->defs[in->dst]++;
+    }
+    for (int p = 0; p < nparams && (size_t)p < fn->insts.len; p++) {
+        const IRInst *pi = &fn->insts.data[p];
+        if (pi->op != IR_PARAM || !ef_valid(c, pi->dst)) continue;
+        int r = arrive_reg[p];
+        if (r < 0 || arrive_is_xmm[p] || pi->force_stack || param_is_mem_blob(pi)
+            || (param_home_off && param_home_off[p] != 0))
+            continue;
+        if (!(r == 7 || r == 6 || r == 2 || r == 1 || r == 8 || r == 9)) continue;
+        if (pi->width != 4 && pi->width != 8) continue;
+        if (c->defs[pi->dst] != 1) continue;
+        EFVal x;
+        memset(&x, 0, sizeof(x));
+        x.kind = 1; x.param = p; x.width = pi->width; x.uns = pi->is_unsigned;
+        c->v[pi->dst] = x;
+    }
+
+    const IRInst *table = NULL;
+    const IRInst *bounds[4];
+    int bound_taken[4];
+    int nb = 0;
+    int null_param = -1;
+    const IRInst *guard_br = NULL;
+    int ok = 1;
+    size_t pc = 0;
+    for (int steps = 0; ok && steps < 64; steps++) {
+        if (pc >= fn->insts.len) { ok = 0; break; }
+        const IRInst *in = &fn->insts.data[pc++];
+        if (in->op == IR_BR_TABLE) { table = in; break; }
+        if (in->op == IR_BR) { pc = ef_label(fn, in->imm); continue; }
+        if (in->op == IR_CBR) {
+            EFVal a = ef_get(c, in->a);
+            int take = -1;
+            const IRInst *d = ef_def(c, in->a);
+            int guarded = -1, nonzero_true = 1;
+            if (a.kind == 1 && a.loads == 0 && a.off[0] == 0 && !a.fp) {
+                guarded = a.param;
+            } else if (d && (d->op == IR_EQ || d->op == IR_NE) && !d->is_float) {
+                EFVal x = ef_get(c, d->a), y = ef_get(c, d->b);
+                if (x.kind == 2 && y.kind == 1) { EFVal t = x; x = y; y = t; }
+                if (x.kind == 1 && x.loads == 0 && x.off[0] == 0 && !x.fp
+                    && y.kind == 2 && !y.fp && y.c == 0 && d->width == x.width) {
+                    guarded = x.param;
+                    nonzero_true = d->op == IR_NE;
+                }
+            }
+            if (guarded >= 0 && null_param < 0) {
+                null_param = guarded;
+                guard_br = in;
+                take = nonzero_true;
+            } else if (d && !d->is_float && d->is_unsigned
+                       && (d->op == IR_GT || d->op == IR_GE || d->op == IR_LT || d->op == IR_LE)
+                       && nb < 4) {
+                EFVal lim = ef_get(c, d->b);
+                if (lim.kind != 2 || lim.fp || (d->width != 4 && d->width != 8)) {
+                    ok = 0; break;
+                }
+                take = (d->op == IR_LT || d->op == IR_LE);
+                bounds[nb] = d;
+                bound_taken[nb++] = take;
+            } else {
+                ok = 0;
+                break;
+            }
+            pc = ef_label(fn, take ? in->imm : in->b);
+            continue;
+        }
+        if (!ef_step(c, in)) { ok = 0; break; }
+    }
+
+    EFIndex ix;
+    memset(&ix, 0, sizeof(ix));
+    EFCase cases[2];
+    int nc = 0;
+    if (ok && table && table->call_args && table->call_nargs > 0
+        && ef_index(c, table->a, &ix)) {
+        if (null_param >= 0 && null_param != ix.disc.param) ok = 0;
+        for (int k = 0; ok && k < table->call_nargs && k < 256 && nc < 2; k++) {
+            int allowed = 1;
+            for (int q = 0; q < nb; q++) {
+                const IRInst *d = bounds[q];
+                if (d->a != table->a || d->width != ix.width) { allowed = 0; break; }
+                uint64_t x = (uint64_t)k & ef_mask(d->width);
+                uint64_t y = (uint64_t)ef_get(c, d->b).c & ef_mask(d->width);
+                int res = 0;
+                if (d->op == IR_GT) res = x > y;
+                else if (d->op == IR_GE) res = x >= y;
+                else if (d->op == IR_LT) res = x < y;
+                else if (d->op == IR_LE) res = x <= y;
+                if (res != bound_taken[q]) allowed = 0;
+            }
+            if (!allowed) continue;
+            size_t cp = ef_label(fn, table->call_args[k]);
+            int found = 0;
+            EFVal ret;
+            memset(&ret, 0, sizeof(ret));
+            c->tracking = 1;
+            c->nundo = 0;
+            for (int steps = 0; steps < 16 && cp < fn->insts.len; steps++) {
+                const IRInst *in = &fn->insts.data[cp++];
+                if (in->op == IR_RETURN) {
+                    if (in->a >= 0 && in->b < 0 && in->c < 0 && in->d < 0
+                        && !in->x87_pair) {
+                        ret = ef_get(c, in->a);
+                        if ((ret.kind == 1 && (ret.loads > 0 || ret.off[0] == 0))
+                            || ret.kind == 2) {
+                            if (ret.kind == 1 && ret.loads > 0 && ret.off[ret.loads] != 0)
+                                break;
+                            if (ret.kind == 1 && ret.param != ix.disc.param) break;
+                            if (ret.width == fn->ret_width
+                                && ret.fp == (fn->ret_is_float != 0)
+                                && ret.fp == (value_is_float_class(fn, in->a) != 0))
+                                found = 1;
+                        }
+                    }
+                    break;
+                }
+                if (in->op == IR_BR) {
+                    cp = ef_label(fn, in->imm);
+                    continue;
+                }
+                if (in->op == IR_CBR || in->op == IR_BR_TABLE || !ef_step(c, in))
+                    break;
+            }
+            for (int u = c->nundo - 1; u >= 0; u--)
+                c->v[c->undo[u].id] = c->undo[u].old;
+            c->nundo = 0;
+            c->tracking = 0;
+            if (found && !(ret.kind == 1 && ret.loads == 0 && ret.width == 4)) {
+                cases[nc].index = k;
+                cases[nc++].value = ret;
+            }
+        }
+    }
+
+    if (ok && nc > 0) {
+        int preg = arrive_reg[ix.disc.param];
+        size_t fail[3];
+        int nf = 0;
+        int zero_label = -1, nonzero_label = -1;
+
+        /* If the function starts with this same guard and its shrink-wrapped
+         * entry moves no parameters, enter the appropriate original branch
+         * directly instead of repeating the guard. */
+        if (g_ef_links.enabled && guard_br && guard_br->a >= 0) {
+            int first = -1;
+            size_t q = 0;
+            for (int step = 0; step < 16 && q < fn->insts.len; step++) {
+                const IRInst *x = &fn->insts.data[q];
+                if (x->op == IR_PARAM || x->op == IR_LABEL || x->op == IR_DBG_VALUE) {
+                    q++; continue;
+                }
+                if (x->op == IR_BR) { q = ef_label(fn, x->imm); continue; }
+                if (x == guard_br) first = 1;
+                break;
+            }
+            EFVal direct = ef_get(c, guard_br->a);
+            if (first == 1 && direct.kind == 1 && direct.loads == 0
+                && guard_br->imm >= 0 && guard_br->imm < fn->next_label_id
+                && guard_br->b >= 0 && guard_br->b < fn->next_label_id) {
+                nonzero_label = (int)guard_br->imm;
+                zero_label = guard_br->b;
+            }
+        }
+        if (null_param >= 0) {
+            /* test parameter, parameter */
+            emit_rex_wrb(b, ef_get(c, fn->insts.data[null_param].dst).width == 8, preg, preg);
+            emit_byte(b, 0x85);
+            emit_byte(b, (uint8_t)(0xC0 | ((preg & 7) << 3) | (preg & 7)));
+            size_t z = emit_jcc_rel32(b, 0x84);
+            if (zero_label >= 0) {
+                g_ef_links.off[g_ef_links.n] = z;
+                g_ef_links.label[g_ef_links.n++] = zero_label;
+            } else {
+                fail[nf++] = z;
+            }
+        }
+        if (ix.disc.loads == 0) ef_move(b, 0, preg, ix.width);
+        else ef_chain(b, &ix.disc, preg, 0);
+        if (ix.transform == 1) ef_alu_imm(b, 4, 0, (int32_t)ix.operand, ix.width);
+        else if (ix.transform == 2) ef_alu_imm(b, 5, 0, (int32_t)ix.operand, ix.width);
+
+        /* The fallback is the most frequent path for internal nodes:
+         * let every rejected case fall through toward the normal entry. */
+        for (int k = 0; k < nc; k++) {
+            ef_alu_imm(b, 7, 0, cases[k].index, ix.width);
+            size_t miss = emit_jcc_rel32(b, 0x85);
+            const EFVal *v = &cases[k].value;
+            if (v->kind == 2) {
+                emit_mov_imm64(b, 0, v->c);
+                if (v->fp) {
+                    emit_byte(b, 0x66);
+                    emit_byte(b, 0x48);
+                    emit_byte(b, 0x0F);
+                    emit_byte(b, 0x6E);
+                    emit_byte(b, 0xC0); /* movq xmm0, rax */
+                }
+            } else {
+                ef_chain(b, v, preg, 0);
+            }
+            emit_byte(b, 0xC3);
+            if (k + 1 == nc && nonzero_label >= 0) {
+                g_ef_links.off[g_ef_links.n] = miss;
+                g_ef_links.label[g_ef_links.n++] = nonzero_label;
+            } else {
+                patch_rel32(b, miss, b->len);
+            }
+        }
+        for (int k = 0; k < nf; k++) patch_rel32(b, fail[k], b->len);
+    }
+    free(c->v);
+    free(c->defs);
+    free(c);
+}
+
 static void x64_plan_shrink_wrap(X64SWPlan *pl, const IRFunction *fn,
                                  const RAResult *ra, const RAResult *ra_xmm,
                                  const int *alloca_off, const int *ld_off,
@@ -19940,6 +20471,16 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             } \
         } while (0)
 
+        g_ef_links.n = 0;
+        g_ef_links.enabled = sw_plan.active && !sep_plan.active;
+        for (int ep = 0; ep < nparams && g_ef_links.enabled; ep++) {
+            if (sw_plan.param_class[ep] == SW_PARAM_ENTRY
+                || (param_home_off && param_home_off[ep] != 0))
+                g_ef_links.enabled = 0;
+        }
+        if (!naked && (prologue_stack != 0 || cs_count != 0))
+            x64_emit_switch_early_returns(&out->text, fn, nparams, arrive_reg,
+                                          arrive_is_xmm, param_home_off);
         if (sw_plan.active) {
             /* Shrink-wrapped entry: emit only caller-saved param moves. */
             X64_EMIT_PARAMS(SW_PARAM_ENTRY);
@@ -30336,6 +30877,9 @@ void codegen(const IRModule *ir, EmitModule *out, int want_debug) {
             for (int k = 0; k < n_epi_jmps; k++)
                 patch_rel32(&out->text, epi_jmps[k], epi_off);
         }
+        for (int ep = 0; ep < g_ef_links.n; ep++)
+            ADD_PATCH(g_ef_links.off[ep], g_ef_links.label[ep], g_ef_links.off[ep] + 4);
+        g_ef_links.n = 0;
         free(epi_jmps);
         #undef X64_EMIT_PROLOGUE_FRAME
         #undef X64_EMIT_PARAMS

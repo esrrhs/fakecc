@@ -28121,6 +28121,326 @@ int by3;
     runtime.free(udef); runtime.free(is_const); runtime.free(cval); runtime.free(use_count);
     return changed;
 }
+struct SwBits {
+    uint64_t v;
+    uint64_t k;
+};typedef struct SwBits SwBits;
+struct SwUse {
+    int inst;
+    int next;
+};typedef struct SwUse SwUse;
+struct SwCtx {
+    const IRFunction *fn;
+    const int *udef;
+    const int *first_use;
+    const SwUse *uses;
+    int path[12];
+    int npath;
+    const CFG *cfg;
+    int root;
+    SwBits rb;
+};typedef struct SwCtx SwCtx;
+static uint64_t sw_mask(int w) {
+    if (w == 1) return 0xffULL;
+    if (w == 2) return 0xffffULL;
+    if (w == 4) return 0xffffffffULL;
+    return ~0ULL;
+}
+static int sw_width_ok(int w) { return w == 1 || w == 2 || w == 4 || w == 8; }
+static int sw_vw(const IRFunction *fn, int v) {
+    int w = opt_val_width(fn, v);
+    return sw_width_ok(w) ? w : 8;
+}
+static int sw_pure(const IRInst *in) {
+    if (in->is_float || in->is_volatile || !sw_width_ok(in->width)) return 0;
+    switch (in->op) {
+    case IR_CONST: case IR_COPY: case IR_ADD: case IR_SUB: case IR_MUL:
+    case IR_BAND: case IR_BOR: case IR_BXOR: case IR_BNOT:
+    case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+    case IR_SELECT: case IR_ZEXT: case IR_SEXT: case IR_TRUNC:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static int64_t sw_signed(uint64_t v, int w) {
+    v &= sw_mask(w);
+    if (w == 8) {
+        if (v <= 0x7fffffffffffffffULL) return (int64_t)v;
+        return -1 - (int64_t)(~v);
+    }
+    uint64_t sign = 1ULL << (w * 8 - 1);
+    if (v & sign) return (int64_t)v - (int64_t)(sign << 1);
+    return (int64_t)v;
+}
+static SwBits sw_none(void) {
+    SwBits r;
+    r.v = 0; r.k = 0;
+    return r;
+}
+static SwBits sw_eval(const SwCtx *c, int v, int depth) {
+    SwBits r = sw_none();
+    const IRFunction *fn = c->fn;
+    if (v < 0 || v >= fn->next_value_id || depth > 12) return r;
+    if (v == c->root) return c->rb;
+    int di = c->udef[v];
+    if (di < 0) return r;
+    const IRInst *in = &fn->insts.data[di];
+    if (!sw_pure(in)) return r;
+    uint64_t wm = sw_mask(in->width);
+    if (in->op == IR_CONST) {
+        r.v = (uint64_t)in->imm & wm;
+        r.k = wm;
+        return r;
+    }
+    SwBits a = sw_eval(c, in->a, depth + 1);
+    if (in->op == IR_COPY || in->op == IR_ZEXT || in->op == IR_SEXT
+        || in->op == IR_TRUNC || in->op == IR_BNOT) {
+        int aw = sw_vw(fn, in->a);
+        uint64_t am = sw_mask(aw);
+        if (in->op == IR_BNOT) {
+            r.k = a.k & wm;
+            r.v = ~a.v & r.k;
+        } else if (in->op == IR_ZEXT) {
+            r.k = ((a.k & am) | ~am) & wm;
+            r.v = a.v & am & r.k;
+        } else if (in->op == IR_SEXT && (a.k & am) == am) {
+            r.v = (uint64_t)sw_signed(a.v, aw) & wm;
+            r.k = wm;
+        } else {
+            r.k = a.k & wm;
+            if (in->op != IR_TRUNC) r.k &= am;
+            r.v = a.v & r.k;
+        }
+        return r;
+    }
+    SwBits b = sw_eval(c, in->b, depth + 1);
+    if (in->op == IR_SELECT) {
+        SwBits s = sw_eval(c, in->c, depth + 1);
+        uint64_t sm = sw_mask(sw_vw(fn, in->c));
+        if (s.v & s.k & sm) r = a;
+        else if ((s.k & sm) == sm) r = b;
+        else {
+            r.k = a.k & b.k & ~(a.v ^ b.v);
+            r.v = a.v & r.k;
+        }
+    } else if (in->op == IR_BAND) {
+        uint64_t z = (~a.v & a.k) | (~b.v & b.k);
+        uint64_t o = (a.v & a.k) & (b.v & b.k);
+        r.k = z | o; r.v = o;
+    } else if (in->op == IR_BOR) {
+        uint64_t o = (a.v & a.k) | (b.v & b.k);
+        uint64_t z = (~a.v & a.k) & (~b.v & b.k);
+        r.k = z | o; r.v = o;
+    } else if (in->op == IR_BXOR) {
+        r.k = a.k & b.k;
+        r.v = (a.v ^ b.v) & r.k;
+    } else if ((a.k & wm) == wm && (b.k & wm) == wm) {
+        uint64_t x = a.v & wm, y = b.v & wm, z = 0;
+        int64_t sx = sw_signed(x, in->width), sy = sw_signed(y, in->width);
+        switch (in->op) {
+        case IR_ADD: z = x + y; break;
+        case IR_SUB: z = x - y; break;
+        case IR_MUL: z = x * y; break;
+        case IR_EQ: z = x == y; break;
+        case IR_NE: z = x != y; break;
+        case IR_LT: z = in->is_unsigned ? x < y : sx < sy; break;
+        case IR_LE: z = in->is_unsigned ? x <= y : sx <= sy; break;
+        case IR_GT: z = in->is_unsigned ? x > y : sx > sy; break;
+        case IR_GE: z = in->is_unsigned ? x >= y : sx >= sy; break;
+        default: return sw_none();
+        }
+        r.v = z; r.k = wm;
+    }
+    r.k &= wm;
+    r.v &= r.k;
+    return r;
+}
+static int sw_truth(const SwCtx *c, int v) {
+    if (v < 0 || v >= c->fn->next_value_id) return -1;
+    SwBits x = sw_eval(c, v, 0);
+    uint64_t m = sw_mask(sw_vw(c->fn, v));
+    if (x.v & x.k & m) return 1;
+    if ((x.k & m) == m) return 0;
+    return -1;
+}
+static int sw_follow(SwCtx *c, int label, int outer_block) {
+    const IRFunction *fn = c->fn;
+    int crossed = 0;
+    c->npath = 0;
+    while (c->npath < 12 && !crossed) {
+        int bi = cfg_find_label(c->cfg, label);
+        if (bi < 0 || bi == outer_block) return -1;
+        for (int p = 0; p < c->npath; p++)
+            if (c->path[p] == bi) return -1;
+        const CFGBlock *b = &c->cfg->blocks[bi];
+        if (b->end <= b->start) return -1;
+        for (size_t j = b->start; j + 1 < b->end; j++) {
+            const IRInst *in = &fn->insts.data[j];
+            if (in->op == IR_LABEL || in->op == IR_DBG_VALUE) continue;
+            if (!sw_pure(in) || in->dst < 0 || in->dst >= fn->next_value_id
+                || c->udef[in->dst] != (int)j)
+                return -1;
+        }
+        const IRInst *t = &fn->insts.data[b->end - 1];
+        c->path[c->npath++] = bi;
+        if (t->op == IR_BR) {
+            label = (int)t->imm;
+        } else if (t->op == IR_CBR) {
+            int tr = sw_truth(c, t->a);
+            if (tr < 0) return -1;
+            label = tr ? (int)t->imm : t->b;
+        } else if (t->op == IR_BR_TABLE) {
+            if (!t->call_args || t->call_nargs <= 0 || t->a < 0
+                || t->a >= fn->next_value_id) return -1;
+            SwBits x = sw_eval(c, t->a, 0);
+            int w = sw_vw(fn, t->a);
+            if ((x.k & sw_mask(w)) != sw_mask(w)) return -1;
+            uint64_t idx = x.v & sw_mask(w);
+            label = idx < (uint64_t)t->call_nargs ? t->call_args[idx] : (int)t->imm;
+            crossed = 1;
+        } else {
+            return -1;
+        }
+    }
+    if (!crossed || cfg_find_label(c->cfg, label) < 0) return -1;
+    for (int p = 0; p < c->npath; p++) {
+        const CFGBlock *b = &c->cfg->blocks[c->path[p]];
+        for (size_t j = b->start; j < b->end; j++) {
+            const IRInst *d = &fn->insts.data[j];
+            if (d->dst < 0 || !sw_pure(d)) continue;
+            for (int ui = c->first_use[d->dst]; ui >= 0; ui = c->uses[ui].next) {
+                size_t u = (size_t)c->uses[ui].inst;
+                int inside = 0;
+                for (int q = 0; q < c->npath; q++) {
+                    const CFGBlock *qb = &c->cfg->blocks[c->path[q]];
+                    if (u >= qb->start && u < qb->end) { inside = 1; break; }
+                }
+                if (!inside) return -1;
+            }
+        }
+    }
+    return label;
+}
+static void sw_add_use(SwUse **uses, size_t *n, size_t *cap, int *first,
+                       int inst, int v, int nv) {
+    if (v < 0 || v >= nv) return;
+    if (first[v] >= 0 && (*uses)[first[v]].inst == inst) return;
+    if (*n == *cap) {
+        *cap = *cap ? *cap * 2 : 64;
+        *uses = xrealloc(*uses, *cap * sizeof(SwUse));
+    }
+    (*uses)[*n].inst = inst;
+    (*uses)[*n].next = first[v];
+    first[v] = (int)(*n)++;
+}
+static int opt_flatten_nested_switches(IRFunction *fn) {
+    if (!g_opt_o2_mode || !fn || fn->insts.len == 0) return 0;
+    int tables = 0;
+    for (size_t i = 0; i < fn->insts.len; i++)
+        if (fn->insts.data[i].op == IR_BR_TABLE) tables++;
+    if (tables < 2 || fn_has_nonlocal_cf(fn) || fn_has_setjmp_or_asm(fn)) return 0;
+    int nv = fn->next_value_id;
+    if (nv <= 0) return 0;
+    int *udef = xmalloc((size_t)nv * sizeof(int));
+    for (int v = 0; v < nv; v++) udef[v] = -1;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->dst >= 0 && in->dst < nv && !(((in->op) >= IR_VADD && (in->op) <= IR_VDAXPY) || (in->op) == IR_VNARROW))
+            udef[in->dst] = udef[in->dst] == -1 ? (int)i : -2;
+    }
+    int *first_use = xmalloc((size_t)nv * sizeof(int));
+    for (int v = 0; v < nv; v++) first_use[v] = -1;
+    SwUse *uses = ((void*)0);
+    size_t nuses = 0, capuses = 0;
+    for (size_t i = 0; i < fn->insts.len; i++) {
+        const IRInst *in = &fn->insts.data[i];
+        if (in->op == IR_DBG_VALUE || in->op == IR_LABEL) continue;
+        sw_add_use(&uses, &nuses, &capuses, first_use, (int)i, in->a, nv);
+        sw_add_use(&uses, &nuses, &capuses, first_use, (int)i, in->c, nv);
+        sw_add_use(&uses, &nuses, &capuses, first_use, (int)i, in->d, nv);
+        if (in->op != IR_CBR)
+            sw_add_use(&uses, &nuses, &capuses, first_use, (int)i, in->b, nv);
+        if (in->op != IR_BR_TABLE && in->call_args)
+            for (int k = 0; k < in->call_nargs; k++)
+                sw_add_use(&uses, &nuses, &capuses, first_use, (int)i, in->call_args[k], nv);
+    }
+    CFG cfg;
+    cfg_build(&cfg, &fn->insts);
+    int changed = 0;
+    for (size_t bi = 0; bi < cfg.num; bi++) {
+        const CFGBlock *ob = &cfg.blocks[bi];
+        if (ob->end <= ob->start) continue;
+        IRInst *outer = &fn->insts.data[ob->end - 1];
+        if (outer->op != IR_BR_TABLE || !outer->call_args || outer->call_nargs <= 0
+            || outer->call_nargs > 256 || outer->a < 0 || outer->a >= nv) continue;
+        for (int k = 0; k < outer->call_nargs; k++) {
+            int orig = outer->call_args[k];
+            int tb = cfg_find_label(&cfg, orig);
+            if (tb < 0) continue;
+            const CFGBlock *b = &cfg.blocks[tb];
+            if (b->end <= b->start) continue;
+            IROpcode top = fn->insts.data[b->end - 1].op;
+            if (top != IR_CBR && top != IR_BR_TABLE && top != IR_BR) continue;
+            SwCtx c;
+            runtime.memset(&c, 0, sizeof(c));
+            c.fn = fn; c.udef = udef; c.cfg = &cfg;
+            c.first_use = first_use; c.uses = uses;
+            int root = outer->a;
+            uint64_t val = (uint64_t)k;
+            uint64_t known = sw_mask(sw_vw(fn, root));
+            int best = -1;
+            for (int hop = 0; hop < 7; hop++) {
+                c.root = root; c.rb.v = val; c.rb.k = known;
+                int got = sw_follow(&c, orig, (int)bi);
+                if (got >= 0) {
+                    best = got;
+                    for (int level = 0; level < 3; level++) {
+                        int more = sw_follow(&c, best, (int)bi);
+                        if (more < 0 || more == best || more == orig) break;
+                        best = more;
+                    }
+                    break;
+                }
+                int di = udef[root];
+                if (di < 0) break;
+                const IRInst *d = &fn->insts.data[di];
+                if (!sw_pure(d) || d->a < 0 || d->a >= nv) break;
+                if (d->op == IR_COPY || d->op == IR_ZEXT || d->op == IR_SEXT
+                    || d->op == IR_TRUNC) {
+                } else if ((d->op == IR_BAND || d->op == IR_ADD || d->op == IR_SUB)
+                           && d->b >= 0 && d->b < nv && udef[d->b] >= 0
+                           && fn->insts.data[udef[d->b]].op == IR_CONST
+                           && !fn->insts.data[udef[d->b]].is_float) {
+                    uint64_t cv = (uint64_t)fn->insts.data[udef[d->b]].imm;
+                    if (d->op == IR_BAND) {
+                        known &= cv;
+                    } else {
+                        uint64_t dm = sw_mask(d->width);
+                        if ((known & dm) != dm || d->width != sw_vw(fn, d->a)) break;
+                        val = d->op == IR_ADD ? val - cv : val + cv;
+                        known = dm;
+                    }
+                } else {
+                    break;
+                }
+                root = d->a;
+                known &= sw_mask(d->width) & sw_mask(sw_vw(fn, root));
+                val &= known;
+                if (!known) break;
+            }
+            if (best >= 0 && best != orig) {
+                outer->call_args[k] = best;
+                changed = 1;
+            }
+        }
+    }
+    cfg_free(&cfg);
+    runtime.free(udef);
+    runtime.free(first_use);
+    runtime.free(uses);
+    return changed;
+}
 static int opt_correlate_switch(IRFunction *fn) {
     if (!g_opt_o2_mode || !fn || fn->insts.len == 0 || fn_has_nonlocal_cf(fn))
         return 0;
@@ -47401,6 +47721,8 @@ void opt(IRModule *ir, int opt_level, int want_debug) {
         if (g_opt_o2_mode && has_loop && opt_strlen_idiom(fn))
             scalar_opt_o1(fn);
         if (g_opt_o2_mode && opt_correlate_switch(fn))
+            scalar_opt_o1(fn);
+        if (g_opt_o2_mode && opt_flatten_nested_switches(fn))
             scalar_opt_o1(fn);
         if (opt_compare_elim(fn))
             scalar_opt_o1(fn);
